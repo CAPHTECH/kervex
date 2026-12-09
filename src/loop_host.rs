@@ -16,7 +16,9 @@
 
 use crate::agent::SynthesisRequest;
 use crate::core::{CoreError, TrustedCore};
-use crate::evolve::{CoreEvolveConfig, CoreEvolver, DEFAULT_EVOLVE_TURN_TIMEOUT_MS};
+use crate::evolve::{
+    validate_editable_path, CoreEvolveConfig, CoreEvolver, DEFAULT_EVOLVE_TURN_TIMEOUT_MS,
+};
 use crate::gate::{parse_suite_metadata, GateRequest, SuiteMetadata, VerificationGate};
 use crate::journal::{hex_encode, JournalEvent};
 use crate::rewrite::{
@@ -223,6 +225,10 @@ pub enum LoopAction {
         objective: String,
         verify_input: Option<Vec<u8>>,
     },
+    EvolveCore {
+        goal: String,
+        focus_files: Vec<PathBuf>,
+    },
     Status,
     Respond {
         message: String,
@@ -325,6 +331,35 @@ fn interpret_action_value(val: &JsonValue) -> Option<LoopAction> {
                 objective,
                 verify_input,
             })
+        }
+        "evolve_core" | "evolve-core" | "evolve" => {
+            let goal = obj
+                .get("goal")
+                .or_else(|| obj.get("objective"))
+                .or_else(|| obj.get("prompt"))
+                .and_then(JsonValue::as_str)?
+                .trim()
+                .to_string();
+            if goal.is_empty() {
+                return None;
+            }
+            let mut focus_files = Vec::new();
+            if let Some(arr) = obj
+                .get("focus_files")
+                .or_else(|| obj.get("files"))
+                .and_then(JsonValue::as_array)
+            {
+                for item in arr {
+                    if let Some(raw_path) = item.as_str() {
+                        if let Ok(valid) = validate_editable_path(raw_path) {
+                            if !focus_files.contains(&valid) {
+                                focus_files.push(valid);
+                            }
+                        }
+                    }
+                }
+            }
+            Some(LoopAction::EvolveCore { goal, focus_files })
         }
         "status" | "slots" => Some(LoopAction::Status),
         "respond" | "reply" | "message" => {
@@ -861,6 +896,9 @@ impl AgentLoopHost {
                 objective,
                 verify_input,
             } => self.execute_rewrite(&slot_id, &objective, verify_input.as_deref()),
+            LoopAction::EvolveCore { goal, focus_files } => {
+                self.execute_evolve_core_with_focus(&goal, &focus_files)
+            }
             LoopAction::Status => LoopTurnReport::ok("status", self.format_slots_status()),
             LoopAction::Respond { message } => LoopTurnReport::ok("respond", message),
         }
@@ -1020,6 +1058,14 @@ impl AgentLoopHost {
     }
 
     fn execute_evolve_core(&mut self, goal: &str) -> LoopTurnReport {
+        self.execute_evolve_core_with_focus(goal, &[])
+    }
+
+    fn execute_evolve_core_with_focus(
+        &mut self,
+        goal: &str,
+        focus_files: &[PathBuf],
+    ) -> LoopTurnReport {
         let source_dir = match self.config.source_dir.clone() {
             Some(dir) => dir,
             None => match std::env::current_dir() {
@@ -1047,6 +1093,7 @@ impl AgentLoopHost {
 
         let evolve_work = self.config.work_dir.join("evolve_core");
         let cfg = CoreEvolveConfig::new(source_dir, twin_state_dir, evolve_work, goal)
+            .focus_files(focus_files.iter().cloned())
             .max_iterations(self.config.max_iterations)
             .per_turn_timeout_ms(self.config.evolve_turn_timeout_ms);
 
@@ -1205,6 +1252,23 @@ impl AgentLoopHost {
         }
     }
 
+    fn can_advertise_evolve_core(&self) -> bool {
+        let env_twin = std::env::var(ENV_TWIN_STATE)
+            .ok()
+            .is_some_and(|s| !s.is_empty());
+        let has_twin = self.config.twin_state_dir.is_some() || env_twin;
+        if !has_twin {
+            return false;
+        }
+        if self.config.source_dir.is_some() {
+            return true;
+        }
+        env_twin
+            && std::env::current_dir()
+                .map(|cwd| cwd.join("Cargo.toml").is_file())
+                .unwrap_or(false)
+    }
+
     fn build_router_prompt(&self, instruction: &str) -> String {
         let mut out = String::new();
         out.push_str("You are the planner for the Kervex Trusted Core Agent Loop.\n");
@@ -1252,8 +1316,17 @@ impl AgentLoopHost {
                KERVEX_ACTION: {\"action\":\"dispatch\",\"slot_id\":\"<id>\",\"input\":\"<utf8>\",\"auto_heal\":true}\n\
                (or use \"input_hex\":\"<hex>\" for binary input)\n\
              - Rewrite a slot (and optionally dispatch verify_input afterward):\n\
-               KERVEX_ACTION: {\"action\":\"rewrite\",\"slot_id\":\"<id>\",\"objective\":\"<goal>\",\"verify_input\":\"<optional utf8>\"}\n\
-             - Show slot status:\n\
+               KERVEX_ACTION: {\"action\":\"rewrite\",\"slot_id\":\"<id>\",\"objective\":\"<goal>\",\"verify_input\":\"<optional utf8>\"}\n",
+        );
+        if self.can_advertise_evolve_core() {
+            out.push_str(
+                "- Evolve Kervex Core itself (fix bugs or add Core/REPL/agent features outside the peripheral slots; runs isolated scratch build/test + Twin Core A/B handoff):\n\
+                   KERVEX_ACTION: {\"action\":\"evolve_core\",\"goal\":\"<clear technical goal>\",\"focus_files\":[\"src/...\"]}\n\
+                   (focus_files is optional; editable .rs files under src/ and tests/ except immutable supervisor/twin files)\n",
+            );
+        }
+        out.push_str(
+            "- Show slot status:\n\
                KERVEX_ACTION: {\"action\":\"status\"}\n\
              - Reply directly:\n\
                KERVEX_ACTION: {\"action\":\"respond\",\"message\":\"<text>\"}\n\n\
@@ -1500,7 +1573,7 @@ enum JsonValue {
     Bool(bool),
     Number,
     String(String),
-    Array,
+    Array(Vec<JsonValue>),
     Object(BTreeMap<String, JsonValue>),
 }
 
@@ -1515,6 +1588,13 @@ impl JsonValue {
     fn as_bool(&self) -> Option<bool> {
         match self {
             JsonValue::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            JsonValue::Array(items) => Some(items.as_slice()),
             _ => None,
         }
     }
@@ -1622,18 +1702,19 @@ impl<'a> JsonParser<'a> {
     fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
         self.pos += 1; // '['
         self.skip_ws();
+        let mut items = Vec::new();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Ok(JsonValue::Array);
+            return Ok(JsonValue::Array(items));
         }
         loop {
-            let _ = self.parse_value(depth)?;
+            items.push(self.parse_value(depth)?);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
-                    return Ok(JsonValue::Array);
+                    return Ok(JsonValue::Array(items));
                 }
                 _ => return Err("expected ',' or ']'".to_string()),
             }

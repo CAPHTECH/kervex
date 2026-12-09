@@ -28,15 +28,19 @@ use kervex::gate::{
     CliMukozDriver, DriverCheckOutput, DriverCheckRequest, GateError, MukozDriver, VerificationGate,
 };
 use kervex::journal::{hex_encode, sha256_hex};
-use kervex::loop_host::{AgentLoopHost, LoopHostConfig, SlotCatalog};
+use kervex::loop_host::{
+    parse_loop_action, try_parse_loop_action, AgentLoopHost, LoopAction, LoopHostConfig,
+    SlotCatalog,
+};
 use kervex::pal;
 use kervex::slot::GenerationId;
+use kervex::twin::TwinSupervisor;
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -118,12 +122,24 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 
 struct ScriptedAgent {
     responses: Mutex<Vec<SynthesisResponse>>,
+    seen_requests: Option<Arc<Mutex<Vec<SynthesisRequest>>>>,
 }
 
 impl ScriptedAgent {
     fn new(responses: Vec<SynthesisResponse>) -> Self {
         Self {
             responses: Mutex::new(responses),
+            seen_requests: None,
+        }
+    }
+
+    fn with_recorder(
+        responses: Vec<SynthesisResponse>,
+        recorder: Arc<Mutex<Vec<SynthesisRequest>>>,
+    ) -> Self {
+        Self {
+            responses: Mutex::new(responses),
+            seen_requests: Some(recorder),
         }
     }
 }
@@ -153,7 +169,10 @@ impl AgentBackend for ScriptedAgent {
         }
     }
 
-    fn synthesize(&self, _req: &SynthesisRequest) -> Result<SynthesisResponse, AgentError> {
+    fn synthesize(&self, req: &SynthesisRequest) -> Result<SynthesisResponse, AgentError> {
+        if let Some(ref rec) = self.seen_requests {
+            rec.lock().unwrap().push(req.clone());
+        }
         let mut q = self.responses.lock().unwrap();
         if q.is_empty() {
             return Err(AgentError::InvalidResponse {
@@ -549,6 +568,174 @@ fn offline_planner_prefers_proposed_summary_over_jsonrpc_raw_output() {
     assert_eq!(r2.output, "こんにちは！");
     assert!(!r2.output.contains("userAgent"));
     assert!(!r2.output.contains("configWarning"));
+}
+
+#[test]
+fn offline_parse_loop_action_evolve_core_filters_forbidden_focus_files() {
+    let raw = r#"KERVEX_ACTION: {"action":"evolve_core","goal":"Fix REPL UTF-8 backspace handling","focus_files":["src/loop_host.rs","src/twin.rs","src/bin/kervex-supervisor.rs","Cargo.toml","../escape.rs","tests/loop_host.rs","src/loop_host.rs"]}"#;
+    let parsed = try_parse_loop_action(raw).expect("evolve_core action should parse");
+    assert_eq!(
+        parsed,
+        LoopAction::EvolveCore {
+            goal: "Fix REPL UTF-8 backspace handling".to_string(),
+            focus_files: vec![
+                PathBuf::from("src/loop_host.rs"),
+                PathBuf::from("tests/loop_host.rs"),
+            ],
+        }
+    );
+
+    // Aliases ("evolve-core", "objective", "files") also work and drop forbidden entries
+    let alias_raw = r#"{"action":"evolve-core","objective":"Improve status output","files":["src/main.rs","slots/copy_bounded/contract.toml"]}"#;
+    let alias_parsed = try_parse_loop_action(alias_raw).expect("evolve-core alias should parse");
+    assert_eq!(
+        alias_parsed,
+        LoopAction::EvolveCore {
+            goal: "Improve status output".to_string(),
+            focus_files: vec![PathBuf::from("src/main.rs")],
+        }
+    );
+
+    // Missing or empty goal fails closed (returns None from try_parse_loop_action -> Respond)
+    let empty_goal = r#"KERVEX_ACTION: {"action":"evolve_core","goal":"   "}"#;
+    assert_eq!(try_parse_loop_action(empty_goal), None);
+    assert!(matches!(
+        parse_loop_action(empty_goal),
+        LoopAction::Respond { .. }
+    ));
+}
+
+#[test]
+fn offline_natural_language_evolve_core_routes_to_core_evolver_with_focus_files() {
+    let dir = TempDirGuard::new("nl-evolve-core");
+    let slots_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");
+    let src_dir = dir.path().join("synthetic_src");
+    let twin_dir = dir.path().join("twin_state");
+
+    std::fs::create_dir_all(src_dir.join("src")).expect("mkdir src");
+    std::fs::write(
+        src_dir.join("Cargo.toml"),
+        "[package]\nname = \"kervex\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write Cargo.toml");
+    std::fs::write(
+        src_dir.join("src/loop_host.rs"),
+        "// FOCUS_MARKER_LOOP_HOST_SENTINEL\npub fn repl_stub() {}\n",
+    )
+    .expect("write loop_host.rs");
+    std::fs::write(src_dir.join("src/main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let dummy_bin = dir.path().join("dummy_core.sh");
+    std::fs::write(&dummy_bin, "#!/bin/sh\nexit 0\n").expect("write dummy bin");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dummy_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod dummy bin");
+    }
+    let _ = TwinSupervisor::init(&twin_dir, &dummy_bin, "init").expect("init twin supervisor");
+
+    let seen = Arc::new(Mutex::new(Vec::<SynthesisRequest>::new()));
+    let agent = ScriptedAgent::with_recorder(
+        vec![
+            // Turn 1: Natural-language planner routes to evolve_core with one valid + one forbidden focus file
+            mock_resp(
+                Some("plan-evolve-1"),
+                r#"KERVEX_ACTION: {"action":"evolve_core","goal":"Fix REPL UTF-8 backspace","focus_files":["src/loop_host.rs","src/twin.rs"]}"#,
+                None,
+            ),
+            // Turn 2: CoreEvolver receives the goal + forwarded focus_files; emit forbidden patch so CoreEvolver exits fast & deterministically
+            mock_resp(
+                Some("evolve-1"),
+                r#"KERVEX_CORE_PATCH: {"summary":"illegal touch","edits":[{"path":"src/twin.rs","find":"x","replace":"y"}]}"#,
+                None,
+            ),
+        ],
+        Arc::clone(&seen),
+    );
+
+    let core =
+        TrustedCore::with_backend(dir.path().join("state"), Box::new(agent)).expect("init core");
+    let gate = VerificationGate::from_driver(MockShaDriver::accepting(vec![]));
+    let cfg = LoopHostConfig::new(&slots_dir, dir.path().join("store"), dir.path().join("work"))
+        .source_dir(&src_dir)
+        .twin_state_dir(&twin_dir)
+        .max_iterations(1);
+    let mut host = AgentLoopHost::new(core, gate, cfg).expect("init host");
+
+    let report = host.handle_line("日本語入力でBackspaceを押すとUTF-8エラーになるので直して");
+    assert!(!report.ok);
+    assert_eq!(report.action_taken, "evolve_core");
+    assert!(
+        report.output.contains("immutable boundary violation"),
+        "expected CoreEvolver immutable boundary error, got: {}",
+        report.output
+    );
+
+    let reqs = seen.lock().unwrap();
+    assert_eq!(reqs.len(), 2, "expected planner call + CoreEvolver call");
+    assert_eq!(reqs[0].slot_id, "loop.planner");
+    assert!(
+        reqs[0].prompt.contains("\"action\":\"evolve_core\""),
+        "router prompt must advertise evolve_core when source_dir & twin_state_dir are configured"
+    );
+    assert_eq!(reqs[1].slot_id, "core.evolve");
+    assert!(
+        reqs[1].prompt.contains("Fix REPL UTF-8 backspace"),
+        "CoreEvolver prompt must carry planner goal"
+    );
+    assert!(
+        reqs[1].prompt.contains("FOCUS_MARKER_LOOP_HOST_SENTINEL"),
+        "CoreEvolver prompt must include content from validated focus_files (src/loop_host.rs)"
+    );
+    assert!(
+        !reqs[1].prompt.contains("### `src/twin.rs`"),
+        "forbidden focus file src/twin.rs must have been filtered out before CoreEvolver"
+    );
+}
+
+#[test]
+fn offline_natural_language_evolve_core_fails_closed_without_twin_state() {
+    let dir = TempDirGuard::new("nl-evolve-no-twin");
+    let slots_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");
+
+    let seen = Arc::new(Mutex::new(Vec::<SynthesisRequest>::new()));
+    let agent = ScriptedAgent::with_recorder(
+        vec![mock_resp(
+            Some("plan-evolve-no-twin"),
+            r#"KERVEX_ACTION: {"action":"evolve_core","goal":"Fix REPL UTF-8 backspace","focus_files":["src/loop_host.rs"]}"#,
+            None,
+        )],
+        Arc::clone(&seen),
+    );
+
+    let core =
+        TrustedCore::with_backend(dir.path().join("state"), Box::new(agent)).expect("init core");
+    let gate = VerificationGate::from_driver(MockShaDriver::accepting(vec![]));
+    let cfg = LoopHostConfig::new(&slots_dir, dir.path().join("store"), dir.path().join("work"));
+    let mut host = AgentLoopHost::new(core, gate, cfg).expect("init host");
+
+    let report = host.handle_line("REPLのバグを直して");
+    assert!(!report.ok);
+    assert_eq!(report.action_taken, "evolve_core");
+    assert!(
+        report
+            .output
+            .contains("Twin Core state directory not configured"),
+        "expected missing twin_state_dir message, got: {}",
+        report.output
+    );
+
+    let reqs = seen.lock().unwrap();
+    assert_eq!(
+        reqs.len(),
+        1,
+        "CoreEvolver must NOT be invoked when twin_state_dir is unconfigured"
+    );
+    assert!(
+        !reqs[0].prompt.contains("\"action\":\"evolve_core\""),
+        "router prompt must NOT advertise evolve_core when source_dir/twin_state_dir are unconfigured"
+    );
 }
 
 // ---------------------------------------------------------------------------
