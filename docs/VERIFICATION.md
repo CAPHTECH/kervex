@@ -2,9 +2,9 @@
 
 ## Why `CAPHTECH/mukoz`
 
-When an AI agent writes or optimizes its own extensions—especially low-level parsers, indexers, or native compute routines—source-level testing alone has a fundamental blind spot. If an agent emits native machine code directly, or if a compiler/linker alters register usage or memory layout, source-level checks do not prove that the final executable bytes respect memory boundaries, ABI calling conventions, or functional contracts.
+When Kervex's AI **Growth Drivers** synthesize or optimize native capabilities for the **App Seed**—such as low-level parsers, transforms, or compute routines—source-level testing alone has a fundamental blind spot. Because Kervex crystallizes peripheral slots directly from raw machine-code bytes (Option B, zero assembler or compiler in the Core), source-level checks cannot prove that the final executable bytes respect memory boundaries, ABI calling conventions, or functional contracts.
 
-Kervex uses **[CAPHTECH/mukoz](https://github.com/CAPHTECH/mukoz)** (`v0.1.0+`) as its mandatory **Verification Gate**:
+Kervex uses **[CAPHTECH/mukoz](https://github.com/CAPHTECH/mukoz)** (`v0.1.0+`) as its mandatory fail-closed **Verification Gate** before any synthesized capability crystallizes into executable memory:
 
 - **Source-Free Binary & Machine-Code Inspection:** `mukoz` executes and evaluates raw machine-code routines, ELF relocatable object functions (`ET_REL`), static Linux ELF executables (`ET_EXEC`), and Mach-O arm64 executables (`MH_EXECUTE`), as well as multi-module programs (`mukoz.link/1`), directly against declarative contracts without requiring source code or debug info.
 - **Byte-Level Memory & ABI Enforcement:** In `emulated` mode (`mukoz-emu-icicle`, built on Ghidra SLEIGH/p-code), `mukoz` monitors every instruction and memory access down to a single byte (finer than hardware page protection), varies region alignment (`placement = "varied"`) to expose alignment assumptions, and checks callee-saved registers, stack pointer restoration, reserved registers (`x18` on `apple-arm64`), Apple AMX disablement (`AMX_LEFT_ENABLED`), and x86 `DF` flag hygiene.

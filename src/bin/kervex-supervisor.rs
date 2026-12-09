@@ -1,4 +1,5 @@
-//! Immutable Micro-Supervisor CLI for Kervex Twin Core (A/B Core Handoff).
+//! Immutable Micro-Supervisor CLI for the Kervex Verified Self-Growing App Seed
+//! (Twin Core A/B Handoff).
 //!
 //! Deliberately minimal, zero-LLM-dependency binary owning ONLY Twin Core A/B state,
 //! preflight gating (`self-test` + optional `ssh-keygen -Y verify`), pre-exec TOCTOU
@@ -17,7 +18,7 @@ use kervex::twin::{
 };
 
 const USAGE: &str = "\
-kervex-supervisor — Immutable Micro-Supervisor for Kervex Twin Core (A/B)
+kervex-supervisor — Immutable Micro-Supervisor for the Kervex App Seed (Twin Core A/B)
 
 USAGE:
   kervex-supervisor init --state-dir <dir> --core-bin <path> [--desc <text>]
@@ -27,7 +28,8 @@ USAGE:
                           [--attest-sig <sig> --allowed-signers <file> --signer <id>
                            [--attest-namespace <ns>]]
   kervex-supervisor launch --state-dir <dir> [--boot-timeout-ms <ms>]
-                           [--follow-handoff] [--max-handoffs <n>] [--] [core-args...]
+                           [--interactive] [--follow-handoff] [--max-handoffs <n>]
+                           [--] [core-args...]
   kervex-supervisor rollback --state-dir <dir>
   kervex-supervisor journal --state-dir <dir> [--limit <n>]
   kervex-supervisor --help";
@@ -264,6 +266,7 @@ fn cmd_stage(args: &[String]) -> Result<u8, String> {
 fn cmd_launch(args: &[String]) -> Result<u8, String> {
     let mut state_dir: Option<PathBuf> = None;
     let mut boot_timeout_ms = DEFAULT_BOOT_TIMEOUT_MS;
+    let mut interactive = false;
     let mut follow_handoff = false;
     let mut max_handoffs = DEFAULT_MAX_HANDOFFS;
     let mut core_args: Vec<String> = Vec::new();
@@ -280,6 +283,7 @@ fn cmd_launch(args: &[String]) -> Result<u8, String> {
                 let raw = next_value(args, &mut i, "--boot-timeout-ms")?;
                 boot_timeout_ms = parse_u64(raw, "--boot-timeout-ms")?;
             }
+            "--interactive" => interactive = true,
             "--follow-handoff" => follow_handoff = true,
             "--max-handoffs" => {
                 let raw = next_value(args, &mut i, "--max-handoffs")?;
@@ -305,9 +309,9 @@ fn cmd_launch(args: &[String]) -> Result<u8, String> {
     let state_dir = state_dir.ok_or("launch requires --state-dir <dir>")?;
     let mut sup = TwinSupervisor::open(&state_dir).map_err(|e| e.to_string())?;
     let outcome = if follow_handoff {
-        sup.supervise_with_handoff(&core_args, boot_timeout_ms, max_handoffs)
+        sup.supervise_with_handoff_with_io(&core_args, boot_timeout_ms, max_handoffs, interactive)
     } else {
-        sup.supervise_launch(&core_args, boot_timeout_ms)
+        sup.supervise_launch_with_io(&core_args, boot_timeout_ms, interactive)
     }
     .map_err(|e| e.to_string())?;
 

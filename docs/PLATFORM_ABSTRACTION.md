@@ -2,7 +2,7 @@
 
 ## Philosophy
 
-The Kervex **Platform Abstraction Layer (PAL)** is deliberately thin. Rather than embedding a bytecode virtual machine or a heavy cross-platform runtime, the PAL exposes only the five minimal OS and ISA primitives needed by the Trusted Core to verify, stage, execute, contain, and persist self-rewritten native peripherals.
+The Kervex **Platform Abstraction Layer (PAL)** is the bedrock beneath the **App Seed**. Rather than embedding a bytecode virtual machine or a heavy cross-platform runtime, the PAL exposes only the five minimal OS and ISA primitives needed by the Trusted Core and Micro-Supervisor to verify, stage, execute, isolate, and persist crystallized native capabilities across platforms.
 
 Design constraints for the PAL:
 

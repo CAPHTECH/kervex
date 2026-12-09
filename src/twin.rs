@@ -783,6 +783,18 @@ impl TwinSupervisor {
         args: &[String],
         boot_timeout_ms: u64,
     ) -> Result<SuperviseOutcome, TwinError> {
+        self.supervise_launch_with_io(args, boot_timeout_ms, false)
+    }
+
+    /// Launch the pending Core candidate (if staged) or active Core slot under
+    /// TOCTOU SHA-256 verification and boot-readiness watchdog monitoring, optionally
+    /// inheriting parent stdio (`interactive = true`) for live TTY REPL sessions.
+    pub fn supervise_launch_with_io(
+        &mut self,
+        args: &[String],
+        boot_timeout_ms: u64,
+        interactive: bool,
+    ) -> Result<SuperviseOutcome, TwinError> {
         if let Some(pending) = self.state.pending_slot {
             let pending_rec = self
                 .state
@@ -794,7 +806,13 @@ impl TwinSupervisor {
 
             // TOCTOU SHA-256 verification BEFORE exec!
             if let Err(reason) = verify_slot_sha256(&pending_rec) {
-                return self.rollback_and_launch_active(pending, &reason, args, boot_timeout_ms);
+                return self.rollback_and_launch_active(
+                    pending,
+                    &reason,
+                    args,
+                    boot_timeout_ms,
+                    interactive,
+                );
             }
 
             self.append_journal(&TwinJournalEvent::BootStarted {
@@ -803,7 +821,7 @@ impl TwinSupervisor {
                 is_pending: true,
             })?;
 
-            match self.run_monitored_child(&pending_rec, args, boot_timeout_ms) {
+            match self.run_monitored_child(&pending_rec, args, boot_timeout_ms, interactive) {
                 Ok(child_out) if child_out.exit_code == 0 => {
                     let prev_active = self.state.active_slot;
                     let mut committed = pending_rec.clone();
@@ -834,17 +852,78 @@ impl TwinSupervisor {
                         stderr: child_out.stderr,
                     })
                 }
+                Ok(child_out) if child_out.exit_code == TWIN_HANDOFF_EXIT_CODE => {
+                    // Allow a healthy (ready_ok) pending Core that staged the next standby
+                    // slot (`pending.other()`) during its session to commit cleanly and hand off.
+                    let next_staged = std::fs::read_to_string(self.state_dir.join(STATE_FILENAME))
+                        .ok()
+                        .and_then(|s| parse_twin_state(&s).ok())
+                        .filter(|disk| disk.pending_slot == Some(pending.other()));
+                    if let Some(mut disk_state) = next_staged {
+                        let prev_active = self.state.active_slot;
+                        let mut committed = pending_rec.clone();
+                        committed.committed_at_unix_ms = Some(now_unix_ms());
+                        disk_state.set_slot_record(committed);
+                        disk_state.active_slot = pending;
+                        disk_state.total_promotions =
+                            self.state.total_promotions.saturating_add(1);
+                        disk_state.last_event = format!(
+                            "BootCommitted Slot {pending} (gen-{}) replacing Slot {prev_active} (handoff requested)",
+                            pending_rec.generation
+                        );
+                        self.state = disk_state;
+                        self.save_state()?;
+
+                        self.append_journal(&TwinJournalEvent::BootCommitted {
+                            slot: pending,
+                            generation: pending_rec.generation,
+                            previous_slot: prev_active,
+                            sha256: pending_rec.sha256,
+                        })?;
+
+                        Ok(SuperviseOutcome::Promoted {
+                            slot: pending,
+                            generation: pending_rec.generation,
+                            previous_slot: prev_active,
+                            exit_code: child_out.exit_code,
+                            stdout: child_out.stdout,
+                            stderr: child_out.stderr,
+                        })
+                    } else {
+                        let reason = format!(
+                            "pending Core Slot {pending} exited with status {TWIN_HANDOFF_EXIT_CODE} without staging Slot {}",
+                            pending.other()
+                        );
+                        self.rollback_and_launch_active(
+                            pending,
+                            &reason,
+                            args,
+                            boot_timeout_ms,
+                            interactive,
+                        )
+                    }
+                }
                 Ok(child_out) => {
                     let reason = format!(
                         "pending Core Slot {pending} exited with non-zero status {} ({})",
                         child_out.exit_code,
                         child_out.stderr.trim()
                     );
-                    self.rollback_and_launch_active(pending, &reason, args, boot_timeout_ms)
+                    self.rollback_and_launch_active(
+                        pending,
+                        &reason,
+                        args,
+                        boot_timeout_ms,
+                        interactive,
+                    )
                 }
-                Err(reason) => {
-                    self.rollback_and_launch_active(pending, &reason, args, boot_timeout_ms)
-                }
+                Err(reason) => self.rollback_and_launch_active(
+                    pending,
+                    &reason,
+                    args,
+                    boot_timeout_ms,
+                    interactive,
+                ),
             }
         } else {
             let active = self.state.active_slot;
@@ -866,7 +945,7 @@ impl TwinSupervisor {
             })?;
 
             let child_out = self
-                .run_monitored_child(&active_rec, args, boot_timeout_ms)
+                .run_monitored_child(&active_rec, args, boot_timeout_ms, interactive)
                 .map_err(TwinError::FallbackFailed)?;
 
             Ok(SuperviseOutcome::ActiveRan {
@@ -882,22 +961,28 @@ impl TwinSupervisor {
     /// Launch under supervision and automatically follow A/B handoffs when a running
     /// Core stages a new candidate into `pending_slot` and exits with
     /// [`TWIN_HANDOFF_EXIT_CODE`] (`75`).
-    ///
-    /// - Reloads `twin_state.json` from disk after an exit code of `75`.
-    /// - If `pending_slot.is_some()` and `handoffs < max_handoffs`, immediately launches
-    ///   the staged candidate via [`TwinSupervisor::supervise_launch`] (enforcing TOCTOU
-    ///   SHA-256, boot readiness watchdog, atomic commit, or automatic rollback).
-    /// - If exit code is `75` with no `pending_slot` staged (or once `max_handoffs` is
-    ///   exhausted), returns the outcome cleanly without looping.
     pub fn supervise_with_handoff(
         &mut self,
         args: &[String],
         boot_timeout_ms: u64,
         max_handoffs: usize,
     ) -> Result<SuperviseOutcome, TwinError> {
+        self.supervise_with_handoff_with_io(args, boot_timeout_ms, max_handoffs, false)
+    }
+
+    /// Launch under supervision with configurable stdio mode (`interactive = true` inherits
+    /// parent TTY stdin/stdout/stderr for live `kervex run` REPL sessions) and automatic
+    /// A/B handoff following on [`TWIN_HANDOFF_EXIT_CODE`] (`75`).
+    pub fn supervise_with_handoff_with_io(
+        &mut self,
+        args: &[String],
+        boot_timeout_ms: u64,
+        max_handoffs: usize,
+        interactive: bool,
+    ) -> Result<SuperviseOutcome, TwinError> {
         let mut handoffs = 0usize;
         loop {
-            let outcome = self.supervise_launch(args, boot_timeout_ms)?;
+            let outcome = self.supervise_launch_with_io(args, boot_timeout_ms, interactive)?;
             let exit_code = match &outcome {
                 SuperviseOutcome::ActiveRan { exit_code, .. }
                 | SuperviseOutcome::Promoted { exit_code, .. } => *exit_code,
@@ -956,6 +1041,7 @@ impl TwinSupervisor {
         reason: &str,
         args: &[String],
         boot_timeout_ms: u64,
+        interactive: bool,
     ) -> Result<SuperviseOutcome, TwinError> {
         let active_slot = self.state.active_slot;
         let active_rec = self
@@ -991,7 +1077,7 @@ impl TwinSupervisor {
         })?;
 
         let fallback = self
-            .run_monitored_child(&active_rec, args, boot_timeout_ms)
+            .run_monitored_child(&active_rec, args, boot_timeout_ms, interactive)
             .map_err(|e| TwinError::FallbackFailed(format!("active Slot {active_slot}: {e}")))?;
 
         Ok(SuperviseOutcome::RolledBackToActive {
@@ -1010,6 +1096,7 @@ impl TwinSupervisor {
         record: &CoreSlotRecord,
         args: &[String],
         boot_timeout_ms: u64,
+        interactive: bool,
     ) -> Result<MonitoredOutput, String> {
         let nonce = BOOT_NONCE.fetch_add(1, Ordering::Relaxed);
         let token = format!(
@@ -1028,14 +1115,21 @@ impl TwinSupervisor {
 
         let mut cmd = Command::new(&record.binary_path);
         cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
             .env(ENV_TWIN_SLOT, record.slot.as_str())
             .env(ENV_TWIN_GENERATION, record.generation.to_string())
             .env(ENV_TWIN_READY_FILE, &ready_file)
             .env(ENV_TWIN_TOKEN, &token)
             .env(ENV_TWIN_STATE, &self.state_dir);
+
+        if interactive {
+            cmd.stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit());
+        } else {
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+        }
 
         let mut child = cmd
             .spawn()

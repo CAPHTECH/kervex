@@ -527,3 +527,84 @@ fn test_8_real_compiled_kervex_binary_supervised_a_to_b() {
     }
     assert_eq!(sup.status().active_slot, CoreSlot::B);
 }
+
+#[test]
+fn test_9_interactive_mode_promotes_and_forwards_stdin() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let sup_bin = PathBuf::from(env!("CARGO_BIN_EXE_kervex-supervisor"));
+    let kervex_bin = PathBuf::from(env!("CARGO_BIN_EXE_kervex"));
+    assert!(sup_bin.is_file(), "compiled kervex-supervisor binary missing");
+    assert!(kervex_bin.is_file(), "compiled kervex binary missing");
+
+    let tmp = TempDirGuard::new("t9-interactive");
+    let state_dir = tmp.path().join("twin_state");
+
+    // 1. Initialize Slot A and stage Slot B with real compiled `kervex` binary
+    let mut sup = TwinSupervisor::init(&state_dir, &kervex_bin, "interactive slot A")
+        .expect("init slot A");
+    sup.stage_candidate(
+        &kervex_bin,
+        "interactive slot B",
+        &PreflightPolicy::default().run_self_test(false),
+    )
+    .expect("stage slot B");
+
+    // 2. Launch via `kervex-supervisor launch --interactive --follow-handoff -- run ...`
+    //    with piped stdin (`/slots\n/quit\n`) verifying stdin is inherited (no premature EOF)
+    //    AND pending Slot B is promoted A -> B cleanly!
+    let mut child = Command::new(&sup_bin)
+        .args([
+            "launch",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--boot-timeout-ms",
+            "5000",
+            "--interactive",
+            "--follow-handoff",
+            "--",
+            "run",
+            "--slots-dir",
+            "slots",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kervex-supervisor --interactive");
+
+    {
+        let mut stdin = child.stdin.take().expect("child stdin");
+        stdin
+            .write_all(b"/slots\n/quit\n")
+            .expect("write REPL commands");
+        stdin.flush().expect("flush stdin");
+    }
+
+    let output = child.wait_with_output().expect("wait supervisor");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "interactive supervisor exited {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status.code()
+    );
+    assert!(
+        stdout.contains("Kervex App Seed"),
+        "expected App Seed banner in stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("slot.copy_bounded") && stdout.contains("slot.xor_transform"),
+        "expected /slots output from inherited stdin:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("promoted slot B"),
+        "expected Slot B promotion summary on stderr:\n{stderr}"
+    );
+
+    let reloaded = TwinSupervisor::open(&state_dir).expect("reload twin state");
+    assert_eq!(reloaded.status().active_slot, CoreSlot::B);
+    assert_eq!(reloaded.status().pending_slot, None);
+    assert_eq!(reloaded.status().total_promotions, 1);
+}

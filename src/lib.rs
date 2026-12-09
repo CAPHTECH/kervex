@@ -1,4 +1,4 @@
-//! Kervex — Verified extensible kernel for a self-rewriting AI agent.
+//! Kervex — Verified self-growing App Seed (Kernel + Verify + Extend).
 //!
 //! Layers:
 //! - `pal`: Thin Platform Abstraction Layer (`macos-aarch64`, `linux-x86_64`).

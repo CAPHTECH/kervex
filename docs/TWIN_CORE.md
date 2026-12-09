@@ -1,10 +1,10 @@
-# Twin Core Architecture (Micro-Supervisor + A/B Core Handoff)
+# Twin Core Architecture (Micro-Supervisor + A/B App Seed Handoff)
 
 ## Motivation — Why Twin Core?
 
-Kervex's **Self-Rewriting Periphery** already supports sub-millisecond in-process hot-swapping: verified machine-code slots are staged into `W^X` memory, swapped via atomic `AtomicU64` generation indices, and rolled back on synchronous hardware traps (`SIGILL`, `SIGSEGV`, `SIGBUS`, `SIGFPE`, `Timeout`).
+Kervex's **Verified Self-Growing App Seed** crystallizes peripheral capabilities into hot-swappable `W^X` machine-code slots that swap in-process via atomic `AtomicU64` generation indices and roll back on synchronous hardware traps (`SIGILL`, `SIGSEGV`, `SIGBUS`, `SIGFPE`, `Timeout`).
 
-However, upgrading or evolving the **Core process itself** (`kervex`) introduces two distinct challenges that in-process slot swaps cannot solve:
+However, growing or upgrading the **Seed Core process itself** (`kervex`) introduces two distinct challenges that in-process slot swaps cannot solve:
 
 1. **Brick Resilience (A/B Core Handoff):** If a candidate Core binary crashes at startup, panics during initialization, deadlocks before serving traffic, or fails integrity checks, an in-place replacement leaves the agent dead. Maintaining two symmetric Core slots (**Core Slot A** and **Core Slot B**) lets a standby candidate boot and prove readiness while the previously committed slot remains untouched on disk for immediate deterministic fallback.
 2. **The Verification-Gutting Threat ("Trusting Trust" / Checker Independence):** If Core A and Core B could directly rewrite and promote each other with no immutable layer beneath them, a compromised or buggy Core B could strip out the `mukoz` Verification Gate, weaken `pal_trap` containment, or disable rollback before writing Core A'. Separating a **minimal, agent-immutable Micro-Supervisor (`kervex-supervisor`)** below both Core slots preserves an uncorruptible trust root that enforces preflight checks, cryptographic attestation, TOCTOU SHA-256 verification, boot watchdogs, and automatic rollback.
@@ -141,10 +141,12 @@ kervex-supervisor stage \
   [--attest-sig <sig> --allowed-signers <file> --signer <id> [--attest-namespace kervex-core-attestation]]
 
 # Launch pending (or active) Core under the readiness watchdog with automatic rollback
-# Add --follow-handoff to automatically relaunch & verify a newly staged standby Core on exit code 75
+# Add --interactive to inherit TTY stdin/stdout/stderr for `kervex run` REPL sessions,
+# and --follow-handoff to automatically relaunch & verify a newly staged standby Core on exit code 75
 kervex-supervisor launch \
   --state-dir /tmp/kervex-twin \
   --boot-timeout-ms 5000 \
+  [--interactive] \
   [--follow-handoff] \
   [--max-handoffs 4] \
   -- twin-status
@@ -222,9 +224,10 @@ kervex evolve-core \
   [--skip-clippy] \
   --goal "Improve REPL status formatting"
 
-# Supervised interactive REPL with automatic A <-> B Core self-evolution handoff
+# Supervised interactive REPL with TTY inheritance and automatic A <-> B Core self-evolution handoff
 kervex-supervisor launch \
   --state-dir /tmp/kervex-twin \
+  --interactive \
   --follow-handoff \
   --max-handoffs 4 \
   -- run --slots-dir slots --source-dir . --backend codex

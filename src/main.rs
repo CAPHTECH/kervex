@@ -1,4 +1,4 @@
-//! Minimal CLI entrypoint for Kervex Trusted Core (Phase 1 + Phase 2 + Phase 3).
+//! CLI entrypoint for the Kervex Verified Self-Growing App Seed (Kernel + Verify + Extend).
 //!
 //! Subcommands:
 //! - `status`     — Print host PAL target metadata, page size, default & available agent backends.
@@ -103,7 +103,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     println!(
-        "kervex {} — Verified extensible kernel for a self-rewriting AI agent\n\
+        "kervex {} — Verified self-growing App Seed (Kernel + Verify + Extend)\n\
          \n\
          USAGE:\n\
          \x20 kervex <SUBCOMMAND> [OPTIONS]\n\
@@ -1067,6 +1067,10 @@ fn cmd_run(args: &[String]) -> ExitCode {
                     ExitCode::FAILURE
                 }
             } else {
+                println!(
+                    "Kervex App Seed v{} — Verified Self-Growing Kernel (Kernel + Verify + Extend)",
+                    env!("CARGO_PKG_VERSION")
+                );
                 let stdin = std::io::stdin();
                 let stdout = std::io::stdout();
                 match host.run_repl_with_handoff(stdin.lock(), stdout.lock()) {

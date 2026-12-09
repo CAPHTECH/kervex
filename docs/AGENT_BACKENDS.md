@@ -1,12 +1,14 @@
-# Multi-Backend Agent Architecture
+# Multi-Backend Growth Drivers (Agent Architecture)
 
 ## Trust Model & Separation of Concerns
 
-In Kervex, the AI synthesis backend is strictly an **untrusted candidate proposer**. Regardless of which agent runtime generates or repairs a Peripheral Slot, its output never bypasses the **Trusted Core** or the fail-closed **[CAPHTECH/mukoz](https://github.com/CAPHTECH/mukoz)** Verification Gate:
+In Kervex's **Verified Self-Growing App Seed** architecture, AI agent backends act strictly as **untrusted growth drivers (catalysts)** invoked on demand when growing, repairing, or evolving a capability. Once a candidate passes verification and crystallizes into a native Peripheral Slot, that slot runs deterministically at native CPU speed with zero LLM calls on subsequent invocations.
+
+Regardless of which growth driver generates or repairs a Peripheral Slot (or proposes a Twin Core patch via `/evolve-core`), its output never bypasses the **Trusted Core** or the fail-closed **[CAPHTECH/mukoz](https://github.com/CAPHTECH/mukoz)** Verification Gate:
 
 ```text
 +-------------------------------------------------------------------+
-|               Pluggable Synthesis Backend (Untrusted)             |
+|          Pluggable Growth Drivers (Untrusted AI Backends)         |
 |   Primary:   Codex App Server  (`codex app-server`, JSON-RPC 2.0) |
 |   Secondary: Claude Code       (`claude -p --output-format json`) |
 |   Secondary: AGY CLI           (`agy --print --output-format json`)|
@@ -15,7 +17,7 @@ In Kervex, the AI synthesis backend is strictly an **untrusted candidate propose
                                   | SynthesisResponse (proposal)
                                   v
 +-------------------------------------------------------------------+
-|             Verification Gate (mukoz) + Trusted Core              |
+|         Verification Gate (mukoz) + App Seed Core (W^X)           |
 |   Fail-closed ACCEPT_WITHIN_SCOPE -> W^X pal_mem -> pal_trap      |
 +-------------------------------------------------------------------+
 ```

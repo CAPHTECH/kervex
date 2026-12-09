@@ -2,15 +2,15 @@
 
 ## Overview & Design Goals
 
-**Kervex** (*Kernel + Verify + Extend*) is an architecture for a self-rewriting AI agent that separates **immutable trust roots** from **agent-mutable capabilities**.
+**Kervex** (*Kernel + Verify + Extend*) is a **Verified Self-Growing App Seed** that separates **immutable trust roots** from **crystallized, contract-bound native capabilities**.
 
-Traditional self-modifying agents face a fundamental dilemma: allowing an AI agent to rewrite its own code introduces severe risks of silent corruption, memory safety violations, ABI mismatches, and unrecoverable crashes. Conversely, locking down the agent prevents it from optimizing performance-critical routines or extending its own capabilities.
+Traditional LLM agents either stay fixed (re-interpreting instructions through slow, non-deterministic inference on every invocation) or allow unrestricted self-modification (introducing silent corruption, memory safety violations, ABI mismatches, and unrecoverable crashes). Kervex resolves this tension by treating AI synthesis backends (**Codex App Server**, **Claude Code**, **AGY**) strictly as untrusted **growth drivers**: when a user requests new or improved functionality, Kervex crystallizes the behavior into `mukoz`-verified native machine-code slots that subsequently run at deterministic native CPU speed—and evolves the Core itself safely via Twin Core A/B handoffs.
 
-Kervex resolves this tension with three design goals:
+Kervex rests on three design goals:
 
-1. **Isolate the Trust Root:** Keep the **Trusted Core (Kernel)** minimal, deterministic, and strictly immutable to the agent.
-2. **Verify Before Promotion:** Require every self-written peripheral artifact—including raw machine-code routines, slot patches, and multi-module extensions—to pass **[CAPHTECH/mukoz](https://github.com/CAPHTECH/mukoz)** contract verification in fail-closed mode before entering executable memory. Because `mukoz` is strictly an evidence engine (`release_authorized` is always `false`, and it intentionally provides no loader per ADR-30), Kervex's Trusted Core owns admission policy, loading, and execution.
-3. **Contain and Recover:** Because `mukoz` checks enumerated cases (`ACCEPT_WITHIN_SCOPE` is not an unbounded mathematical proof), Kervex backs every activated peripheral with runtime fault containment, execution timeouts, and atomic generation rollback.
+1. **Isolate the Seed Trust Root:** Keep the **Immutable Micro-Supervisor** (`kervex-supervisor`) and **Trusted Core (Twin Core A/B)** minimal, auditable, and protected against unchecked self-modification.
+2. **Verify Before Crystallization:** Require every synthesized peripheral artifact—including raw machine-code routines, ADR-33 slot patches, and `mukoz.link/1` multi-module extensions—to pass **[CAPHTECH/mukoz](https://github.com/CAPHTECH/mukoz)** contract verification in fail-closed mode before entering executable memory. Because `mukoz` is strictly an evidence engine (`release_authorized` is always `false`, and it intentionally provides no loader per ADR-30), Kervex's Core owns admission policy, loading, and execution.
+3. **Contain and Recover:** Because `mukoz` checks enumerated cases (`ACCEPT_WITHIN_SCOPE` is not an unbounded mathematical proof), Kervex backs every crystallized peripheral with runtime fault containment (`pal_trap` / OS-isolated worker mode), execution timeouts, atomic generation rollback, and Twin Core A/B fallback for Core evolution.
 
 ---
 
@@ -102,9 +102,9 @@ The Trusted Core is the Trusted Computing Base (TCB). The AI agent cannot patch,
    - Maintains an append-only, crash-safe log (`pal_fs`) recording every proposed rewrite, `scope` SHA-256 digests (`artifact`, `contract`, `binding`, `suite`), `mukoz` verdict and `run_id`, counterexample IDs, activation timestamps, and rollback events.
    - `kervex audit`, `kervex export-bundle`, and `kervex verify-bundle` (`src/audit.rs`) validate journal monotonic sequences, cross-check Twin Core A/B binary digests, replay stored counterexamples, verify `ssh-keygen -Y` attestations, and produce tamper-evident slot evidence bundles.
 
-### Layer 2: Self-Rewriting Periphery
+### Layer 2: Crystallized Native Periphery (Self-Growing Capability Slots)
 
-The Self-Rewriting Periphery consists of independent, versioned **Peripheral Slots** surrounding the kernel. Each slot maps onto one of three concrete extension structures supported by `mukoz`:
+The Self-Growing Periphery consists of independent, versioned **Peripheral Slots** surrounding the App Seed. Once a Growth Driver synthesizes a candidate and `mukoz` admits it (`ACCEPT_WITHIN_SCOPE`), the capability crystallizes into `W^X` memory and executes at deterministic native speed without calling an LLM. Each slot maps onto one of three concrete extension structures supported by `mukoz`:
 
 1. **Standalone Raw Routines (or Relocatable `object_symbol` Functions):**
    - Self-contained native machine-code routines (`aarch64/raw/apple-arm64/none` or `x86_64/raw/sysv-x86_64/none`) or single-function ELF `ET_REL` objects (`[entry] kind = "object_symbol"` without relocations).

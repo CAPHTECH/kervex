@@ -1,15 +1,16 @@
 # Kervex
 
-**Ker**nel + **V**erify + **Ex**tend — a verified extensible kernel for a self-rewriting AI agent.
+**Ker**nel + **V**erify + **Ex**tend — a **Verified Self-Growing App Seed** that starts as a minimal native kernel and safely grows new, hardware-verified capabilities on demand.
 
-Kervex separates an AI agent into two distinct trust domains:
+Rather than acting as a conventional LLM tool-calling wrapper that pays an inference round-trip on every action, Kervex separates a living application into three distinct roles:
 
-1. **Trusted Core (Kernel):** A minimal, agent-immutable trusted computing base (TCB) responsible for agent lifecycle management, verification gating, artifact loading and dispatch, fault containment, and atomic rollback.
-2. **Self-Rewriting Periphery:** Versioned, hot-swappable capability slots surrounding the core that the AI agent may rewrite, optimize, or extend—including native machine-code routines and modular programs—without ever modifying the kernel itself.
+1. **The Seed (Immutable Trust Root & Twin Core):** A tiny, zero-dependency **Micro-Supervisor** (`kervex-supervisor`) + thin **Platform Abstraction Layer (PAL)** + fail-closed **Verification Gate** + **Twin Core (A/B)** responsible for capability lifecycle management, verification gating, `W^X` artifact loading, OS-isolated execution, fault containment, and atomic rollback.
+2. **Growth Drivers (Pluggable AI Catalysts):** Untrusted AI synthesis backends (**Codex App Server** primary, **Claude Code**, **AGY**, or custom adapters) invoked *only when growing, repairing, or evolving capabilities* in response to user instructions or runtime regressions.
+3. **Crystallized Native Capabilities (Self-Growing Periphery):** Versioned, hot-swappable peripheral slots surrounding the Seed that crystallize verified behavior into raw native machine-code routines and multi-module programs—executing deterministically at native CPU speed with zero LLM overhead on subsequent invocations.
 
-Every candidate peripheral rewrite must pass a fail-closed **Verification Gate** powered by **[CAPHTECH/mukoz](https://github.com/CAPHTECH/mukoz)** (`v0.1.0+`) before it can be loaded or activated. Because `mukoz` executes and inspects machine code directly against declarative contracts (`mukoz.contract/1`, `mukoz.binding/1`, and `mukoz.suite/1`), Kervex does not have to trust source-to-binary equivalence or compilers for agent-authored extensions.
+Every candidate peripheral growth must pass a fail-closed **Verification Gate** powered by **[CAPHTECH/mukoz](https://github.com/CAPHTECH/mukoz)** (`v0.1.0+`) before entering executable memory. Because `mukoz` executes and inspects machine code directly against declarative contracts (`mukoz.contract/1`, `mukoz.binding/1`, and `mukoz.suite/1`), Kervex never trusts source-to-binary equivalence or external compilers for synthesized capabilities. And when the Core itself needs to grow, Twin Core A/B handoffs (`/evolve-core` + `kervex-supervisor launch --interactive --follow-handoff`) stage, verify, and boot a standby Core without risking bricking the running Seed.
 
-By design, `mukoz` is an evidence engine—its `release_authorized` flag is always `false`, and it intentionally provides no loader (ADR-30). Kervex supplies the missing runtime half: the **Trusted Core loader, policy enforcement, fault containment, and atomic rollback**, built atop a thin **Platform Abstraction Layer (PAL)** targeting **macOS (Apple Silicon / AArch64)** and **x86-64 Linux**.
+By design, `mukoz` is an evidence engine—its `release_authorized` flag is always `false`, and it intentionally provides no loader (ADR-30). Kervex supplies the missing runtime half: the **App Seed loader, policy enforcement, fault containment, atomic rollback, and Twin Core supervisor**, built atop a thin **PAL** targeting **macOS (Apple Silicon / AArch64)** and **x86-64 Linux**.
 
 ---
 
@@ -17,41 +18,42 @@ By design, `mukoz` is an evidence engine—its `release_authorized` flag is alwa
 
 ```text
 +-----------------------------------------------------------------------+
-|                    AI Agent / Synthesis Loop                          |
-|   Observes execution, proposes optimizations & new peripheral code    |
+|             Growth Drivers (Pluggable AI Synthesis Backends)          |
+|   Codex App Server (default) | Claude Code | AGY | Custom Adapters    |
+|   Invoked to synthesize, repair, or evolve capabilities on demand     |
 +-----------------------------------+-----------------------------------+
-                                    | Candidate binary / slot / module
+                                    | Candidate raw machine code / patch
                                     v
 +-----------------------------------------------------------------------+
 |                    Verification Gate (mukoz)                          |
 |   mukoz.contract/1 + mukoz.binding/1 + mukoz.suite/1 (+ mukoz.link/1) |
-|   CLI: mukoz check --gate (0/10/11) or Rust: mukoz::api::check        |
+|   CLI: mukoz check --gate (0/10/11) or crates/kervex-mukoz-api        |
 |   Fail-closed admission: ONLY ACCEPT_WITHIN_SCOPE may proceed         |
 |   REJECT / HOLD -> counterexamples saved to .mukoz/regressions/       |
 +-----------------------------------+-----------------------------------+
                                     | Verified artifact + scope digests
                                     v
 +-----------------------------------------------------------------------+
-|                     Trusted Core (Kernel)                             |
+|                  The App Seed: Twin Core (A/B) + Supervisor           |
 |  +----------------------+  +-------------------+  +----------------+  |
 |  | Slot Registry &      |  | Artifact Loader & |  | Fault Contain- |  |
 |  | Generation Table     |  | ABI Trampoline    |  | ment & Watchdog|  |
 |  +----------------------+  +-------------------+  +----------------+  |
-|  +----------------------+  +-------------------+                      |
-|  | Hostcall Table &     |  | Audit & Rollback  |                      |
-|  | Agent Loop Host      |  | Journal           |                      |
-+--+----------------------+--+-------------------+----------------------+
+|  +----------------------+  +-------------------+  +----------------+  |
+|  | Hostcall Table &     |  | Audit & Rollback  |  | Micro-Super-   |  |
+|  | Agent Loop Host      |  | Journal & Bundles |  | visor (A/B)    |  |
++--+----------------------+--+-------------------+--+----------------+--+
    |                                        ^
    | Thin PAL primitives                    | Fixed C-ABI / Trap boundary
    v                                        v
 +-----------------------------------+  +--------------------------------+
-|  Platform Abstraction Layer (PAL) |  |  Self-Rewriting Periphery      |
-|  - macos-aarch64 (apple-arm64,    |  |  - Raw routines                |
+|  Platform Abstraction Layer (PAL) |  | Crystallized Native Periphery  |
+|  - macos-aarch64 (apple-arm64,    |  |  - Raw native routines         |
 |    16 KiB pages, >=0x80_0000_0000)|  |  - Static slot surgery         |
 |  - linux-x86_64  (sysv-x86_64,    |  |    ([artifact] base + slot)    |
 |    4 KiB pages,  0x100000)        |  |  - Link modules (mukoz.link/1) |
 |  pal_mem | pal_abi | pal_trap     |  |    with boundary [monitors]    |
-|  pal_proc | pal_fs                |  |  - Native compute kernels      |
+|  pal_proc | pal_fs | isolated_call|  |  - Deterministic native speed  |
 +-----------------------------------+  +--------------------------------+
 ```
 
@@ -65,7 +67,7 @@ By design, `mukoz` is an evidence engine—its `release_authorized` flag is alwa
 - **Thin Platform Abstraction:** Abstract only the minimal OS and ISA primitives (`pal_mem`, `pal_abi`, `pal_trap`, `pal_proc`, `pal_fs`) needed to run identically across **macOS (Apple Silicon / AArch64, `apple-arm64`)** and **x86-64 Linux (`sysv-x86_64`)**.
 - **Atomic Swap & Deterministic Rollback:** Peripheral updates commit atomically by slot generation. Runtime faults, traps, or post-activation check failures immediately revert to the last-known-good generation.
 - **Monotonic Verification & Regression Accumulation:** The agent cannot weaken `contract.toml` or delete stored regressions. `mukoz` automatically records every counterexample under `.mukoz/regressions/<contract_digest>/<target>/` (`reg-*` cases run first on future checks), while live runtime faults captured by Kervex are fed back into `suite.toml` (`[generate.vars.<name>] values`).
-- **Pluggable Multi-Backend Synthesis:** The AI synthesis loop is decoupled behind a clean `AgentBackend` trait defaulting to **Codex App Server** (`codex app-server`, JSON-RPC 2.0 over stdio), with built-in adapters for **Claude Code** (`claude`) and **AGY** (`agy`) plus runtime registration for custom backends.
+- **Pluggable Growth Drivers (Multi-Backend Synthesis):** AI synthesis backends are decoupled behind a clean `AgentBackend` trait defaulting to **Codex App Server** (`codex app-server`, JSON-RPC 2.0 over stdio), with built-in adapters for **Claude Code** (`claude`) and **AGY** (`agy`) plus runtime registration for custom backends. Once a capability crystallizes into a verified native slot, it executes deterministically without further LLM calls.
 - **Twin Core Resilience (Micro-Supervisor + A/B Core):** An immutable, zero-LLM **Micro-Supervisor** (`kervex-supervisor`) manages two symmetric Core slots (**Core Slot A** and **Core Slot B**) with preflight `self-test`, optional `ssh-keygen -Y` attestation, pre-exec TOCTOU SHA-256 verification, readiness watchdog (`KERVEX_TWIN_READY_FILE`), atomic commit, and automatic fallback relaunch so a broken candidate Core can never brick Kervex.
 
 ---
@@ -181,9 +183,11 @@ target/debug/kervex-supervisor status --state-dir /tmp/kervex-twin
 target/debug/kervex-supervisor rollback --state-dir /tmp/kervex-twin
 
 # Supervised Core self-evolution: Core A stages Core B via `/evolve-core` (or `kervex evolve-core`),
-# exits with code 75, and `--follow-handoff` automatically boots & verifies Slot B
+# exits with code 75, and `--interactive --follow-handoff` keeps TTY stdin/stdout attached while
+# automatically booting & verifying Slot B
 target/debug/kervex-supervisor launch \
   --state-dir /tmp/kervex-twin \
+  --interactive \
   --follow-handoff \
   --max-handoffs 4 \
   -- run --slots-dir slots --source-dir . --backend codex

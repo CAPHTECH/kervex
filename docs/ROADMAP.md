@@ -1,6 +1,6 @@
 # Kervex Development Roadmap
 
-This roadmap outlines the staged engineering plan from foundational architecture through verified autonomous self-rewriting across **macOS (Apple Silicon / AArch64, `apple-arm64`)** and **x86-64 Linux (`sysv-x86_64`)**.
+This roadmap traces the staged engineering milestones that built Kervex into a **Verified Self-Growing App Seed** (*Kernel + Verify + Extend*) across **macOS (Apple Silicon / AArch64, `apple-arm64`)** and **x86-64 Linux (`sysv-x86_64`)**—combining an immutable Micro-Supervisor + Twin Core (A/B), pluggable AI growth drivers (**Codex App Server**, **Claude Code**, **AGY**), and crystallized `mukoz`-verified native capabilities.
 
 ---
 

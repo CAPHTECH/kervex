@@ -5,7 +5,7 @@ name = "kervex-mukoz-api"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Optional in-process mukoz::api driver for Kervex's VerificationGate (ADR-29)"
+description = "Optional in-process mukoz::api verification driver for the Kervex App Seed (ADR-29)"
 
 [dependencies]
 kervex = { path = "../.." }
