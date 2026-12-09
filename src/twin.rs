@@ -36,6 +36,11 @@ pub const ENV_TWIN_STATE: &str = "KERVEX_TWIN_STATE";
 pub const DEFAULT_CORE_ATTESTATION_NAMESPACE: &str = "kervex-core-attestation";
 pub const DEFAULT_SELF_TEST_TIMEOUT_MS: u64 = 15_000;
 pub const DEFAULT_BOOT_TIMEOUT_MS: u64 = 5_000;
+/// Exit code returned by a supervised Core when it has staged a new Twin Core
+/// candidate into `pending_slot` and requests an immediate A/B handoff.
+pub const TWIN_HANDOFF_EXIT_CODE: i32 = 75;
+/// Default cap on consecutive A/B handoffs followed in one `supervise_with_handoff` call.
+pub const DEFAULT_MAX_HANDOFFS: usize = 4;
 
 const STATE_FILENAME: &str = "twin_state.json";
 const JOURNAL_FILENAME: &str = "twin_journal.jsonl";
@@ -594,6 +599,24 @@ impl TwinSupervisor {
         &self.state
     }
 
+    /// Reload `twin_state.json` from disk so external/child staging updates are visible.
+    pub fn reload_state(&mut self) -> Result<&TwinCoreState, TwinError> {
+        let state_path = self.state_dir.join(STATE_FILENAME);
+        if !state_path.exists() {
+            return Err(TwinError::NotInitialized(self.state_dir.clone()));
+        }
+        let content = std::fs::read_to_string(&state_path)?;
+        let state = parse_twin_state(&content)?;
+        if state.active_record().is_none() {
+            return Err(TwinError::StateCorrupt(format!(
+                "active_slot {} has no slot record",
+                state.active_slot
+            )));
+        }
+        self.state = state;
+        Ok(&self.state)
+    }
+
     /// Return all persisted JSONL event lines from `twin_journal.jsonl`.
     pub fn journal_events(&self) -> Result<Vec<String>, TwinError> {
         let path = self.state_dir.join(JOURNAL_FILENAME);
@@ -853,6 +876,45 @@ impl TwinSupervisor {
                 stdout: child_out.stdout,
                 stderr: child_out.stderr,
             })
+        }
+    }
+
+    /// Launch under supervision and automatically follow A/B handoffs when a running
+    /// Core stages a new candidate into `pending_slot` and exits with
+    /// [`TWIN_HANDOFF_EXIT_CODE`] (`75`).
+    ///
+    /// - Reloads `twin_state.json` from disk after an exit code of `75`.
+    /// - If `pending_slot.is_some()` and `handoffs < max_handoffs`, immediately launches
+    ///   the staged candidate via [`TwinSupervisor::supervise_launch`] (enforcing TOCTOU
+    ///   SHA-256, boot readiness watchdog, atomic commit, or automatic rollback).
+    /// - If exit code is `75` with no `pending_slot` staged (or once `max_handoffs` is
+    ///   exhausted), returns the outcome cleanly without looping.
+    pub fn supervise_with_handoff(
+        &mut self,
+        args: &[String],
+        boot_timeout_ms: u64,
+        max_handoffs: usize,
+    ) -> Result<SuperviseOutcome, TwinError> {
+        let mut handoffs = 0usize;
+        loop {
+            let outcome = self.supervise_launch(args, boot_timeout_ms)?;
+            let exit_code = match &outcome {
+                SuperviseOutcome::ActiveRan { exit_code, .. }
+                | SuperviseOutcome::Promoted { exit_code, .. } => *exit_code,
+                SuperviseOutcome::RolledBackToActive {
+                    fallback_exit_code, ..
+                } => *fallback_exit_code,
+            };
+
+            if exit_code != TWIN_HANDOFF_EXIT_CODE || handoffs >= max_handoffs {
+                return Ok(outcome);
+            }
+
+            self.reload_state()?;
+            if self.state.pending_slot.is_none() {
+                return Ok(outcome);
+            }
+            handoffs += 1;
         }
     }
 
@@ -1580,5 +1642,126 @@ impl<'a> JsonParser<'a> {
             }
         }
         Err("unterminated string".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicU64;
+
+    static HANDOFF_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let seq = HANDOFF_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kervex-twin-handoff-{}-{}-{}",
+            tag,
+            std::process::id(),
+            seq
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn write_exec(path: &Path, script: &str) {
+        std::fs::write(path, script).expect("write script");
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).expect("chmod +x");
+    }
+
+    #[test]
+    fn test_supervise_with_handoff_no_pending_does_not_loop() {
+        let dir = temp_dir("no-pending");
+        let state_dir = dir.join("state");
+        let core_a = dir.join("core_a.sh");
+        write_exec(
+            &core_a,
+            "#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\necho 'exit-75-no-pending'\nexit 75\n",
+        );
+
+        let mut sup = TwinSupervisor::init(&state_dir, &core_a, "v1").expect("init");
+        let outcome = sup
+            .supervise_with_handoff(&[], 2_000, 4)
+            .expect("supervise_with_handoff");
+        match outcome {
+            SuperviseOutcome::ActiveRan {
+                slot, exit_code, ..
+            } => {
+                assert_eq!(slot, CoreSlot::A);
+                assert_eq!(exit_code, TWIN_HANDOFF_EXIT_CODE);
+            }
+            other => panic!("expected ActiveRan(75), got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_supervise_with_handoff_reloads_and_promotes_staged_slot_b() {
+        let dir = temp_dir("promote-b");
+        let state_dir = dir.join("state");
+        let staged_snapshot_dir = dir.join("staged_snap");
+
+        // Core B: healthy evolved core that prints its slot and exits 0.
+        let core_b = dir.join("core_b.sh");
+        write_exec(
+            &core_b,
+            "#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\necho \"EVOLVED_SLOT=$KERVEX_TWIN_SLOT\"\nexit 0\n",
+        );
+
+        // Pre-compute a valid staged `twin_state.json` + `core-b` by staging in a helper copy,
+        // so Core A's script can simulate `/evolve-core` staging Slot B on disk and exiting 75!
+        let core_a_stub = dir.join("core_a.sh");
+        let core_a_script = format!(
+            "#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\ncp '{snap}/slots/core-b' \"$KERVEX_TWIN_STATE/slots/core-b\"\nchmod +x \"$KERVEX_TWIN_STATE/slots/core-b\"\ncp '{snap}/twin_state.json' \"$KERVEX_TWIN_STATE/twin_state.json\"\nexit 75\n",
+            snap = staged_snapshot_dir.display()
+        );
+        write_exec(&core_a_stub, &core_a_script);
+
+        // Initialize real supervisor state (Slot A active, no pending).
+        let mut sup = TwinSupervisor::init(&state_dir, &core_a_stub, "v1").expect("init");
+
+        // Build staged snapshot in a separate dir using the exact same paths rewritten to `state_dir`.
+        let mut snap_sup =
+            TwinSupervisor::init(&staged_snapshot_dir, &core_a_stub, "v1").expect("init snap");
+        let policy = PreflightPolicy::default().run_self_test(false);
+        snap_sup
+            .stage_candidate(&core_b, "v2-evolved", &policy)
+            .expect("stage snap b");
+        let snap_json = std::fs::read_to_string(staged_snapshot_dir.join(STATE_FILENAME))
+            .unwrap()
+            .replace(
+                staged_snapshot_dir.to_string_lossy().as_ref(),
+                state_dir.to_string_lossy().as_ref(),
+            );
+        std::fs::write(staged_snapshot_dir.join(STATE_FILENAME), snap_json).unwrap();
+
+        // Launch with handoff enabled: Core A stages Slot B and exits 75 -> supervisor reloads & promotes Slot B!
+        let outcome = sup
+            .supervise_with_handoff(&[], 2_000, 4)
+            .expect("supervise_with_handoff");
+        match outcome {
+            SuperviseOutcome::Promoted {
+                slot,
+                previous_slot,
+                exit_code,
+                stdout,
+                ..
+            } => {
+                assert_eq!(slot, CoreSlot::B);
+                assert_eq!(previous_slot, CoreSlot::A);
+                assert_eq!(exit_code, 0);
+                assert!(stdout.contains("EVOLVED_SLOT=B"));
+            }
+            other => panic!("expected Promoted(B), got {other:?}"),
+        }
+        assert_eq!(sup.status().active_slot, CoreSlot::B);
+        assert_eq!(sup.status().pending_slot, None);
+        assert_eq!(sup.status().total_promotions, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

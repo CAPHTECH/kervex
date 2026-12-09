@@ -141,9 +141,12 @@ kervex-supervisor stage \
   [--attest-sig <sig> --allowed-signers <file> --signer <id> [--attest-namespace kervex-core-attestation]]
 
 # Launch pending (or active) Core under the readiness watchdog with automatic rollback
+# Add --follow-handoff to automatically relaunch & verify a newly staged standby Core on exit code 75
 kervex-supervisor launch \
   --state-dir /tmp/kervex-twin \
   --boot-timeout-ms 5000 \
+  [--follow-handoff] \
+  [--max-handoffs 4] \
   -- twin-status
 
 # Manually flip active slot back to the previously committed standby slot
@@ -156,3 +159,75 @@ kervex-supervisor journal --state-dir /tmp/kervex-twin --limit 20
 ### `kervex twin-status` (Core Introspection)
 
 Inside a supervised Core process, `kervex twin-status` prints the active Twin Core metadata inherited from the Micro-Supervisor (`KERVEX_TWIN_SLOT`, `KERVEX_TWIN_GENERATION`, `KERVEX_TWIN_STATE`), or reports `unsupervised` when invoked directly outside `kervex-supervisor`.
+
+---
+
+## Core Self-Evolution Loop (`/evolve-core` & `kervex evolve-core`)
+
+Beyond operator-driven binary upgrades, Twin Core supports **supervised Core self-evolution** (`src/evolve.rs`) where a running Core A proposes, builds, tests, and stages a new Core B into the standby slot, then hands off cleanly to `kervex-supervisor`:
+
+```text
+  Running Core A (kervex run under `kervex-supervisor launch --follow-handoff`)
+        |
+        | /evolve-core <goal>  (direct slash command — bypasses NL router)
+        v
+  Snapshot source_dir into isolated scratch dir (source_dir NEVER mutated)
+        |
+        v
+  Synthesis loop (1..=max_iters, session_id preserved):
+    1. AgentBackend emits KERVEX_CORE_PATCH: { summary, edits: [{ path, find, replace }] }
+    2. Immutable Boundary Guard (`validate_editable_path`) rejects forbidden paths
+    3. Apply exact search/replace hunks in scratch snapshot
+    4. Offline verify in scratch: `cargo test --offline --all-targets`,
+       `cargo clippy --offline --all-targets -- -D warnings`,
+       `cargo build --release --offline --bin kervex`
+    5. On compile/clippy/test failure -> feed sanitized diagnostics to next turn
+        |
+        | Build + tests green
+        v
+  TwinSupervisor::stage_candidate -> copies built binary to standby Slot B + `self-test` preflight
+        |
+        v
+  Core A exits with TWIN_HANDOFF_EXIT_CODE (75)
+        |
+        v
+  kervex-supervisor (--follow-handoff, up to --max-handoffs 4):
+    reloads twin_state.json -> verifies Slot B SHA-256 -> spawns Slot B under watchdog
+      |-- Ready handshake + clean boot -> BootCommitted (active = B)
+      '-- Crash / Hang / Tamper        -> BootRolledBack + relaunches intact Slot A
+```
+
+### Safety Invariants
+
+- **Direct Slash Command Bypass:** `/evolve-core <goal>` is handled directly in `AgentLoopHost::handle_slash_command`, completely bypassing the natural-language LLM planner/router. Even if a prior Core regression broke natural-language routing, an operator can still trigger self-repair directly.
+- **Immutable Boundary Guard (`validate_editable_path`):** Fail-closed allowlist permitting only existing `.rs` files under `src/` and `tests/` inside the scratch snapshot. All trust-root, supervisor, dependency, and contract files are strictly forbidden:
+  - `src/bin/kervex-supervisor.rs`, `src/twin.rs` (Layer 0.5 Micro-Supervisor & A/B state machine)
+  - `Cargo.toml`, `Cargo.lock`, `build.rs` (zero-dependency TCB & build scripts)
+  - `LICENSE`, `.gitignore`, `.git/**`, `slots/**`, `crates/**`, `docs/**`
+  - Absolute paths, `..` traversal, backslashes, or NUL bytes
+- **Handoff Guard (`TWIN_HANDOFF_EXIT_CODE = 75`):** If a Core exits with `75` when no `pending_slot` is staged in `twin_state.json`, `supervise_with_handoff` does **not** loop and exits cleanly.
+
+### Evolution CLI Reference
+
+```sh
+# Standalone Core self-evolution into standby Twin Core slot
+kervex evolve-core \
+  --source-dir . \
+  --twin-state /tmp/kervex-twin \
+  --work-dir /tmp/kervex-evolve-work \
+  --backend codex \
+  [--file src/loop_host.rs]... \
+  [--max-iters 3] \
+  [--debug-build] \
+  [--skip-clippy] \
+  --goal "Improve REPL status formatting"
+
+# Supervised interactive REPL with automatic A <-> B Core self-evolution handoff
+kervex-supervisor launch \
+  --state-dir /tmp/kervex-twin \
+  --follow-handoff \
+  --max-handoffs 4 \
+  -- run --slots-dir slots --source-dir . --backend codex
+# Inside REPL:
+#   kervex> /evolve-core <goal>
+```

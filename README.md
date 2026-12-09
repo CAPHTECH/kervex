@@ -148,10 +148,10 @@ cargo run -- run \
 cargo run -- run --slots-dir slots --backend codex --store /tmp/kervex-mukoz-store --once "/slots"
 ```
 
-Supported flags: `--slots-dir <dir>`, `--backend <codex|claude|agy>`, `--store <dir>`, `--journal <dir>`, `--work-dir <dir>`, `--mukoz <bin>`, `--max-iters <n>`, `--optimize`, `--auto-load`, `--once "<instruction>"`.
+Supported flags: `--slots-dir <dir>`, `--backend <codex|claude|agy>`, `--store <dir>`, `--journal <dir>`, `--work-dir <dir>`, `--source-dir <dir>`, `--twin-state <dir>`, `--mukoz <bin>`, `--max-iters <n>`, `--optimize`, `--auto-load`, `--once "<instruction>"`.
 
 Inside the REPL:
-- **Operator commands:** `/help`, `/slots`, `/use <codex|claude|agy>`, `/call <slot_id> <text|hex:...>`, `/rewrite <slot_id> <objective>`, `/journal [n]`, `/quit`.
+- **Operator commands:** `/help`, `/slots`, `/use <codex|claude|agy>`, `/call <slot_id> <text|hex:...>`, `/rewrite <slot_id> <objective>`, `/evolve-core <goal>` (bypasses natural-language routing), `/journal [n]`, `/quit`.
 - **Natural-language instructions:** routed through the active `AgentBackend` into structured actions (`Dispatch` with automatic `mukoz`-gated self-rewrite auto-healing if a slot is still at `gen-0` safe-mode or traps, `Rewrite` with optional immediate verification dispatch, `Status`, or `Respond`).
 - **Binary overrides:** set `KERVEX_CODEX_BIN`, `KERVEX_CLAUDE_BIN`, or `KERVEX_AGY_BIN` to pin an explicit backend executable path.
 
@@ -179,6 +179,14 @@ target/debug/kervex-supervisor stage --state-dir /tmp/kervex-twin --candidate ta
 target/debug/kervex-supervisor launch --state-dir /tmp/kervex-twin -- twin-status
 target/debug/kervex-supervisor status --state-dir /tmp/kervex-twin
 target/debug/kervex-supervisor rollback --state-dir /tmp/kervex-twin
+
+# Supervised Core self-evolution: Core A stages Core B via `/evolve-core` (or `kervex evolve-core`),
+# exits with code 75, and `--follow-handoff` automatically boots & verifies Slot B
+target/debug/kervex-supervisor launch \
+  --state-dir /tmp/kervex-twin \
+  --follow-handoff \
+  --max-handoffs 4 \
+  -- run --slots-dir slots --source-dir . --backend codex
 ```
 
 ### Audit & Reproducible Bundle Tooling (`kervex audit`, `export-bundle`, `verify-bundle`)

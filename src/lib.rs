@@ -3,6 +3,7 @@
 //! Layers:
 //! - `pal`: Thin Platform Abstraction Layer (`macos-aarch64`, `linux-x86_64`).
 //! - `twin`: Immutable Micro-Supervisor + Twin Core (A/B) handoff & watchdog.
+//! - `evolve`: Core self-evolution loop with immutable boundary guard & Twin Core staging.
 //! - `hostcall`: Controlled, bounded C-ABI Hostcall Table for verified peripherals.
 //! - `journal`: Crash-safe append-only Audit & Rollback Journal.
 //! - `audit`: Reproducible Audit Journal, Twin Core, attestation & bundle verifier.
@@ -17,6 +18,7 @@
 pub mod agent;
 pub mod audit;
 pub mod core;
+pub mod evolve;
 pub mod gate;
 pub mod hostcall;
 pub mod journal;

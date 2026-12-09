@@ -13,7 +13,7 @@ use std::process::ExitCode;
 use kervex::twin::{
     CoreAttestationSpec, CoreSlotRecord, PreflightPolicy, SuperviseOutcome, TwinCoreState,
     TwinSupervisor, DEFAULT_BOOT_TIMEOUT_MS, DEFAULT_CORE_ATTESTATION_NAMESPACE,
-    DEFAULT_SELF_TEST_TIMEOUT_MS,
+    DEFAULT_MAX_HANDOFFS, DEFAULT_SELF_TEST_TIMEOUT_MS,
 };
 
 const USAGE: &str = "\
@@ -26,7 +26,8 @@ USAGE:
                           [--skip-self-test] [--self-test-timeout-ms <ms>]
                           [--attest-sig <sig> --allowed-signers <file> --signer <id>
                            [--attest-namespace <ns>]]
-  kervex-supervisor launch --state-dir <dir> [--boot-timeout-ms <ms>] [--] [core-args...]
+  kervex-supervisor launch --state-dir <dir> [--boot-timeout-ms <ms>]
+                           [--follow-handoff] [--max-handoffs <n>] [--] [core-args...]
   kervex-supervisor rollback --state-dir <dir>
   kervex-supervisor journal --state-dir <dir> [--limit <n>]
   kervex-supervisor --help";
@@ -263,6 +264,8 @@ fn cmd_stage(args: &[String]) -> Result<u8, String> {
 fn cmd_launch(args: &[String]) -> Result<u8, String> {
     let mut state_dir: Option<PathBuf> = None;
     let mut boot_timeout_ms = DEFAULT_BOOT_TIMEOUT_MS;
+    let mut follow_handoff = false;
+    let mut max_handoffs = DEFAULT_MAX_HANDOFFS;
     let mut core_args: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -276,6 +279,11 @@ fn cmd_launch(args: &[String]) -> Result<u8, String> {
             "--boot-timeout-ms" => {
                 let raw = next_value(args, &mut i, "--boot-timeout-ms")?;
                 boot_timeout_ms = parse_u64(raw, "--boot-timeout-ms")?;
+            }
+            "--follow-handoff" => follow_handoff = true,
+            "--max-handoffs" => {
+                let raw = next_value(args, &mut i, "--max-handoffs")?;
+                max_handoffs = parse_usize(raw, "--max-handoffs")?;
             }
             "--" => {
                 core_args.extend_from_slice(&args[i + 1..]);
@@ -296,9 +304,12 @@ fn cmd_launch(args: &[String]) -> Result<u8, String> {
 
     let state_dir = state_dir.ok_or("launch requires --state-dir <dir>")?;
     let mut sup = TwinSupervisor::open(&state_dir).map_err(|e| e.to_string())?;
-    let outcome = sup
-        .supervise_launch(&core_args, boot_timeout_ms)
-        .map_err(|e| e.to_string())?;
+    let outcome = if follow_handoff {
+        sup.supervise_with_handoff(&core_args, boot_timeout_ms, max_handoffs)
+    } else {
+        sup.supervise_launch(&core_args, boot_timeout_ms)
+    }
+    .map_err(|e| e.to_string())?;
 
     match outcome {
         SuperviseOutcome::ActiveRan {

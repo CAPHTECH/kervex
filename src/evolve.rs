@@ -1,0 +1,1163 @@
+//! Core Self-Evolution Loop (`src/evolve.rs`) for Kervex Twin Core.
+//!
+//! Enables Kervex to safely propose, compile, test, and stage upgrades to its own
+//! Rust Core (`Core Slot A` <-> `Core Slot B`) without ever mutating the live
+//! working tree or weakening the immutable Layer 0.5 Micro-Supervisor boundary:
+//! 1. Snapshots `source_dir` into an isolated scratch directory.
+//! 2. Enforces a fail-closed Immutable Boundary Guard (`validate_editable_path`)
+//!    rejecting edits to `src/bin/kervex-supervisor.rs`, `src/twin.rs`,
+//!    `Cargo.toml`, `Cargo.lock`, `build.rs`, `slots/**`, `crates/**`, and
+//!    path traversals.
+//! 3. Parses structured `KERVEX_CORE_PATCH` search-and-replace hunks from the
+//!    active `AgentBackend` (preferring `proposed_summary` over `raw_output`).
+//! 4. Runs `cargo test --offline`, `cargo clippy --offline -- -D warnings`, and
+//!    `cargo build` inside the scratch snapshot, feeding compiler/test errors
+//!    back to the agent across turns with session preservation.
+//! 5. Stages the verified binary into the standby Twin Core slot via
+//!    `TwinSupervisor::stage_candidate` (running `<candidate> self-test` +
+//!    optional `ssh-keygen` attestation).
+
+use crate::agent::{AgentBackend, AgentError, SynthesisRequest, SynthesisResponse};
+use crate::pal::fs::atomic_write;
+use crate::pal::proc::{proc_run, ProcSpec};
+use crate::rewrite::sanitize_untrusted_text;
+use crate::twin::{CoreSlot, CoreSlotRecord, PreflightPolicy, TwinError, TwinSupervisor};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub const DEFAULT_EVOLVE_MAX_ITERATIONS: usize = 3;
+pub const DEFAULT_EVOLVE_TURN_TIMEOUT_MS: u64 = 120_000;
+pub const DEFAULT_EVOLVE_CARGO_TIMEOUT_MS: u64 = 180_000;
+
+const MAX_FEEDBACK_CHARS: usize = 4_096;
+const MAX_FOCUS_FILE_CHARS: usize = 12_000;
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Forbidden exact paths (Layer 0.5 Micro-Supervisor, Twin Core state machine,
+/// and build/licensing roots).
+const FORBIDDEN_EXACT_PATHS: &[&str] = &[
+    "src/bin/kervex-supervisor.rs",
+    "src/twin.rs",
+    "Cargo.toml",
+    "Cargo.lock",
+    "build.rs",
+    "LICENSE",
+    ".gitignore",
+];
+
+/// Forbidden top-level directories (contracts, companion crates, Git metadata).
+const FORBIDDEN_PREFIXES: &[&str] = &[".git/", "slots/", "crates/", "docs/", ".github/"];
+
+/// Errors returned by [`CoreEvolver`], [`validate_editable_path`], or [`parse_core_patch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EvolveError {
+    InvalidConfig(String),
+    ForbiddenPath {
+        path: String,
+        reason: String,
+    },
+    InvalidPatch(String),
+    PatchApplyFailed {
+        path: String,
+        detail: String,
+    },
+    Agent(AgentError),
+    Twin(TwinError),
+    Io(String),
+    MaxIterationsExceeded {
+        max_iterations: usize,
+        last_feedback: String,
+    },
+}
+
+impl fmt::Display for EvolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EvolveError::InvalidConfig(msg) => write!(f, "invalid evolve config: {msg}"),
+            EvolveError::ForbiddenPath { path, reason } => {
+                write!(f, "immutable boundary violation for '{path}': {reason}")
+            }
+            EvolveError::InvalidPatch(msg) => write!(f, "invalid core patch: {msg}"),
+            EvolveError::PatchApplyFailed { path, detail } => {
+                write!(f, "failed to apply patch to '{path}': {detail}")
+            }
+            EvolveError::Agent(err) => write!(f, "agent backend error: {err}"),
+            EvolveError::Twin(err) => write!(f, "twin supervisor error: {err}"),
+            EvolveError::Io(msg) => write!(f, "evolve I/O error: {msg}"),
+            EvolveError::MaxIterationsExceeded {
+                max_iterations,
+                last_feedback,
+            } => write!(
+                f,
+                "core evolution failed after {max_iterations} iteration(s): {last_feedback}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for EvolveError {}
+
+impl From<AgentError> for EvolveError {
+    fn from(err: AgentError) -> Self {
+        EvolveError::Agent(err)
+    }
+}
+
+impl From<TwinError> for EvolveError {
+    fn from(err: TwinError) -> Self {
+        EvolveError::Twin(err)
+    }
+}
+
+impl From<std::io::Error> for EvolveError {
+    fn from(err: std::io::Error) -> Self {
+        EvolveError::Io(err.to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Immutable Boundary Guard
+// ---------------------------------------------------------------------------
+
+/// Fail-closed allowlist guard validating that `rel_path` is an editable Core
+/// Rust source file (`src/**/*.rs` or `tests/**/*.rs`) and NOT part of the
+/// immutable Layer 0.5 Micro-Supervisor, Twin Core state machine, Cargo manifest,
+/// or contract specifications.
+pub fn validate_editable_path(rel_path: &str) -> Result<PathBuf, EvolveError> {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() {
+        return Err(EvolveError::ForbiddenPath {
+            path: rel_path.to_string(),
+            reason: "empty path".to_string(),
+        });
+    }
+    if trimmed.contains('\\') || trimmed.contains('\0') {
+        return Err(EvolveError::ForbiddenPath {
+            path: rel_path.to_string(),
+            reason: "backslashes and NUL bytes are forbidden".to_string(),
+        });
+    }
+    if trimmed.starts_with('/') {
+        return Err(EvolveError::ForbiddenPath {
+            path: rel_path.to_string(),
+            reason: "absolute paths are forbidden".to_string(),
+        });
+    }
+
+    let path = Path::new(trimmed);
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.is_empty() || s == "." || s == ".." {
+                    return Err(EvolveError::ForbiddenPath {
+                        path: rel_path.to_string(),
+                        reason: "invalid path segment".to_string(),
+                    });
+                }
+                normalized.push(seg);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) | Component::CurDir => {
+                return Err(EvolveError::ForbiddenPath {
+                    path: rel_path.to_string(),
+                    reason: "path traversal or non-normalized path component forbidden".to_string(),
+                });
+            }
+        }
+    }
+
+    let norm_str = normalized.to_string_lossy().into_owned();
+    if FORBIDDEN_EXACT_PATHS.contains(&norm_str.as_str()) {
+        return Err(EvolveError::ForbiddenPath {
+            path: norm_str,
+            reason: "protected immutable TCB/supervisor/manifest file".to_string(),
+        });
+    }
+    for prefix in FORBIDDEN_PREFIXES {
+        if norm_str.starts_with(prefix) {
+            return Err(EvolveError::ForbiddenPath {
+                path: norm_str,
+                reason: format!("directory '{prefix}' is immutable during core evolution"),
+            });
+        }
+    }
+
+    let in_allowed_dir = norm_str.starts_with("src/") || norm_str.starts_with("tests/");
+    if !in_allowed_dir {
+        return Err(EvolveError::ForbiddenPath {
+            path: norm_str,
+            reason: "only .rs files under src/ or tests/ may be edited".to_string(),
+        });
+    }
+    if !norm_str.ends_with(".rs") {
+        return Err(EvolveError::ForbiddenPath {
+            path: norm_str,
+            reason: "only .rs source files are editable".to_string(),
+        });
+    }
+
+    Ok(normalized)
+}
+
+// ---------------------------------------------------------------------------
+// Structured Core Patch Codec
+// ---------------------------------------------------------------------------
+
+/// Single exact search-and-replace edit hunk inside an editable Rust file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileEdit {
+    pub path: String,
+    pub find: String,
+    pub replace: String,
+}
+
+/// Structured Core patch emitted by an [`AgentBackend`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorePatch {
+    pub summary: String,
+    pub edits: Vec<FileEdit>,
+}
+
+/// Attempt to parse a structured `KERVEX_CORE_PATCH` from `raw`, returning `None`
+/// if no patch JSON object is present (e.g. raw JSON-RPC protocol frames).
+pub fn try_parse_core_patch(raw: &str) -> Result<Option<CorePatch>, EvolveError> {
+    let Some(json_slice) = extract_patch_json(raw) else {
+        return Ok(None);
+    };
+    let val = match parse_json(json_slice) {
+        Ok(v) => v,
+        Err(detail) => {
+            if raw.contains("KERVEX_CORE_PATCH:") {
+                return Err(EvolveError::InvalidPatch(format!(
+                    "malformed KERVEX_CORE_PATCH JSON: {detail}"
+                )));
+            }
+            return Ok(None);
+        }
+    };
+    let Some(obj) = val.as_object() else {
+        return Ok(None);
+    };
+    // Distinguish a real CorePatch object from unrelated JSON-RPC frames (`{"id":1,"result":...}`).
+    if obj.get("edits").is_none() {
+        return Ok(None);
+    }
+
+    let summary = obj
+        .get("summary")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("core evolution patch")
+        .to_string();
+
+    let edits_arr = obj
+        .get("edits")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| EvolveError::InvalidPatch("'edits' must be a JSON array".to_string()))?;
+    if edits_arr.is_empty() {
+        return Err(EvolveError::InvalidPatch(
+            "'edits' array must contain at least one edit".to_string(),
+        ));
+    }
+
+    let mut edits = Vec::with_capacity(edits_arr.len());
+    for (idx, item) in edits_arr.iter().enumerate() {
+        let eobj = item.as_object().ok_or_else(|| {
+            EvolveError::InvalidPatch(format!("edits[{idx}] must be a JSON object"))
+        })?;
+        let path = eobj
+            .get("path")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| EvolveError::InvalidPatch(format!("edits[{idx}] missing 'path'")))?
+            .to_string();
+        let find = eobj
+            .get("find")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| EvolveError::InvalidPatch(format!("edits[{idx}] missing 'find'")))?
+            .to_string();
+        let replace = eobj
+            .get("replace")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| EvolveError::InvalidPatch(format!("edits[{idx}] missing 'replace'")))?
+            .to_string();
+
+        if find.is_empty() {
+            return Err(EvolveError::InvalidPatch(format!(
+                "edits[{idx}] 'find' must not be empty"
+            )));
+        }
+        // Fail closed on immutable boundary violations right at parse time!
+        let _ = validate_editable_path(&path)?;
+
+        edits.push(FileEdit {
+            path,
+            find,
+            replace,
+        });
+    }
+
+    Ok(Some(CorePatch { summary, edits }))
+}
+
+/// Parse a structured [`CorePatch`] from raw text (failing if absent or invalid).
+pub fn parse_core_patch(raw: &str) -> Result<CorePatch, EvolveError> {
+    match try_parse_core_patch(raw)? {
+        Some(patch) => Ok(patch),
+        None => Err(EvolveError::InvalidPatch(
+            "expected KERVEX_CORE_PATCH: {\"summary\":...,\"edits\":[{\"path\":...,\"find\":...,\"replace\":...}]}".to_string(),
+        )),
+    }
+}
+
+/// Parse a [`CorePatch`] from a [`SynthesisResponse`], preferring `proposed_summary`
+/// over `raw_output` so raw JSON-RPC protocol frames never interfere.
+pub fn parse_core_patch_from_response(resp: &SynthesisResponse) -> Result<CorePatch, EvolveError> {
+    if let Some(patch) = try_parse_core_patch(&resp.proposed_summary)? {
+        return Ok(patch);
+    }
+    if let Some(patch) = try_parse_core_patch(&resp.raw_output)? {
+        return Ok(patch);
+    }
+    Err(EvolveError::InvalidPatch(
+        "agent response contained no valid KERVEX_CORE_PATCH JSON object".to_string(),
+    ))
+}
+
+fn extract_patch_json(raw: &str) -> Option<&str> {
+    if let Some(pos) = raw.find("KERVEX_CORE_PATCH:") {
+        let after = &raw[pos + "KERVEX_CORE_PATCH:".len()..];
+        if let Some(obj) = extract_balanced_json_object(after) {
+            return Some(obj);
+        }
+    }
+
+    let mut search = raw;
+    while let Some(fence_start) = search.find("```") {
+        let after = &search[fence_start + 3..];
+        let Some(nl) = after.find('\n') else {
+            break;
+        };
+        let lang = after[..nl].trim().to_ascii_lowercase();
+        let body = &after[nl + 1..];
+        let Some(fence_end) = body.find("```") else {
+            break;
+        };
+        let inner = body[..fence_end].trim();
+        if (lang.is_empty() || lang == "json") && inner.starts_with('{') {
+            if let Some(obj) = extract_balanced_json_object(inner) {
+                return Some(obj);
+            }
+        }
+        search = &body[fence_end + 3..];
+    }
+
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        return extract_balanced_json_object(trimmed);
+    }
+    None
+}
+
+fn extract_balanced_json_object(s: &str) -> Option<&str> {
+    let start = s.find('{')?;
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (rel, &b) in bytes[start..].iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(&s[start..=start + rel]);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// CoreEvolveConfig, CoreEvolveOutcome, and CoreEvolver
+// ---------------------------------------------------------------------------
+
+/// Configuration for [`CoreEvolver::evolve`].
+#[derive(Debug, Clone)]
+pub struct CoreEvolveConfig {
+    pub source_dir: PathBuf,
+    pub twin_state_dir: PathBuf,
+    pub work_dir: PathBuf,
+    pub goal: String,
+    pub focus_files: Vec<PathBuf>,
+    pub max_iterations: usize,
+    pub per_turn_timeout_ms: u64,
+    pub cargo_timeout_ms: u64,
+    pub skip_clippy: bool,
+    pub run_tests: bool,
+    pub build_release: bool,
+    pub preflight: PreflightPolicy,
+    pub developer_dir: Option<PathBuf>,
+}
+
+impl CoreEvolveConfig {
+    pub fn new(
+        source_dir: impl Into<PathBuf>,
+        twin_state_dir: impl Into<PathBuf>,
+        work_dir: impl Into<PathBuf>,
+        goal: impl Into<String>,
+    ) -> Self {
+        Self {
+            source_dir: source_dir.into(),
+            twin_state_dir: twin_state_dir.into(),
+            work_dir: work_dir.into(),
+            goal: goal.into(),
+            focus_files: Vec::new(),
+            max_iterations: DEFAULT_EVOLVE_MAX_ITERATIONS,
+            per_turn_timeout_ms: DEFAULT_EVOLVE_TURN_TIMEOUT_MS,
+            cargo_timeout_ms: DEFAULT_EVOLVE_CARGO_TIMEOUT_MS,
+            skip_clippy: false,
+            run_tests: true,
+            build_release: true,
+            preflight: PreflightPolicy::default(),
+            developer_dir: detect_default_developer_dir(),
+        }
+    }
+
+    pub fn focus_file(mut self, rel_path: impl Into<PathBuf>) -> Self {
+        self.focus_files.push(rel_path.into());
+        self
+    }
+
+    pub fn focus_files<I, P>(mut self, files: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        self.focus_files.extend(files.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn max_iterations(mut self, n: usize) -> Self {
+        self.max_iterations = n.max(1);
+        self
+    }
+
+    pub fn per_turn_timeout_ms(mut self, ms: u64) -> Self {
+        self.per_turn_timeout_ms = ms;
+        self
+    }
+
+    pub fn cargo_timeout_ms(mut self, ms: u64) -> Self {
+        self.cargo_timeout_ms = ms;
+        self
+    }
+
+    pub fn skip_clippy(mut self, skip: bool) -> Self {
+        self.skip_clippy = skip;
+        self
+    }
+
+    pub fn run_tests(mut self, enable: bool) -> Self {
+        self.run_tests = enable;
+        self
+    }
+
+    pub fn build_release(mut self, release: bool) -> Self {
+        self.build_release = release;
+        self
+    }
+
+    pub fn preflight(mut self, policy: PreflightPolicy) -> Self {
+        self.preflight = policy;
+        self
+    }
+
+    pub fn developer_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.developer_dir = dir;
+        self
+    }
+}
+
+/// Successful outcome of [`CoreEvolver::evolve`] after building, testing, and
+/// staging the new Core binary into the standby Twin Core slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreEvolveOutcome {
+    pub staged_slot: CoreSlot,
+    pub staged_record: CoreSlotRecord,
+    pub iterations_used: usize,
+    pub summary: String,
+    pub scratch_dir: PathBuf,
+    pub edited_files: Vec<PathBuf>,
+}
+
+/// Isolated Core Self-Evolution orchestrator.
+pub struct CoreEvolver;
+
+impl CoreEvolver {
+    /// Snapshot `cfg.source_dir` into an isolated scratch copy, synthesize and
+    /// verify a Rust Core patch via `backend`, build the `kervex` binary offline,
+    /// and stage it into the standby Twin Core slot via [`TwinSupervisor::stage_candidate`].
+    pub fn evolve(
+        backend: &dyn AgentBackend,
+        cfg: &CoreEvolveConfig,
+    ) -> Result<CoreEvolveOutcome, EvolveError> {
+        if cfg.goal.trim().is_empty() {
+            return Err(EvolveError::InvalidConfig(
+                "evolution goal must not be empty".to_string(),
+            ));
+        }
+        if cfg.max_iterations == 0 {
+            return Err(EvolveError::InvalidConfig(
+                "max_iterations must be >= 1".to_string(),
+            ));
+        }
+        if !cfg.source_dir.join("Cargo.toml").is_file() {
+            return Err(EvolveError::InvalidConfig(format!(
+                "source_dir does not contain Cargo.toml: {}",
+                cfg.source_dir.display()
+            )));
+        }
+
+        // Fail fast if Twin Core state is not initialized.
+        let _ = TwinSupervisor::open(&cfg.twin_state_dir)?;
+
+        // Snapshot source_dir into an isolated scratch directory (NEVER mutates source_dir).
+        std::fs::create_dir_all(&cfg.work_dir)?;
+        let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let scratch_dir = cfg.work_dir.join(format!(
+            "evolve_{}_{}_{}",
+            std::process::id(),
+            crate::journal::now_unix_ms(),
+            seq
+        ));
+        snapshot_source_tree(&cfg.source_dir, &scratch_dir)?;
+
+        let mut session_id: Option<String> = None;
+        let mut prior_feedback: Option<String> = None;
+        let mut last_feedback = String::from("no iterations executed");
+        let mut modified_backups: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
+
+        for iter in 1..=cfg.max_iterations {
+            // Reset any edits from a failed previous iteration back to the pristine snapshot.
+            restore_backups(&scratch_dir, &mut modified_backups)?;
+
+            let prompt = build_evolve_prompt(&scratch_dir, cfg);
+            let mut req = SynthesisRequest::new(
+                "core.evolve",
+                crate::pal::target_info().mukoz_routine_target,
+                prompt,
+            );
+            req.session_id = session_id.clone();
+            req.prior_feedback = prior_feedback.clone();
+            req.working_dir = Some(scratch_dir.clone());
+            req.timeout_ms = cfg.per_turn_timeout_ms;
+
+            let resp = backend.synthesize(&req)?;
+            if let Some(sid) = resp.session_id.clone() {
+                session_id = Some(sid);
+            }
+
+            // Parse patch; fail closed IMMEDIATELY on ForbiddenPath violations.
+            let patch = match parse_core_patch_from_response(&resp) {
+                Ok(p) => p,
+                Err(err @ EvolveError::ForbiddenPath { .. }) => return Err(err),
+                Err(err) => {
+                    let fb = format!("Iteration {iter} patch parse error: {err}");
+                    last_feedback = fb.clone();
+                    prior_feedback = Some(fb);
+                    continue;
+                }
+            };
+
+            // Apply edits in scratch directory, recording pristine backups for clean retry.
+            let edited_files = match apply_patch_in_scratch(
+                &scratch_dir,
+                &patch,
+                &mut modified_backups,
+            ) {
+                Ok(files) => files,
+                Err(err @ EvolveError::ForbiddenPath { .. }) => return Err(err),
+                Err(err) => {
+                    let fb = format!("Iteration {iter} patch apply error: {err}");
+                    last_feedback = fb.clone();
+                    prior_feedback = Some(fb);
+                    continue;
+                }
+            };
+
+            // Verify inside scratch dir: cargo test, cargo clippy, cargo build --bin kervex.
+            if cfg.run_tests {
+                if let Err(err_msg) = run_cargo(
+                    &scratch_dir,
+                    &["test", "--offline", "--all-targets"],
+                    cfg.cargo_timeout_ms,
+                    cfg.developer_dir.as_deref(),
+                ) {
+                    let fb = format!("Iteration {iter} `cargo test` failed:\n{err_msg}");
+                    last_feedback = fb.clone();
+                    prior_feedback = Some(fb);
+                    continue;
+                }
+            }
+
+            if !cfg.skip_clippy {
+                if let Err(err_msg) = run_cargo(
+                    &scratch_dir,
+                    &["clippy", "--offline", "--all-targets", "--", "-D", "warnings"],
+                    cfg.cargo_timeout_ms,
+                    cfg.developer_dir.as_deref(),
+                ) {
+                    let fb = format!("Iteration {iter} `cargo clippy` failed:\n{err_msg}");
+                    last_feedback = fb.clone();
+                    prior_feedback = Some(fb);
+                    continue;
+                }
+            }
+
+            let build_args: &[&str] = if cfg.build_release {
+                &["build", "--release", "--offline", "--bin", "kervex"]
+            } else {
+                &["build", "--offline", "--bin", "kervex"]
+            };
+            if let Err(err_msg) = run_cargo(
+                &scratch_dir,
+                build_args,
+                cfg.cargo_timeout_ms,
+                cfg.developer_dir.as_deref(),
+            ) {
+                let fb = format!("Iteration {iter} `cargo build` failed:\n{err_msg}");
+                last_feedback = fb.clone();
+                prior_feedback = Some(fb);
+                continue;
+            }
+
+            let built_bin = if cfg.build_release {
+                scratch_dir.join("target/release/kervex")
+            } else {
+                scratch_dir.join("target/debug/kervex")
+            };
+            if !built_bin.is_file() {
+                let fb = format!(
+                    "Iteration {iter} succeeded build but expected binary missing at {}",
+                    built_bin.display()
+                );
+                last_feedback = fb.clone();
+                prior_feedback = Some(fb);
+                continue;
+            }
+
+            // Stage verified binary into Twin Core standby slot (never overwrites active slot!).
+            let mut sup = TwinSupervisor::open(&cfg.twin_state_dir)?;
+            let staged_record =
+                match sup.stage_candidate(&built_bin, &patch.summary, &cfg.preflight) {
+                    Ok(rec) => rec,
+                    Err(TwinError::PreflightFailed(msg)) => {
+                        let fb = format!("Iteration {iter} Twin Core preflight failed: {msg}");
+                        last_feedback = fb.clone();
+                        prior_feedback = Some(fb);
+                        continue;
+                    }
+                    Err(other) => return Err(EvolveError::Twin(other)),
+                };
+
+            // Save human-readable verified patch summary in scratch_dir.
+            let summary_json = serialize_verified_patch(
+                &patch,
+                iter,
+                staged_record.slot,
+                staged_record.generation,
+                &staged_record.sha256,
+            );
+            let _ = atomic_write(&scratch_dir.join("verified_patch.json"), summary_json.as_bytes());
+
+            return Ok(CoreEvolveOutcome {
+                staged_slot: staged_record.slot,
+                staged_record,
+                iterations_used: iter,
+                summary: patch.summary,
+                scratch_dir,
+                edited_files,
+            });
+        }
+
+        Err(EvolveError::MaxIterationsExceeded {
+            max_iterations: cfg.max_iterations,
+            last_feedback,
+        })
+    }
+}
+
+fn detect_default_developer_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("DEVELOPER_DIR") {
+        if !dir.is_empty() {
+            return Some(PathBuf::from(dir));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let clt = PathBuf::from("/Library/Developer/CommandLineTools");
+        if clt.is_dir() {
+            return Some(clt);
+        }
+    }
+    None
+}
+
+fn snapshot_source_tree(source_dir: &Path, scratch_dir: &Path) -> Result<(), EvolveError> {
+    std::fs::create_dir_all(scratch_dir)?;
+
+    for file_name in ["Cargo.toml", "Cargo.lock", "LICENSE", "README.md"] {
+        let src = source_dir.join(file_name);
+        if src.is_file() {
+            std::fs::copy(&src, scratch_dir.join(file_name))?;
+        }
+    }
+    for dir_name in ["src", "tests", "slots"] {
+        let src = source_dir.join(dir_name);
+        if src.is_dir() {
+            copy_dir_recursive(&src, &scratch_dir.join(dir_name))?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), EvolveError> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == ".mukoz" || name == "target" || name == ".git" {
+            continue;
+        }
+        let ty = entry.file_type()?;
+        let dst_path = dst.join(&name);
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &dst_path)?;
+        } else if ty.is_file() {
+            std::fs::copy(entry.path(), dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn restore_backups(
+    scratch_dir: &Path,
+    backups: &mut BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<(), EvolveError> {
+    for (rel, bytes) in backups.iter() {
+        std::fs::write(scratch_dir.join(rel), bytes)?;
+    }
+    backups.clear();
+    Ok(())
+}
+
+fn apply_patch_in_scratch(
+    scratch_dir: &Path,
+    patch: &CorePatch,
+    backups: &mut BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<Vec<PathBuf>, EvolveError> {
+    let mut edited = BTreeSet::new();
+
+    for edit in &patch.edits {
+        let rel = validate_editable_path(&edit.path)?;
+        let abs = scratch_dir.join(&rel);
+        if !abs.is_file() {
+            return Err(EvolveError::PatchApplyFailed {
+                path: edit.path.clone(),
+                detail: "target file does not exist in scratch snapshot".to_string(),
+            });
+        }
+
+        let original_bytes = std::fs::read(&abs)?;
+        backups
+            .entry(rel.clone())
+            .or_insert_with(|| original_bytes.clone());
+
+        let text = String::from_utf8(original_bytes).map_err(|_| EvolveError::PatchApplyFailed {
+            path: edit.path.clone(),
+            detail: "target file is not valid UTF-8".to_string(),
+        })?;
+
+        let match_count = text.matches(&edit.find).count();
+        if match_count == 0 {
+            return Err(EvolveError::PatchApplyFailed {
+                path: edit.path.clone(),
+                detail: "search hunk (`find`) was not found in target file".to_string(),
+            });
+        }
+        if match_count > 1 {
+            return Err(EvolveError::PatchApplyFailed {
+                path: edit.path.clone(),
+                detail: format!(
+                    "search hunk (`find`) matched {match_count} locations; provide more surrounding context"
+                ),
+            });
+        }
+
+        let updated = text.replacen(&edit.find, &edit.replace, 1);
+        std::fs::write(&abs, updated.as_bytes())?;
+        edited.insert(rel);
+    }
+
+    Ok(edited.into_iter().collect())
+}
+
+fn run_cargo(
+    scratch_dir: &Path,
+    args: &[&str],
+    timeout_ms: u64,
+    developer_dir: Option<&Path>,
+) -> Result<(), String> {
+    let mut spec = ProcSpec::new("cargo")
+        .args(args.iter().copied())
+        .working_dir(scratch_dir)
+        .env_allowlist([
+            "PATH",
+            "HOME",
+            "USER",
+            "TMPDIR",
+            "RUSTUP_HOME",
+            "CARGO_HOME",
+            "DEVELOPER_DIR",
+            "SDKROOT",
+            "CARGO_TARGET_DIR",
+        ])
+        .timeout_ms(timeout_ms)
+        .max_stdout_bytes(2 * 1024 * 1024)
+        .max_stderr_bytes(2 * 1024 * 1024);
+
+    if let Some(dev_dir) = developer_dir {
+        spec = spec.env("DEVELOPER_DIR", dev_dir.to_string_lossy().into_owned());
+    }
+
+    let res = proc_run(&spec).map_err(|e| format!("failed to run cargo: {e}"))?;
+    if res.timed_out {
+        return Err(format!("cargo timed out after {timeout_ms} ms"));
+    }
+    if res.exit_code != Some(0) {
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        let combined = format!(
+            "exit={:?}\n--- stderr ---\n{}\n--- stdout ---\n{}",
+            res.exit_code,
+            stderr.trim(),
+            stdout.trim()
+        );
+        return Err(sanitize_untrusted_text(&combined, MAX_FEEDBACK_CHARS));
+    }
+    Ok(())
+}
+
+fn build_evolve_prompt(scratch_dir: &Path, cfg: &CoreEvolveConfig) -> String {
+    let mut out = String::new();
+    out.push_str("You are evolving the Kervex Trusted Core Rust codebase inside an isolated Twin Core scratch workspace.\n\n");
+    out.push_str("[Evolution Goal]\n");
+    out.push_str(cfg.goal.trim());
+    out.push_str("\n\n[Immutable Boundary Rules]\n");
+    out.push_str("- You may ONLY edit existing `.rs` files under `src/` or `tests/`.\n");
+    out.push_str("- NEVER edit `src/bin/kervex-supervisor.rs`, `src/twin.rs`, `Cargo.toml`, `Cargo.lock`, `build.rs`, `slots/**`, or `crates/**`.\n");
+    out.push_str("- Keep zero external crate dependencies (`std` only) and zero `clippy -D warnings` issues.\n\n");
+    out.push_str("[Output Format]\n");
+    out.push_str("Respond with a single `KERVEX_CORE_PATCH:` JSON object containing exact unique search-and-replace hunks:\n");
+    out.push_str("KERVEX_CORE_PATCH: {\"summary\":\"short description\",\"edits\":[{\"path\":\"src/example.rs\",\"find\":\"exact existing lines\",\"replace\":\"updated lines\"}]}\n");
+
+    if !cfg.focus_files.is_empty() {
+        out.push_str("\n[Focus Files]\n");
+        for rel in &cfg.focus_files {
+            let abs = scratch_dir.join(rel);
+            if let Ok(content) = std::fs::read_to_string(&abs) {
+                out.push_str(&format!("\n--- {} ---\n", rel.display()));
+                if content.chars().count() > MAX_FOCUS_FILE_CHARS {
+                    let snippet: String = content.chars().take(MAX_FOCUS_FILE_CHARS).collect();
+                    out.push_str(&snippet);
+                    out.push_str("\n...[truncated]...\n");
+                } else {
+                    out.push_str(&content);
+                    if !content.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn serialize_verified_patch(
+    patch: &CorePatch,
+    iterations_used: usize,
+    staged_slot: CoreSlot,
+    generation: u64,
+    sha256: &str,
+) -> String {
+    let mut out = String::with_capacity(512);
+    out.push_str("{\"summary\":");
+    write_json_str(&patch.summary, &mut out);
+    out.push_str(",\"iterations_used\":");
+    out.push_str(&iterations_used.to_string());
+    out.push_str(",\"staged_slot\":");
+    write_json_str(staged_slot.as_str(), &mut out);
+    out.push_str(",\"generation\":");
+    out.push_str(&generation.to_string());
+    out.push_str(",\"sha256\":");
+    write_json_str(sha256, &mut out);
+    out.push_str(",\"edits\":[");
+    for (i, e) in patch.edits.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"path\":");
+        write_json_str(&e.path, &mut out);
+        out.push_str(",\"find\":");
+        write_json_str(&e.find, &mut out);
+        out.push_str(",\"replace\":");
+        write_json_str(&e.replace, &mut out);
+        out.push('}');
+    }
+    out.push_str("]}\n");
+    out
+}
+
+fn write_json_str(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Pure-Std RFC 8259 JSON Parser for KERVEX_CORE_PATCH
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum JsonValue {
+    Null,
+    Bool,
+    Number,
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(BTreeMap<String, JsonValue>),
+}
+
+impl JsonValue {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            JsonValue::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            JsonValue::Array(a) => Some(a.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
+        match self {
+            JsonValue::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+fn parse_json(input: &str) -> Result<JsonValue, String> {
+    let mut p = JsonParser {
+        bytes: input.as_bytes(),
+        pos: 0,
+    };
+    let v = p.parse_value(0)?;
+    p.skip_ws();
+    if p.pos != p.bytes.len() {
+        return Err("trailing bytes".to_string());
+    }
+    Ok(v)
+}
+
+impl<'a> JsonParser<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if depth > 64 {
+            return Err("max depth exceeded".to_string());
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(depth + 1),
+            Some(b'[') => self.parse_array(depth + 1),
+            Some(b'"') => self.parse_string().map(JsonValue::String),
+            Some(b't') if self.bytes[self.pos..].starts_with(b"true") => {
+                self.pos += 4;
+                Ok(JsonValue::Bool)
+            }
+            Some(b'f') if self.bytes[self.pos..].starts_with(b"false") => {
+                self.pos += 5;
+                Ok(JsonValue::Bool)
+            }
+            Some(b'n') if self.bytes[self.pos..].starts_with(b"null") => {
+                self.pos += 4;
+                Ok(JsonValue::Null)
+            }
+            Some(b'-' | b'0'..=b'9') => {
+                while let Some(b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') = self.peek() {
+                    self.pos += 1;
+                }
+                Ok(JsonValue::Number)
+            }
+            _ => Err(format!("unexpected token at offset {}", self.pos)),
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, String> {
+        self.pos += 1;
+        self.skip_ws();
+        let mut map = BTreeMap::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonValue::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err("expected string key".to_string());
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err("expected ':'".to_string());
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            map.insert(key, val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Object(map));
+                }
+                _ => return Err("expected ',' or '}'".to_string()),
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
+        self.pos += 1;
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonValue::Array(items));
+        }
+        loop {
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Array(items));
+                }
+                _ => return Err("expected ',' or ']'".to_string()),
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let esc = self.peek().ok_or_else(|| "eof in escape".to_string())?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\x08'),
+                        b'f' => out.push('\x0c'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            if self.pos + 4 > self.bytes.len() {
+                                return Err("truncated \\u".to_string());
+                            }
+                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                                .map_err(|_| "bad utf8")?;
+                            self.pos += 4;
+                            let cp = u32::from_str_radix(hex, 16).map_err(|_| "bad hex")?;
+                            if let Some(ch) = char::from_u32(cp) {
+                                out.push(ch);
+                            }
+                        }
+                        _ => return Err("unknown escape".to_string()),
+                    }
+                }
+                c if c < 0x20 => return Err("unescaped control".to_string()),
+                _ => {
+                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                        .map_err(|_| "invalid utf8")?;
+                    let ch = rest.chars().next().ok_or("eof")?;
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+        Err("unterminated string".to_string())
+    }
+}

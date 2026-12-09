@@ -14,6 +14,7 @@
 //! - `audit`         — Audit journal/manifest/Twin Core provenance, attestations, and replay counterexamples.
 //! - `export-bundle` — Export a self-contained SHA-256-sealed slot audit bundle.
 //! - `verify-bundle` — Verify all files and SHA-256 digests in an exported audit bundle.
+//! - `evolve-core`   — Propose, test, build, and stage a verified Twin Core upgrade in isolation.
 
 use kervex::agent::BackendRegistry;
 use kervex::audit::{
@@ -21,6 +22,7 @@ use kervex::audit::{
     verify_slot_bundle, BundleExportRequest,
 };
 use kervex::core::{CoreError, TrustedCore};
+use kervex::evolve::{CoreEvolveConfig, CoreEvolver};
 use kervex::gate::{
     Admission, AttestationRequirement, CliMukozDriver, GateError, GateReport, GateRequest,
     VerificationGate,
@@ -32,7 +34,10 @@ use kervex::rewrite::{RewriteConfig, RewriteError, RewriteOutcome, SelfRewriting
 use kervex::slot::{DispatchError, GenerationId};
 use kervex::twin::{
     ENV_TWIN_GENERATION, ENV_TWIN_READY_FILE, ENV_TWIN_SLOT, ENV_TWIN_STATE, ENV_TWIN_TOKEN,
+    TWIN_HANDOFF_EXIT_CODE,
 };
+
+const TWIN_HANDOFF_EXIT_U8: u8 = TWIN_HANDOFF_EXIT_CODE as u8;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -83,6 +88,7 @@ fn main() -> ExitCode {
         "audit" => cmd_audit(rest),
         "export-bundle" => cmd_export_bundle(rest),
         "verify-bundle" => cmd_verify_bundle(rest),
+        "evolve-core" => cmd_evolve_core(rest),
         "-h" | "--help" | "help" => {
             print_usage();
             ExitCode::SUCCESS
@@ -115,6 +121,7 @@ fn print_usage() {
          \x20 audit          Audit journal, Twin Core binaries, attestation, and counterexample replay\n\
          \x20 export-bundle  Export a reproducible SHA-256-sealed slot audit bundle\n\
          \x20 verify-bundle  Verify integrity of an exported slot audit bundle\n\
+         \x20 evolve-core    Propose, test, build, and stage a verified Twin Core upgrade\n\
          \x20 help           Print this help message",
         env!("CARGO_PKG_VERSION")
     );
@@ -901,6 +908,11 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut enable_optimize = false;
     let mut auto_load = false;
     let mut once: Option<String> = None;
+    let mut source_dir: Option<PathBuf> = None;
+    let mut twin_state_dir: Option<PathBuf> = env::var(ENV_TWIN_STATE)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
 
     let mut i = 0;
     while i < args.len() {
@@ -969,9 +981,23 @@ fn cmd_run(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
+            "--source-dir" => match next_arg(args, &mut i, "--source-dir") {
+                Ok(v) => source_dir = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--twin-state" => match next_arg(args, &mut i, "--twin-state") {
+                Ok(v) => twin_state_dir = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
             "-h" | "--help" => {
                 println!(
-                    "USAGE: kervex run [--slots-dir slots] [--backend codex|claude|agy] [--store <dir>] [--journal <dir>] [--work-dir <dir>] [--mukoz <bin>] [--max-iters N] [--optimize] [--auto-load] [--once \"<instruction>\"]"
+                    "USAGE: kervex run [--slots-dir slots] [--backend codex|claude|agy] [--store <dir>] [--journal <dir>] [--work-dir <dir>] [--source-dir <dir>] [--twin-state <dir>] [--mukoz <bin>] [--max-iters N] [--optimize] [--auto-load] [--once \"<instruction>\"]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -1015,10 +1041,16 @@ fn cmd_run(args: &[String]) -> ExitCode {
     };
 
     let gate = make_cli_gate(mukoz_bin.as_deref());
-    let cfg = LoopHostConfig::new(slots_dir, store, &work_path)
+    let mut cfg = LoopHostConfig::new(slots_dir, store, &work_path)
         .max_iterations(max_iters)
         .enable_optimize(enable_optimize)
         .auto_load(auto_load);
+    if let Some(src) = source_dir {
+        cfg = cfg.source_dir(src);
+    }
+    if let Some(twin) = twin_state_dir {
+        cfg = cfg.twin_state_dir(twin);
+    }
 
     let code = match AgentLoopHost::new(core, gate, cfg) {
         Ok(mut host) => {
@@ -1027,7 +1059,9 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 if !report.output.is_empty() {
                     println!("{}", report.output);
                 }
-                if report.ok {
+                if report.handoff_requested {
+                    ExitCode::from(TWIN_HANDOFF_EXIT_U8)
+                } else if report.ok {
                     ExitCode::SUCCESS
                 } else {
                     ExitCode::FAILURE
@@ -1035,8 +1069,9 @@ fn cmd_run(args: &[String]) -> ExitCode {
             } else {
                 let stdin = std::io::stdin();
                 let stdout = std::io::stdout();
-                match host.run_repl(stdin.lock(), stdout.lock()) {
-                    Ok(()) => ExitCode::SUCCESS,
+                match host.run_repl_with_handoff(stdin.lock(), stdout.lock()) {
+                    Ok(true) => ExitCode::from(TWIN_HANDOFF_EXIT_U8),
+                    Ok(false) => ExitCode::SUCCESS,
                     Err(err) => {
                         eprintln!("[FAIL] REPL I/O error: {err}");
                         ExitCode::FAILURE
@@ -1412,6 +1447,138 @@ fn cmd_verify_bundle(args: &[String]) -> ExitCode {
         }
         Err(err) => {
             eprintln!("[FAIL] verify-bundle failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_evolve_core(args: &[String]) -> ExitCode {
+    let mut source_dir: Option<PathBuf> = None;
+    let mut twin_state: Option<PathBuf> = env::var(ENV_TWIN_STATE)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut work_dir: Option<PathBuf> = None;
+    let mut backend_name = "codex".to_string();
+    let mut focus_files: Vec<PathBuf> = Vec::new();
+    let mut max_iters: usize = 3;
+    let mut build_release = true;
+    let mut skip_clippy = false;
+    let mut goal: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--source-dir" => match next_arg(args, &mut i, "--source-dir") {
+                Ok(v) => source_dir = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--twin-state" => match next_arg(args, &mut i, "--twin-state") {
+                Ok(v) => twin_state = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--work-dir" => match next_arg(args, &mut i, "--work-dir") {
+                Ok(v) => work_dir = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--backend" => match next_arg(args, &mut i, "--backend") {
+                Ok(v) => backend_name = v.to_string(),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--file" => match next_arg(args, &mut i, "--file") {
+                Ok(v) => focus_files.push(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--max-iters" => match next_arg(args, &mut i, "--max-iters") {
+                Ok(v) => match v.parse::<usize>() {
+                    Ok(n) if n > 0 => max_iters = n,
+                    _ => {
+                        eprintln!("Error: --max-iters must be a positive integer");
+                        return ExitCode::from(2);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--debug-build" => build_release = false,
+            "--skip-clippy" => skip_clippy = true,
+            "--goal" => match next_arg(args, &mut i, "--goal") {
+                Ok(v) => goal = Some(v.to_string()),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: kervex evolve-core --source-dir <dir> --twin-state <dir> --work-dir <dir> [--backend codex|claude|agy] [--file <rel_path>]... [--max-iters N] [--debug-build] [--skip-clippy] --goal \"<text>\""
+                );
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("Unknown option for evolve-core: '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let (Some(source_dir), Some(twin_state), Some(work_dir), Some(goal)) =
+        (source_dir, twin_state, work_dir, goal)
+    else {
+        eprintln!(
+            "Error: --source-dir, --twin-state, --work-dir, and --goal are all required"
+        );
+        return ExitCode::from(2);
+    };
+
+    let registry = BackendRegistry::new();
+    let backend = match registry.create_by_name(&backend_name) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("[FAIL] invalid backend '{backend_name}': {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let cfg = CoreEvolveConfig::new(source_dir, twin_state, work_dir, goal)
+        .focus_files(focus_files)
+        .max_iterations(max_iters)
+        .build_release(build_release)
+        .skip_clippy(skip_clippy);
+
+    match CoreEvolver::evolve(backend.as_ref(), &cfg) {
+        Ok(outcome) => {
+            println!(
+                "[STAGED] Twin Core Slot {} (gen-{}, sha256={}) after {} iteration(s)",
+                outcome.staged_slot,
+                outcome.staged_record.generation,
+                outcome.staged_record.sha256,
+                outcome.iterations_used
+            );
+            println!("Summary:      {}", outcome.summary);
+            println!("Scratch Dir:  {}", outcome.scratch_dir.display());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("[FAIL] evolve-core failed: {err}");
             ExitCode::FAILURE
         }
     }

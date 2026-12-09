@@ -16,12 +16,14 @@
 
 use crate::agent::SynthesisRequest;
 use crate::core::{CoreError, TrustedCore};
+use crate::evolve::{CoreEvolveConfig, CoreEvolver};
 use crate::gate::{parse_suite_metadata, GateRequest, SuiteMetadata, VerificationGate};
 use crate::journal::{hex_encode, JournalEvent};
 use crate::rewrite::{
     sanitize_untrusted_text, RewriteConfig, RewriteOutcome, SelfRewritingLoop,
 };
 use crate::slot::{DispatchError, GenerationId};
+use crate::twin::ENV_TWIN_STATE;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{BufRead, Write};
@@ -425,6 +427,8 @@ pub struct LoopHostConfig {
     pub auto_load: bool,
     pub auto_heal: bool,
     pub planner_timeout_ms: u64,
+    pub source_dir: Option<PathBuf>,
+    pub twin_state_dir: Option<PathBuf>,
 }
 
 impl LoopHostConfig {
@@ -445,6 +449,8 @@ impl LoopHostConfig {
             auto_load: false,
             auto_heal: true,
             planner_timeout_ms: 60_000,
+            source_dir: None,
+            twin_state_dir: None,
         }
     }
 
@@ -487,6 +493,16 @@ impl LoopHostConfig {
         self.planner_timeout_ms = ms;
         self
     }
+
+    pub fn source_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.source_dir = Some(dir.into());
+        self
+    }
+
+    pub fn twin_state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.twin_state_dir = Some(dir.into());
+        self
+    }
 }
 
 /// Structured report returned by [`AgentLoopHost::handle_line`].
@@ -494,6 +510,7 @@ impl LoopHostConfig {
 pub struct LoopTurnReport {
     pub output: String,
     pub exit_requested: bool,
+    pub handoff_requested: bool,
     pub ok: bool,
     pub action_taken: String,
     pub dispatch_output: Option<Vec<u8>>,
@@ -506,6 +523,7 @@ impl LoopTurnReport {
         Self {
             output: output.into(),
             exit_requested: false,
+            handoff_requested: false,
             ok: true,
             action_taken: action.into(),
             dispatch_output: None,
@@ -518,6 +536,7 @@ impl LoopTurnReport {
         Self {
             output: output.into(),
             exit_requested: false,
+            handoff_requested: false,
             ok: false,
             action_taken: action.into(),
             dispatch_output: None,
@@ -625,9 +644,20 @@ impl AgentLoopHost {
     /// Run an interactive REPL reading lines from `reader` and writing output to `writer`.
     pub fn run_repl<R: BufRead, W: Write>(
         &mut self,
+        reader: R,
+        writer: W,
+    ) -> std::io::Result<()> {
+        let _ = self.run_repl_with_handoff(reader, writer)?;
+        Ok(())
+    }
+
+    /// Run an interactive REPL, returning `Ok(true)` if `/evolve-core` staged a
+    /// new Twin Core binary and requested a supervisor handoff (`exit 75`).
+    pub fn run_repl_with_handoff<R: BufRead, W: Write>(
+        &mut self,
         mut reader: R,
         mut writer: W,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<bool> {
         writeln!(
             writer,
             "Kervex Agent Loop Host v{} (target={}, agent={}, slots={})",
@@ -649,18 +679,20 @@ impl AgentLoopHost {
             let n = reader.read_line(&mut buf)?;
             if n == 0 {
                 writeln!(writer)?;
-                break;
+                return Ok(false);
             }
             let report = self.handle_line(&buf);
             if !report.output.is_empty() {
                 writeln!(writer, "{}", report.output)?;
             }
             writer.flush()?;
+            if report.handoff_requested {
+                return Ok(true);
+            }
             if report.exit_requested {
-                break;
+                return Ok(false);
             }
         }
-        Ok(())
     }
 
     fn handle_slash_command(&mut self, line: &str) -> LoopTurnReport {
@@ -677,6 +709,7 @@ impl AgentLoopHost {
                  \x20 /use <codex|claude|agy>          Switch the active synthesis agent backend\n\
                  \x20 /call <slot_id> <text|hex:...>   Dispatch a slot under pal_trap with hostcalls & regression capture\n\
                  \x20 /rewrite <slot_id> <objective>   Run the verified raw-binary self-rewriting loop\n\
+                 \x20 /evolve-core <goal>              Propose, test, build, and stage a Twin Core upgrade (bypasses NL router)\n\
                  \x20 /journal [n]                     Show the last n audit journal entries (default 10)\n\
                  \x20 /quit                            Exit the REPL\n\
                  Any other input is routed as a natural-language instruction to the active agent.",
@@ -728,6 +761,12 @@ impl AgentLoopHost {
                     );
                 }
                 self.execute_rewrite(slot_id, objective, None)
+            }
+            "/evolve-core" => {
+                if rest.is_empty() {
+                    return LoopTurnReport::err("evolve_core", "Usage: /evolve-core <goal>");
+                }
+                self.execute_evolve_core(rest)
             }
             "/journal" => {
                 let limit = if rest.is_empty() {
@@ -970,6 +1009,72 @@ impl AgentLoopHost {
                 }
                 LoopTurnReport::err("call", format!("{heal_note}Dispatch failed: {err}"))
             }
+        }
+    }
+
+    fn execute_evolve_core(&mut self, goal: &str) -> LoopTurnReport {
+        let source_dir = match self.config.source_dir.clone() {
+            Some(dir) => dir,
+            None => match std::env::current_dir() {
+                Ok(cwd) if cwd.join("Cargo.toml").is_file() => cwd,
+                _ => {
+                    return LoopTurnReport::err(
+                        "evolve_core",
+                        "Core source directory not configured (pass --source-dir <dir> or run from the Kervex workspace root).",
+                    );
+                }
+            },
+        };
+
+        let env_twin = std::env::var(ENV_TWIN_STATE)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let supervised = env_twin.is_some();
+        let Some(twin_state_dir) = self.config.twin_state_dir.clone().or(env_twin) else {
+            return LoopTurnReport::err(
+                "evolve_core",
+                "Twin Core state directory not configured (run under kervex-supervisor or pass --twin-state <dir>).",
+            );
+        };
+
+        let evolve_work = self.config.work_dir.join("evolve_core");
+        let cfg = CoreEvolveConfig::new(source_dir, twin_state_dir, evolve_work, goal)
+            .max_iterations(self.config.max_iterations);
+
+        match CoreEvolver::evolve(self.core.agent(), &cfg) {
+            Ok(outcome) => {
+                let files: Vec<String> = outcome
+                    .edited_files
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
+                let mut msg = format!(
+                    "[STAGED] Twin Core Slot {} (gen-{}, sha256={}..) after {} iteration(s)\n\
+                     Summary:      {}\n\
+                     Edited Files: {}\n\
+                     Scratch Dir:  {}",
+                    outcome.staged_slot,
+                    outcome.staged_record.generation,
+                    &outcome.staged_record.sha256[..12],
+                    outcome.iterations_used,
+                    outcome.summary,
+                    files.join(", "),
+                    outcome.scratch_dir.display()
+                );
+                let mut report = LoopTurnReport::ok("evolve_core", "");
+                report.promoted_generation = Some(outcome.staged_record.generation);
+                if supervised {
+                    msg.push_str(
+                        "\n[HANDOFF] Requesting Twin Core supervisor handoff (exit 75)...",
+                    );
+                    report.handoff_requested = true;
+                    report.exit_requested = true;
+                }
+                report.output = msg;
+                report
+            }
+            Err(err) => LoopTurnReport::err("evolve_core", format!("[DENIED] {err}")),
         }
     }
 
