@@ -26,6 +26,7 @@ pub mod journal;
 pub mod linked;
 pub mod loop_host;
 pub mod pal;
+pub mod paths;
 pub mod regression;
 pub mod rewrite;
 pub mod slot;

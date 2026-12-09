@@ -11,6 +11,8 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use kervex::journal::sha256_hex;
+use kervex::paths::{find_sibling_or_path_binary, resolve_home, KervexPaths};
 use kervex::twin::{
     CoreAttestationSpec, CoreSlotRecord, PreflightPolicy, SuperviseLoopOptions, SuperviseOutcome,
     TwinCoreState, TwinSupervisor, DEFAULT_BOOT_TIMEOUT_MS, DEFAULT_CORE_ATTESTATION_NAMESPACE,
@@ -21,18 +23,22 @@ const USAGE: &str = "\
 kervex-supervisor — Immutable Micro-Supervisor for the Kervex App Seed (Twin Core A/B)
 
 USAGE:
-  kervex-supervisor init --state-dir <dir> --core-bin <path> [--desc <text>]
-  kervex-supervisor status --state-dir <dir>
-  kervex-supervisor stage --state-dir <dir> --candidate <path> [--desc <text>]
+  kervex-supervisor start [--home <dir>] [--state-dir <dir>] [--core-bin <path>]
+                          [--boot-timeout-ms <ms>] [--max-handoffs <n>] [--max-restarts <n>]
+                          [--no-interactive] [--no-follow-handoff] [--no-auto-recover]
+                          [--] [core-args...]
+  kervex-supervisor init [--state-dir <dir>] [--core-bin <path>] [--desc <text>]
+  kervex-supervisor status [--state-dir <dir>]
+  kervex-supervisor stage [--state-dir <dir>] --candidate <path> [--desc <text>]
                           [--skip-self-test] [--self-test-timeout-ms <ms>]
                           [--attest-sig <sig> --allowed-signers <file> --signer <id>
                            [--attest-namespace <ns>]]
-  kervex-supervisor launch --state-dir <dir> [--boot-timeout-ms <ms>]
+  kervex-supervisor launch [--state-dir <dir>] [--boot-timeout-ms <ms>]
                            [--interactive] [--follow-handoff] [--max-handoffs <n>]
                            [--auto-recover] [--max-restarts <n>]
                            [--] [core-args...]
-  kervex-supervisor rollback --state-dir <dir>
-  kervex-supervisor journal --state-dir <dir> [--limit <n>]
+  kervex-supervisor rollback [--state-dir <dir>]
+  kervex-supervisor journal [--state-dir <dir>] [--limit <n>]
   kervex-supervisor --help";
 
 fn main() -> ExitCode {
@@ -57,6 +63,7 @@ fn run(args: &[String]) -> Result<u8, String> {
             println!("{USAGE}");
             Ok(0)
         }
+        "start" => cmd_start(&args[1..]),
         "init" => cmd_init(&args[1..]),
         "status" => cmd_status(&args[1..]),
         "stage" => cmd_stage(&args[1..]),
@@ -65,6 +72,128 @@ fn run(args: &[String]) -> Result<u8, String> {
         "journal" => cmd_journal(&args[1..]),
         other => Err(format!("unknown subcommand `{other}`\n\n{USAGE}")),
     }
+}
+
+fn default_state_dir(home_opt: Option<&std::path::Path>) -> PathBuf {
+    KervexPaths::from_home(resolve_home(home_opt)).twin_dir
+}
+
+fn default_core_bin() -> Result<PathBuf, String> {
+    find_sibling_or_path_binary("kervex").ok_or_else(|| {
+        "could not locate `kervex` binary (pass --core-bin <path> or place beside kervex-supervisor / on PATH)"
+            .to_string()
+    })
+}
+
+fn cmd_start(args: &[String]) -> Result<u8, String> {
+    let mut home_opt: Option<PathBuf> = None;
+    let mut state_dir: Option<PathBuf> = None;
+    let mut core_bin: Option<PathBuf> = None;
+    let mut boot_timeout_ms = DEFAULT_BOOT_TIMEOUT_MS;
+    let mut max_handoffs = DEFAULT_MAX_HANDOFFS;
+    let mut max_restarts = DEFAULT_MAX_RESTARTS;
+    let mut interactive = true;
+    let mut follow_handoff = true;
+    let mut auto_recover = true;
+    let mut core_args: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return Ok(0);
+            }
+            "--home" => home_opt = Some(PathBuf::from(next_value(args, &mut i, "--home")?)),
+            "--state-dir" => {
+                state_dir = Some(PathBuf::from(next_value(args, &mut i, "--state-dir")?))
+            }
+            "--core-bin" => core_bin = Some(PathBuf::from(next_value(args, &mut i, "--core-bin")?)),
+            "--boot-timeout-ms" => {
+                let raw = next_value(args, &mut i, "--boot-timeout-ms")?;
+                boot_timeout_ms = parse_u64(raw, "--boot-timeout-ms")?;
+            }
+            "--max-handoffs" => {
+                let raw = next_value(args, &mut i, "--max-handoffs")?;
+                max_handoffs = parse_usize(raw, "--max-handoffs")?;
+            }
+            "--max-restarts" => {
+                let raw = next_value(args, &mut i, "--max-restarts")?;
+                max_restarts = parse_usize(raw, "--max-restarts")?;
+            }
+            "--no-interactive" => interactive = false,
+            "--no-follow-handoff" => follow_handoff = false,
+            "--no-auto-recover" => auto_recover = false,
+            "--" => {
+                core_args.extend_from_slice(&args[i + 1..]);
+                break;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown option for start: `{other}` (use `--` before core flags)"
+                ));
+            }
+            _ => {
+                core_args.extend_from_slice(&args[i..]);
+                break;
+            }
+        }
+        i += 1;
+    }
+
+    if core_args.is_empty() {
+        core_args.push("run".to_string());
+    } else if core_args[0].starts_with('-') {
+        core_args.insert(0, "run".to_string());
+    }
+    if let Some(ref home) = home_opt {
+        if core_args.first().map(String::as_str) == Some("run")
+            && !core_args.iter().any(|a| a == "--home")
+        {
+            core_args.insert(1, "--home".to_string());
+            core_args.insert(2, home.to_string_lossy().into_owned());
+        }
+    }
+
+    let state_dir = state_dir.unwrap_or_else(|| default_state_dir(home_opt.as_deref()));
+    let core_bin = match core_bin {
+        Some(p) => p,
+        None => default_core_bin()?,
+    };
+
+    let (mut sup, initialized_now) =
+        TwinSupervisor::open_or_init(&state_dir, &core_bin, "initial core")
+            .map_err(|e| e.to_string())?;
+
+    if !initialized_now && sup.status().pending_slot.is_none() {
+        if let (Some(active_rec), Ok(bytes)) =
+            (sup.status().active_record(), std::fs::read(&core_bin))
+        {
+            let current_sha = sha256_hex(&bytes);
+            if current_sha != active_rec.sha256 {
+                eprintln!(
+                    "[kervex-supervisor] note: {} differs from active slot {} (gen {}); run `kervex-supervisor stage --state-dir {} --candidate {}` to upgrade.",
+                    core_bin.display(),
+                    active_rec.slot,
+                    active_rec.generation,
+                    state_dir.display(),
+                    core_bin.display(),
+                );
+            }
+        }
+    }
+
+    let opts = SuperviseLoopOptions::default()
+        .boot_timeout_ms(boot_timeout_ms)
+        .follow_handoff(follow_handoff)
+        .max_handoffs(max_handoffs)
+        .auto_recover(auto_recover)
+        .max_restarts(max_restarts)
+        .interactive(interactive);
+    let outcome = sup
+        .supervise_loop(&core_args, &opts)
+        .map_err(|e| e.to_string())?;
+    Ok(handle_supervise_outcome(outcome))
 }
 
 fn next_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
@@ -104,8 +233,11 @@ fn cmd_init(args: &[String]) -> Result<u8, String> {
         i += 1;
     }
 
-    let state_dir = state_dir.ok_or("init requires --state-dir <dir>")?;
-    let core_bin = core_bin.ok_or("init requires --core-bin <path>")?;
+    let state_dir = state_dir.unwrap_or_else(|| default_state_dir(None));
+    let core_bin = match core_bin {
+        Some(p) => p,
+        None => default_core_bin()?,
+    };
 
     let sup = TwinSupervisor::init(&state_dir, &core_bin, &desc)
         .map_err(|e| e.to_string())?;
@@ -139,7 +271,7 @@ fn cmd_status(args: &[String]) -> Result<u8, String> {
         i += 1;
     }
 
-    let state_dir = state_dir.ok_or("status requires --state-dir <dir>")?;
+    let state_dir = state_dir.unwrap_or_else(|| default_state_dir(None));
     let sup = TwinSupervisor::open(&state_dir).map_err(|e| e.to_string())?;
     print_status(sup.state_dir(), sup.status());
     Ok(0)
@@ -227,7 +359,7 @@ fn cmd_stage(args: &[String]) -> Result<u8, String> {
         i += 1;
     }
 
-    let state_dir = state_dir.ok_or("stage requires --state-dir <dir>")?;
+    let state_dir = state_dir.unwrap_or_else(|| default_state_dir(None));
     let candidate = candidate.ok_or("stage requires --candidate <path>")?;
 
     let attestation = match (attest_sig, allowed_signers, signer) {
@@ -314,7 +446,7 @@ fn cmd_launch(args: &[String]) -> Result<u8, String> {
         i += 1;
     }
 
-    let state_dir = state_dir.ok_or("launch requires --state-dir <dir>")?;
+    let state_dir = state_dir.unwrap_or_else(|| default_state_dir(None));
     let mut sup = TwinSupervisor::open(&state_dir).map_err(|e| e.to_string())?;
     let opts = SuperviseLoopOptions::default()
         .boot_timeout_ms(boot_timeout_ms)
@@ -327,6 +459,10 @@ fn cmd_launch(args: &[String]) -> Result<u8, String> {
         .supervise_loop(&core_args, &opts)
         .map_err(|e| e.to_string())?;
 
+    Ok(handle_supervise_outcome(outcome))
+}
+
+fn handle_supervise_outcome(outcome: SuperviseOutcome) -> u8 {
     match outcome {
         SuperviseOutcome::ActiveRan {
             exit_code,
@@ -335,7 +471,7 @@ fn cmd_launch(args: &[String]) -> Result<u8, String> {
             ..
         } => {
             forward_streams(&stdout, &stderr);
-            Ok(to_exit_u8(exit_code))
+            to_exit_u8(exit_code)
         }
         SuperviseOutcome::Promoted {
             slot,
@@ -349,7 +485,7 @@ fn cmd_launch(args: &[String]) -> Result<u8, String> {
             eprintln!(
                 "[kervex-supervisor] promoted slot {slot} (gen {generation}, previous slot {previous_slot})"
             );
-            Ok(to_exit_u8(exit_code))
+            to_exit_u8(exit_code)
         }
         SuperviseOutcome::RolledBackToActive {
             failed_slot,
@@ -364,7 +500,7 @@ fn cmd_launch(args: &[String]) -> Result<u8, String> {
             eprintln!(
                 "[kervex-supervisor] rolled back failed candidate slot {failed_slot} ({failure_reason}); relaunched active slot {active_slot} (gen {active_generation})"
             );
-            Ok(to_exit_u8(fallback_exit_code))
+            to_exit_u8(fallback_exit_code)
         }
     }
 }
@@ -406,7 +542,7 @@ fn cmd_rollback(args: &[String]) -> Result<u8, String> {
         i += 1;
     }
 
-    let state_dir = state_dir.ok_or("rollback requires --state-dir <dir>")?;
+    let state_dir = state_dir.unwrap_or_else(|| default_state_dir(None));
     let mut sup = TwinSupervisor::open(&state_dir).map_err(|e| e.to_string())?;
     let rec = sup.manual_rollback().map_err(|e| e.to_string())?;
 
@@ -439,7 +575,7 @@ fn cmd_journal(args: &[String]) -> Result<u8, String> {
         i += 1;
     }
 
-    let state_dir = state_dir.ok_or("journal requires --state-dir <dir>")?;
+    let state_dir = state_dir.unwrap_or_else(|| default_state_dir(None));
     let sup = TwinSupervisor::open(&state_dir).map_err(|e| e.to_string())?;
     let events = sup.journal_events().map_err(|e| e.to_string())?;
 

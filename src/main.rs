@@ -32,13 +32,17 @@ use kervex::gate::{
 };
 use kervex::journal::{AuditJournal, JournalEvent};
 use kervex::linked::{parse_link_manifest, LinkedAssembly};
-use kervex::loop_host::{AgentLoopHost, LoopHostConfig};
+use kervex::loop_host::{AgentLoopHost, LoopHostConfig, SlotCatalog};
 use kervex::pal::{self, HostCtx, TrapKind};
+use kervex::paths::{
+    auto_detect_backend, detect_source_dir, find_sibling_or_path_binary, resolve_home,
+    resolve_slots_dir, KervexPaths,
+};
 use kervex::rewrite::{RewriteConfig, RewriteError, RewriteOutcome, SelfRewritingLoop};
 use kervex::slot::{DispatchError, GenerationId};
 use kervex::twin::{
-    ENV_TWIN_GENERATION, ENV_TWIN_READY_FILE, ENV_TWIN_SLOT, ENV_TWIN_STATE, ENV_TWIN_TOKEN,
-    TWIN_HANDOFF_EXIT_CODE,
+    TwinSupervisor, ENV_TWIN_GENERATION, ENV_TWIN_READY_FILE, ENV_TWIN_SLOT, ENV_TWIN_STATE,
+    ENV_TWIN_TOKEN, TWIN_HANDOFF_EXIT_CODE,
 };
 
 const TWIN_HANDOFF_EXIT_U8: u8 = TWIN_HANDOFF_EXIT_CODE as u8;
@@ -62,10 +66,13 @@ fn main() -> ExitCode {
     signal_twin_ready_if_supervised();
 
     let args: Vec<String> = env::args().skip(1).collect();
-    let cmd = args.first().map(String::as_str).unwrap_or("status");
-    let rest = if args.len() > 1 { &args[1..] } else { &[] };
+    let Some(first) = args.first().map(String::as_str) else {
+        return cmd_start(&[]);
+    };
 
-    match cmd {
+    match first {
+        "start" => cmd_start(&args[1..]),
+        "doctor" => cmd_doctor(&args[1..]),
         "status" => {
             cmd_status();
             ExitCode::SUCCESS
@@ -85,21 +92,26 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        "qualify" => cmd_qualify(rest),
-        "gate-check" => cmd_gate_check(rest),
-        "promote" => cmd_promote(rest),
-        "rewrite" => cmd_rewrite(rest),
-        "run" => cmd_run(rest),
-        "audit" => cmd_audit(rest),
-        "export-bundle" => cmd_export_bundle(rest),
-        "verify-bundle" => cmd_verify_bundle(rest),
-        "import-bundle" => cmd_import_bundle(rest),
-        "run-linked" => cmd_run_linked(rest),
-        "evolve-core" => cmd_evolve_core(rest),
+        "qualify" => cmd_qualify(args.get(1..).unwrap_or(&[])),
+        "gate-check" => cmd_gate_check(args.get(1..).unwrap_or(&[])),
+        "promote" => cmd_promote(args.get(1..).unwrap_or(&[])),
+        "rewrite" => cmd_rewrite(args.get(1..).unwrap_or(&[])),
+        "run" => cmd_run(args.get(1..).unwrap_or(&[])),
+        "audit" => cmd_audit(args.get(1..).unwrap_or(&[])),
+        "export-bundle" => cmd_export_bundle(args.get(1..).unwrap_or(&[])),
+        "verify-bundle" => cmd_verify_bundle(args.get(1..).unwrap_or(&[])),
+        "import-bundle" => cmd_import_bundle(args.get(1..).unwrap_or(&[])),
+        "run-linked" => cmd_run_linked(args.get(1..).unwrap_or(&[])),
+        "evolve-core" => cmd_evolve_core(args.get(1..).unwrap_or(&[])),
+        "-V" | "--version" => {
+            println!("kervex {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         "-h" | "--help" | "help" => {
             print_usage();
             ExitCode::SUCCESS
         }
+        other if other.starts_with('-') => cmd_start(&args),
         other => {
             eprintln!("Unknown subcommand: '{other}'\n");
             print_usage();
@@ -112,25 +124,37 @@ fn print_usage() {
     println!(
         "kervex {} — Verified self-growing App Seed (Kernel + Verify + Extend)\n\
          \n\
+         QUICK START:\n\
+         \x20 kervex                  Launch interactive App Seed (auto-supervised Twin Core + persistent home)\n\
+         \x20 kervex doctor           Check host platform, mukoz gate, Twin Core supervisor, and AI backends\n\
+         \x20 kervex --once \"/slots\"  Run one instruction or operator command non-interactively\n\
+         \n\
          USAGE:\n\
+         \x20 kervex [start] [OPTIONS]\n\
          \x20 kervex <SUBCOMMAND> [OPTIONS]\n\
          \n\
-         SUBCOMMANDS:\n\
+         PRIMARY SUBCOMMANDS:\n\
+         \x20 start        Start persistent App Seed (under kervex-supervisor by default; --no-supervisor to bypass)\n\
+         \x20 doctor       Diagnose environment readiness (mukoz, AI backends, slots, Twin Core, source tree)\n\
+         \x20 run          Run Agent Loop Host directly with smart defaults (--home, --slots-dir, --backend, --ephemeral)\n\
          \x20 status       Show host PAL target metadata, page size, and agent backend status\n\
          \x20 backends     List supported AI synthesis backends and local availability\n\
          \x20 self-test    Run live W^X load, atomic swap, fault containment, and rollback smoke test\n\
+         \n\
+         VERIFICATION & SLOT MANAGEMENT:\n\
          \x20 qualify      Probe host & qualify mukoz emulator [--isa <aarch64|x86_64>] [--store <dir>] [--mukoz <bin>]\n\
          \x20 gate-check   Verify a candidate artifact via mukoz --suite <toml> --artifact <file> [options]\n\
          \x20 promote      Verify via mukoz, stage W^X, activate slot, and smoke-dispatch --slot <id> --suite <toml> --artifact <file>\n\
          \x20 rewrite      Run raw-binary self-rewriting loop --slot <id> --suite <toml> [options]\n\
-         \x20 run          Start persistent Agent Loop Host REPL (or --once \"<instruction>\")\n\
+         \x20 run-linked   Load and execute a mukoz.link/1 multi-module assembly natively\n\
+         \n\
+         TWIN CORE, AUDIT & BUNDLES:\n\
          \x20 twin-status    Show Twin Core supervision slot, generation, and state directory\n\
+         \x20 evolve-core    Propose, test, build, and stage a verified Twin Core upgrade\n\
          \x20 audit          Audit journal, Twin Core binaries, attestation, and counterexample replay\n\
          \x20 export-bundle  Export a reproducible SHA-256-sealed slot audit bundle\n\
          \x20 verify-bundle  Verify integrity of an exported slot audit bundle\n\
          \x20 import-bundle  Verify and import an exported audit bundle into slots/\n\
-         \x20 run-linked     Load and execute a mukoz.link/1 multi-module assembly natively\n\
-         \x20 evolve-core    Propose, test, build, and stage a verified Twin Core upgrade\n\
          \x20 help           Print this help message",
         env!("CARGO_PKG_VERSION")
     );
@@ -972,19 +996,283 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
     code
 }
 
+fn cmd_start(args: &[String]) -> ExitCode {
+    let mut no_supervisor = false;
+    let mut home_opt: Option<PathBuf> = None;
+    let mut forwarded: Vec<String> = Vec::with_capacity(args.len());
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: kervex [start] [--no-supervisor] [--home <dir>] [--backend <auto|codex|claude|agy>] [--slots-dir <dir>] [--store <dir>] [--journal <dir>] [--work-dir <dir>] [--source-dir <dir>] [--mukoz <bin>] [--ephemeral] [--optimize] [--auto-load] [--once \"<instruction>\"]\n\
+                     \n\
+                     By default, `kervex` locates `kervex-supervisor`, initializes Twin Core A/B state under your Kervex home if needed, and starts the interactive App Seed with crash recovery and live core handoffs enabled."
+                );
+                return ExitCode::SUCCESS;
+            }
+            "--no-supervisor" => {
+                no_supervisor = true;
+            }
+            "--home" => {
+                forwarded.push(args[i].clone());
+                match next_arg(args, &mut i, "--home") {
+                    Ok(v) => {
+                        home_opt = Some(PathBuf::from(v));
+                        forwarded.push(v.to_string());
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            other => {
+                forwarded.push(other.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let already_supervised = env::var(ENV_TWIN_STATE)
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+
+    if !no_supervisor && !already_supervised {
+        if let Some(sup_bin) = find_sibling_or_path_binary("kervex-supervisor") {
+            let self_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("kervex"));
+            let mut cmd = std::process::Command::new(&sup_bin);
+            cmd.arg("start");
+            if let Some(ref home) = home_opt {
+                cmd.arg("--home").arg(home);
+            }
+            cmd.arg("--core-bin")
+                .arg(&self_exe)
+                .arg("--")
+                .arg("run")
+                .args(&forwarded);
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                let err = cmd.exec();
+                eprintln!("[FAIL] failed to exec {}: {err}", sup_bin.display());
+                return ExitCode::from(2);
+            }
+            #[cfg(not(unix))]
+            {
+                return match cmd.status() {
+                    Ok(st) => match st.code() {
+                        Some(code) if (0..=255).contains(&code) => ExitCode::from(code as u8),
+                        _ => ExitCode::FAILURE,
+                    },
+                    Err(err) => {
+                        eprintln!("[FAIL] failed to spawn {}: {err}", sup_bin.display());
+                        ExitCode::from(2)
+                    }
+                };
+            }
+        } else {
+            eprintln!(
+                "[info] kervex-supervisor not found; starting unsupervised (run 'cargo build --release' or 'cargo install --path .' for Twin Core A/B & crash recovery)"
+            );
+        }
+    }
+
+    cmd_run(&forwarded)
+}
+
+fn cmd_doctor(args: &[String]) -> ExitCode {
+    let mut home_opt: Option<PathBuf> = None;
+    let mut slots_opt: Option<PathBuf> = None;
+    let mut source_opt: Option<PathBuf> = None;
+    let mut mukoz_opt: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--home" => match next_arg(args, &mut i, "--home") {
+                Ok(v) => home_opt = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--slots-dir" => match next_arg(args, &mut i, "--slots-dir") {
+                Ok(v) => slots_opt = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--source-dir" => match next_arg(args, &mut i, "--source-dir") {
+                Ok(v) => source_opt = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--mukoz" => match next_arg(args, &mut i, "--mukoz") {
+                Ok(v) => mukoz_opt = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: kervex doctor [--home <dir>] [--slots-dir <dir>] [--source-dir <dir>] [--mukoz <bin>]"
+                );
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("Unknown option for doctor: '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let target = pal::target_info();
+    let paths = KervexPaths::from_home(resolve_home(home_opt.as_deref()));
+    let slots_dir = resolve_slots_dir(slots_opt.as_deref(), &paths.home);
+    let source_dir = detect_source_dir(source_opt.as_deref());
+    let slot_count = SlotCatalog::discover(&slots_dir, target.pal_id)
+        .map(|c| c.len())
+        .unwrap_or(0);
+
+    let sup_bin = find_sibling_or_path_binary("kervex-supervisor");
+    let driver = match mukoz_opt.as_deref() {
+        Some(bin) => CliMukozDriver::with_binary(bin),
+        None => CliMukozDriver::from_env_or_default(),
+    };
+    let mukoz_res = driver.resolve_binary();
+    let mukoz_ok = mukoz_res.is_ok();
+
+    let registry = BackendRegistry::new();
+    let (selected_backend, selected_avail) = auto_detect_backend(None);
+    let cargo_bin = find_sibling_or_path_binary("cargo");
+
+    println!("Kervex Environment Doctor (v{})", env!("CARGO_PKG_VERSION"));
+    println!();
+    println!("Host Platform:");
+    println!(
+        "  [OK] Target: {} ({}, page={} B)",
+        target.pal_id, target.mukoz_routine_target, target.page_size
+    );
+
+    println!("Kervex Home:");
+    println!("  [OK] Home:       {}", paths.home.display());
+    if slots_dir.is_dir() {
+        println!(
+            "  [OK] Slots:      {} ({} compatible slot(s))",
+            slots_dir.display(),
+            slot_count
+        );
+    } else {
+        println!(
+            "  [WARN] Slots:    {} (not found; pass --slots-dir <dir>)",
+            slots_dir.display()
+        );
+    }
+    match TwinSupervisor::open(&paths.twin_dir) {
+        Ok(sup) => {
+            let st = sup.status();
+            let gen = st.active_record().map(|r| r.generation).unwrap_or(0);
+            println!(
+                "  [OK] Twin State: {} (active Slot {}, gen-{})",
+                paths.twin_dir.display(),
+                st.active_slot,
+                gen
+            );
+        }
+        Err(_) => {
+            println!(
+                "  [INFO] Twin State: {} (will auto-initialize on first `kervex` launch)",
+                paths.twin_dir.display()
+            );
+        }
+    }
+
+    println!("Twin Core Supervisor:");
+    match sup_bin {
+        Some(ref path) => println!("  [OK] kervex-supervisor: {}", path.display()),
+        None => println!(
+            "  [WARN] kervex-supervisor not found (run `cargo build --release` or `cargo install --path .`)"
+        ),
+    }
+
+    println!("Verification Gate (mukoz):");
+    match mukoz_res {
+        Ok(ref path) => println!("  [OK] mukoz: {}", path.display()),
+        Err(ref err) => {
+            println!("  [FAIL] mukoz not found: {err}");
+            println!("         Install CAPHTECH/mukoz (`cargo install --git https://github.com/CAPHTECH/mukoz`) or set `MUKOZ_BIN=/path/to/mukoz`.");
+        }
+    }
+
+    println!("AI Growth Drivers:");
+    for b in registry.list() {
+        let tag = if b.health.available { "OK" } else { "MISSING" };
+        println!("  [{tag}] {:<18} — {}", b.kind.as_str(), b.health.detail);
+    }
+    if selected_avail {
+        println!("  Auto-selected default: {selected_backend}");
+    } else {
+        println!(
+            "  [INFO] No synthesis backend on PATH (selected `{selected_backend}` placeholder; `/slots` & `/call` work offline)"
+        );
+    }
+
+    println!("Core Self-Evolution:");
+    match (&source_dir, &cargo_bin, &sup_bin) {
+        (Some(src), Some(cargo), Some(_)) => println!(
+            "  [OK] Ready (source={}, cargo={})",
+            src.display(),
+            cargo.display()
+        ),
+        _ => {
+            println!(
+                "  [INFO] Partial: source_dir={}, cargo={}, supervisor={}",
+                source_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "none".to_string()),
+                cargo_bin
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "missing".to_string()),
+                sup_bin
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "missing".to_string()),
+            );
+        }
+    }
+
+    if mukoz_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn cmd_run(args: &[String]) -> ExitCode {
-    let mut slots_dir = PathBuf::from("slots");
-    let mut backend = "codex".to_string();
-    let mut store = PathBuf::from(".mukoz");
+    let mut home_opt: Option<PathBuf> = None;
+    let mut slots_dir_opt: Option<PathBuf> = None;
+    let mut backend_opt: Option<String> = None;
+    let mut store_opt: Option<PathBuf> = None;
     let mut journal_dir: Option<PathBuf> = None;
     let mut work_dir: Option<PathBuf> = None;
+    let mut ephemeral = false;
     let mut mukoz_bin: Option<PathBuf> = None;
     let mut max_iters: usize = 5;
     let mut enable_optimize = false;
     let mut auto_load = false;
     let mut once: Option<String> = None;
     let mut evolve_timeout_ms: u64 = DEFAULT_EVOLVE_TURN_TIMEOUT_MS;
-    let mut source_dir: Option<PathBuf> = None;
+    let mut source_dir_opt: Option<PathBuf> = None;
     let mut twin_state_dir: Option<PathBuf> = env::var(ENV_TWIN_STATE)
         .ok()
         .filter(|s| !s.is_empty())
@@ -993,22 +1281,30 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--home" => match next_arg(args, &mut i, "--home") {
+                Ok(v) => home_opt = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--ephemeral" => ephemeral = true,
             "--slots-dir" => match next_arg(args, &mut i, "--slots-dir") {
-                Ok(v) => slots_dir = PathBuf::from(v),
+                Ok(v) => slots_dir_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
             "--backend" => match next_arg(args, &mut i, "--backend") {
-                Ok(v) => backend = v.to_string(),
+                Ok(v) => backend_opt = Some(v.to_string()),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
             "--store" => match next_arg(args, &mut i, "--store") {
-                Ok(v) => store = PathBuf::from(v),
+                Ok(v) => store_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
@@ -1058,7 +1354,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 }
             },
             "--source-dir" => match next_arg(args, &mut i, "--source-dir") {
-                Ok(v) => source_dir = Some(PathBuf::from(v)),
+                Ok(v) => source_dir_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
@@ -1086,7 +1382,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
             },
             "-h" | "--help" => {
                 println!(
-                    "USAGE: kervex run [--slots-dir slots] [--backend codex|claude|agy] [--store <dir>] [--journal <dir>] [--work-dir <dir>] [--source-dir <dir>] [--twin-state <dir>] [--evolve-timeout-ms <ms>] [--mukoz <bin>] [--max-iters N] [--optimize] [--auto-load] [--once \"<instruction>\"]"
+                    "USAGE: kervex run [--home <dir>] [--slots-dir <dir>] [--backend auto|codex|claude|agy] [--store <dir>] [--journal <dir>] [--work-dir <dir>] [--ephemeral] [--source-dir <dir>] [--twin-state <dir>] [--evolve-timeout-ms <ms>] [--mukoz <bin>] [--max-iters N] [--optimize] [--auto-load] [--once \"<instruction>\"]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -1098,6 +1394,12 @@ fn cmd_run(args: &[String]) -> ExitCode {
         i += 1;
     }
 
+    let paths = KervexPaths::from_home(resolve_home(home_opt.as_deref()));
+    let slots_dir = resolve_slots_dir(slots_dir_opt.as_deref(), &paths.home);
+    let store = store_opt.unwrap_or_else(|| paths.mukoz_store.clone());
+    let source_dir = detect_source_dir(source_dir_opt.as_deref());
+    let (backend, backend_available) = auto_detect_backend(backend_opt.as_deref());
+
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -1105,18 +1407,25 @@ fn cmd_run(args: &[String]) -> ExitCode {
 
     let (state_dir, cleanup_journal) = match journal_dir {
         Some(dir) => (dir, false),
-        None => (
+        None if ephemeral => (
             env::temp_dir().join(format!("kervex-run-journal-{}-{}", std::process::id(), nonce)),
             true,
         ),
+        None => (paths.journal_dir.clone(), false),
     };
     let (work_path, cleanup_work) = match work_dir {
         Some(dir) => (dir, false),
-        None => (
+        None if ephemeral => (
             env::temp_dir().join(format!("kervex-run-work-{}-{}", std::process::id(), nonce)),
             true,
         ),
+        None => (paths.work_dir.clone(), false),
     };
+
+    if let Err(err) = std::fs::create_dir_all(&work_path) {
+        eprintln!("[FAIL] could not create work_dir {}: {err}", work_path.display());
+        return ExitCode::from(2);
+    }
 
     let core = match TrustedCore::with_backend_name(&state_dir, &backend) {
         Ok(c) => c,
@@ -1129,8 +1438,14 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     };
 
-    let gate = make_cli_gate(mukoz_bin.as_deref());
-    let mut cfg = LoopHostConfig::new(slots_dir, store, &work_path)
+    let driver = match mukoz_bin.as_deref() {
+        Some(bin) => CliMukozDriver::with_binary(bin),
+        None => CliMukozDriver::from_env_or_default(),
+    };
+    let mukoz_available = driver.resolve_binary().is_ok();
+    let gate = VerificationGate::with_cli(driver);
+
+    let mut cfg = LoopHostConfig::new(slots_dir.clone(), store, &work_path)
         .max_iterations(max_iters)
         .enable_optimize(enable_optimize)
         .auto_load(auto_load)
@@ -1161,6 +1476,29 @@ fn cmd_run(args: &[String]) -> ExitCode {
                     "Kervex App Seed v{} — Verified Self-Growing Kernel (Kernel + Verify + Extend)",
                     env!("CARGO_PKG_VERSION")
                 );
+                let twin_label = match (
+                    env::var(ENV_TWIN_SLOT).ok().filter(|s| !s.is_empty()),
+                    env::var(ENV_TWIN_GENERATION).ok().filter(|s| !s.is_empty()),
+                ) {
+                    (Some(slot), Some(gen)) => format!("Slot {slot} (gen {gen})"),
+                    _ => "unsupervised".to_string(),
+                };
+                println!(
+                    "  Home: {} | Twin Core: {} | Slots: {}",
+                    paths.home.display(),
+                    twin_label,
+                    slots_dir.display()
+                );
+                if !backend_available {
+                    eprintln!(
+                        "[hint] No AI synthesis CLI (codex/claude/agy) found on PATH; `/slots` & `/call` work now, or run `kervex doctor`."
+                    );
+                }
+                if !mukoz_available {
+                    eprintln!(
+                        "[hint] `mukoz` binary not found; verification/rewrite requires CAPHTECH/mukoz (run `kervex doctor` for setup instructions)."
+                    );
+                }
                 match host.run_repl_stdio_with_handoff() {
                     Ok(true) => ExitCode::from(TWIN_HANDOFF_EXIT_U8),
                     Ok(false) => ExitCode::SUCCESS,

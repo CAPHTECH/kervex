@@ -119,7 +119,21 @@ However, growing or upgrading the **Seed Core process itself** (`kervex`) introd
 
 ## CLI Reference
 
-### `kervex-supervisor` (Layer 0.5 Immutable Binary)
+### Zero-Configuration Supervision (`kervex` & `kervex-supervisor start`)
+
+For day-to-day usage, bare `kervex` (or `kervex start`) automatically locates `kervex-supervisor`, initializes `<home>/twin` if needed via `TwinSupervisor::open_or_init`, and launches with `--interactive`, `--follow-handoff`, and `--auto-recover` enabled:
+
+```sh
+# Recommended one-command launch (delegates to `kervex-supervisor start`)
+kervex
+
+# Or invoke `kervex-supervisor start` directly (--state-dir / --core-bin auto-resolved)
+kervex-supervisor start [--home <dir>] [--] [core-args...]
+```
+
+### `kervex-supervisor` Low-Level Commands (Layer 0.5 Immutable Binary)
+
+(`--state-dir` and `init --core-bin` are optional and fall back to `<kervex-home>/twin` and the sibling `kervex` executable.)
 
 ```sh
 # Initialize Twin Core state with an initial Core binary in Slot A

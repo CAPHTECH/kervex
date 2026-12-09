@@ -87,6 +87,44 @@ By design, `mukoz` is an evidence engine—its `release_authorized` flag is alwa
 
 ## Quick Start
 
+### Zero-Config Launch (3 Commands)
+
+```sh
+# 1. Install both `kervex` and `kervex-supervisor` (zero external dependencies)
+cargo install --path .
+
+# 2. Check your host platform, `mukoz` verification gate, and available AI backends
+kervex doctor
+
+# 3. Start Kervex (auto-initializes Twin Core supervision + persistent home)
+kervex
+```
+
+Running from a local source checkout without installing globally:
+
+```sh
+cargo build --release
+./target/release/kervex doctor
+./target/release/kervex
+```
+
+You can also run `cargo run` directly (`kervex` is configured as `default-run`), or pass single-shot commands like `kervex --once "/slots"` or `kervex --backend claude`.
+
+**What `kervex` configures automatically:**
+- **Twin Core A/B Supervision:** Locates `kervex-supervisor` next to the binary or on `$PATH`, initializes Twin Core A/B state if needed, and enables TTY pass-through (`--interactive`), live Core handoffs (`--follow-handoff`), and post-boot crash recovery (`--auto-recover`). Pass `--no-supervisor` to run unsupervised.
+- **Persistent Home:** Defaults to `./.kervex` when inside a Kervex checkout/project, or `$XDG_DATA_HOME/kervex` / `$HOME/.kervex` otherwise (override with `--home <dir>` or `$KERVEX_HOME`; pass `--ephemeral` for a temporary session).
+- **Auto-Discovery:** Detects `slots/`, the Rust `source_dir` for `/evolve-core`, the `mukoz` verification gate (`--mukoz`, `$MUKOZ_BIN`, sibling `../mukoz`, `$HOME/.kervex/bin/mukoz`, or `$PATH`), and the first installed AI synthesis backend (`codex` -> `claude` -> `agy`, overrideable via `--backend` or `$KERVEX_BACKEND`).
+
+### Inside the REPL
+
+- **Operator commands:** `/help`, `/slots`, `/use <codex|claude|agy>`, `/call <slot_id> <text|hex:...>` (or `/call <linked_slot> <n|0x...>` for native `u64` dispatch on `mukoz.link/1` assemblies via `LinkedAssembly`), `/rewrite <slot_id> [--module <name>] <objective>` (on linked multi-module slots, defaults `--module` to the last non-entry module, verifies via `SelfRewritingLoop::run_module`, and hot-swaps live into `LinkedAssembly::hot_swap_module`), `/import-bundle <bundle_dir> [slot_dir_name] [--verify] [--overwrite]`, `/evolve-core <goal>` (bypasses natural-language routing), `/journal [n]`, `/quit`.
+- **Natural-language instructions:** routed through the active `AgentBackend` into structured actions (`Dispatch` with automatic `mukoz`-gated self-rewrite auto-healing if a slot is still at `gen-0` safe-mode or traps, `Rewrite` with optional `module` target and immediate verification dispatch, `Status`, or `Respond`).
+- **Binary overrides:** set `KERVEX_CODEX_BIN`, `KERVEX_CLAUDE_BIN`, or `KERVEX_AGY_BIN` to pin an explicit backend executable path.
+
+---
+
+## Advanced CLI Reference
+
 ### Build & Run Tests (Zero External Dependencies)
 
 ```sh
@@ -145,27 +183,17 @@ cargo run -- rewrite \
   --optimize
 ```
 
-### Persistent Interactive Agent Loop (`kervex run`)
+### Direct Agent Loop (`kervex run`)
 
-Start the persistent interactive REPL (or run a single instruction with `--once`):
+Start the persistent interactive REPL directly (or run a single instruction with `--once`) with smart home/slot/backend defaults:
 
 ```sh
-cargo run -- run \
-  --slots-dir slots \
-  --backend codex \
-  --store /tmp/kervex-mukoz-store \
-  --auto-load
-
-# Single-shot non-interactive instruction
-cargo run -- run --slots-dir slots --backend codex --store /tmp/kervex-mukoz-store --once "/slots"
+kervex run
+kervex run --ephemeral --auto-load
+kervex run --once "/slots"
 ```
 
-Supported flags: `--slots-dir <dir>`, `--backend <codex|claude|agy>`, `--store <dir>`, `--journal <dir>`, `--work-dir <dir>`, `--source-dir <dir>`, `--twin-state <dir>`, `--mukoz <bin>`, `--max-iters <n>`, `--optimize`, `--auto-load`, `--once "<instruction>"`.
-
-Inside the REPL:
-- **Operator commands:** `/help`, `/slots`, `/use <codex|claude|agy>`, `/call <slot_id> <text|hex:...>` (or `/call <linked_slot> <n|0x...>` for native `u64` dispatch on `mukoz.link/1` assemblies via `LinkedAssembly`), `/rewrite <slot_id> [--module <name>] <objective>` (on linked multi-module slots, defaults `--module` to the last non-entry module, verifies via `SelfRewritingLoop::run_module`, and hot-swaps live into `LinkedAssembly::hot_swap_module`), `/import-bundle <bundle_dir> [slot_dir_name] [--verify] [--overwrite]`, `/evolve-core <goal>` (bypasses natural-language routing), `/journal [n]`, `/quit`.
-- **Natural-language instructions:** routed through the active `AgentBackend` into structured actions (`Dispatch` with automatic `mukoz`-gated self-rewrite auto-healing if a slot is still at `gen-0` safe-mode or traps, `Rewrite` with optional `module` target and immediate verification dispatch, `Status`, or `Respond`).
-- **Binary overrides:** set `KERVEX_CODEX_BIN`, `KERVEX_CLAUDE_BIN`, or `KERVEX_AGY_BIN` to pin an explicit backend executable path.
+Supported flags: `--home <dir>`, `--slots-dir <dir>`, `--backend <auto|codex|claude|agy>`, `--store <dir>`, `--journal <dir>`, `--work-dir <dir>`, `--ephemeral`, `--source-dir <dir>`, `--twin-state <dir>`, `--mukoz <bin>`, `--max-iters <n>`, `--optimize`, `--auto-load`, `--once "<instruction>"`.
 
 ### Live Real-Agent Verification
 
@@ -175,12 +203,15 @@ Kervex's Option B raw-binary self-rewriting loop (`kervex rewrite`) has been ver
 
 ### Twin Core Supervision (`kervex-supervisor`)
 
-Run Kervex under the immutable Micro-Supervisor for A/B Core upgrades with preflight checks, TOCTOU SHA-256 verification, readiness watchdog, and automatic rollback (see [TWIN_CORE.md](docs/TWIN_CORE.md)):
+For typical usage, `kervex` automatically delegates to `kervex-supervisor start` (or run `kervex-supervisor start` directly without manual `--state-dir` / `--core-bin` setup). For explicit low-level A/B slot control (see [TWIN_CORE.md](docs/TWIN_CORE.md)):
 
 ```sh
 cargo build --bins
 
-# Initialize Core Slot A and launch under supervision
+# One-command zero-config supervised REPL (auto-inits Slot A, --interactive, --follow-handoff, --auto-recover)
+target/debug/kervex-supervisor start
+
+# Explicit A/B workflow:
 target/debug/kervex-supervisor init --state-dir /tmp/kervex-twin --core-bin target/debug/kervex --desc "v0.1.0"
 target/debug/kervex-supervisor launch --state-dir /tmp/kervex-twin -- self-test
 
@@ -191,19 +222,6 @@ target/debug/kervex-supervisor stage --state-dir /tmp/kervex-twin --candidate ta
 target/debug/kervex-supervisor launch --state-dir /tmp/kervex-twin -- twin-status
 target/debug/kervex-supervisor status --state-dir /tmp/kervex-twin
 target/debug/kervex-supervisor rollback --state-dir /tmp/kervex-twin
-
-# Supervised Core self-evolution & 3-Layer Crash Containment:
-# - `--interactive` inherits TTY stdin/stdout for live REPL sessions
-# - `--follow-handoff` automatically boots & verifies a standby Core staged via `/evolve-core` (exit 75)
-# - `--auto-recover` catches post-boot Core crashes, rolls back to the last-known-good Twin Core slot, and restarts
-target/debug/kervex-supervisor launch \
-  --state-dir /tmp/kervex-twin \
-  --interactive \
-  --follow-handoff \
-  --max-handoffs 4 \
-  --auto-recover \
-  --max-restarts 3 \
-  -- run --slots-dir slots --source-dir . --backend codex
 ```
 
 ### Audit, Component Reuse & Multi-Module Execution (`audit`, `export-bundle`, `import-bundle`, `run-linked`)

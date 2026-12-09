@@ -9,6 +9,7 @@ crates/*/target
 
 # Runtime journals & temporary state
 *.journal.tmp
+.kervex/
 .kervex-tmp-*
 
 # OS artifacts

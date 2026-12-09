@@ -478,6 +478,11 @@ fn extract_envelope_error(
 
 fn sibling_mukoz_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            out.push(dir.join("mukoz"));
+        }
+    }
     if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
         let root = PathBuf::from(manifest_dir);
         if let Some(parent) = root.parent() {
@@ -491,6 +496,7 @@ fn sibling_mukoz_candidates() -> Vec<PathBuf> {
             out.push(parent.join("mukoz/target/debug/mukoz"));
         }
     }
+    out.push(crate::paths::resolve_home(None).join("bin/mukoz"));
     out
 }
 

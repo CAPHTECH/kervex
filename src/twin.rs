@@ -698,6 +698,23 @@ impl TwinSupervisor {
         Ok(Self { state_dir, state })
     }
 
+    /// Idempotently open an existing Twin Core state directory, or initialize it
+    /// with `initial_core_bin` in Slot A (`gen-1`) if not yet initialized.
+    ///
+    /// Returns `(supervisor, initialized_now)`.
+    pub fn open_or_init(
+        state_dir: impl AsRef<Path>,
+        initial_core_bin: impl AsRef<Path>,
+        description: impl Into<String>,
+    ) -> Result<(Self, bool), TwinError> {
+        let state_dir = state_dir.as_ref();
+        if state_dir.join(STATE_FILENAME).is_file() {
+            Ok((Self::open(state_dir)?, false))
+        } else {
+            Ok((Self::init(state_dir, initial_core_bin.as_ref(), description)?, true))
+        }
+    }
+
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
     }

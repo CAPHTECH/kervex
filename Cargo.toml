@@ -3,6 +3,7 @@ name = "kervex"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
+default-run = "kervex"
 description = "Kervex: Verified self-growing App Seed kernel (Kernel + Verify + Extend)"
 readme = "README.md"
 
