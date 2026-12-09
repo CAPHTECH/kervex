@@ -1,0 +1,730 @@
+use kervex::agent::codex::{CodexTransport, CodexTransportFactory};
+use kervex::agent::{
+    AgentBackend, AgentError, AgyBackend, AgyConfig, ApprovalPolicy, BackendCapabilities,
+    BackendHealth, BackendKind, BackendRegistry, ClaudeCodeBackend, ClaudeConfig,
+    CodexAppServerBackend, CodexConfig, SynthesisRequest, SynthesisResponse,
+};
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Creates a unique temporary directory under `std::env::temp_dir()` and removes it on Drop.
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("kervex-agent-test-{label}-{pid}-{id}"));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn write_script(&self, name: &str, body: &str) -> PathBuf {
+        let script_path = self.path.join(name);
+        fs::write(&script_path, body).expect("write mock script");
+        let mut perms = fs::metadata(&script_path)
+            .expect("script metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script_path, perms).expect("chmod +x mock script");
+        script_path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn sample_request() -> SynthesisRequest {
+    let mut req = SynthesisRequest::new(
+        "slot.copy_bounded",
+        "aarch64/raw/apple-arm64/none",
+        "Emit an AArch64 routine satisfying contract.toml",
+    );
+    req.contract_context = Some("id = \"slot.copy_bounded\"".to_string());
+    req.prior_feedback = Some("reg-001: off-by-one on len=0".to_string());
+    req.timeout_ms = 5_000;
+    req
+}
+
+// ---------------------------------------------------------------------------
+// 1. Registry & Extensibility Tests
+// ---------------------------------------------------------------------------
+
+struct DummyCustomBackend;
+
+impl AgentBackend for DummyCustomBackend {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Custom("local-synth".to_string())
+    }
+
+    fn name(&self) -> &str {
+        "Local Synth"
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            supports_streaming: false,
+            supports_sessions: false,
+            protocol: "in-process-custom".to_string(),
+        }
+    }
+
+    fn probe(&self) -> BackendHealth {
+        BackendHealth {
+            available: true,
+            binary_path: None,
+            detail: "in-process custom backend ready".to_string(),
+        }
+    }
+
+    fn synthesize(&self, req: &SynthesisRequest) -> Result<SynthesisResponse, AgentError> {
+        Ok(SynthesisResponse {
+            backend_kind: self.kind(),
+            session_id: None,
+            proposed_summary: format!("custom synthesis for {}", req.slot_id),
+            raw_output: "ok".to_string(),
+            artifact_bytes: None,
+            artifact_path: None,
+            metadata: BTreeMap::new(),
+        })
+    }
+}
+
+#[test]
+fn registry_defaults_to_codex_and_resolves_aliases() {
+    let registry = BackendRegistry::new();
+    assert_eq!(registry.default_kind(), BackendKind::CodexAppServer);
+
+    let default_backend = registry.create_default();
+    assert_eq!(default_backend.kind(), BackendKind::CodexAppServer);
+    assert_eq!(default_backend.name(), "Codex App Server");
+    assert!(default_backend.capabilities().supports_streaming);
+    assert!(default_backend.capabilities().supports_sessions);
+    assert_eq!(default_backend.capabilities().protocol, "json-rpc-2.0-stdio");
+
+    for (alias, expected) in [
+        ("codex", BackendKind::CodexAppServer),
+        ("codex-app-server", BackendKind::CodexAppServer),
+        ("CODEX_APP_SERVER", BackendKind::CodexAppServer),
+        ("claude", BackendKind::ClaudeCode),
+        ("claude-code", BackendKind::ClaudeCode),
+        ("agy", BackendKind::Agy),
+        ("antigravity", BackendKind::Agy),
+    ] {
+        let backend = registry
+            .create_by_name(alias)
+            .unwrap_or_else(|e| panic!("failed to resolve '{alias}': {e}"));
+        assert_eq!(backend.kind(), expected, "alias '{alias}' mismatch");
+    }
+
+    let err = registry.create_by_name("nonexistent-agent").err().unwrap();
+    assert!(matches!(err, AgentError::UnknownBackend(_)));
+
+    let listed = registry.list();
+    assert_eq!(listed.len(), 3);
+    assert_eq!(listed[0].kind, BackendKind::CodexAppServer);
+    assert!(listed[0].is_default);
+    assert!(!listed[1].is_default);
+    assert!(!listed[2].is_default);
+}
+
+#[test]
+fn registry_supports_custom_backend_registration() {
+    let mut registry = BackendRegistry::new();
+    registry.register_custom("local-synth", || Box::new(DummyCustomBackend));
+
+    let backend = registry
+        .create_by_name("local-synth")
+        .expect("resolve custom backend");
+    assert_eq!(backend.kind(), BackendKind::Custom("local-synth".into()));
+
+    let resp = backend.synthesize(&sample_request()).expect("synthesize");
+    assert_eq!(resp.proposed_summary, "custom synthesis for slot.copy_bounded");
+
+    let listed = registry.list();
+    assert_eq!(listed.len(), 4);
+    assert!(listed
+        .iter()
+        .any(|d| d.kind == BackendKind::Custom("local-synth".into())));
+}
+
+// ---------------------------------------------------------------------------
+// 2. Codex App Server (Primary Backend) Tests — Subprocess Stdio + In-Memory
+// ---------------------------------------------------------------------------
+
+#[test]
+fn codex_stdio_full_jsonrpc_handshake_streaming_and_approval() {
+    let tmp = TempDir::new("codex-ok");
+    let log_file = tmp.path().join("received.jsonl");
+
+    // Mock `codex app-server` script implementing the real JSONL wire protocol:
+    // initialize -> initialized -> thread/start -> turn/start + approval request
+    // + item/agentMessage/delta + item/completed + turn/completed.
+    let script = tmp.write_script(
+        "mock-codex",
+        &format!(
+            r#"#!/bin/sh
+LOG="{log}"
+echo "mock codex stderr trace" >&2
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$LOG"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"id":1,"result":{{"userAgent":"codex-mock/0.1","serverInfo":{{"name":"codex-app-server"}}}}}}'
+      ;;
+    *'"method":"initialized"'*)
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{{"id":2,"result":{{"thread":{{"id":"thr_kervex_42"}}}}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{{"id":3,"result":{{"turn":{{"id":"turn_001","status":"inProgress"}}}}}}'
+      printf '%s\n' '{{"method":"turn/started","params":{{"threadId":"thr_kervex_42","turn":{{"id":"turn_001"}}}}}}'
+      printf '%s\n' '{{"id":99,"method":"item/commandExecution/requestApproval","params":{{"command":"rm -rf /"}}}}'
+      ;;
+    *'"id":99'*)
+      printf '%s\n' '{{"method":"item/agentMessage/delta","params":{{"threadId":"thr_kervex_42","turnId":"turn_001","delta":"Candidate routine "}}}}'
+      printf '%s\n' '{{"method":"item/agentMessage/delta","params":{{"threadId":"thr_kervex_42","turnId":"turn_001","delta":"ready for mukoz."}}}}'
+      printf '%s\n' '{{"method":"item/completed","params":{{"threadId":"thr_kervex_42","turnId":"turn_001","item":{{"id":"item_1","type":"agentMessage","text":"Candidate routine ready for mukoz.","artifactHex":"000080d2c0035fd6"}}}}}}'
+      printf '%s\n' '{{"method":"turn/completed","params":{{"threadId":"thr_kervex_42","turn":{{"id":"turn_001","status":"completed"}}}}}}'
+      exit 0
+      ;;
+  esac
+done
+"#,
+            log = log_file.display()
+        ),
+    );
+
+    let backend = CodexAppServerBackend::with_config(
+        CodexConfig::default()
+            .with_binary(&script)
+            .with_args(["app-server"])
+            .with_model("gpt-5.4")
+            .with_approval_policy(ApprovalPolicy::Decline),
+    );
+
+    let health = backend.probe();
+    assert!(health.available);
+    assert_eq!(health.binary_path.as_deref(), Some(script.as_path()));
+
+    let resp = backend
+        .synthesize(&sample_request())
+        .expect("codex synthesis should succeed");
+
+    assert_eq!(resp.backend_kind, BackendKind::CodexAppServer);
+    assert_eq!(resp.session_id.as_deref(), Some("thr_kervex_42"));
+    assert_eq!(resp.proposed_summary, "Candidate routine ready for mukoz.");
+    assert_eq!(
+        resp.artifact_bytes.as_deref(),
+        Some(&[0x00, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6][..])
+    );
+    assert_eq!(
+        resp.metadata.get("turn_id").map(String::as_str),
+        Some("turn_001")
+    );
+    assert_eq!(
+        resp.metadata.get("turn_status").map(String::as_str),
+        Some("completed")
+    );
+    assert_eq!(
+        resp.metadata.get("server_name").map(String::as_str),
+        Some("codex-app-server")
+    );
+    assert_eq!(
+        resp.metadata
+            .get("approval_requests_handled")
+            .map(String::as_str),
+        Some("1")
+    );
+
+    // Verify exact outgoing wire protocol messages sent by Kervex
+    let sent = fs::read_to_string(&log_file).expect("read sent frames");
+    let lines: Vec<&str> = sent.lines().collect();
+    assert_eq!(lines.len(), 5, "expected 5 client frames: {lines:?}");
+    assert!(lines[0].contains(r#""method":"initialize""#));
+    assert!(lines[0].contains(r#""name":"kervex""#));
+    assert!(lines[1].contains(r#""method":"initialized""#));
+    assert!(lines[2].contains(r#""method":"thread/start""#));
+    assert!(lines[2].contains(r#""model":"gpt-5.4""#));
+    assert!(lines[3].contains(r#""method":"turn/start""#));
+    assert!(lines[3].contains(r#""threadId":"thr_kervex_42""#));
+    assert!(lines[3].contains("slot.copy_bounded"));
+    assert!(lines[4].contains(r#""id":99"#));
+    assert!(lines[4].contains(r#""decision":"decline""#));
+}
+
+#[test]
+fn codex_rpc_error_is_reported_cleanly() {
+    let tmp = TempDir::new("codex-rpc-err");
+    let script = tmp.write_script(
+        "mock-codex-err",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"id":1,"result":{"serverInfo":{"name":"codex-app-server"}}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{"id":2,"error":{"code":-32602,"message":"invalid model parameter"}}'
+      exit 0
+      ;;
+  esac
+done
+"#,
+    );
+
+    let backend = CodexAppServerBackend::with_config(CodexConfig::default().with_binary(&script));
+    let err = backend.synthesize(&sample_request()).unwrap_err();
+    match err {
+        AgentError::RpcError {
+            backend,
+            code,
+            message,
+        } => {
+            assert_eq!(backend, "codex-app-server");
+            assert_eq!(code, -32602);
+            assert_eq!(message, "invalid model parameter");
+        }
+        other => panic!("expected RpcError, got {other:?}"),
+    }
+}
+
+#[test]
+fn codex_malformed_json_returns_protocol_error() {
+    let tmp = TempDir::new("codex-bad-json");
+    let script = tmp.write_script(
+        "mock-codex-bad",
+        r#"#!/bin/sh
+IFS= read -r _line
+printf '%s\n' 'NOT VALID JSON {{'
+exit 0
+"#,
+    );
+
+    let backend = CodexAppServerBackend::with_config(CodexConfig::default().with_binary(&script));
+    let err = backend.synthesize(&sample_request()).unwrap_err();
+    assert!(
+        matches!(err, AgentError::Protocol { .. }),
+        "expected Protocol error, got {err:?}"
+    );
+}
+
+#[test]
+fn codex_timeout_aborts_stalled_server() {
+    let tmp = TempDir::new("codex-timeout");
+    let script = tmp.write_script(
+        "mock-codex-hang",
+        r#"#!/bin/sh
+IFS= read -r _line
+printf '%s\n' '{"id":1,"result":{}}'
+sleep 3
+"#,
+    );
+
+    let backend = CodexAppServerBackend::with_config(CodexConfig::default().with_binary(&script));
+    let mut req = sample_request();
+    req.timeout_ms = 200;
+
+    let started = Instant::now();
+    let err = backend.synthesize(&req).unwrap_err();
+    assert!(
+        matches!(err, AgentError::Timeout { timeout_ms: 200, .. }),
+        "expected Timeout, got {err:?}"
+    );
+    assert!(
+        started.elapsed().as_millis() < 1_500,
+        "timeout took too long: {:?}",
+        started.elapsed()
+    );
+}
+
+struct InMemoryTransport {
+    sent: Arc<Mutex<Vec<String>>>,
+    incoming: VecDeque<String>,
+}
+
+impl CodexTransport for InMemoryTransport {
+    fn write_line(&mut self, line: &str) -> Result<(), AgentError> {
+        self.sent.lock().unwrap().push(line.to_string());
+        Ok(())
+    }
+
+    fn read_line_until(
+        &mut self,
+        _deadline: Instant,
+        _timeout_ms: u64,
+    ) -> Result<Option<String>, AgentError> {
+        Ok(self.incoming.pop_front())
+    }
+
+    fn close(&mut self) {}
+}
+
+struct InMemoryFactory {
+    sent: Arc<Mutex<Vec<String>>>,
+    scripted_replies: Vec<String>,
+}
+
+impl CodexTransportFactory for InMemoryFactory {
+    fn open(&self, _req: &SynthesisRequest) -> Result<Box<dyn CodexTransport>, AgentError> {
+        Ok(Box::new(InMemoryTransport {
+            sent: Arc::clone(&self.sent),
+            incoming: self.scripted_replies.iter().cloned().collect(),
+        }))
+    }
+}
+
+#[test]
+fn codex_in_memory_transport_supports_thread_resume_and_deltas() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let factory = Arc::new(InMemoryFactory {
+        sent: Arc::clone(&sent),
+        scripted_replies: vec![
+            r#"{"id":1,"result":{"serverInfo":{"name":"in-mem-codex"}}}"#.to_string(),
+            r#"{"id":2,"result":{"thread":{"id":"thr_existing_7"}}}"#.to_string(),
+            r#"{"id":3,"result":{"turn":{"id":"turn_resume_2"}}}"#.to_string(),
+            r#"{"method":"item/agentMessage/delta","params":{"delta":"Fixed boundary "}}"#
+                .to_string(),
+            r#"{"method":"item/agentMessage/delta","params":{"delta":"check."}}"#.to_string(),
+            r#"{"method":"turn/completed","params":{"turn":{"id":"turn_resume_2","status":"completed"}}}"#
+                .to_string(),
+        ],
+    });
+
+    let backend = CodexAppServerBackend::with_transport_factory(CodexConfig::default(), factory);
+    let mut req = sample_request();
+    req.session_id = Some("thr_existing_7".to_string());
+
+    let resp = backend.synthesize(&req).expect("resume should succeed");
+    assert_eq!(resp.session_id.as_deref(), Some("thr_existing_7"));
+    assert_eq!(resp.proposed_summary, "Fixed boundary check.");
+
+    let frames = sent.lock().unwrap();
+    assert!(frames[2].contains(r#""method":"thread/resume""#));
+    assert!(frames[2].contains(r#""threadId":"thr_existing_7""#));
+}
+
+// ---------------------------------------------------------------------------
+// 3. Claude Code (Secondary Backend) Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn claude_builds_expected_headless_json_args_and_parses_response() {
+    let tmp = TempDir::new("claude-ok");
+    let args_log = tmp.path().join("claude_args.txt");
+
+    let script = tmp.write_script(
+        "mock-claude",
+        &format!(
+            r#"#!/bin/sh
+for a in "$@"; do
+  printf '%s\n' "$a" >> "{log}"
+done
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"Generated AArch64 candidate","session_id":"sess_claude_9","total_cost_usd":0.0125,"duration_ms":420,"num_turns":2,"artifact_hex":"d65f03c0"}}'
+"#,
+            log = args_log.display()
+        ),
+    );
+
+    let backend = ClaudeCodeBackend::with_config(
+        ClaudeConfig::default()
+            .with_binary(&script)
+            .with_model("sonnet")
+            .with_permission_mode("dontAsk")
+            .with_allowed_tools(["Read", "Grep"])
+            .with_bare(true),
+    );
+
+    let mut req = sample_request();
+    req.session_id = Some("sess_prev".to_string());
+
+    let args = backend.build_args(&req);
+    assert_eq!(args[0], "-p");
+    assert!(args[1].contains("slot.copy_bounded"));
+    assert_eq!(args[2], "--output-format");
+    assert_eq!(args[3], "json");
+    assert!(args.windows(2).any(|w| w == ["--model", "sonnet"]));
+    assert!(args
+        .windows(2)
+        .any(|w| w == ["--permission-mode", "dontAsk"]));
+    assert!(args
+        .windows(2)
+        .any(|w| w == ["--allowedTools", "Read,Grep"]));
+    assert!(args.windows(2).any(|w| w == ["--resume", "sess_prev"]));
+    assert!(args.iter().any(|a| a == "--bare"));
+
+    assert!(backend.probe().available);
+
+    let resp = backend.synthesize(&req).expect("claude should succeed");
+    assert_eq!(resp.backend_kind, BackendKind::ClaudeCode);
+    assert_eq!(resp.session_id.as_deref(), Some("sess_claude_9"));
+    assert_eq!(resp.proposed_summary, "Generated AArch64 candidate");
+    assert_eq!(
+        resp.artifact_bytes.as_deref(),
+        Some(&[0xd6, 0x5f, 0x03, 0xc0][..])
+    );
+    assert_eq!(
+        resp.metadata.get("subtype").map(String::as_str),
+        Some("success")
+    );
+    assert_eq!(
+        resp.metadata.get("num_turns").map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        resp.metadata.get("duration_ms").map(String::as_str),
+        Some("420")
+    );
+
+    let logged = fs::read_to_string(&args_log).expect("read logged args");
+    assert!(logged.contains("--output-format"));
+    assert!(logged.contains("--bare"));
+}
+
+#[test]
+fn claude_handles_nonzero_exit_and_is_error_payload() {
+    let tmp = TempDir::new("claude-err");
+
+    let fail_script = tmp.write_script(
+        "mock-claude-fail",
+        r#"#!/bin/sh
+echo "authentication missing" >&2
+exit 2
+"#,
+    );
+    let backend =
+        ClaudeCodeBackend::with_config(ClaudeConfig::default().with_binary(&fail_script));
+    let err = backend.synthesize(&sample_request()).unwrap_err();
+    match err {
+        AgentError::ProcessFailed {
+            backend,
+            exit_code,
+            stderr,
+        } => {
+            assert_eq!(backend, "claude-code");
+            assert_eq!(exit_code, Some(2));
+            assert!(stderr.contains("authentication missing"));
+        }
+        other => panic!("expected ProcessFailed, got {other:?}"),
+    }
+
+    let is_error_script = tmp.write_script(
+        "mock-claude-is-err",
+        r#"#!/bin/sh
+printf '%s\n' '{"is_error":true,"result":"budget exceeded"}'
+"#,
+    );
+    let backend2 =
+        ClaudeCodeBackend::with_config(ClaudeConfig::default().with_binary(&is_error_script));
+    let err2 = backend2.synthesize(&sample_request()).unwrap_err();
+    assert!(
+        matches!(err2, AgentError::InvalidResponse { ref detail, .. } if detail.contains("budget exceeded")),
+        "unexpected error: {err2:?}"
+    );
+
+    let bad_json_script = tmp.write_script(
+        "mock-claude-bad-json",
+        r#"#!/bin/sh
+echo "not valid json"
+"#,
+    );
+    let backend3 =
+        ClaudeCodeBackend::with_config(ClaudeConfig::default().with_binary(&bad_json_script));
+    let err3 = backend3.synthesize(&sample_request()).unwrap_err();
+    assert!(matches!(err3, AgentError::InvalidResponse { .. }));
+
+    let hang_script = tmp.write_script(
+        "mock-claude-hang",
+        r#"#!/bin/sh
+sleep 3
+"#,
+    );
+    let backend4 =
+        ClaudeCodeBackend::with_config(ClaudeConfig::default().with_binary(&hang_script));
+    let mut req = sample_request();
+    req.timeout_ms = 150;
+    let started = Instant::now();
+    let err4 = backend4.synthesize(&req).unwrap_err();
+    assert!(matches!(err4, AgentError::Timeout { timeout_ms: 150, .. }));
+    assert!(
+        started.elapsed().as_millis() < 1_500,
+        "claude timeout took too long: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn codex_turn_failed_status_and_missing_binary_fail_closed() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let factory = Arc::new(InMemoryFactory {
+        sent,
+        scripted_replies: vec![
+            r#"{"id":1,"result":{"serverInfo":{"name":"in-mem-codex"}}}"#.to_string(),
+            r#"{"id":2,"result":{"thread":{"id":"thr_fail_1"}}}"#.to_string(),
+            r#"{"id":3,"result":{"turn":{"id":"turn_fail_1"}}}"#.to_string(),
+            r#"{"method":"turn/completed","params":{"turn":{"id":"turn_fail_1","status":"failed","error":{"message":"sandbox denied"}}}}"#.to_string(),
+        ],
+    });
+    let backend = CodexAppServerBackend::with_transport_factory(CodexConfig::default(), factory);
+    let err = backend.synthesize(&sample_request()).unwrap_err();
+    assert!(
+        matches!(err, AgentError::Protocol { ref detail, .. } if detail.contains("sandbox denied")),
+        "expected Protocol error for failed turn, got {err:?}"
+    );
+
+    let missing = CodexAppServerBackend::with_config(
+        CodexConfig::default().with_binary("/nonexistent/kervex-missing-codex-bin"),
+    );
+    let health = missing.probe();
+    assert!(!health.available);
+    assert!(health.binary_path.is_none());
+    let err2 = missing.synthesize(&sample_request()).unwrap_err();
+    assert!(matches!(err2, AgentError::BinaryNotFound { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// 4. AGY / Antigravity CLI (Secondary Backend) Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn agy_builds_expected_args_and_parses_json_and_text_modes() {
+    let tmp = TempDir::new("agy-ok");
+    let args_log = tmp.path().join("agy_args.txt");
+
+    let json_script = tmp.write_script(
+        "mock-agy-json",
+        &format!(
+            r#"#!/bin/sh
+for a in "$@"; do
+  printf '%s\n' "$a" >> "{log}"
+done
+printf '%s\n' '{{"result":"Optimized slot patch ready","conversation_id":"conv_agy_77","model":"gemini-pro","duration_ms":310,"artifact_path":"/tmp/candidate.bin"}}'
+"#,
+            log = args_log.display()
+        ),
+    );
+
+    let backend = AgyBackend::with_config(
+        AgyConfig::default()
+            .with_binary(&json_script)
+            .with_model("gemini-pro")
+            .with_mode("plan")
+            .with_effort("high")
+            .with_sandbox(true),
+    );
+
+    let mut req = sample_request();
+    req.session_id = Some("conv_prev".to_string());
+
+    let args = backend.build_args(&req);
+    assert_eq!(args[0], "--print");
+    assert!(args[1].contains("slot.copy_bounded"));
+    assert_eq!(args[2], "--output-format");
+    assert_eq!(args[3], "json");
+    assert!(args.windows(2).any(|w| w == ["--print-timeout", "5000ms"]));
+    assert!(args.windows(2).any(|w| w == ["--model", "gemini-pro"]));
+    assert!(args.windows(2).any(|w| w == ["--mode", "plan"]));
+    assert!(args.windows(2).any(|w| w == ["--effort", "high"]));
+    assert!(args.windows(2).any(|w| w == ["--conversation", "conv_prev"]));
+    assert!(args.iter().any(|a| a == "--sandbox"));
+    assert!(args.iter().any(|a| a == "--disable-slash-commands"));
+
+    assert!(backend.probe().available);
+
+    let resp = backend.synthesize(&req).expect("agy json should succeed");
+    assert_eq!(resp.backend_kind, BackendKind::Agy);
+    assert_eq!(resp.session_id.as_deref(), Some("conv_agy_77"));
+    assert_eq!(resp.proposed_summary, "Optimized slot patch ready");
+    assert_eq!(
+        resp.artifact_path.as_deref(),
+        Some(Path::new("/tmp/candidate.bin"))
+    );
+    assert_eq!(
+        resp.metadata.get("model").map(String::as_str),
+        Some("gemini-pro")
+    );
+
+    // Also verify text output mode
+    let text_script = tmp.write_script(
+        "mock-agy-text",
+        r#"#!/bin/sh
+echo "Plain text synthesis summary"
+"#,
+    );
+    let text_backend = AgyBackend::with_config(
+        AgyConfig::default()
+            .with_binary(&text_script)
+            .with_output_format("text"),
+    );
+    let text_resp = text_backend
+        .synthesize(&sample_request())
+        .expect("agy text mode should succeed");
+    assert_eq!(text_resp.proposed_summary, "Plain text synthesis summary");
+}
+
+#[test]
+fn agy_handles_nonzero_exit_malformed_json_and_timeout() {
+    let tmp = TempDir::new("agy-err");
+
+    let fail_script = tmp.write_script(
+        "mock-agy-fail",
+        r#"#!/bin/sh
+echo "quota exhausted" >&2
+exit 1
+"#,
+    );
+    let backend = AgyBackend::with_config(AgyConfig::default().with_binary(&fail_script));
+    let err = backend.synthesize(&sample_request()).unwrap_err();
+    assert!(matches!(
+        err,
+        AgentError::ProcessFailed {
+            exit_code: Some(1),
+            ..
+        }
+    ));
+
+    let bad_json_script = tmp.write_script(
+        "mock-agy-bad-json",
+        r#"#!/bin/sh
+echo "not-json"
+"#,
+    );
+    let backend2 = AgyBackend::with_config(AgyConfig::default().with_binary(&bad_json_script));
+    let err2 = backend2.synthesize(&sample_request()).unwrap_err();
+    assert!(matches!(err2, AgentError::InvalidResponse { .. }));
+
+    let hang_script = tmp.write_script(
+        "mock-agy-hang",
+        r#"#!/bin/sh
+sleep 3
+"#,
+    );
+    let backend3 = AgyBackend::with_config(AgyConfig::default().with_binary(&hang_script));
+    let mut req = sample_request();
+    req.timeout_ms = 150;
+    let started = Instant::now();
+    let err3 = backend3.synthesize(&req).unwrap_err();
+    assert!(matches!(err3, AgentError::Timeout { timeout_ms: 150, .. }));
+    assert!(
+        started.elapsed().as_millis() < 1_500,
+        "agy timeout took too long: {:?}",
+        started.elapsed()
+    );
+}

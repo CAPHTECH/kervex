@@ -1,0 +1,1079 @@
+//! Multi-backend AI synthesis agent abstraction for Kervex.
+//!
+//! Kervex treats the AI synthesis engine as a pluggable, untrusted proposer
+//! sitting above the fail-closed `mukoz` Verification Gate and Trusted Core.
+//! The primary backend is **Codex App Server** (`codex app-server`, JSON-RPC
+//! 2.0 over stdio), alongside secondary adapters for **Claude Code** (`claude`)
+//! and **AGY / Antigravity CLI** (`agy`), plus runtime registration for custom
+//! backends.
+//!
+//! This module intentionally uses only the Rust standard library (`std`) to
+//! keep the Kervex Trusted Computing Base minimal and offline-buildable.
+
+pub mod agy;
+pub mod claude;
+pub mod codex;
+
+pub use agy::{AgyBackend, AgyConfig};
+pub use claude::{ClaudeCodeBackend, ClaudeConfig};
+pub use codex::{ApprovalPolicy, CodexAppServerBackend, CodexConfig};
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::str::FromStr;
+
+/// Default synthesis timeout (60 seconds) used when a request leaves
+/// `timeout_ms` unset (`0`).
+pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+
+/// Supported AI agent backend identifiers.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub enum BackendKind {
+    /// Primary backend: OpenAI Codex App Server (`codex app-server`, JSON-RPC 2.0 over stdio).
+    #[default]
+    CodexAppServer,
+    /// Secondary backend: Anthropic Claude Code CLI (`claude -p ... --output-format json`).
+    ClaudeCode,
+    /// Secondary backend: Antigravity CLI (`agy --print ... --output-format json`).
+    Agy,
+    /// User-registered custom backend identified by name.
+    Custom(String),
+}
+
+impl BackendKind {
+    /// Canonical lowercase identifier string for this backend kind.
+    pub fn as_str(&self) -> &str {
+        match self {
+            BackendKind::CodexAppServer => "codex-app-server",
+            BackendKind::ClaudeCode => "claude-code",
+            BackendKind::Agy => "agy",
+            BackendKind::Custom(name) => name.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for BackendKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for BackendKind {
+    type Err = AgentError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let normalized = s.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "codex" | "codex-app-server" | "codex_app_server" => Ok(BackendKind::CodexAppServer),
+            "claude" | "claude-code" | "claude_code" => Ok(BackendKind::ClaudeCode),
+            "agy" | "antigravity" | "antigravity-cli" => Ok(BackendKind::Agy),
+            "" => Err(AgentError::UnknownBackend(s.to_string())),
+            other => {
+                if let Some(custom) = other.strip_prefix("custom:") {
+                    if custom.is_empty() {
+                        Err(AgentError::UnknownBackend(s.to_string()))
+                    } else {
+                        Ok(BackendKind::Custom(custom.to_string()))
+                    }
+                } else {
+                    Err(AgentError::UnknownBackend(s.to_string()))
+                }
+            }
+        }
+    }
+}
+
+/// Request sent to an [`AgentBackend`] to synthesize or repair a Peripheral Slot candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SynthesisRequest {
+    /// Target peripheral slot identifier (e.g. `"slot.copy_bounded"`).
+    pub slot_id: String,
+    /// Target `mukoz` tuple (e.g. `"aarch64/raw/apple-arm64/none"` or `"x86_64/raw/sysv-x86_64/none"`).
+    pub target_tuple: String,
+    /// Optional `contract.toml` contents or path context.
+    pub contract_context: Option<String>,
+    /// Optional `binding.toml` contents or path context.
+    pub binding_context: Option<String>,
+    /// Optional `suite.toml` contents or path context.
+    pub suite_context: Option<String>,
+    /// Core task instruction for the backend agent.
+    pub prompt: String,
+    /// Optional prior `mukoz` counterexample or `pal_trap` fault feedback for iterative repair.
+    pub prior_feedback: Option<String>,
+    /// Optional session / thread / conversation ID to resume across repair turns.
+    pub session_id: Option<String>,
+    /// Optional working directory for the backend process.
+    pub working_dir: Option<PathBuf>,
+    /// End-to-end execution budget in milliseconds (`0` uses [`DEFAULT_TIMEOUT_MS`]).
+    pub timeout_ms: u64,
+}
+
+impl SynthesisRequest {
+    /// Constructs a new synthesis request with sensible defaults.
+    pub fn new(
+        slot_id: impl Into<String>,
+        target_tuple: impl Into<String>,
+        prompt: impl Into<String>,
+    ) -> Self {
+        Self {
+            slot_id: slot_id.into(),
+            target_tuple: target_tuple.into(),
+            contract_context: None,
+            binding_context: None,
+            suite_context: None,
+            prompt: prompt.into(),
+            prior_feedback: None,
+            session_id: None,
+            working_dir: None,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+        }
+    }
+
+    /// Returns the effective timeout in milliseconds (substituting [`DEFAULT_TIMEOUT_MS`] for `0`).
+    pub fn effective_timeout_ms(&self) -> u64 {
+        if self.timeout_ms == 0 {
+            DEFAULT_TIMEOUT_MS
+        } else {
+            self.timeout_ms
+        }
+    }
+
+    /// Formats a deterministic, structured prompt containing slot metadata,
+    /// contract/binding/suite context, task instruction, and any prior feedback.
+    pub fn render_prompt(&self) -> String {
+        let mut out = String::new();
+        out.push_str("Kervex Peripheral Slot Synthesis Request\n");
+        out.push_str(&format!("Slot: {}\n", self.slot_id));
+        out.push_str(&format!("Target: {}\n", self.target_tuple));
+
+        if let Some(ref contract) = self.contract_context {
+            out.push_str("\n[contract.toml]\n");
+            out.push_str(contract.trim());
+            out.push('\n');
+        }
+        if let Some(ref binding) = self.binding_context {
+            out.push_str("\n[binding.toml]\n");
+            out.push_str(binding.trim());
+            out.push('\n');
+        }
+        if let Some(ref suite) = self.suite_context {
+            out.push_str("\n[suite.toml]\n");
+            out.push_str(suite.trim());
+            out.push('\n');
+        }
+        if let Some(ref feedback) = self.prior_feedback {
+            out.push_str("\n[Prior Verification / Trap Feedback]\n");
+            out.push_str(feedback.trim());
+            out.push('\n');
+        }
+
+        out.push_str("\n[Task]\n");
+        out.push_str(self.prompt.trim());
+        out.push('\n');
+        out
+    }
+}
+
+/// Structured response returned by an [`AgentBackend`] after a synthesis turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SynthesisResponse {
+    /// Backend that produced this response.
+    pub backend_kind: BackendKind,
+    /// Optional thread / session / conversation ID for multi-turn repair loops.
+    pub session_id: Option<String>,
+    /// Concise agent message / proposed synthesis summary.
+    pub proposed_summary: String,
+    /// Raw protocol payload / stdout captured from the backend for auditability.
+    pub raw_output: String,
+    /// Optional raw candidate artifact bytes (if returned inline or decoded).
+    pub artifact_bytes: Option<Vec<u8>>,
+    /// Optional candidate artifact filesystem path (if emitted by the backend).
+    pub artifact_path: Option<PathBuf>,
+    /// Backend-specific key-value metadata (turn ID, model, cost, notification counts, etc.).
+    pub metadata: BTreeMap<String, String>,
+}
+
+/// Feature and transport capabilities advertised by an [`AgentBackend`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendCapabilities {
+    /// Whether the backend streams incremental deltas/events during synthesis.
+    pub supports_streaming: bool,
+    /// Whether the backend supports stateful multi-turn sessions / threads.
+    pub supports_sessions: bool,
+    /// Short protocol descriptor (e.g. `"json-rpc-2.0-stdio"`, `"cli-headless-json"`).
+    pub protocol: String,
+}
+
+/// Result of probing whether a backend's local binary/runtime is available.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendHealth {
+    /// `true` if the configured binary was located and appears executable.
+    pub available: bool,
+    /// Resolved executable path, when found.
+    pub binary_path: Option<PathBuf>,
+    /// Human-readable status summary.
+    pub detail: String,
+}
+
+/// Summary descriptor returned by [`BackendRegistry::list`] for CLI/status reporting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendDescriptor {
+    pub kind: BackendKind,
+    pub name: String,
+    pub is_default: bool,
+    pub capabilities: BackendCapabilities,
+    pub health: BackendHealth,
+}
+
+/// Errors produced by agent backend resolution, transport, or protocol handling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentError {
+    /// Requested backend name is not recognized or not registered.
+    UnknownBackend(String),
+    /// Configured backend executable was not found in `PATH` or at the specified path.
+    BinaryNotFound { backend: String, binary: String },
+    /// Backend child process failed to spawn.
+    SpawnFailed { backend: String, detail: String },
+    /// Underlying I/O failure communicating with the backend.
+    Io { backend: String, detail: String },
+    /// Backend exceeded its execution timeout budget.
+    Timeout { backend: String, timeout_ms: u64 },
+    /// Wire-protocol violation (malformed JSON, unexpected framing, interrupted turn, etc.).
+    Protocol { backend: String, detail: String },
+    /// Structured JSON-RPC error object returned by the backend server.
+    RpcError {
+        backend: String,
+        code: i64,
+        message: String,
+    },
+    /// Backend subprocess exited with a non-zero exit status or reported a fatal error.
+    ProcessFailed {
+        backend: String,
+        exit_code: Option<i32>,
+        stderr: String,
+    },
+    /// Response could not be interpreted into a valid [`SynthesisResponse`].
+    InvalidResponse { backend: String, detail: String },
+}
+
+impl fmt::Display for AgentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AgentError::UnknownBackend(name) => write!(f, "unknown agent backend: '{name}'"),
+            AgentError::BinaryNotFound { backend, binary } => {
+                write!(f, "backend '{backend}' binary not found: '{binary}'")
+            }
+            AgentError::SpawnFailed { backend, detail } => {
+                write!(f, "backend '{backend}' failed to spawn: {detail}")
+            }
+            AgentError::Io { backend, detail } => {
+                write!(f, "backend '{backend}' I/O error: {detail}")
+            }
+            AgentError::Timeout {
+                backend,
+                timeout_ms,
+            } => {
+                write!(f, "backend '{backend}' timed out after {timeout_ms} ms")
+            }
+            AgentError::Protocol { backend, detail } => {
+                write!(f, "backend '{backend}' protocol error: {detail}")
+            }
+            AgentError::RpcError {
+                backend,
+                code,
+                message,
+            } => {
+                write!(f, "backend '{backend}' JSON-RPC error ({code}): {message}")
+            }
+            AgentError::ProcessFailed {
+                backend,
+                exit_code,
+                stderr,
+            } => {
+                let code_str = exit_code
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".to_string());
+                if stderr.trim().is_empty() {
+                    write!(f, "backend '{backend}' exited with status {code_str}")
+                } else {
+                    write!(
+                        f,
+                        "backend '{backend}' exited with status {code_str}: {}",
+                        stderr.trim()
+                    )
+                }
+            }
+            AgentError::InvalidResponse { backend, detail } => {
+                write!(f, "backend '{backend}' invalid response: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AgentError {}
+
+/// Pluggable synthesis agent interface.
+///
+/// Every AI backend—whether a stateful JSON-RPC server (`codex app-server`) or
+/// a headless CLI (`claude`, `agy`, or a custom adapter)—implements this trait.
+/// Backends remain strictly untrusted proposers: all outputs must pass through
+/// the `mukoz` Verification Gate before entering executable memory.
+pub trait AgentBackend: Send + Sync {
+    /// Returns the backend's [`BackendKind`] identifier.
+    fn kind(&self) -> BackendKind;
+
+    /// Returns a human-readable display name for the backend.
+    fn name(&self) -> &str;
+
+    /// Returns transport and session capabilities supported by this backend.
+    fn capabilities(&self) -> BackendCapabilities;
+
+    /// Probes local availability of the backend executable without making network calls.
+    fn probe(&self) -> BackendHealth;
+
+    /// Executes a single synthesis or counterexample-repair turn.
+    fn synthesize(&self, req: &SynthesisRequest) -> Result<SynthesisResponse, AgentError>;
+}
+
+type BackendFactory = Box<dyn Fn() -> Box<dyn AgentBackend> + Send + Sync>;
+
+/// Factory and discovery registry for built-in and custom [`AgentBackend`] implementations.
+///
+/// Defaults to [`BackendKind::CodexAppServer`].
+pub struct BackendRegistry {
+    default_kind: BackendKind,
+    custom_factories: BTreeMap<String, BackendFactory>,
+}
+
+impl Default for BackendRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BackendRegistry {
+    /// Creates a registry pre-configured with built-in backends (`codex-app-server`
+    /// as default, `claude-code`, and `agy`).
+    pub fn new() -> Self {
+        Self {
+            default_kind: BackendKind::CodexAppServer,
+            custom_factories: BTreeMap::new(),
+        }
+    }
+
+    /// Returns the default [`BackendKind`] (`BackendKind::CodexAppServer`).
+    pub fn default_kind(&self) -> BackendKind {
+        self.default_kind.clone()
+    }
+
+    /// Instantiates the default backend (`CodexAppServerBackend`).
+    pub fn create_default(&self) -> Box<dyn AgentBackend> {
+        self.create(&self.default_kind)
+            .expect("default built-in backend must always construct")
+    }
+
+    /// Registers a custom backend factory under `name` (normalized to lowercase).
+    ///
+    /// Once registered, it can be constructed via `create_by_name(name)` or
+    /// `create(&BackendKind::Custom(name))` and appears in `list()`.
+    pub fn register_custom<F>(&mut self, name: impl Into<String>, factory: F)
+    where
+        F: Fn() -> Box<dyn AgentBackend> + Send + Sync + 'static,
+    {
+        let key = name.into().trim().to_ascii_lowercase();
+        self.custom_factories.insert(key, Box::new(factory));
+    }
+
+    /// Resolves a built-in backend name or alias into a [`BackendKind`].
+    pub fn resolve_kind(name: &str) -> Result<BackendKind, AgentError> {
+        BackendKind::from_str(name)
+    }
+
+    /// Instantiates a backend by [`BackendKind`].
+    pub fn create(&self, kind: &BackendKind) -> Result<Box<dyn AgentBackend>, AgentError> {
+        match kind {
+            BackendKind::CodexAppServer => Ok(Box::new(CodexAppServerBackend::default())),
+            BackendKind::ClaudeCode => Ok(Box::new(ClaudeCodeBackend::default())),
+            BackendKind::Agy => Ok(Box::new(AgyBackend::default())),
+            BackendKind::Custom(name) => {
+                let key = name.trim().to_ascii_lowercase();
+                if let Some(factory) = self.custom_factories.get(&key) {
+                    Ok(factory())
+                } else {
+                    Err(AgentError::UnknownBackend(name.clone()))
+                }
+            }
+        }
+    }
+
+    /// Instantiates a backend by name or alias (e.g. `"codex"`, `"codex-app-server"`,
+    /// `"claude"`, `"claude-code"`, `"agy"`, `"antigravity"`, or any registered custom name).
+    pub fn create_by_name(&self, name: &str) -> Result<Box<dyn AgentBackend>, AgentError> {
+        let normalized = name.trim().to_ascii_lowercase();
+        if let Some(factory) = self.custom_factories.get(&normalized) {
+            return Ok(factory());
+        }
+        let kind = Self::resolve_kind(&normalized)?;
+        self.create(&kind)
+    }
+
+    /// Lists descriptors (capabilities + local health probe) for every built-in
+    /// and custom backend, starting with the default backend.
+    pub fn list(&self) -> Vec<BackendDescriptor> {
+        let mut descriptors = Vec::new();
+        let builtins = [
+            BackendKind::CodexAppServer,
+            BackendKind::ClaudeCode,
+            BackendKind::Agy,
+        ];
+
+        for kind in builtins {
+            if let Ok(backend) = self.create(&kind) {
+                descriptors.push(BackendDescriptor {
+                    is_default: kind == self.default_kind,
+                    kind: backend.kind(),
+                    name: backend.name().to_string(),
+                    capabilities: backend.capabilities(),
+                    health: backend.probe(),
+                });
+            }
+        }
+
+        for (custom_name, factory) in &self.custom_factories {
+            let backend = factory();
+            let kind = BackendKind::Custom(custom_name.clone());
+            descriptors.push(BackendDescriptor {
+                is_default: kind == self.default_kind,
+                kind: backend.kind(),
+                name: backend.name().to_string(),
+                capabilities: backend.capabilities(),
+                health: backend.probe(),
+            });
+        }
+
+        descriptors
+    }
+}
+
+/// Shared zero-dependency process helpers for agent backends.
+pub(crate) mod proc_util {
+    use super::{AgentError, BackendHealth};
+    use std::env;
+    use std::io::Read;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    /// Maximum bytes captured from stdout or stderr per CLI invocation (8 MiB).
+    const MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
+
+    /// Captured output from a completed subprocess.
+    pub(crate) struct CommandOutput {
+        pub exit_code: Option<i32>,
+        pub stdout: String,
+        pub stderr: String,
+    }
+
+    /// Checks whether `path` points to an existing executable file.
+    pub(crate) fn is_executable_file(path: &Path) -> bool {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            (meta.permissions().mode() & 0o111) != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+
+    /// Resolves `binary` either directly (if it contains a path separator) or across `PATH`.
+    pub(crate) fn find_in_path(binary: &Path) -> Option<PathBuf> {
+        if binary.components().count() > 1 || binary.is_absolute() {
+            return is_executable_file(binary).then(|| binary.to_path_buf());
+        }
+
+        let path_var = env::var_os("PATH")?;
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join(binary);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    /// Builds a [`BackendHealth`] report by probing `binary`.
+    pub(crate) fn probe_binary(binary: &Path, protocol_hint: &str) -> BackendHealth {
+        match find_in_path(binary) {
+            Some(resolved) => BackendHealth {
+                available: true,
+                detail: format!("found executable at {} ({protocol_hint})", resolved.display()),
+                binary_path: Some(resolved),
+            },
+            None => BackendHealth {
+                available: false,
+                binary_path: None,
+                detail: format!(
+                    "executable '{}' not found in PATH ({protocol_hint})",
+                    binary.display()
+                ),
+            },
+        }
+    }
+
+    fn read_capped<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let remaining = limit.saturating_sub(buf.len());
+                    if remaining > 0 {
+                        buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        buf
+    }
+
+    /// Runs a non-interactive CLI subprocess with bounded stdout/stderr capture and
+    /// a hard wall-clock timeout.
+    pub(crate) fn run_command_with_timeout(
+        backend: &str,
+        binary: &Path,
+        args: &[String],
+        cwd: Option<&Path>,
+        env_overrides: &[(String, String)],
+        timeout_ms: u64,
+    ) -> Result<CommandOutput, AgentError> {
+        let mut cmd = Command::new(binary);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        for (k, v) in env_overrides {
+            cmd.env(k, v);
+        }
+
+        let mut child = cmd.spawn().map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                AgentError::BinaryNotFound {
+                    backend: backend.to_string(),
+                    binary: binary.display().to_string(),
+                }
+            } else {
+                AgentError::SpawnFailed {
+                    backend: backend.to_string(),
+                    detail: err.to_string(),
+                }
+            }
+        })?;
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+
+        let stdout_handle = thread::spawn(move || {
+            stdout_pipe
+                .map(|pipe| read_capped(pipe, MAX_CAPTURE_BYTES))
+                .unwrap_or_default()
+        });
+        let stderr_handle = thread::spawn(move || {
+            stderr_pipe
+                .map(|pipe| read_capped(pipe, MAX_CAPTURE_BYTES))
+                .unwrap_or_default()
+        });
+
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        // Detach reader threads on forced timeout so any grandchild
+                        // still holding inherited pipe FDs cannot stall timeout return.
+                        drop(stdout_handle);
+                        drop(stderr_handle);
+                        return Err(AgentError::Timeout {
+                            backend: backend.to_string(),
+                            timeout_ms,
+                        });
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(AgentError::Io {
+                        backend: backend.to_string(),
+                        detail: err.to_string(),
+                    });
+                }
+            }
+        };
+
+        let stdout_bytes = stdout_handle.join().unwrap_or_default();
+        let stderr_bytes = stderr_handle.join().unwrap_or_default();
+
+        Ok(CommandOutput {
+            exit_code: status.code(),
+            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        })
+    }
+
+    /// Decodes a hexadecimal byte string (optional `0x` prefix, ignoring whitespace).
+    pub(crate) fn decode_hex(input: &str) -> Option<Vec<u8>> {
+        let trimmed = input.trim();
+        let stripped = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .unwrap_or(trimmed);
+        let hex: String = stripped
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        if hex.is_empty() || !hex.len().is_multiple_of(2) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(hex.len() / 2);
+        let bytes = hex.as_bytes();
+        for pair in bytes.as_chunks::<2>().0 {
+            let hi = (pair[0] as char).to_digit(16)?;
+            let lo = (pair[1] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+        }
+        Some(out)
+    }
+}
+
+/// Minimal, strict, zero-dependency RFC 8259 JSON parser and single-line serializer.
+pub(crate) mod json {
+    use std::collections::BTreeMap;
+
+    const MAX_DEPTH: usize = 128;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub(crate) enum JsonValue {
+        Null,
+        Bool(bool),
+        Int(i64),
+        Float(f64),
+        String(String),
+        Array(Vec<JsonValue>),
+        Object(BTreeMap<String, JsonValue>),
+    }
+
+    impl JsonValue {
+        pub(crate) fn as_str(&self) -> Option<&str> {
+            match self {
+                JsonValue::String(s) => Some(s.as_str()),
+                _ => None,
+            }
+        }
+
+        pub(crate) fn as_bool(&self) -> Option<bool> {
+            match self {
+                JsonValue::Bool(b) => Some(*b),
+                _ => None,
+            }
+        }
+
+        pub(crate) fn as_i64(&self) -> Option<i64> {
+            match self {
+                JsonValue::Int(i) => Some(*i),
+                JsonValue::Float(f) if f.fract() == 0.0 => Some(*f as i64),
+                _ => None,
+            }
+        }
+
+        pub(crate) fn as_f64(&self) -> Option<f64> {
+            match self {
+                JsonValue::Float(f) => Some(*f),
+                JsonValue::Int(i) => Some(*i as f64),
+                _ => None,
+            }
+        }
+
+        pub(crate) fn as_array(&self) -> Option<&[JsonValue]> {
+            match self {
+                JsonValue::Array(arr) => Some(arr.as_slice()),
+                _ => None,
+            }
+        }
+
+        pub(crate) fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
+            match self {
+                JsonValue::Object(map) => Some(map),
+                _ => None,
+            }
+        }
+
+        pub(crate) fn get(&self, key: &str) -> Option<&JsonValue> {
+            self.as_object()?.get(key)
+        }
+
+        pub(crate) fn get_path(&self, path: &[&str]) -> Option<&JsonValue> {
+            let mut cur = self;
+            for segment in path {
+                cur = cur.get(segment)?;
+            }
+            Some(cur)
+        }
+
+        /// Serializes this value into compact single-line JSON (suitable for JSONL/stdio).
+        pub(crate) fn to_json_string(&self) -> String {
+            let mut out = String::new();
+            self.write_to(&mut out);
+            out
+        }
+
+        fn write_to(&self, out: &mut String) {
+            match self {
+                JsonValue::Null => out.push_str("null"),
+                JsonValue::Bool(true) => out.push_str("true"),
+                JsonValue::Bool(false) => out.push_str("false"),
+                JsonValue::Int(i) => out.push_str(&i.to_string()),
+                JsonValue::Float(f) => {
+                    if f.is_finite() {
+                        out.push_str(&f.to_string());
+                    } else {
+                        out.push_str("null");
+                    }
+                }
+                JsonValue::String(s) => write_escaped_str(s, out),
+                JsonValue::Array(items) => {
+                    out.push('[');
+                    for (idx, item) in items.iter().enumerate() {
+                        if idx > 0 {
+                            out.push(',');
+                        }
+                        item.write_to(out);
+                    }
+                    out.push(']');
+                }
+                JsonValue::Object(map) => {
+                    out.push('{');
+                    for (idx, (k, v)) in map.iter().enumerate() {
+                        if idx > 0 {
+                            out.push(',');
+                        }
+                        write_escaped_str(k, out);
+                        out.push(':');
+                        v.write_to(out);
+                    }
+                    out.push('}');
+                }
+            }
+        }
+    }
+
+    pub(crate) fn write_escaped_str(s: &str, out: &mut String) {
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\x08' => out.push_str("\\b"),
+                '\x0c' => out.push_str("\\f"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    out.push_str(&format!("\\u{:04x}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+
+    pub(crate) fn obj(entries: impl IntoIterator<Item = (&'static str, JsonValue)>) -> JsonValue {
+        let mut map = BTreeMap::new();
+        for (k, v) in entries {
+            map.insert(k.to_string(), v);
+        }
+        JsonValue::Object(map)
+    }
+
+    pub(crate) fn parse(input: &str) -> Result<JsonValue, String> {
+        let mut parser = Parser {
+            bytes: input.as_bytes(),
+            pos: 0,
+        };
+        let val = parser.parse_value(0)?;
+        parser.skip_ws();
+        if parser.pos != parser.bytes.len() {
+            return Err(format!(
+                "unexpected trailing byte at offset {}",
+                parser.pos
+            ));
+        }
+        Ok(val)
+    }
+
+    struct Parser<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> Parser<'a> {
+        fn peek(&self) -> Option<u8> {
+            self.bytes.get(self.pos).copied()
+        }
+
+        fn skip_ws(&mut self) {
+            while let Some(b) = self.peek() {
+                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
+            if depth > MAX_DEPTH {
+                return Err("JSON nesting depth exceeded".to_string());
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b'n') => self.parse_literal(b"null", JsonValue::Null),
+                Some(b't') => self.parse_literal(b"true", JsonValue::Bool(true)),
+                Some(b'f') => self.parse_literal(b"false", JsonValue::Bool(false)),
+                Some(b'"') => self.parse_string().map(JsonValue::String),
+                Some(b'[') => self.parse_array(depth + 1),
+                Some(b'{') => self.parse_object(depth + 1),
+                Some(b'-') | Some(b'0'..=b'9') => self.parse_number(),
+                Some(other) => Err(format!(
+                    "unexpected byte '{}' at offset {}",
+                    other as char, self.pos
+                )),
+                None => Err("unexpected end of JSON input".to_string()),
+            }
+        }
+
+        fn parse_literal(&mut self, lit: &[u8], val: JsonValue) -> Result<JsonValue, String> {
+            if self.bytes[self.pos..].starts_with(lit) {
+                self.pos += lit.len();
+                Ok(val)
+            } else {
+                Err(format!("invalid literal at offset {}", self.pos))
+            }
+        }
+
+        fn parse_string(&mut self) -> Result<String, String> {
+            if self.peek() != Some(b'"') {
+                return Err(format!("expected '\"' at offset {}", self.pos));
+            }
+            self.pos += 1;
+            let mut out = String::new();
+            while self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                if b == b'"' {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                if b == b'\\' {
+                    self.pos += 1;
+                    let esc = self
+                        .peek()
+                        .ok_or_else(|| "unterminated string escape".to_string())?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\x08'),
+                        b'f' => out.push('\x0c'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let code = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                // UTF-16 high surrogate: expect \uXXXX low surrogate
+                                if !self.bytes[self.pos..].starts_with(b"\\u") {
+                                    return Err("missing low surrogate escape".to_string());
+                                }
+                                self.pos += 2;
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err("invalid low surrogate value".to_string());
+                                }
+                                let cp = 0x10000
+                                    + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                let ch = char::from_u32(cp)
+                                    .ok_or_else(|| "invalid unicode scalar".to_string())?;
+                                out.push(ch);
+                            } else {
+                                let ch = char::from_u32(code as u32)
+                                    .ok_or_else(|| "invalid unicode escape".to_string())?;
+                                out.push(ch);
+                            }
+                        }
+                        other => {
+                            return Err(format!("invalid escape '\\{}'", other as char));
+                        }
+                    }
+                } else if b < 0x20 {
+                    return Err(format!(
+                        "unescaped control byte 0x{b:02x} at offset {}",
+                        self.pos
+                    ));
+                } else {
+                    // Decode valid UTF-8 scalar from slice
+                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                        .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
+                    let ch = rest
+                        .chars()
+                        .next()
+                        .ok_or_else(|| "unterminated JSON string".to_string())?;
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+            Err("unterminated JSON string".to_string())
+        }
+
+        fn parse_hex4(&mut self) -> Result<u16, String> {
+            if self.pos + 4 > self.bytes.len() {
+                return Err("truncated \\uXXXX escape".to_string());
+            }
+            let slice = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                .map_err(|_| "invalid UTF-8 in \\uXXXX escape".to_string())?;
+            let val = u16::from_str_radix(slice, 16)
+                .map_err(|_| format!("invalid hex in \\u{slice}"))?;
+            self.pos += 4;
+            Ok(val)
+        }
+
+        fn parse_number(&mut self) -> Result<JsonValue, String> {
+            let start = self.pos;
+            if self.peek() == Some(b'-') {
+                self.pos += 1;
+            }
+            match self.peek() {
+                Some(b'0') => self.pos += 1,
+                Some(b'1'..=b'9') => {
+                    self.pos += 1;
+                    while matches!(self.peek(), Some(b'0'..=b'9')) {
+                        self.pos += 1;
+                    }
+                }
+                _ => return Err(format!("invalid number at offset {start}")),
+            }
+            let mut is_float = false;
+            if self.peek() == Some(b'.') {
+                is_float = true;
+                self.pos += 1;
+                if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(format!("invalid fractional number at offset {start}"));
+                }
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            if matches!(self.peek(), Some(b'e' | b'E')) {
+                is_float = true;
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'+' | b'-')) {
+                    self.pos += 1;
+                }
+                if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(format!("invalid exponent at offset {start}"));
+                }
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            let text = std::str::from_utf8(&self.bytes[start..self.pos])
+                .map_err(|_| "invalid UTF-8 in number".to_string())?;
+            if !is_float {
+                if let Ok(i) = text.parse::<i64>() {
+                    return Ok(JsonValue::Int(i));
+                }
+            }
+            let f = text
+                .parse::<f64>()
+                .map_err(|_| format!("invalid number '{text}'"))?;
+            Ok(JsonValue::Float(f))
+        }
+
+        fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
+            self.pos += 1; // skip '['
+            self.skip_ws();
+            let mut items = Vec::new();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Ok(JsonValue::Array(items));
+            }
+            loop {
+                let item = self.parse_value(depth)?;
+                items.push(item);
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => {
+                        self.pos += 1;
+                    }
+                    Some(b']') => {
+                        self.pos += 1;
+                        return Ok(JsonValue::Array(items));
+                    }
+                    _ => return Err(format!("expected ',' or ']' at offset {}", self.pos)),
+                }
+            }
+        }
+
+        fn parse_object(&mut self, depth: usize) -> Result<JsonValue, String> {
+            self.pos += 1; // skip '{'
+            self.skip_ws();
+            let mut map = BTreeMap::new();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Ok(JsonValue::Object(map));
+            }
+            loop {
+                self.skip_ws();
+                let key = self.parse_string()?;
+                self.skip_ws();
+                if self.peek() != Some(b':') {
+                    return Err(format!("expected ':' at offset {}", self.pos));
+                }
+                self.pos += 1;
+                let value = self.parse_value(depth)?;
+                map.insert(key, value);
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => {
+                        self.pos += 1;
+                    }
+                    Some(b'}') => {
+                        self.pos += 1;
+                        return Ok(JsonValue::Object(map));
+                    }
+                    _ => return Err(format!("expected ',' or '}}' at offset {}", self.pos)),
+                }
+            }
+        }
+    }
+}
