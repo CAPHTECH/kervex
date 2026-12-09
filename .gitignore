@@ -1,0 +1,25 @@
+# Rust build outputs
+/target
+crates/*/target
+**/*.rs.bk
+*.pdb
+
+# Mukoz local store & regressions
+.mukoz/
+
+# Runtime journals & temporary state
+*.journal.tmp
+.kervex-tmp-*
+
+# OS artifacts
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+
+# Editor & IDE files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

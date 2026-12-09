@@ -1,0 +1,32 @@
+[package]
+name = "kervex"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Kervex: Verified extensible kernel for a self-rewriting AI agent"
+readme = "README.md"
+
+[[bin]]
+name = "kervex"
+path = "src/main.rs"
+
+[[bin]]
+name = "kervex-supervisor"
+path = "src/bin/kervex-supervisor.rs"
+
+[workspace]
+members = ["."]
+exclude = ["crates/kervex-mukoz-api"]
+
+[features]
+default = []
+# Optional macOS Hardened Runtime path using MAP_JIT + pthread_jit_write_protect_np.
+# Disabled by default; the default macos-aarch64 path uses ad-hoc W^X (RW -> mprotect(RX)
+# + sys_icache_invalidate) and supports fixed guest addresses >= 0x80_0000_0000.
+macos-hardened-jit = []
+
+[dependencies]
+# Zero external crate dependencies: keeps the Trusted Core TCB minimal,
+# fully auditable, 100% standalone, and buildable offline using only std + minimal OS FFI.
+# For the optional in-process `mukoz::api` fast path (ADR-29), use the excluded companion
+# crate at `crates/kervex-mukoz-api/`.
