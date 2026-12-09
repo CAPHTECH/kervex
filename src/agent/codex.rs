@@ -70,6 +70,14 @@ pub struct CodexConfig {
     pub model: Option<String>,
     /// Policy for handling server-initiated approval requests.
     pub approval_policy: ApprovalPolicy,
+    /// Optional `thread/start.params.approvalPolicy` sent to `codex app-server`
+    /// (`"never"`, `"on-request"`, or `"untrusted"`). Defaults to `Some("never")`
+    /// so non-interactive synthesis never stalls in approval loops.
+    pub rpc_approval_policy: Option<String>,
+    /// Optional `thread/start.params.sandbox` sent to `codex app-server`
+    /// (`"read-only"`, `"workspace-write"`, or `"danger-full-access"`).
+    /// Defaults to `Some("read-only")` for safe read-only workspace inspection.
+    pub sandbox_mode: Option<String>,
     /// Optional extra environment variables passed to the spawned process.
     pub env: Vec<(String, String)>,
 }
@@ -87,6 +95,8 @@ impl Default for CodexConfig {
             client_version: env!("CARGO_PKG_VERSION").to_string(),
             model: None,
             approval_policy: ApprovalPolicy::Decline,
+            rpc_approval_policy: Some("never".to_string()),
+            sandbox_mode: Some("read-only".to_string()),
             env: Vec::new(),
         }
     }
@@ -118,6 +128,18 @@ impl CodexConfig {
     /// Sets the approval policy for server-initiated approval requests.
     pub fn with_approval_policy(mut self, policy: ApprovalPolicy) -> Self {
         self.approval_policy = policy;
+        self
+    }
+
+    /// Sets `thread/start.params.approvalPolicy` (e.g. `"never"`, `"on-request"`, `"untrusted"`).
+    pub fn with_rpc_approval_policy(mut self, policy: Option<String>) -> Self {
+        self.rpc_approval_policy = policy;
+        self
+    }
+
+    /// Sets `thread/start.params.sandbox` (e.g. `"read-only"`, `"workspace-write"`).
+    pub fn with_sandbox_mode(mut self, mode: Option<String>) -> Self {
+        self.sandbox_mode = mode;
         self
     }
 
@@ -675,6 +697,15 @@ impl CodexAppServerBackend {
                     "cwd".to_string(),
                     JsonValue::String(dir.display().to_string()),
                 );
+            }
+            if let Some(ref policy) = self.config.rpc_approval_policy {
+                params_map.insert(
+                    "approvalPolicy".to_string(),
+                    JsonValue::String(policy.clone()),
+                );
+            }
+            if let Some(ref sandbox) = self.config.sandbox_mode {
+                params_map.insert("sandbox".to_string(), JsonValue::String(sandbox.clone()));
             }
             Self::send_request(transport, 2, "thread/start", JsonValue::Object(params_map))?;
             let res = self.await_response(transport, 2, &mut session, "thread/start")?;

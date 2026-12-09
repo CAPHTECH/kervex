@@ -23,7 +23,7 @@ use kervex::agent::{
 use kervex::core::TrustedCore;
 use kervex::evolve::{
     parse_core_patch_from_response, validate_editable_path, CoreEvolveConfig, CoreEvolver,
-    EvolveError,
+    EvolveError, DEFAULT_EVOLVE_CARGO_TIMEOUT_MS, DEFAULT_EVOLVE_TURN_TIMEOUT_MS,
 };
 use kervex::gate::{CliMukozDriver, VerificationGate};
 use kervex::loop_host::{AgentLoopHost, LoopHostConfig};
@@ -304,9 +304,18 @@ fn test_2_multiturn_core_evolve_and_twin_handoff_promotion() {
     assert!(orig_main.contains("\"core-v1\""));
     assert!(!orig_main.contains("\"core-v2\""));
 
-    // Turn 2 received preserved session_id and compiler error feedback
+    // Turn 1 received [Editable Workspace Files] map with line counts and 10-minute default timeout
     let reqs = agent.requests();
     assert_eq!(reqs.len(), 2);
+    assert_eq!(DEFAULT_EVOLVE_TURN_TIMEOUT_MS, 600_000);
+    assert_eq!(DEFAULT_EVOLVE_CARGO_TIMEOUT_MS, 300_000);
+    assert_eq!(reqs[0].timeout_ms, 600_000);
+    assert!(
+        reqs[0].prompt.contains("[Editable Workspace Files]")
+            && reqs[0].prompt.contains("- src/main.rs ("),
+        "prompt must include editable workspace file map with line counts: {}",
+        reqs[0].prompt
+    );
     assert_eq!(reqs[1].session_id.as_deref(), Some("evolve-sess-1"));
     assert!(
         reqs[1]

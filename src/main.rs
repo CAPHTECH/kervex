@@ -22,7 +22,7 @@ use kervex::audit::{
     verify_slot_bundle, BundleExportRequest,
 };
 use kervex::core::{CoreError, TrustedCore};
-use kervex::evolve::{CoreEvolveConfig, CoreEvolver};
+use kervex::evolve::{CoreEvolveConfig, CoreEvolver, DEFAULT_EVOLVE_TURN_TIMEOUT_MS};
 use kervex::gate::{
     Admission, AttestationRequirement, CliMukozDriver, GateError, GateReport, GateRequest,
     VerificationGate,
@@ -908,6 +908,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut enable_optimize = false;
     let mut auto_load = false;
     let mut once: Option<String> = None;
+    let mut evolve_timeout_ms: u64 = DEFAULT_EVOLVE_TURN_TIMEOUT_MS;
     let mut source_dir: Option<PathBuf> = None;
     let mut twin_state_dir: Option<PathBuf> = env::var(ENV_TWIN_STATE)
         .ok()
@@ -995,9 +996,22 @@ fn cmd_run(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
+            "--evolve-timeout-ms" => match next_arg(args, &mut i, "--evolve-timeout-ms") {
+                Ok(v) => match v.parse::<u64>() {
+                    Ok(ms) if ms > 0 => evolve_timeout_ms = ms,
+                    _ => {
+                        eprintln!("Error: --evolve-timeout-ms must be a positive integer");
+                        return ExitCode::from(2);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
             "-h" | "--help" => {
                 println!(
-                    "USAGE: kervex run [--slots-dir slots] [--backend codex|claude|agy] [--store <dir>] [--journal <dir>] [--work-dir <dir>] [--source-dir <dir>] [--twin-state <dir>] [--mukoz <bin>] [--max-iters N] [--optimize] [--auto-load] [--once \"<instruction>\"]"
+                    "USAGE: kervex run [--slots-dir slots] [--backend codex|claude|agy] [--store <dir>] [--journal <dir>] [--work-dir <dir>] [--source-dir <dir>] [--twin-state <dir>] [--evolve-timeout-ms <ms>] [--mukoz <bin>] [--max-iters N] [--optimize] [--auto-load] [--once \"<instruction>\"]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -1044,7 +1058,8 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut cfg = LoopHostConfig::new(slots_dir, store, &work_path)
         .max_iterations(max_iters)
         .enable_optimize(enable_optimize)
-        .auto_load(auto_load);
+        .auto_load(auto_load)
+        .evolve_turn_timeout_ms(evolve_timeout_ms);
     if let Some(src) = source_dir {
         cfg = cfg.source_dir(src);
     }
@@ -1466,6 +1481,7 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
     let mut backend_name = "codex".to_string();
     let mut focus_files: Vec<PathBuf> = Vec::new();
     let mut max_iters: usize = 3;
+    let mut evolve_timeout_ms: u64 = DEFAULT_EVOLVE_TURN_TIMEOUT_MS;
     let mut build_release = true;
     let mut skip_clippy = false;
     let mut goal: Option<String> = None;
@@ -1523,6 +1539,19 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
             },
             "--debug-build" => build_release = false,
             "--skip-clippy" => skip_clippy = true,
+            "--evolve-timeout-ms" => match next_arg(args, &mut i, "--evolve-timeout-ms") {
+                Ok(v) => match v.parse::<u64>() {
+                    Ok(ms) if ms > 0 => evolve_timeout_ms = ms,
+                    _ => {
+                        eprintln!("Error: --evolve-timeout-ms must be a positive integer");
+                        return ExitCode::from(2);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
             "--goal" => match next_arg(args, &mut i, "--goal") {
                 Ok(v) => goal = Some(v.to_string()),
                 Err(e) => {
@@ -1532,7 +1561,7 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
             },
             "-h" | "--help" => {
                 println!(
-                    "USAGE: kervex evolve-core --source-dir <dir> --twin-state <dir> --work-dir <dir> [--backend codex|claude|agy] [--file <rel_path>]... [--max-iters N] [--debug-build] [--skip-clippy] --goal \"<text>\""
+                    "USAGE: kervex evolve-core --source-dir <dir> --twin-state <dir> --work-dir <dir> [--backend codex|claude|agy] [--file <rel_path>]... [--max-iters N] [--evolve-timeout-ms <ms>] [--debug-build] [--skip-clippy] --goal \"<text>\""
                 );
                 return ExitCode::SUCCESS;
             }
@@ -1565,6 +1594,7 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
     let cfg = CoreEvolveConfig::new(source_dir, twin_state, work_dir, goal)
         .focus_files(focus_files)
         .max_iterations(max_iters)
+        .per_turn_timeout_ms(evolve_timeout_ms)
         .build_release(build_release)
         .skip_clippy(skip_clippy);
 

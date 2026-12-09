@@ -263,6 +263,8 @@ done
     assert!(lines[1].contains(r#""method":"initialized""#));
     assert!(lines[2].contains(r#""method":"thread/start""#));
     assert!(lines[2].contains(r#""model":"gpt-5.4""#));
+    assert!(lines[2].contains(r#""approvalPolicy":"never""#));
+    assert!(lines[2].contains(r#""sandbox":"read-only""#));
     assert!(lines[3].contains(r#""method":"turn/start""#));
     assert!(lines[3].contains(r#""threadId":"thr_kervex_42""#));
     assert!(lines[3].contains("slot.copy_bounded"));
@@ -419,6 +421,33 @@ fn codex_in_memory_transport_supports_thread_resume_and_deltas() {
     let frames = sent.lock().unwrap();
     assert!(frames[2].contains(r#""method":"thread/resume""#));
     assert!(frames[2].contains(r#""threadId":"thr_existing_7""#));
+}
+
+#[test]
+fn codex_in_memory_transport_respects_custom_sandbox_and_approval_policy() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let factory = Arc::new(InMemoryFactory {
+        sent: Arc::clone(&sent),
+        scripted_replies: vec![
+            r#"{"id":1,"result":{"serverInfo":{"name":"in-mem-codex"}}}"#.to_string(),
+            r#"{"id":2,"result":{"thread":{"id":"thr_custom_9"}}}"#.to_string(),
+            r#"{"id":3,"result":{"turn":{"id":"turn_custom_9"}}}"#.to_string(),
+            r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","phase":"final_answer","text":"ok"}}}"#.to_string(),
+            r#"{"method":"turn/completed","params":{"turn":{"id":"turn_custom_9","status":"completed"}}}"#.to_string(),
+        ],
+    });
+
+    let cfg = CodexConfig::default()
+        .with_rpc_approval_policy(Some("on-request".to_string()))
+        .with_sandbox_mode(Some("workspace-write".to_string()));
+    let backend = CodexAppServerBackend::with_transport_factory(cfg, factory);
+    let resp = backend.synthesize(&sample_request()).expect("ok");
+    assert_eq!(resp.proposed_summary, "ok");
+
+    let frames = sent.lock().unwrap();
+    assert!(frames[2].contains(r#""method":"thread/start""#));
+    assert!(frames[2].contains(r#""approvalPolicy":"on-request""#));
+    assert!(frames[2].contains(r#""sandbox":"workspace-write""#));
 }
 
 // ---------------------------------------------------------------------------

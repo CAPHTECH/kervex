@@ -28,8 +28,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const DEFAULT_EVOLVE_MAX_ITERATIONS: usize = 3;
-pub const DEFAULT_EVOLVE_TURN_TIMEOUT_MS: u64 = 120_000;
-pub const DEFAULT_EVOLVE_CARGO_TIMEOUT_MS: u64 = 180_000;
+pub const DEFAULT_EVOLVE_TURN_TIMEOUT_MS: u64 = 600_000;
+pub const DEFAULT_EVOLVE_CARGO_TIMEOUT_MS: u64 = 300_000;
 
 const MAX_FEEDBACK_CHARS: usize = 4_096;
 const MAX_FOCUS_FILE_CHARS: usize = 12_000;
@@ -548,6 +548,10 @@ impl CoreEvolver {
             seq
         ));
         snapshot_source_tree(&cfg.source_dir, &scratch_dir)?;
+        eprintln!(
+            "[evolve] snapshotted scratch workspace: {}",
+            scratch_dir.display()
+        );
 
         let mut session_id: Option<String> = None;
         let mut prior_feedback: Option<String> = None;
@@ -569,6 +573,13 @@ impl CoreEvolver {
             req.working_dir = Some(scratch_dir.clone());
             req.timeout_ms = cfg.per_turn_timeout_ms;
 
+            eprintln!(
+                "[evolve] iter {}/{}: synthesizing core patch via '{}' (timeout {}s)...",
+                iter,
+                cfg.max_iterations,
+                backend.name(),
+                cfg.per_turn_timeout_ms / 1000
+            );
             let resp = backend.synthesize(&req)?;
             if let Some(sid) = resp.session_id.clone() {
                 session_id = Some(sid);
@@ -585,6 +596,16 @@ impl CoreEvolver {
                     continue;
                 }
             };
+
+            let unique_files: BTreeSet<&str> =
+                patch.edits.iter().map(|e| e.path.as_str()).collect();
+            eprintln!(
+                "[evolve] iter {}/{}: applying {} edit(s) across {} file(s)...",
+                iter,
+                cfg.max_iterations,
+                patch.edits.len(),
+                unique_files.len()
+            );
 
             // Apply edits in scratch directory, recording pristine backups for clean retry.
             let edited_files = match apply_patch_in_scratch(
@@ -604,6 +625,10 @@ impl CoreEvolver {
 
             // Verify inside scratch dir: cargo test, cargo clippy, cargo build --bin kervex.
             if cfg.run_tests {
+                eprintln!(
+                    "[evolve] iter {}/{}: running cargo test --offline --all-targets...",
+                    iter, cfg.max_iterations
+                );
                 if let Err(err_msg) = run_cargo(
                     &scratch_dir,
                     &["test", "--offline", "--all-targets"],
@@ -618,6 +643,10 @@ impl CoreEvolver {
             }
 
             if !cfg.skip_clippy {
+                eprintln!(
+                    "[evolve] iter {}/{}: running cargo clippy --offline --all-targets -- -D warnings...",
+                    iter, cfg.max_iterations
+                );
                 if let Err(err_msg) = run_cargo(
                     &scratch_dir,
                     &["clippy", "--offline", "--all-targets", "--", "-D", "warnings"],
@@ -636,6 +665,10 @@ impl CoreEvolver {
             } else {
                 &["build", "--offline", "--bin", "kervex"]
             };
+            eprintln!(
+                "[evolve] iter {}/{}: building kervex binary...",
+                iter, cfg.max_iterations
+            );
             if let Err(err_msg) = run_cargo(
                 &scratch_dir,
                 build_args,
@@ -664,6 +697,12 @@ impl CoreEvolver {
             }
 
             // Stage verified binary into Twin Core standby slot (never overwrites active slot!).
+            eprintln!(
+                "[evolve] iter {}/{}: staging candidate into Twin Core ({})...",
+                iter,
+                cfg.max_iterations,
+                cfg.twin_state_dir.display()
+            );
             let mut sup = TwinSupervisor::open(&cfg.twin_state_dir)?;
             let staged_record =
                 match sup.stage_candidate(&built_bin, &patch.summary, &cfg.preflight) {
@@ -865,6 +904,44 @@ fn run_cargo(
     Ok(())
 }
 
+fn collect_editable_workspace_files(scratch_dir: &Path) -> Vec<(String, usize)> {
+    let mut files = Vec::new();
+    for root in ["src", "tests"] {
+        let dir = scratch_dir.join(root);
+        if dir.is_dir() {
+            collect_rs_files_recursive(scratch_dir, &dir, &mut files);
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files
+}
+
+fn collect_rs_files_recursive(base: &Path, dir: &Path, out: &mut Vec<(String, usize)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ty) = entry.file_type() else {
+            continue;
+        };
+        if ty.is_dir() {
+            collect_rs_files_recursive(base, &path, out);
+        } else if ty.is_file() {
+            let Ok(rel) = path.strip_prefix(base) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if validate_editable_path(&rel_str).is_ok() {
+                let lines = std::fs::read_to_string(&path)
+                    .map(|s| s.lines().count())
+                    .unwrap_or(0);
+                out.push((rel_str, lines));
+            }
+        }
+    }
+}
+
 fn build_evolve_prompt(scratch_dir: &Path, cfg: &CoreEvolveConfig) -> String {
     let mut out = String::new();
     out.push_str("You are evolving the Kervex Trusted Core Rust codebase inside an isolated Twin Core scratch workspace.\n\n");
@@ -874,7 +951,20 @@ fn build_evolve_prompt(scratch_dir: &Path, cfg: &CoreEvolveConfig) -> String {
     out.push_str("- You may ONLY edit existing `.rs` files under `src/` or `tests/`.\n");
     out.push_str("- NEVER edit `src/bin/kervex-supervisor.rs`, `src/twin.rs`, `Cargo.toml`, `Cargo.lock`, `build.rs`, `slots/**`, or `crates/**`.\n");
     out.push_str("- Keep zero external crate dependencies (`std` only) and zero `clippy -D warnings` issues.\n\n");
-    out.push_str("[Output Format]\n");
+    out.push_str("[Execution Guidance]\n");
+    out.push_str("- Your working directory (`cwd`) is the isolated scratch copy of the repository.\n");
+    out.push_str("- Read ONLY the specific target files you need; do not run shell commands that mutate files or require interactive approval.\n");
+    out.push_str("- Return a concise `KERVEX_CORE_PATCH: {...}` JSON object with small, exact search-and-replace hunks.\n");
+
+    let workspace_files = collect_editable_workspace_files(scratch_dir);
+    if !workspace_files.is_empty() {
+        out.push_str("\n[Editable Workspace Files]\n");
+        for (rel, line_count) in workspace_files {
+            out.push_str(&format!("- {rel} ({line_count} lines)\n"));
+        }
+    }
+
+    out.push_str("\n[Output Format]\n");
     out.push_str("Respond with a single `KERVEX_CORE_PATCH:` JSON object containing exact unique search-and-replace hunks:\n");
     out.push_str("KERVEX_CORE_PATCH: {\"summary\":\"short description\",\"edits\":[{\"path\":\"src/example.rs\",\"find\":\"exact existing lines\",\"replace\":\"updated lines\"}]}\n");
 

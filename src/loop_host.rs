@@ -16,7 +16,7 @@
 
 use crate::agent::SynthesisRequest;
 use crate::core::{CoreError, TrustedCore};
-use crate::evolve::{CoreEvolveConfig, CoreEvolver};
+use crate::evolve::{CoreEvolveConfig, CoreEvolver, DEFAULT_EVOLVE_TURN_TIMEOUT_MS};
 use crate::gate::{parse_suite_metadata, GateRequest, SuiteMetadata, VerificationGate};
 use crate::journal::{hex_encode, JournalEvent};
 use crate::rewrite::{
@@ -427,6 +427,7 @@ pub struct LoopHostConfig {
     pub auto_load: bool,
     pub auto_heal: bool,
     pub planner_timeout_ms: u64,
+    pub evolve_turn_timeout_ms: u64,
     pub source_dir: Option<PathBuf>,
     pub twin_state_dir: Option<PathBuf>,
 }
@@ -449,6 +450,7 @@ impl LoopHostConfig {
             auto_load: false,
             auto_heal: true,
             planner_timeout_ms: 60_000,
+            evolve_turn_timeout_ms: DEFAULT_EVOLVE_TURN_TIMEOUT_MS,
             source_dir: None,
             twin_state_dir: None,
         }
@@ -491,6 +493,11 @@ impl LoopHostConfig {
 
     pub fn planner_timeout_ms(mut self, ms: u64) -> Self {
         self.planner_timeout_ms = ms;
+        self
+    }
+
+    pub fn evolve_turn_timeout_ms(mut self, ms: u64) -> Self {
+        self.evolve_turn_timeout_ms = ms;
         self
     }
 
@@ -1040,7 +1047,8 @@ impl AgentLoopHost {
 
         let evolve_work = self.config.work_dir.join("evolve_core");
         let cfg = CoreEvolveConfig::new(source_dir, twin_state_dir, evolve_work, goal)
-            .max_iterations(self.config.max_iterations);
+            .max_iterations(self.config.max_iterations)
+            .per_turn_timeout_ms(self.config.evolve_turn_timeout_ms);
 
         match CoreEvolver::evolve(self.core.agent(), &cfg) {
             Ok(outcome) => {
