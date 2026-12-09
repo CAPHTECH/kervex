@@ -21,6 +21,10 @@ use crate::gate::{
     GateReport, GateRequest, OptimizeReport, SuiteMetadata, VerificationGate,
 };
 use crate::journal::sha256_hex;
+use crate::linked::{
+    parse_link_manifest, DEFAULT_LINUX_IMPORT_TABLE_ADDR, DEFAULT_MACOS_IMPORT_TABLE_ADDR,
+};
+use crate::pal;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -270,6 +274,20 @@ pub enum RewriteOutcome {
         optimized: Option<OptimizeReport>,
         history: Vec<RewriteIterationRecord>,
     },
+}
+
+/// Successful terminal outcome of [`SelfRewritingLoop::run_module`] for a
+/// `mukoz.link/1` multi-module peripheral slot.
+#[derive(Debug, Clone)]
+pub struct ModuleRewriteOutcome {
+    pub module_name: String,
+    pub artifact_path: PathBuf,
+    pub artifact_bytes: Vec<u8>,
+    pub artifact_sha256: String,
+    pub gate_report: GateReport,
+    pub iterations_used: usize,
+    pub session_id: Option<String>,
+    pub history: Vec<RewriteIterationRecord>,
 }
 
 /// Fail-closed error taxonomy for [`SelfRewritingLoop`].
@@ -832,9 +850,15 @@ impl SelfRewritingLoop {
         let mut base_prompt =
             build_option_b_prompt(&cfg.objective, &target_tuple, suite_meta.as_ref());
         if let Some(ref mod_name) = cfg.module_name {
-            base_prompt.push_str(&format!(
-                "\n\n[Multi-Module Target (mukoz.link/1)]\n- Target module to replace via `--module {mod_name}=<file>`: `{mod_name}`.\n- Satisfy all boundary `[monitors]` (`requires`, `ensures`, and callee-saved ABI) across the import table at `0xf0000`."
-            ));
+            let trimmed = mod_name.trim();
+            if !trimmed.is_empty() {
+                append_module_target_section(
+                    &mut base_prompt,
+                    trimmed,
+                    &target_tuple,
+                    suite_meta.as_ref(),
+                );
+            }
         }
 
         let started = Instant::now();
@@ -1091,6 +1115,364 @@ impl SelfRewritingLoop {
             history,
         })
     }
+
+    /// Runs the autonomous Option B raw-binary repair loop scoped to a single
+    /// `mukoz.link/1` module (`cfg.module_name` MUST be `Some`), returning the
+    /// verified raw module bytes and full [`GateReport`] ready for live
+    /// [`crate::linked::LinkedAssembly::hot_swap_module`] promotion.
+    ///
+    /// Unlike [`SelfRewritingLoop::run`], this method does not promote into a
+    /// single-binary [`TrustedCore`] slot; instead, it runs `--fail-fast`
+    /// diagnosis (`show --disasm` + `shrink` + caller/callee boundary blame)
+    /// followed by full [`VerificationGate::verify_candidate`] (NO `--fail-fast`),
+    /// and verifies that `report.scope.modules` contains `module_name` matching
+    /// the candidate's on-disk SHA-256 before returning.
+    pub fn run_module(
+        backend: &dyn AgentBackend,
+        gate: &VerificationGate,
+        cfg: &RewriteConfig,
+    ) -> Result<ModuleRewriteOutcome, RewriteError> {
+        if cfg.slot_id.trim().is_empty() {
+            return Err(RewriteError::InvalidConfig(
+                "slot_id must not be empty".to_string(),
+            ));
+        }
+        if cfg.max_iterations == 0 {
+            return Err(RewriteError::InvalidConfig(
+                "max_iterations must be >= 1".to_string(),
+            ));
+        }
+        let module_name = cfg
+            .module_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                RewriteError::InvalidConfig(
+                    "module_name must be set for SelfRewritingLoop::run_module".to_string(),
+                )
+            })?
+            .to_string();
+
+        std::fs::create_dir_all(&cfg.work_dir).map_err(|e| {
+            RewriteError::Io(format!(
+                "failed to create rewrite work_dir {}: {e}",
+                cfg.work_dir.display()
+            ))
+        })?;
+
+        let suite_meta = parse_suite_metadata(&cfg.suite_path).ok();
+        let suite_context = read_optional_context(&cfg.suite_path)?;
+        let resolved_contract = cfg
+            .contract_path
+            .as_deref()
+            .or_else(|| suite_meta.as_ref().and_then(|m| m.contract.as_deref()));
+        let resolved_binding = cfg
+            .binding_path
+            .as_deref()
+            .or_else(|| suite_meta.as_ref().and_then(|m| m.binding.as_deref()));
+        let contract_context = resolved_contract
+            .map(read_optional_context)
+            .transpose()?
+            .flatten();
+        let binding_context = resolved_binding
+            .map(read_optional_context)
+            .transpose()?
+            .flatten();
+
+        let target_tuple = cfg
+            .expected_target
+            .clone()
+            .unwrap_or_else(|| pal::target_info().mukoz_routine_target.to_string());
+
+        let mut base_prompt =
+            build_option_b_prompt(&cfg.objective, &target_tuple, suite_meta.as_ref());
+        append_module_target_section(
+            &mut base_prompt,
+            &module_name,
+            &target_tuple,
+            suite_meta.as_ref(),
+        );
+
+        let started = Instant::now();
+        let mut session_id: Option<String> = None;
+        let mut prior_feedback: Option<String> = None;
+        let mut history: Vec<RewriteIterationRecord> = Vec::new();
+
+        for iter in 1..=cfg.max_iterations {
+            check_total_deadline(started, cfg.total_timeout_ms, &history)?;
+
+            let remaining_ms = remaining_budget_ms(started, cfg.total_timeout_ms);
+            let turn_timeout = cfg.per_turn_timeout_ms.min(remaining_ms).max(1);
+
+            let mut synth_req = SynthesisRequest::new(&cfg.slot_id, &target_tuple, &base_prompt);
+            synth_req.contract_context = contract_context.clone();
+            synth_req.binding_context = binding_context.clone();
+            synth_req.suite_context = suite_context.clone();
+            synth_req.prior_feedback = prior_feedback.clone();
+            synth_req.session_id = session_id.clone();
+            synth_req.working_dir = Some(cfg.work_dir.clone());
+            synth_req.timeout_ms = turn_timeout;
+
+            let resp = backend.synthesize(&synth_req)?;
+            if let Some(ref sid) = resp.session_id {
+                if !sid.is_empty() {
+                    session_id = Some(sid.clone());
+                }
+            }
+
+            // Strict Option B: extract raw machine-code bytes only (zero assembler/compiler).
+            let raw_bytes = extract_raw_artifact_bytes(&resp)?;
+            let artifact_sha = sha256_hex(&raw_bytes);
+            let candidate_path = cfg.work_dir.join(format!("iter_{iter}.bin"));
+            std::fs::write(&candidate_path, &raw_bytes).map_err(|e| {
+                RewriteError::Io(format!(
+                    "failed to write candidate {}: {e}",
+                    candidate_path.display()
+                ))
+            })?;
+
+            check_total_deadline(started, cfg.total_timeout_ms, &history)?;
+
+            // Stage 3a: Fast iterative check (`--fail-fast` + `--module <name>=<file>`).
+            let fast_timeout = cfg
+                .per_turn_timeout_ms
+                .min(remaining_budget_ms(started, cfg.total_timeout_ms))
+                .max(1);
+            let fast_req =
+                build_gate_request(cfg, &candidate_path, &target_tuple, true, fast_timeout);
+
+            match gate.diagnose_fast(&fast_req) {
+                Ok(report) => match report.admission {
+                    Admission::AcceptWithinScope => {
+                        // Passed fast loop — proceed to full fail-closed confirmation gate.
+                    }
+                    Admission::Reject => {
+                        let cx_id = first_counterexample_id(&report);
+                        let diag = cx_id.as_deref().and_then(|id| {
+                            gate.diagnose_counterexample(id, &cfg.store_dir, cfg.shrink_budget, true)
+                                .ok()
+                        });
+                        let feedback = format_report_feedback(&report, diag.as_ref());
+                        history.push(RewriteIterationRecord {
+                            iteration: iter,
+                            session_id: session_id.clone(),
+                            artifact_path: Some(candidate_path),
+                            artifact_bytes_len: Some(raw_bytes.len()),
+                            artifact_sha256: Some(artifact_sha),
+                            outcome: RewriteIterationOutcome::Rejected {
+                                reasons: report.reasons.clone(),
+                                counterexample_id: cx_id,
+                            },
+                            feedback_sent: Some(feedback.clone()),
+                        });
+                        prior_feedback = Some(feedback);
+                        continue;
+                    }
+                    Admission::Hold => {
+                        if is_non_recoverable_hold(&report) {
+                            return Err(RewriteError::NonRecoverableHold {
+                                reasons: report.reasons.clone(),
+                                report: Box::new(report),
+                                history,
+                            });
+                        }
+                        let feedback = format_report_feedback(&report, None);
+                        history.push(RewriteIterationRecord {
+                            iteration: iter,
+                            session_id: session_id.clone(),
+                            artifact_path: Some(candidate_path),
+                            artifact_bytes_len: Some(raw_bytes.len()),
+                            artifact_sha256: Some(artifact_sha),
+                            outcome: RewriteIterationOutcome::HoldRecoverable {
+                                reasons: report.reasons.clone(),
+                            },
+                            feedback_sent: Some(feedback.clone()),
+                        });
+                        prior_feedback = Some(feedback);
+                        continue;
+                    }
+                },
+                Err(gate_err) => {
+                    if let GateError::DriverError {
+                        ref code,
+                        ref message,
+                        ..
+                    } = gate_err
+                    {
+                        if is_recoverable_load_error(code) {
+                            let feedback = format_counterexample_feedback(&gate_err, None);
+                            history.push(RewriteIterationRecord {
+                                iteration: iter,
+                                session_id: session_id.clone(),
+                                artifact_path: Some(candidate_path),
+                                artifact_bytes_len: Some(raw_bytes.len()),
+                                artifact_sha256: Some(artifact_sha),
+                                outcome: RewriteIterationOutcome::LoadRejected {
+                                    code: code.clone(),
+                                    message: message.clone(),
+                                },
+                                feedback_sent: Some(feedback.clone()),
+                            });
+                            prior_feedback = Some(feedback);
+                            continue;
+                        }
+                    }
+                    return Err(RewriteError::Gate(gate_err));
+                }
+            }
+
+            check_total_deadline(started, cfg.total_timeout_ms, &history)?;
+
+            // Stage 3c: Full confirmation gate WITHOUT `--fail-fast`.
+            let full_timeout = cfg
+                .per_turn_timeout_ms
+                .min(remaining_budget_ms(started, cfg.total_timeout_ms))
+                .max(1);
+            let full_req =
+                build_gate_request(cfg, &candidate_path, &target_tuple, false, full_timeout);
+
+            match gate.verify_candidate(&full_req) {
+                Ok(report) => {
+                    // Re-read candidate bytes from disk (TOCTOU guard) and confirm
+                    // `report.scope.modules` reports the exact SHA-256 for `module_name`.
+                    let disk_bytes = std::fs::read(&candidate_path).map_err(|e| {
+                        RewriteError::Io(format!(
+                            "failed to re-read verified module candidate {}: {e}",
+                            candidate_path.display()
+                        ))
+                    })?;
+                    let disk_sha = sha256_hex(&disk_bytes);
+                    let reported_mod_digest = report
+                        .scope
+                        .modules
+                        .iter()
+                        .find(|m| m.name == module_name)
+                        .map(|m| m.digest.as_str())
+                        .unwrap_or("");
+                    if reported_mod_digest.is_empty() || reported_mod_digest != disk_sha {
+                        return Err(RewriteError::Gate(GateError::DigestMismatch {
+                            field: "module",
+                            expected: reported_mod_digest.to_string(),
+                            actual: disk_sha,
+                            report: Box::new(report),
+                        }));
+                    }
+
+                    history.push(RewriteIterationRecord {
+                        iteration: iter,
+                        session_id: session_id.clone(),
+                        artifact_path: Some(candidate_path.clone()),
+                        artifact_bytes_len: Some(disk_bytes.len()),
+                        artifact_sha256: Some(disk_sha.clone()),
+                        outcome: RewriteIterationOutcome::Promoted {
+                            generation_id: 0,
+                            artifact_sha256: disk_sha.clone(),
+                            optimized: false,
+                        },
+                        feedback_sent: None,
+                    });
+                    return Ok(ModuleRewriteOutcome {
+                        module_name,
+                        artifact_path: candidate_path,
+                        artifact_bytes: disk_bytes,
+                        artifact_sha256: disk_sha,
+                        gate_report: report,
+                        iterations_used: iter,
+                        session_id,
+                        history,
+                    });
+                }
+                Err(GateError::AdmissionDenied {
+                    admission: Admission::Reject,
+                    report,
+                }) => {
+                    let cx_id = first_counterexample_id(&report);
+                    let diag = cx_id.as_deref().and_then(|id| {
+                        gate.diagnose_counterexample(id, &cfg.store_dir, cfg.shrink_budget, true)
+                            .ok()
+                    });
+                    let feedback = format_report_feedback(&report, diag.as_ref());
+                    history.push(RewriteIterationRecord {
+                        iteration: iter,
+                        session_id: session_id.clone(),
+                        artifact_path: Some(candidate_path),
+                        artifact_bytes_len: Some(raw_bytes.len()),
+                        artifact_sha256: Some(artifact_sha),
+                        outcome: RewriteIterationOutcome::Rejected {
+                            reasons: report.reasons.clone(),
+                            counterexample_id: cx_id,
+                        },
+                        feedback_sent: Some(feedback.clone()),
+                    });
+                    prior_feedback = Some(feedback);
+                }
+                Err(GateError::AdmissionDenied {
+                    admission: Admission::Hold,
+                    report,
+                }) => {
+                    if is_non_recoverable_hold(&report) {
+                        return Err(RewriteError::NonRecoverableHold {
+                            reasons: report.reasons.clone(),
+                            report,
+                            history,
+                        });
+                    }
+                    let feedback = format_report_feedback(&report, None);
+                    history.push(RewriteIterationRecord {
+                        iteration: iter,
+                        session_id: session_id.clone(),
+                        artifact_path: Some(candidate_path),
+                        artifact_bytes_len: Some(raw_bytes.len()),
+                        artifact_sha256: Some(artifact_sha),
+                        outcome: RewriteIterationOutcome::HoldRecoverable {
+                            reasons: report.reasons.clone(),
+                        },
+                        feedback_sent: Some(feedback.clone()),
+                    });
+                    prior_feedback = Some(feedback);
+                }
+                Err(gate_err) => {
+                    return Err(RewriteError::Gate(gate_err));
+                }
+            }
+        }
+
+        Err(RewriteError::MaxIterationsExceeded {
+            max_iterations: cfg.max_iterations,
+            history,
+        })
+    }
+}
+
+fn resolve_import_table_addr(target_tuple: &str, suite_meta: Option<&SuiteMetadata>) -> u64 {
+    if let Some(link_path) = suite_meta.and_then(|m| m.link_path.as_deref()) {
+        if let Ok(manifest) = parse_link_manifest(link_path) {
+            if let Some(addr) = manifest.import_table_addr {
+                return addr;
+            }
+        }
+    }
+    if target_tuple.starts_with("aarch64/") {
+        DEFAULT_MACOS_IMPORT_TABLE_ADDR as u64
+    } else {
+        DEFAULT_LINUX_IMPORT_TABLE_ADDR as u64
+    }
+}
+
+fn append_module_target_section(
+    prompt: &mut String,
+    mod_name: &str,
+    target_tuple: &str,
+    suite_meta: Option<&SuiteMetadata>,
+) {
+    let import_addr = resolve_import_table_addr(target_tuple, suite_meta);
+    prompt.push_str(&format!(
+        "\n\n[Multi-Module Target (mukoz.link/1)]\n\
+         - Target module to replace via `--module {mod_name}=<file>`: `{mod_name}`.\n\
+         - Reuse existing verified sibling modules via `[imports]` at import table `0x{import_addr:x}`; synthesize ONLY `{mod_name}` in raw machine code (strict Option B, zero assembler/compiler).\n\
+         - Satisfy all boundary `[monitors]` (`requires`, `ensures`, and callee-saved ABI) across `0x{import_addr:x}`."
+    ));
 }
 
 fn encode_hex_lower(bytes: &[u8]) -> String {
@@ -1164,6 +1546,73 @@ pub fn build_option_b_prompt(
                 "- Return the COMPLETE candidate binary hex with ONLY bytes in the slot window modified.\n",
             );
         }
+        if let Some(ref link_path) = meta.link_path {
+            if let Ok(manifest) = parse_link_manifest(link_path) {
+                let import_addr = manifest.import_table_addr.unwrap_or_else(|| {
+                    if target_tuple.starts_with("aarch64/") {
+                        DEFAULT_MACOS_IMPORT_TABLE_ADDR as u64
+                    } else {
+                        DEFAULT_LINUX_IMPORT_TABLE_ADDR as u64
+                    }
+                });
+                out.push_str("\n[Multi-Module Composition (mukoz.link/1)]\n");
+                out.push_str(
+                    "- Multi-Module-First Strategy: reuse existing verified modules via `[imports]` instead of emitting a monolithic binary; synthesize ONLY the targeted small module in raw machine code.\n",
+                );
+                out.push_str(&format!("- Import table address: 0x{import_addr:x}\n"));
+                if target_tuple.starts_with("aarch64/") {
+                    if import_addr == DEFAULT_MACOS_IMPORT_TABLE_ADDR as u64 {
+                        out.push_str(
+                            "- AArch64 import call sequence (slot k): `movz x16, #0x80, lsl #32; movk x16, #0xf, lsl #16; ldr x16, [x16, #8*k]; blr x16` (save/restore x30 around BLR).\n",
+                        );
+                    } else {
+                        out.push_str(&format!(
+                            "- AArch64 import call sequence (slot k): load 0x{import_addr:x} into x16 (e.g. `movz`/`movk`), then `ldr x16, [x16, #8*k]; blr x16` (save/restore x30 around BLR).\n"
+                        ));
+                    }
+                } else if target_tuple.starts_with("x86_64/") {
+                    out.push_str(&format!(
+                        "- x86-64 import call sequence (slot k): `mov rax, 0x{import_addr:x}; call qword ptr [rax + 8*k]`.\n"
+                    ));
+                }
+                if let Some(ref entry_sym) = meta.entry_symbol {
+                    out.push_str(&format!("- Entry symbol: `{entry_sym}`\n"));
+                }
+                if !manifest.modules.is_empty() {
+                    out.push_str("- Modules:\n");
+                    for m in &manifest.modules {
+                        let size_desc = std::fs::metadata(&m.path)
+                            .map(|md| format!("{} bytes", md.len()))
+                            .unwrap_or_else(|_| "size unknown".to_string());
+                        let exports_desc = if m.exports.is_empty() {
+                            "(none)".to_string()
+                        } else {
+                            m.exports
+                                .iter()
+                                .map(|(sym, off)| format!("{sym}@0x{off:x}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        };
+                        out.push_str(&format!(
+                            "  * `{}` ({size_desc}): exports=[{exports_desc}]\n",
+                            m.name
+                        ));
+                    }
+                }
+                if !manifest.imports.is_empty() {
+                    out.push_str("- Imports:\n");
+                    for (slot, sym) in &manifest.imports {
+                        out.push_str(&format!("  * slot {slot} -> `{sym}`\n"));
+                    }
+                }
+                if !manifest.monitors.is_empty() {
+                    out.push_str("- Boundary monitors:\n");
+                    for sym in manifest.monitors.keys() {
+                        out.push_str(&format!("  * `{sym}`\n"));
+                    }
+                }
+            }
+        }
     }
 
     out.push_str(
@@ -1203,7 +1652,12 @@ fn build_gate_request(
         .expected_target(target_tuple);
 
     if let Some(ref mod_name) = cfg.module_name {
-        req = req.module(mod_name.clone(), artifact_path);
+        let trimmed = mod_name.trim();
+        if !trimmed.is_empty() {
+            req = req.module(trimmed.to_string(), artifact_path);
+        } else {
+            req = req.artifact(artifact_path);
+        }
     } else {
         req = req.artifact(artifact_path);
     }
@@ -1518,5 +1972,259 @@ mod tests {
         assert!(ss_prompt.contains("Exact required binary length: 56 bytes"));
         assert!(ss_prompt.contains("1f2003d5"));
         assert!(ss_prompt.contains("5f0004eb"));
+    }
+
+    #[test]
+    fn build_option_b_prompt_includes_multimodule_composition_from_link_manifest() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let linked_meta =
+            parse_suite_metadata(&root.join("slots/linked_pipeline/suite.aarch64.toml")).unwrap();
+        let prompt = build_option_b_prompt(
+            "Optimize transform module",
+            "aarch64/raw/apple-arm64/none",
+            Some(&linked_meta),
+        );
+        assert!(prompt.contains("[Multi-Module Composition (mukoz.link/1)]"));
+        assert!(prompt.contains("Multi-Module-First Strategy"));
+        assert!(prompt.contains("0x80000f0000"));
+        assert!(prompt.contains("movz x16, #0x80, lsl #32; movk x16, #0xf, lsl #16"));
+        assert!(prompt.contains("Entry symbol: `main.run`"));
+        assert!(prompt.contains("`main` (32 bytes): exports=[run@0x0]"));
+        assert!(prompt.contains("`transform` (8 bytes): exports=[apply@0x0]"));
+        assert!(prompt.contains("slot 0 -> `transform.apply`"));
+        assert!(prompt.contains("Boundary monitors:"));
+    }
+
+    #[test]
+    fn run_module_requires_module_name_and_repairs_until_verified() {
+        use crate::agent::{BackendCapabilities, BackendHealth};
+        use crate::gate::{DriverCheckOutput, DriverCheckRequest, MukozDriver};
+        use std::sync::Mutex;
+
+        struct MockModuleAgent {
+            captured_prompts: Mutex<Vec<String>>,
+            captured_feedback: Mutex<Vec<Option<String>>>,
+        }
+
+        impl AgentBackend for MockModuleAgent {
+            fn kind(&self) -> BackendKind {
+                BackendKind::Custom("mock-module".to_string())
+            }
+            fn name(&self) -> &str {
+                "mock-module"
+            }
+            fn capabilities(&self) -> BackendCapabilities {
+                BackendCapabilities {
+                    supports_streaming: false,
+                    supports_sessions: true,
+                    protocol: "mock".to_string(),
+                }
+            }
+            fn probe(&self) -> BackendHealth {
+                BackendHealth {
+                    available: true,
+                    binary_path: None,
+                    detail: "mock".to_string(),
+                }
+            }
+            fn synthesize(&self, req: &SynthesisRequest) -> Result<SynthesisResponse, AgentError> {
+                let mut prompts = self.captured_prompts.lock().unwrap();
+                prompts.push(req.prompt.clone());
+                let turn = prompts.len();
+                self.captured_feedback
+                    .lock()
+                    .unwrap()
+                    .push(req.prior_feedback.clone());
+
+                let bytes = if turn == 1 {
+                    // Turn 1: buggy transform (`add x0, x0, #0; ret`)
+                    vec![0x00, 0x00, 0x00, 0x91, 0xc0, 0x03, 0x5f, 0xd6]
+                } else {
+                    // Turn 2: fixed transform (`add x0, x0, x0; ret`)
+                    vec![0x00, 0x00, 0x00, 0x8b, 0xc0, 0x03, 0x5f, 0xd6]
+                };
+                Ok(SynthesisResponse {
+                    backend_kind: self.kind(),
+                    session_id: Some("sess_mod_1".to_string()),
+                    proposed_summary: format!("turn {turn}"),
+                    raw_output: String::new(),
+                    artifact_bytes: Some(bytes),
+                    artifact_path: None,
+                    metadata: BTreeMap::new(),
+                })
+            }
+        }
+
+        struct MockLinkedDriver {
+            seen_fail_fast: Mutex<Vec<bool>>,
+            seen_modules: Mutex<Vec<Vec<(String, PathBuf)>>>,
+        }
+
+        impl MukozDriver for MockLinkedDriver {
+            fn name(&self) -> &str {
+                "mock-linked"
+            }
+            fn platform_probe(&self, _store: &Path) -> Result<String, GateError> {
+                Ok("{}".to_string())
+            }
+            fn platform_qualify(&self, _isa: &str, _store: &Path) -> Result<String, GateError> {
+                Ok("{\"passed\":true}".to_string())
+            }
+            fn check(&self, req: &DriverCheckRequest) -> Result<DriverCheckOutput, GateError> {
+                self.seen_fail_fast.lock().unwrap().push(req.fail_fast);
+                self.seen_modules.lock().unwrap().push(req.modules.clone());
+                assert!(req.artifact.is_none());
+                assert_eq!(req.modules.len(), 1);
+                let (mod_name, mod_path) = &req.modules[0];
+                assert_eq!(mod_name, "transform");
+                let bytes = std::fs::read(mod_path).unwrap();
+                let mod_sha = sha256_hex(&bytes);
+                let is_good = bytes == vec![0x00, 0x00, 0x00, 0x8b, 0xc0, 0x03, 0x5f, 0xd6];
+                let (admission, exit_code, cases_failed, reasons, findings) = if is_good {
+                    ("ACCEPT_WITHIN_SCOPE", 0, 0, "[]", "[]")
+                } else {
+                    (
+                        "REJECT",
+                        11,
+                        1,
+                        r#"["VIOLATED: monitor/transform.apply/doubles"]"#,
+                        r#"[{"counterexample_id":"cx_mod_1","property":"monitor/transform.apply/doubles","case_id":"case_0","detail":{"blame":"callee","violations":[{"return_to":"main+0x18"}]}}]"#,
+                    )
+                };
+                let composite_sha = sha256_hex(format!("composite:{mod_sha}").as_bytes());
+                let data_json = format!(
+                    r#"{{
+                      "run_id": "run_mod",
+                      "assessment": {{
+                        "admission": "{admission}",
+                        "release_authorized": {auth},
+                        "scope": {{
+                          "contract_id": "pipeline.double_inc",
+                          "binding_id": "pipeline.double_inc@macos-aarch64",
+                          "contract_digest": "{cd}",
+                          "binding_digest": "{bd}",
+                          "suite_digest": "{sd}",
+                          "evaluator": "mukoz",
+                          "target": "aarch64/raw/apple-arm64/none",
+                          "artifact": {{
+                            "path": "",
+                            "digest": "{composite_sha}",
+                            "bytes": {len}
+                          }},
+                          "modules": [
+                            {{"name": "main", "base": "0x8000100000", "bytes": 32, "digest": "{main_sha}"}},
+                            {{"name": "transform", "base": "0x8000200000", "bytes": {len}, "digest": "{mod_sha}"}}
+                          ],
+                          "cases_planned": 8,
+                          "cases_completed": 8,
+                          "cases_failed": {cases_failed},
+                          "cases_skipped": 0
+                        }},
+                        "limitations": [],
+                        "reasons": {reasons}
+                      }},
+                      "findings": {findings}
+                    }}"#,
+                    auth = is_good,
+                    cd = "11".repeat(32),
+                    bd = "22".repeat(32),
+                    sd = "33".repeat(32),
+                    main_sha = "44".repeat(32),
+                    len = bytes.len(),
+                );
+                Ok(DriverCheckOutput {
+                    exit_code: Some(exit_code),
+                    raw_stdout: data_json.clone(),
+                    data_json,
+                })
+            }
+            fn show(&self, id: &str, _disasm: bool, _store: &Path) -> Result<String, GateError> {
+                Ok(format!(r#"{{"id":"{id}","disasm":"add x0, x0, #0; ret"}}"#))
+            }
+            fn shrink(
+                &self,
+                id: &str,
+                _budget: Option<usize>,
+                _store: &Path,
+            ) -> Result<String, GateError> {
+                Ok(format!(r#"{{"id":"{id}","input":1}}"#))
+            }
+            fn replay(
+                &self,
+                _id: &str,
+                _artifact: Option<&Path>,
+                _store: &Path,
+            ) -> Result<String, GateError> {
+                Ok("{}".to_string())
+            }
+            fn sfi_check(
+                &self,
+                _artifact: &Path,
+                _profile: Option<&str>,
+            ) -> Result<String, GateError> {
+                Ok(r#"{"allowed":true,"profile":"aarch64-leaf-v1","sha256":"00"}"#.to_string())
+            }
+        }
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let suite = root.join("slots/linked_pipeline/suite.aarch64.toml");
+        let work_dir = std::env::temp_dir().join(format!(
+            "kervex-run-module-unit-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let store_dir = work_dir.join("store");
+
+        let agent = MockModuleAgent {
+            captured_prompts: Mutex::new(Vec::new()),
+            captured_feedback: Mutex::new(Vec::new()),
+        };
+        let gate = VerificationGate::from_driver(MockLinkedDriver {
+            seen_fail_fast: Mutex::new(Vec::new()),
+            seen_modules: Mutex::new(Vec::new()),
+        });
+
+        // Missing module_name must fail closed with InvalidConfig.
+        let cfg_missing = RewriteConfig::new(
+            "pipeline.double_inc",
+            &suite,
+            &store_dir,
+            &work_dir,
+            "Implement transform.apply = x * 2",
+        )
+        .expected_target("aarch64/raw/apple-arm64/none");
+        assert!(matches!(
+            SelfRewritingLoop::run_module(&agent, &gate, &cfg_missing),
+            Err(RewriteError::InvalidConfig(_))
+        ));
+
+        // Scoped module rewrite repairs on turn 2 and verifies module digest.
+        let cfg = cfg_missing.module_name("transform").max_iterations(3);
+        let outcome = SelfRewritingLoop::run_module(&agent, &gate, &cfg).expect("run_module ok");
+        assert_eq!(outcome.module_name, "transform");
+        assert_eq!(outcome.iterations_used, 2);
+        assert_eq!(outcome.session_id.as_deref(), Some("sess_mod_1"));
+        assert_eq!(
+            outcome.artifact_bytes,
+            vec![0x00, 0x00, 0x00, 0x8b, 0xc0, 0x03, 0x5f, 0xd6]
+        );
+        assert_eq!(outcome.artifact_sha256, sha256_hex(&outcome.artifact_bytes));
+        assert_eq!(outcome.gate_report.admission, Admission::AcceptWithinScope);
+        assert_eq!(outcome.history.len(), 2);
+
+        let prompts = agent.captured_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[0].contains("0x80000f0000"));
+        assert!(prompts[0].contains("transform.apply"));
+        assert!(prompts[0].contains("--module transform=<file>"));
+
+        let feedback = agent.captured_feedback.lock().unwrap();
+        assert!(feedback[0].is_none());
+        let fb1 = feedback[1].as_deref().expect("turn 2 feedback");
+        assert!(fb1.contains("blame=callee"));
+        assert!(fb1.contains("Boundary Blame Hint (callee)"));
+        assert!(fb1.contains("return_to=main+0x18"));
+
+        let _ = std::fs::remove_dir_all(&work_dir);
     }
 }

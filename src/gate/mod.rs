@@ -338,10 +338,12 @@ pub struct OptimizeReport {
     pub raw_json: String,
 }
 
-/// Read-only metadata extracted from a `mukoz.suite/1` TOML file.
+/// Read-only metadata extracted from a `mukoz.suite/1` TOML file (and its referenced
+/// `mukoz.binding/1` file when present on disk).
 ///
 /// Relative paths (`contract`, `binding`, `artifact_path`, `base`) are resolved
-/// against `suite_path.parent()`.
+/// against `suite_path.parent()`; `link_path` is resolved relative to `binding`'s
+/// parent directory and lexically normalized.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SuiteMetadata {
     pub suite_id: Option<String>,
@@ -354,6 +356,10 @@ pub struct SuiteMetadata {
     pub base: Option<PathBuf>,
     /// ADR-33 static slot surgery byte window `(offset, len)`.
     pub slot: Option<(usize, usize)>,
+    /// Resolved `mukoz.link/1` manifest path when `binding.toml` declares `link = "..."`.
+    pub link_path: Option<PathBuf>,
+    /// Qualified entry symbol (`"module.symbol"`) when `binding.toml` declares `[entry] kind = "symbol"`.
+    pub entry_symbol: Option<String>,
 }
 
 /// Parse read-only metadata from a `mukoz.suite/1` TOML file (pure `std`, zero external deps).
@@ -544,6 +550,11 @@ pub fn parse_suite_metadata(suite_path: &Path) -> Result<SuiteMetadata, GateErro
         }
     }
 
+    let (link_path, entry_symbol) = match binding.as_deref() {
+        Some(bp) if bp.is_file() => parse_binding_link_and_entry(bp)?,
+        _ => (None, None),
+    };
+
     Ok(SuiteMetadata {
         suite_id,
         contract,
@@ -554,7 +565,114 @@ pub fn parse_suite_metadata(suite_path: &Path) -> Result<SuiteMetadata, GateErro
         sfi_profile,
         base,
         slot,
+        link_path,
+        entry_symbol,
     })
+}
+
+fn parse_binding_link_and_entry(
+    binding_path: &Path,
+) -> Result<(Option<PathBuf>, Option<String>), GateError> {
+    let text = std::fs::read_to_string(binding_path).map_err(|e| {
+        GateError::Io(format!(
+            "failed to read binding file {}: {e}",
+            binding_path.display()
+        ))
+    })?;
+
+    let binding_dir = binding_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty());
+
+    let mut link_path: Option<PathBuf> = None;
+    let mut entry_kind: Option<String> = None;
+    let mut entry_symbol: Option<String> = None;
+    let mut section = String::new();
+
+    for (line_idx, raw_line) in text.lines().enumerate() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            if line.starts_with("[[") && line.ends_with("]]") {
+                section = line[2..line.len() - 2].trim().to_string();
+            } else {
+                section = line[1..line.len() - 1].trim().to_string();
+            }
+            continue;
+        }
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+
+        match section.as_str() {
+            "" if key == "link" => {
+                let s = parse_toml_string(val).map_err(|e| {
+                    GateError::Protocol(format!(
+                        "{}:{}: invalid binding link path: {e}",
+                        binding_path.display(),
+                        line_idx + 1
+                    ))
+                })?;
+                link_path = Some(normalize_lexical_path(&resolve_relative_path(
+                    binding_dir,
+                    &s,
+                )));
+            }
+            "entry" if key == "kind" => {
+                entry_kind = Some(parse_toml_string(val).map_err(|e| {
+                    GateError::Protocol(format!(
+                        "{}:{}: invalid entry.kind: {e}",
+                        binding_path.display(),
+                        line_idx + 1
+                    ))
+                })?);
+            }
+            "entry" if key == "symbol" => {
+                entry_symbol = Some(parse_toml_string(val).map_err(|e| {
+                    GateError::Protocol(format!(
+                        "{}:{}: invalid entry.symbol: {e}",
+                        binding_path.display(),
+                        line_idx + 1
+                    ))
+                })?);
+            }
+            _ => {}
+        }
+    }
+
+    let resolved_symbol = if entry_kind.as_deref() == Some("symbol") {
+        entry_symbol
+    } else {
+        None
+    };
+
+    Ok((link_path, resolved_symbol))
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn parse_toml_string_array(raw: &str) -> Result<Vec<String>, String> {
@@ -2487,5 +2605,37 @@ slot = { offset = 0x40, len = 0x10 }
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_suite_metadata_binding_link_and_entry_symbol() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+        // 1. Linked multi-module suite (`slots/linked_pipeline/suite.aarch64.toml`)
+        let linked_meta =
+            parse_suite_metadata(&root.join("slots/linked_pipeline/suite.aarch64.toml"))
+                .expect("parse linked_pipeline suite metadata");
+        assert_eq!(
+            linked_meta.link_path,
+            Some(root.join("slots/linked_pipeline/link.aarch64.toml"))
+        );
+        assert_eq!(linked_meta.entry_symbol.as_deref(), Some("main.run"));
+
+        // Also verify relative path input normalizes cleanly to `slots/linked_pipeline/link.aarch64.toml`
+        let linked_rel =
+            parse_suite_metadata(Path::new("slots/linked_pipeline/suite.aarch64.toml"))
+                .expect("parse linked_pipeline suite via relative path");
+        assert_eq!(
+            linked_rel.link_path,
+            Some(PathBuf::from("slots/linked_pipeline/link.aarch64.toml"))
+        );
+        assert_eq!(linked_rel.entry_symbol.as_deref(), Some("main.run"));
+
+        // 2. Single-artifact suite (`slots/copy_bounded/suite.aarch64.toml`)
+        let copy_meta =
+            parse_suite_metadata(&root.join("slots/copy_bounded/suite.aarch64.toml"))
+                .expect("parse copy_bounded suite metadata");
+        assert_eq!(copy_meta.link_path, None);
+        assert_eq!(copy_meta.entry_symbol, None);
     }
 }

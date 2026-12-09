@@ -21,7 +21,8 @@ use crate::evolve::{
     validate_editable_path, CoreEvolveConfig, CoreEvolver, DEFAULT_EVOLVE_TURN_TIMEOUT_MS,
 };
 use crate::gate::{parse_suite_metadata, GateRequest, SuiteMetadata, VerificationGate};
-use crate::journal::{hex_encode, JournalEvent};
+use crate::journal::{hex_encode, sha256_hex, JournalEvent};
+use crate::linked::{default_import_table_addr, parse_link_manifest, LinkedAssembly, LinkedError};
 use crate::rewrite::{
     sanitize_untrusted_text, RewriteConfig, RewriteOutcome, SelfRewritingLoop,
 };
@@ -86,6 +87,11 @@ pub struct CatalogSlot {
     pub contract_path: Option<PathBuf>,
     pub binding_path: Option<PathBuf>,
     pub default_artifact_path: Option<PathBuf>,
+    pub link_path: Option<PathBuf>,
+    pub entry_symbol: Option<String>,
+    pub link_modules: Vec<String>,
+    pub import_table_addr: Option<u64>,
+    pub imports_summary: Vec<String>,
     pub regression_var: String,
     pub contract_preview: String,
     pub metadata: SuiteMetadata,
@@ -174,12 +180,43 @@ impl SlotCatalog {
                         .unwrap_or_else(|| "slot.unnamed".to_string())
                 });
 
+            let (link_modules, import_table_addr, imports_summary) =
+                if let Some(ref lp) = metadata.link_path {
+                    if lp.is_file() {
+                        match parse_link_manifest(lp) {
+                            Ok(manifest) => {
+                                let mods: Vec<String> =
+                                    manifest.modules.iter().map(|m| m.name.clone()).collect();
+                                let import_addr = manifest
+                                    .import_table_addr
+                                    .or(Some(default_import_table_addr() as u64));
+                                let imps: Vec<String> = manifest
+                                    .imports
+                                    .iter()
+                                    .map(|(idx, sym)| format!("slot {idx} -> {sym}"))
+                                    .collect();
+                                (mods, import_addr, imps)
+                            }
+                            Err(_) => (Vec::new(), None, Vec::new()),
+                        }
+                    } else {
+                        (Vec::new(), None, Vec::new())
+                    }
+                } else {
+                    (Vec::new(), None, Vec::new())
+                };
+
             let entry = CatalogSlot {
                 slot_id: slot_id.clone(),
                 suite_path,
                 contract_path: metadata.contract.clone(),
                 binding_path: metadata.binding.clone(),
                 default_artifact_path: metadata.artifact_path.clone(),
+                link_path: metadata.link_path.clone(),
+                entry_symbol: metadata.entry_symbol.clone(),
+                link_modules,
+                import_table_addr,
+                imports_summary,
                 regression_var,
                 contract_preview,
                 metadata,
@@ -243,6 +280,7 @@ pub enum LoopAction {
     },
     Rewrite {
         slot_id: String,
+        module_name: Option<String>,
         objective: String,
         verify_input: Option<Vec<u8>>,
     },
@@ -339,6 +377,12 @@ fn interpret_action_value(val: &JsonValue) -> Option<LoopAction> {
                 .unwrap_or_else(|| {
                     format!("Synthesize verified raw machine code for slot '{slot_id}'")
                 });
+            let module_name = obj
+                .get("module")
+                .or_else(|| obj.get("module_name"))
+                .and_then(JsonValue::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             let verify_input =
                 if let Some(hex_s) = obj.get("verify_input_hex").and_then(JsonValue::as_str) {
                     Some(decode_hex_bytes(hex_s)?)
@@ -349,6 +393,7 @@ fn interpret_action_value(val: &JsonValue) -> Option<LoopAction> {
                 };
             Some(LoopAction::Rewrite {
                 slot_id,
+                module_name,
                 objective,
                 verify_input,
             })
@@ -617,6 +662,7 @@ pub struct AgentLoopHost {
     gate: VerificationGate,
     catalog: SlotCatalog,
     config: LoopHostConfig,
+    linked_assemblies: BTreeMap<String, LinkedAssembly>,
     planner_session_id: Option<String>,
     turn_counter: u64,
     last_panic: Option<String>,
@@ -665,6 +711,7 @@ impl AgentLoopHost {
             gate,
             catalog,
             config,
+            linked_assemblies: BTreeMap::new(),
             planner_session_id: None,
             turn_counter: 0,
             last_panic: None,
@@ -897,8 +944,8 @@ impl AgentLoopHost {
                  \x20 /help                            Show this help message\n\
                  \x20 /slots                           List discovered peripheral slots, active generations, and stats\n\
                  \x20 /use <codex|claude|agy>          Switch the active synthesis agent backend\n\
-                 \x20 /call <slot_id> <text|hex:...>   Dispatch a slot under pal_trap with hostcalls & regression capture\n\
-                 \x20 /rewrite <slot_id> <objective>   Run the verified raw-binary self-rewriting loop\n\
+                 \x20 /call <slot_id> <text|hex:...>   Dispatch a slot (native linked u64 or W^X SlotEntryFn)\n\
+                 \x20 /rewrite <slot> [--module <m>] <goal> Run verified raw-binary self-rewrite (hot-swaps module on linked slots)\n\
                  \x20 /import-bundle <dir> [name]      Verify & import a slot audit bundle into slots/ and register it\n\
                  \x20 /evolve-core <goal>              Propose, test, build, and stage a Twin Core upgrade (bypasses NL router)\n\
                  \x20 /journal [n]                     Show the last n audit journal entries (default 10)\n\
@@ -944,14 +991,34 @@ impl AgentLoopHost {
             "/rewrite" => {
                 let mut args = rest.splitn(2, char::is_whitespace);
                 let slot_id = args.next().unwrap_or("").trim();
-                let objective = args.next().unwrap_or("").trim();
+                let tail = args.next().unwrap_or("").trim();
+                let (module_name, objective) = if let Some(after_flag) = tail.strip_prefix("--module")
+                {
+                    let after_ws = after_flag.trim_start();
+                    if after_flag.len() == after_ws.len() {
+                        (None, tail)
+                    } else {
+                        let mut parts = after_ws.splitn(2, char::is_whitespace);
+                        let m = parts.next().unwrap_or("").trim();
+                        let obj = parts.next().unwrap_or("").trim();
+                        if m.is_empty() || obj.is_empty() {
+                            return LoopTurnReport::err(
+                                "rewrite",
+                                "Usage: /rewrite <slot_id> [--module <name>] <objective>",
+                            );
+                        }
+                        (Some(m), obj)
+                    }
+                } else {
+                    (None, tail)
+                };
                 if slot_id.is_empty() || objective.is_empty() {
                     return LoopTurnReport::err(
                         "rewrite",
-                        "Usage: /rewrite <slot_id> <objective>",
+                        "Usage: /rewrite <slot_id> [--module <name>] <objective>",
                     );
                 }
-                self.execute_rewrite(slot_id, objective, None)
+                self.execute_rewrite(slot_id, module_name, objective, None)
             }
             "/import-bundle" => self.execute_import_bundle(rest),
             "/evolve-core" => {
@@ -1043,9 +1110,15 @@ impl AgentLoopHost {
             ),
             LoopAction::Rewrite {
                 slot_id,
+                module_name,
                 objective,
                 verify_input,
-            } => self.execute_rewrite(&slot_id, &objective, verify_input.as_deref()),
+            } => self.execute_rewrite(
+                &slot_id,
+                module_name.as_deref(),
+                &objective,
+                verify_input.as_deref(),
+            ),
             LoopAction::EvolveCore { goal, focus_files } => {
                 self.execute_evolve_core_with_focus(&goal, &focus_files)
             }
@@ -1069,6 +1142,10 @@ impl AgentLoopHost {
                 ),
             );
         };
+
+        if slot_info.link_path.is_some() {
+            return self.execute_linked_dispatch(&slot_info, input_bytes);
+        }
 
         let status = match self.core.slot_status(slot_id) {
             Ok(s) => s,
@@ -1383,18 +1460,98 @@ impl AgentLoopHost {
         }
     }
 
+    fn ensure_linked_assembly(
+        &mut self,
+        slot_info: &CatalogSlot,
+    ) -> Result<&mut LinkedAssembly, String> {
+        let slot_id = slot_info.slot_id.clone();
+        if !self.linked_assemblies.contains_key(&slot_id) {
+            let Some(ref link_path) = slot_info.link_path else {
+                return Err(format!("slot '{slot_id}' has no link manifest"));
+            };
+            let manifest = parse_link_manifest(link_path)
+                .map_err(|e| format!("failed to parse link manifest '{}': {e}", link_path.display()))?;
+            let assembly = LinkedAssembly::load_from_manifest(&manifest, &BTreeMap::new())
+                .map_err(|e| format!("failed to load linked assembly '{slot_id}': {e}"))?;
+            self.linked_assemblies.insert(slot_id.clone(), assembly);
+        }
+        self.linked_assemblies
+            .get_mut(&slot_id)
+            .ok_or_else(|| format!("linked assembly '{slot_id}' unavailable"))
+    }
+
+    fn execute_linked_dispatch(
+        &mut self,
+        slot_info: &CatalogSlot,
+        input_bytes: &[u8],
+    ) -> LoopTurnReport {
+        let arg_u64 = match parse_linked_u64_input(input_bytes) {
+            Ok(v) => v,
+            Err(msg) => return LoopTurnReport::err("call", msg),
+        };
+        let entry_symbol = slot_info
+            .entry_symbol
+            .clone()
+            .unwrap_or_else(|| "main.run".to_string());
+        let timeout_ms = self.config.dispatch_timeout_ms;
+
+        let assembly = match self.ensure_linked_assembly(slot_info) {
+            Ok(a) => a,
+            Err(err) => {
+                if let Some(s) = self.catalog.get_mut(&slot_info.slot_id) {
+                    s.stats.last_error = Some(err.clone());
+                }
+                return LoopTurnReport::err("call", err);
+            }
+        };
+
+        match assembly.call_u64_1(&entry_symbol, arg_u64, timeout_ms) {
+            Ok(result) => {
+                if let Some(s) = self.catalog.get_mut(&slot_info.slot_id) {
+                    s.stats.dispatches += 1;
+                    s.stats.last_error = None;
+                }
+                let mut report = LoopTurnReport::ok(
+                    "call",
+                    format!(
+                        "[linked] {}::{}({}) -> {} (0x{:x})",
+                        slot_info.slot_id, entry_symbol, arg_u64, result, result
+                    ),
+                );
+                report.dispatch_status = Some(result as i64);
+                report.dispatch_output = Some(result.to_string().into_bytes());
+                report
+            }
+            Err(err) => {
+                if let Some(s) = self.catalog.get_mut(&slot_info.slot_id) {
+                    if matches!(err, LinkedError::Trapped(_)) {
+                        s.stats.faults += 1;
+                    }
+                    s.stats.last_error = Some(err.to_string());
+                }
+                LoopTurnReport::err("call", format!("Linked dispatch failed: {err}"))
+            }
+        }
+    }
+
     fn execute_rewrite(
         &mut self,
         slot_id: &str,
+        module_name: Option<&str>,
         objective: &str,
         verify_input: Option<&[u8]>,
     ) -> LoopTurnReport {
-        if self.catalog.get(slot_id).is_none() {
+        let Some(slot_info) = self.catalog.get(slot_id).cloned() else {
             return LoopTurnReport::err(
                 "rewrite",
                 format!("Unknown slot '{slot_id}'. Run /slots to list available slots."),
             );
+        };
+
+        if slot_info.link_path.is_some() {
+            return self.execute_linked_rewrite(&slot_info, module_name, objective, verify_input);
         }
+        let _ = module_name;
 
         match self.run_rewrite_for_slot(slot_id, objective) {
             Ok((gen_id, iters)) => {
@@ -1444,6 +1601,142 @@ impl AgentLoopHost {
             }
             Err(err_msg) => LoopTurnReport::err("rewrite", format!("[DENIED] {err_msg}")),
         }
+    }
+
+    fn execute_linked_rewrite(
+        &mut self,
+        slot_info: &CatalogSlot,
+        requested_module: Option<&str>,
+        objective: &str,
+        verify_input: Option<&[u8]>,
+    ) -> LoopTurnReport {
+        let slot_id = &slot_info.slot_id;
+        let target_module = match requested_module {
+            Some(m) => m.to_string(),
+            None => match select_default_linked_module(slot_info) {
+                Some(m) => m,
+                None => {
+                    return LoopTurnReport::err(
+                        "rewrite",
+                        format!(
+                            "Linked slot '{slot_id}' has no modules declared in its link manifest."
+                        ),
+                    );
+                }
+            },
+        };
+
+        if !slot_info.link_modules.is_empty()
+            && !slot_info.link_modules.iter().any(|m| m == &target_module)
+        {
+            return LoopTurnReport::err(
+                "rewrite",
+                format!(
+                    "Unknown module '{target_module}' for linked slot '{slot_id}' (available: {}).",
+                    slot_info.link_modules.join(", ")
+                ),
+            );
+        }
+
+        let turn_work = self.config.work_dir.join(format!(
+            "turn_{}_{}_{}",
+            self.turn_counter,
+            sanitize_filename(slot_id),
+            sanitize_filename(&target_module)
+        ));
+
+        let mut rw_cfg = RewriteConfig::new(
+            slot_id,
+            &slot_info.suite_path,
+            &self.config.store_dir,
+            &turn_work,
+            objective,
+        )
+        .module_name(&target_module)
+        .max_iterations(self.config.max_iterations)
+        .enable_optimize(self.config.enable_optimize)
+        .optimize_budget(self.config.optimize_budget);
+
+        if let Some(ref cp) = slot_info.contract_path {
+            rw_cfg = rw_cfg.contract_path(cp);
+        }
+        if let Some(ref bp) = slot_info.binding_path {
+            rw_cfg = rw_cfg.binding_path(bp);
+        }
+
+        let outcome = match SelfRewritingLoop::run_module(self.core.agent(), &self.gate, &rw_cfg) {
+            Ok(out) => out,
+            Err(err) => {
+                if let Some(s) = self.catalog.get_mut(slot_id) {
+                    s.stats.last_error = Some(err.to_string());
+                }
+                return LoopTurnReport::err("rewrite", format!("[DENIED] {err}"));
+            }
+        };
+
+        let _ = self.core.record_verification(
+            slot_id,
+            &outcome.artifact_sha256,
+            outcome.gate_report.admission.as_str(),
+            &outcome.gate_report.run_id,
+            format!(
+                "linked module '{}' verified and hot-swapped ({} iteration(s))",
+                outcome.module_name, outcome.iterations_used
+            ),
+        );
+
+        let swapped_sha = {
+            let assembly = match self.ensure_linked_assembly(slot_info) {
+                Ok(a) => a,
+                Err(err) => {
+                    if let Some(s) = self.catalog.get_mut(slot_id) {
+                        s.stats.last_error = Some(err.clone());
+                    }
+                    return LoopTurnReport::err("rewrite", format!("[DENIED] {err}"));
+                }
+            };
+            match assembly.hot_swap_module(&outcome.module_name, &outcome.artifact_bytes) {
+                Ok(sha) => sha,
+                Err(err) => {
+                    if let Some(s) = self.catalog.get_mut(slot_id) {
+                        s.stats.last_error = Some(err.to_string());
+                    }
+                    return LoopTurnReport::err(
+                        "rewrite",
+                        format!("[DENIED] live hot-swap failed: {err}"),
+                    );
+                }
+            }
+        };
+
+        if let Some(s) = self.catalog.get_mut(slot_id) {
+            s.stats.rewrites += 1;
+            s.stats.last_error = None;
+        }
+
+        let mut msg = format!(
+            "[HOT-SWAPPED] Linked slot '{slot_id}' module '{}' (sha256={}..) after {} iteration(s).",
+            outcome.module_name,
+            &swapped_sha[..12.min(swapped_sha.len())],
+            outcome.iterations_used
+        );
+        let mut report = LoopTurnReport::ok("rewrite", "");
+
+        if let Some(input_bytes) = verify_input {
+            let disp = self.execute_linked_dispatch(slot_info, input_bytes);
+            if disp.ok {
+                msg.push_str("\n[verify-dispatch] ");
+                msg.push_str(&disp.output);
+                report.dispatch_status = disp.dispatch_status;
+                report.dispatch_output = disp.dispatch_output;
+            } else {
+                report.ok = false;
+                msg.push_str(&format!("\n[verify-dispatch FAILED] {}", disp.output));
+            }
+        }
+
+        report.output = msg;
+        report
     }
 
     fn run_rewrite_for_slot(
@@ -1533,22 +1826,46 @@ impl AgentLoopHost {
             out.push_str("  (none discovered)\n");
         } else {
             for slot in self.catalog.slots() {
-                let status = self.core.slot_status(&slot.slot_id).ok();
-                let gen_label = match status {
-                    Some(ref s) if s.active_generation == GenerationId::BASELINE => {
-                        "gen-0 (safe-mode baseline, unpromoted)".to_string()
+                if slot.link_path.is_some() {
+                    let entry = slot.entry_symbol.as_deref().unwrap_or("main.run");
+                    let imp_addr = slot
+                        .import_table_addr
+                        .map(|a| format!("{a:#x}"))
+                        .unwrap_or_else(|| "default".to_string());
+                    out.push_str(&format!(
+                        "- {} | type=linked | entry={} | import_table={} | modules=[{}] | dispatches={} faults={} rewrites={}\n",
+                        slot.slot_id,
+                        entry,
+                        imp_addr,
+                        slot.link_modules.join(", "),
+                        slot.stats.dispatches,
+                        slot.stats.faults,
+                        slot.stats.rewrites
+                    ));
+                    if !slot.imports_summary.is_empty() {
+                        out.push_str(&format!(
+                            "  imports: {}\n",
+                            slot.imports_summary.join(", ")
+                        ));
                     }
-                    Some(ref s) => format!("{} (verified)", s.active_generation),
-                    None => "unregistered".to_string(),
-                };
-                out.push_str(&format!(
-                    "- {} | active={} | dispatches={} faults={} rewrites={}\n",
-                    slot.slot_id,
-                    gen_label,
-                    slot.stats.dispatches,
-                    slot.stats.faults,
-                    slot.stats.rewrites
-                ));
+                } else {
+                    let status = self.core.slot_status(&slot.slot_id).ok();
+                    let gen_label = match status {
+                        Some(ref s) if s.active_generation == GenerationId::BASELINE => {
+                            "gen-0 (safe-mode baseline, unpromoted)".to_string()
+                        }
+                        Some(ref s) => format!("{} (verified)", s.active_generation),
+                        None => "unregistered".to_string(),
+                    };
+                    out.push_str(&format!(
+                        "- {} | active={} | dispatches={} faults={} rewrites={}\n",
+                        slot.slot_id,
+                        gen_label,
+                        slot.stats.dispatches,
+                        slot.stats.faults,
+                        slot.stats.rewrites
+                    ));
+                }
                 if !slot.contract_preview.is_empty() {
                     out.push_str("  contract:\n");
                     for line in slot.contract_preview.lines().take(12) {
@@ -1561,12 +1878,13 @@ impl AgentLoopHost {
         }
 
         out.push_str(
-            "\nRespond with a single KERVEX_ACTION JSON object choosing one action:\n\
-             - Dispatch a slot (auto_heal=true promotes gen-0 automatically if needed):\n\
+            "\nMulti-Module-First Strategy: for linked (`type=linked`) slots, prefer targeted single-module rewrites (`\"module\":\"<name>\"`) that reuse existing verified modules through `[imports]` rather than rewriting the whole pipeline.\n\
+             \nRespond with a single KERVEX_ACTION JSON object choosing one action:\n\
+             - Dispatch a slot (auto_heal=true promotes gen-0 automatically if needed; linked slots take decimal/0x u64 input):\n\
                KERVEX_ACTION: {\"action\":\"dispatch\",\"slot_id\":\"<id>\",\"input\":\"<utf8>\",\"auto_heal\":true}\n\
                (or use \"input_hex\":\"<hex>\" for binary input)\n\
-             - Rewrite a slot (and optionally dispatch verify_input afterward):\n\
-               KERVEX_ACTION: {\"action\":\"rewrite\",\"slot_id\":\"<id>\",\"objective\":\"<goal>\",\"verify_input\":\"<optional utf8>\"}\n",
+             - Rewrite a slot or targeted module of a linked slot (and optionally dispatch verify_input afterward):\n\
+               KERVEX_ACTION: {\"action\":\"rewrite\",\"slot_id\":\"<id>\",\"module\":\"<optional module>\",\"objective\":\"<goal>\",\"verify_input\":\"<optional utf8>\"}\n",
         );
         if self.can_advertise_evolve_core() {
             out.push_str(
@@ -1605,6 +1923,58 @@ impl AgentLoopHost {
             return out;
         }
         for slot in self.catalog.slots() {
+            if let Some(ref link_path) = slot.link_path {
+                let entry = slot.entry_symbol.as_deref().unwrap_or("main.run");
+                let imp_addr = slot
+                    .import_table_addr
+                    .map(|a| format!("{a:#x}"))
+                    .unwrap_or_else(|| "default".to_string());
+                let loaded_tag = if self.linked_assemblies.contains_key(&slot.slot_id) {
+                    "loaded"
+                } else {
+                    "lazy"
+                };
+                out.push_str(&format!(
+                    "  - {:<20} type=linked({loaded_tag}) entry={entry} import_table={imp_addr} dispatches={} faults={} rewrites={}",
+                    slot.slot_id,
+                    slot.stats.dispatches,
+                    slot.stats.faults,
+                    slot.stats.rewrites
+                ));
+                if let Some(ref err) = slot.stats.last_error {
+                    out.push_str(&format!(" last_err=\"{}\"", sanitize_untrusted_text(err, 80)));
+                }
+                out.push('\n');
+                let manifest = parse_link_manifest(link_path).ok();
+                let mod_summaries: Vec<String> = slot
+                    .link_modules
+                    .iter()
+                    .map(|name| {
+                        let sha = self
+                            .linked_assemblies
+                            .get(&slot.slot_id)
+                            .and_then(|a| a.module_sha256(name))
+                            .map(str::to_string)
+                            .or_else(|| {
+                                manifest.as_ref().and_then(|m| {
+                                    m.modules
+                                        .iter()
+                                        .find(|ms| &ms.name == name)
+                                        .and_then(|ms| std::fs::read(&ms.path).ok())
+                                        .map(|b| sha256_hex(&b))
+                                })
+                            });
+                        match sha {
+                            Some(s) => format!("{name}({}..)", &s[..12.min(s.len())]),
+                            None => format!("{name}(unloaded)"),
+                        }
+                    })
+                    .collect();
+                if !mod_summaries.is_empty() {
+                    out.push_str(&format!("      modules: {}\n", mod_summaries.join(", ")));
+                }
+                continue;
+            }
             let status = self.core.slot_status(&slot.slot_id).ok();
             let (active, fallback, sha) = match status {
                 Some(s) => (
@@ -2042,6 +2412,47 @@ impl<'a> JsonParser<'a> {
     }
 }
 
+fn parse_linked_u64_input(input_bytes: &[u8]) -> Result<u64, String> {
+    if input_bytes.is_empty() {
+        return Ok(0);
+    }
+    if let Ok(text) = std::str::from_utf8(input_bytes) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(0);
+        }
+        if let Some(hex) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
+            return u64::from_str_radix(hex, 16)
+                .map_err(|e| format!("invalid hex u64 input '{trimmed}': {e}"));
+        }
+        return trimmed
+            .parse::<u64>()
+            .map_err(|e| format!("invalid u64 input '{trimmed}': {e}"));
+    }
+    if input_bytes.len() == 8 {
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(input_bytes);
+        return Ok(u64::from_le_bytes(arr));
+    }
+    Err("linked slot input must be a decimal/0x u64 (or 8-byte LE u64)".to_string())
+}
+
+fn select_default_linked_module(slot: &CatalogSlot) -> Option<String> {
+    let entry_mod = slot
+        .entry_symbol
+        .as_deref()
+        .and_then(|s| s.split('.').next());
+    slot.link_modules
+        .iter()
+        .rev()
+        .find(|m| Some(m.as_str()) != entry_mod)
+        .or_else(|| slot.link_modules.first())
+        .cloned()
+}
+
 fn extract_panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_string()
@@ -2368,8 +2779,21 @@ mod tests {
             ),
             LoopAction::Rewrite {
                 slot_id: "slot.copy_bounded".to_string(),
+                module_name: None,
                 objective: "copy bytes".to_string(),
                 verify_input: Some(b"hi".to_vec()),
+            }
+        );
+
+        assert_eq!(
+            parse_loop_action(
+                "KERVEX_ACTION: {\"action\":\"rewrite\",\"slot_id\":\"pipeline.double_inc\",\"module\":\"transform\",\"objective\":\"triple input\",\"verify_input\":\"21\"}"
+            ),
+            LoopAction::Rewrite {
+                slot_id: "pipeline.double_inc".to_string(),
+                module_name: Some("transform".to_string()),
+                objective: "triple input".to_string(),
+                verify_input: Some(b"21".to_vec()),
             }
         );
 

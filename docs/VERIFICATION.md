@@ -142,9 +142,11 @@ instructions_per_case = 10000
 wall_ms_per_case = 1000
 ```
 
-#### 4. Modular Slots (`mukoz.link/1`) & Template Patching (`[[patch]]`)
+#### 4. Multi-Module-First Slots (`mukoz.link/1`, Default Growth Strategy) & Template Patching (`[[patch]]`)
 
-- **Modular Programs (`mukoz.link/1`):** Larger peripheral subsystems can be split into up to 16 modules (up to 1 MiB each) communicating through a read-only import table (`0x000f_0000` by default on `linux-x86_64`, or `import_table_addr = 0x80000f0000` on `macos-aarch64` above `__PAGEZERO` so the exact same verified modules map and execute natively via `src/linked.rs` / `kervex run-linked`). `[monitors]` binds callee suites to exported symbols so `mukoz check --module <name>=<file>` checks one replaced module in context and assigns blame (`link.<symbol>.requires` = caller; `link.<symbol>.ensures` / `link.<symbol>.abi` = callee).
+- **Multi-Module-First Composition (`mukoz.link/1`):** Kervex treats multi-module composition as the default periphery growth strategy (with single-binary slots as the 1-module base case). Up to 16 small, focused modules (up to 1 MiB each) reuse already-verified siblings through a read-only import table (`0x000f_0000` by default on `linux-x86_64`, or `import_table_addr = 0x80000f0000` on `macos-aarch64` above `__PAGEZERO` so the exact same verified modules map and execute natively via `src/linked.rs` / `kervex run-linked` / REPL `/call <linked_slot> <u64>`).
+  - `gate::parse_suite_metadata` automatically resolves `SuiteMetadata.{link_path, entry_symbol}` from `binding.toml`, and `build_option_b_prompt` embeds `[Multi-Module Composition (mukoz.link/1)]` (import table address, exact AArch64/x86-64 indirect-call sequences, existing module byte sizes & exports, `[imports]`, and `[monitors]`) so Growth Drivers synthesize **only** the targeted small module in raw machine code.
+  - `[monitors]` binds callee suites to exported symbols so `SelfRewritingLoop::run_module` (`kervex rewrite --module <name>` / REPL `/rewrite <slot_id> [--module <name>] <objective>`, forwarding `--module <name>=<file>` and optional `--policy <file>` to `mukoz check`) verifies the replaced module in context, feeds back precise `caller` (`link.<symbol>.requires`) vs. `callee` (`link.<symbol>.ensures` / `link.<symbol>.abi`) blame with `return_to`, checks `scope.modules[]` SHA-256 parity with TOCTOU re-read, and hands the verified bytes to `LinkedAssembly::hot_swap_module`.
 - **Per-Case Template Patching (`[[patch]]`):** For routines parameterized by compile-time immediates or jump offsets, `binding.toml` can declare `[[patch]]` rules (`aarch64_add_imm12`, `aarch64_movz_movk64`, `aarch64_b_imm26`, `u32_le`, `u64_le`) swept across contract inputs; out-of-range values fail closed (`PATCH_OUT_OF_RANGE` -> `HOLD`).
 
 ---
@@ -223,13 +225,14 @@ Three cross-platform reference slots verified against `mukoz check --gate` on bo
 ## Agent Refinement & Regression Feedback Loop
 
 ```text
-  Agent proposes candidate binary
+  Agent proposes candidate binary (single module via --module, or 1-module --artifact)
          |
          v
-  [Fast loop] mukoz check <suite> --artifact <cand> --fail-fast
+  [Fast loop] mukoz check <suite> (--module <m>=<cand> | --artifact <cand>) --fail-fast
     |
     |-- REJECT --> Auto-stored in .mukoz/regressions/<contract>/<target>/
     |              Core runs: mukoz show <id> --disasm / mukoz shrink <id>
+    |              (surfaces [monitors] caller/callee blame & return_to)
     |              Agent fixes binary & verifies with: mukoz replay <id> --artifact <fixed>
     |
     '-- ACCEPT_WITHIN_SCOPE (on --fail-fast)
@@ -240,7 +243,8 @@ Three cross-platform reference slots verified against `mukoz check --gate` on bo
          v
   [Gate] Full mukoz check (NO --fail-fast, --gate) or mukoz::api::check
          |
-         |-- ACCEPT_WITHIN_SCOPE --> Core verifies scope digests -> Stage & Swap
+         |-- ACCEPT_WITHIN_SCOPE --> Core verifies scope digests (incl. scope.modules[])
+         |                           -> Stage & Swap (LinkedAssembly::hot_swap_module / SlotRegistry)
          |                                                            |
          '-- HOLD / REJECT --> Deny                                   v
                                                               Runtime Monitor (pal_trap)

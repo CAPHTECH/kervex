@@ -692,6 +692,8 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
     let mut mukoz_bin: Option<PathBuf> = None;
     let mut max_iters: usize = 5;
     let mut enable_optimize = false;
+    let mut module_name: Option<String> = None;
+    let mut policy: Option<PathBuf> = None;
     let mut prompt = "Synthesize raw machine code bytes satisfying the contract and binding."
         .to_string();
 
@@ -775,6 +777,20 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
                 }
             },
             "--optimize" => enable_optimize = true,
+            "--module" => match next_arg(args, &mut i, "--module") {
+                Ok(v) => module_name = Some(v.to_string()),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--policy" => match next_arg(args, &mut i, "--policy") {
+                Ok(v) => policy = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
             "--prompt" => match next_arg(args, &mut i, "--prompt") {
                 Ok(v) => prompt = v.to_string(),
                 Err(e) => {
@@ -784,7 +800,7 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
             },
             "-h" | "--help" => {
                 println!(
-                    "USAGE: kervex rewrite --slot <id> --suite <suite.toml> [--contract <file>] [--binding <file>] [--backend codex|claude|agy] [--store <dir>] [--journal <dir>] [--work-dir <dir>] [--mukoz <bin>] [--max-iters N] [--optimize] [--prompt \"...\"]"
+                    "USAGE: kervex rewrite --slot <id> --suite <suite.toml> [--module <name>] [--policy <file>] [--contract <file>] [--binding <file>] [--backend codex|claude|agy] [--store <dir>] [--journal <dir>] [--work-dir <dir>] [--mukoz <bin>] [--max-iters N] [--optimize] [--prompt \"...\"]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -852,48 +868,98 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
     if let Some(b) = binding {
         cfg = cfg.binding_path(b);
     }
+    if let Some(ref m) = module_name {
+        cfg = cfg.module_name(m);
+    }
+    if let Some(p) = policy {
+        cfg = cfg.policy_path(p);
+    }
 
     let gate = make_cli_gate(mukoz_bin.as_deref());
-    let code = match SelfRewritingLoop::run_with_core_agent(&core, &gate, &cfg) {
-        Ok(RewriteOutcome::Promoted {
-            promotion,
-            iterations_used,
-            artifact_path,
-            optimized,
-            ..
-        }) => {
-            println!(
-                "[PROMOTED] Slot '{}' -> {} after {} iteration(s) via {}",
-                promotion.slot_id,
-                promotion.generation.id,
-                iterations_used,
-                core.agent().name()
-            );
-            println!("Artifact Path:      {}", artifact_path.display());
-            if let Some(opt) = optimized {
-                println!(
-                    "Optimized:          {:?} -> {:?} bytes (checks={:?})",
-                    opt.seed_bytes, opt.best_bytes, opt.checks_used
+    let code = if module_name.is_some() {
+        match SelfRewritingLoop::run_module(core.agent(), &gate, &cfg) {
+            Ok(outcome) => {
+                let _ = core.record_verification(
+                    &slot_id,
+                    &outcome.artifact_sha256,
+                    outcome.gate_report.admission.as_str(),
+                    &outcome.gate_report.run_id,
+                    format!(
+                        "module '{}' verified via kervex rewrite --module ({} iteration(s))",
+                        outcome.module_name, outcome.iterations_used
+                    ),
                 );
+                println!(
+                    "[VERIFIED MODULE] Slot '{}' module '{}' after {} iteration(s) via {}",
+                    slot_id,
+                    outcome.module_name,
+                    outcome.iterations_used,
+                    core.agent().name()
+                );
+                println!("Module SHA-256:     {}", outcome.artifact_sha256);
+                println!("Artifact Path:      {}", outcome.artifact_path.display());
+                print_gate_report(&outcome.gate_report);
+                ExitCode::SUCCESS
             }
-            print_gate_report(&promotion.report);
-            ExitCode::SUCCESS
-        }
-        Err(RewriteError::NonRecoverableHold { reasons, report, .. }) => {
-            print_gate_report(&report);
-            eprintln!("[HOLD] Non-recoverable hold: {}", reasons.join(", "));
-            ExitCode::from(10)
-        }
-        Err(RewriteError::Gate(gate_err)) => {
-            if let Some(report) = gate_err.report() {
-                print_gate_report(report);
+            Err(RewriteError::NonRecoverableHold { reasons, report, .. }) => {
+                print_gate_report(&report);
+                eprintln!("[HOLD] Non-recoverable hold: {}", reasons.join(", "));
+                ExitCode::from(10)
             }
-            eprintln!("[DENIED] {gate_err}");
-            exit_code_for_gate_error(&gate_err)
+            Err(RewriteError::Gate(gate_err)) => {
+                if let Some(report) = gate_err.report() {
+                    print_gate_report(report);
+                }
+                eprintln!("[DENIED] {gate_err}");
+                exit_code_for_gate_error(&gate_err)
+            }
+            Err(err) => {
+                eprintln!("[FAIL] module rewrite failed: {err}");
+                ExitCode::FAILURE
+            }
         }
-        Err(err) => {
-            eprintln!("[FAIL] rewrite failed: {err}");
-            ExitCode::FAILURE
+    } else {
+        match SelfRewritingLoop::run_with_core_agent(&core, &gate, &cfg) {
+            Ok(RewriteOutcome::Promoted {
+                promotion,
+                iterations_used,
+                artifact_path,
+                optimized,
+                ..
+            }) => {
+                println!(
+                    "[PROMOTED] Slot '{}' -> {} after {} iteration(s) via {}",
+                    promotion.slot_id,
+                    promotion.generation.id,
+                    iterations_used,
+                    core.agent().name()
+                );
+                println!("Artifact Path:      {}", artifact_path.display());
+                if let Some(opt) = optimized {
+                    println!(
+                        "Optimized:          {:?} -> {:?} bytes (checks={:?})",
+                        opt.seed_bytes, opt.best_bytes, opt.checks_used
+                    );
+                }
+                print_gate_report(&promotion.report);
+                ExitCode::SUCCESS
+            }
+            Err(RewriteError::NonRecoverableHold { reasons, report, .. }) => {
+                print_gate_report(&report);
+                eprintln!("[HOLD] Non-recoverable hold: {}", reasons.join(", "));
+                ExitCode::from(10)
+            }
+            Err(RewriteError::Gate(gate_err)) => {
+                if let Some(report) = gate_err.report() {
+                    print_gate_report(report);
+                }
+                eprintln!("[DENIED] {gate_err}");
+                exit_code_for_gate_error(&gate_err)
+            }
+            Err(err) => {
+                eprintln!("[FAIL] rewrite failed: {err}");
+                ExitCode::FAILURE
+            }
         }
     };
 

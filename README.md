@@ -61,7 +61,7 @@ By design, `mukoz` is an evidence engine—its `release_authorized` flag is alwa
 
 ## Core Principles
 
-- **Minimal TCB:** Keep the Trusted Core small, auditable, and strictly off-limits to agent self-modification. Complexity lives in replaceable peripheral slots (`[artifact] base` + `slot`, standalone raw routines, or `mukoz.link/1` modules).
+- **Minimal TCB & Multi-Module-First Periphery:** Keep the Trusted Core small, auditable, and strictly off-limits to agent self-modification. Complexity grows in the periphery **Multi-Module-First (`mukoz.link/1`)**—preferring small, composable modules connected through a read-only import table (`[imports]`), verified with boundary `[monitors]`, and hot-swapped individually via `--module <name>=<file>` (`LinkedAssembly::hot_swap_module`), while single-binary routines and ADR-33 `[artifact] base` + `slot` patches serve as the 1-module base case.
 - **Fail-Closed Verification:** No peripheral artifact is staged or promoted unless `mukoz` returns `ACCEPT_WITHIN_SCOPE` (exit `0` under `--gate`). Both `REJECT` (exit `11`) and `HOLD` (exit `10`), as well as load-time errors such as `SFI_VIOLATION` or `SLOT_MISMATCH` (exit `2`), block admission.
 - **Evidence vs. Execution Separation:** `mukoz` evaluates enumerated cases and produces scope digests and evidence (`release_authorized: false`); Kervex's Trusted Core owns attestation verification, `W^X` loading, and execution containment.
 - **Thin Platform Abstraction:** Abstract only the minimal OS and ISA primitives (`pal_mem`, `pal_abi`, `pal_trap`, `pal_proc`, `pal_fs`) needed to run identically across **macOS (Apple Silicon / AArch64, `apple-arm64`)** and **x86-64 Linux (`sysv-x86_64`)**.
@@ -124,6 +124,16 @@ cargo run -- promote \
   --store /tmp/kervex-mukoz-store
 
 # Run the autonomous raw-binary self-rewriting loop (Option B: raw machine code only)
+# Multi-Module-First (default strategy): synthesize & verify ONLY one module in a mukoz.link/1 assembly
+cargo run -- rewrite \
+  --slot pipeline.double_inc \
+  --suite slots/linked_pipeline/suite.aarch64.toml \
+  --module transform \
+  --backend codex \
+  --store /tmp/kervex-mukoz-store \
+  --max-iters 5
+
+# Single-binary 1-module base case (also supports --policy <file> and --optimize)
 cargo run -- rewrite \
   --slot slot.copy_bounded \
   --suite slots/copy_bounded/suite.aarch64.toml \
@@ -153,8 +163,8 @@ cargo run -- run --slots-dir slots --backend codex --store /tmp/kervex-mukoz-sto
 Supported flags: `--slots-dir <dir>`, `--backend <codex|claude|agy>`, `--store <dir>`, `--journal <dir>`, `--work-dir <dir>`, `--source-dir <dir>`, `--twin-state <dir>`, `--mukoz <bin>`, `--max-iters <n>`, `--optimize`, `--auto-load`, `--once "<instruction>"`.
 
 Inside the REPL:
-- **Operator commands:** `/help`, `/slots`, `/use <codex|claude|agy>`, `/call <slot_id> <text|hex:...>`, `/rewrite <slot_id> <objective>`, `/import-bundle <bundle_dir> [slot_dir_name] [--verify] [--overwrite]`, `/evolve-core <goal>` (bypasses natural-language routing), `/journal [n]`, `/quit`.
-- **Natural-language instructions:** routed through the active `AgentBackend` into structured actions (`Dispatch` with automatic `mukoz`-gated self-rewrite auto-healing if a slot is still at `gen-0` safe-mode or traps, `Rewrite` with optional immediate verification dispatch, `Status`, or `Respond`).
+- **Operator commands:** `/help`, `/slots`, `/use <codex|claude|agy>`, `/call <slot_id> <text|hex:...>` (or `/call <linked_slot> <n|0x...>` for native `u64` dispatch on `mukoz.link/1` assemblies via `LinkedAssembly`), `/rewrite <slot_id> [--module <name>] <objective>` (on linked multi-module slots, defaults `--module` to the last non-entry module, verifies via `SelfRewritingLoop::run_module`, and hot-swaps live into `LinkedAssembly::hot_swap_module`), `/import-bundle <bundle_dir> [slot_dir_name] [--verify] [--overwrite]`, `/evolve-core <goal>` (bypasses natural-language routing), `/journal [n]`, `/quit`.
+- **Natural-language instructions:** routed through the active `AgentBackend` into structured actions (`Dispatch` with automatic `mukoz`-gated self-rewrite auto-healing if a slot is still at `gen-0` safe-mode or traps, `Rewrite` with optional `module` target and immediate verification dispatch, `Status`, or `Respond`).
 - **Binary overrides:** set `KERVEX_CODEX_BIN`, `KERVEX_CLAUDE_BIN`, or `KERVEX_AGY_BIN` to pin an explicit backend executable path.
 
 ### Live Real-Agent Verification
@@ -242,6 +252,6 @@ Kervex has completed **all roadmap phases (Phase 0 through Phase 4 + Twin Core)*
 - **Phase 2:** Standalone zero-dependency hybrid `mukoz` Verification Gate + excluded `crates/kervex-mukoz-api` companion crate and cross-platform reference slots (`copy_bounded`, `slot_surgery`).
 - **Phase 3 & Live Proof:** Strict Option B raw-binary self-rewriting loop (`kervex rewrite`), C-ABI `HostcallTable`, monotonic `suite.toml` regression capture, persistent `kervex run` REPL, and live real-agent verification against `codex app-server` and `claude`.
 - **Twin Core:** Immutable Micro-Supervisor (`kervex-supervisor`) managing A/B Core slots with preflight checks, TOCTOU SHA-256 verification, readiness watchdog, and automatic fallback relaunch.
-- **Phase 4:** Multi-module `mukoz.link/1` + `[monitors]` boundary blame (`slots/linked_pipeline`), OS-isolated worker execution (`pal::trap::isolated_call` with macOS Seatbelt deny-default & Linux `SECCOMP_MODE_STRICT`), and `kervex audit` / `export-bundle` / `verify-bundle` tooling.
+- **Phase 4:** Multi-Module-First periphery default (`mukoz.link/1` + `[monitors]` boundary blame in `slots/linked_pipeline`, `SelfRewritingLoop::run_module`, `kervex rewrite --module/--policy`, and REPL `/rewrite [--module]` + `/call <u64>` live `LinkedAssembly::hot_swap_module`), OS-isolated worker execution (`pal::trap::isolated_call` with macOS Seatbelt deny-default & Linux `SECCOMP_MODE_STRICT`), and `kervex audit` / `export-bundle` / `verify-bundle` / `import-bundle` tooling.
 
 See [ROADMAP.md](docs/ROADMAP.md) for the full breakdown.
