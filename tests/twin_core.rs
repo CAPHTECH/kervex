@@ -12,7 +12,8 @@
 
 use kervex::journal::sha256_hex;
 use kervex::twin::{
-    CoreAttestationSpec, CoreSlot, PreflightPolicy, SuperviseOutcome, TwinError, TwinSupervisor,
+    CoreAttestationSpec, CoreSlot, PreflightPolicy, SuperviseLoopOptions, SuperviseOutcome,
+    TwinError, TwinSupervisor,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -607,4 +608,184 @@ fn test_9_interactive_mode_promotes_and_forwards_stdin() {
     assert_eq!(reloaded.status().active_slot, CoreSlot::B);
     assert_eq!(reloaded.status().pending_slot, None);
     assert_eq!(reloaded.status().total_promotions, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Test 10: Layer 2 auto-recover rolls back B -> A on post-boot crash (exit 101)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_10_auto_recover_rolls_back_on_post_boot_crash() {
+    let tmp = TempDirGuard::new("t10-auto-recover-rb");
+    let state_dir = tmp.path().join("twin_state");
+
+    // Slot A: always healthy (writes ready token and exits 0).
+    let core_a = make_healthy_core_script(tmp.path(), "core_a.sh", "core-a-good");
+
+    // Slot B: passes self-test, boots cleanly on "boot-ok" (so BootCommitted succeeds!),
+    // then crashes post-boot with exit 101 when invoked with "post-boot-crash".
+    let core_b = write_exec_script(
+        tmp.path(),
+        "core_b_flaky.sh",
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"self-test\" ]; then\n\
+           exit 0\n\
+         fi\n\
+         if [ -n \"$KERVEX_TWIN_READY_FILE\" ] && [ -n \"$KERVEX_TWIN_TOKEN\" ]; then\n\
+           printf '%s\\n' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\n\
+         fi\n\
+         if [ \"$1\" = \"post-boot-crash\" ]; then\n\
+           echo \"simulated post-boot panic in slot B\" >&2\n\
+           exit 101\n\
+         fi\n\
+         echo \"label=core-b-ok slot=$KERVEX_TWIN_SLOT gen=$KERVEX_TWIN_GENERATION\"\n\
+         exit 0\n",
+    );
+
+    let mut sup = TwinSupervisor::init(&state_dir, &core_a, "v1 good").expect("init slot A");
+    sup.stage_candidate(&core_b, "v2 flaky", &PreflightPolicy::default())
+        .expect("stage slot B");
+
+    // 1. Promote Slot B cleanly -> BootCommitted!
+    let boot = sup
+        .supervise_launch(&["boot-ok".to_string()], 3_000)
+        .expect("promote slot B");
+    assert!(matches!(
+        boot,
+        SuperviseOutcome::Promoted {
+            slot: CoreSlot::B,
+            exit_code: 0,
+            ..
+        }
+    ));
+    assert_eq!(sup.status().active_slot, CoreSlot::B);
+    assert_eq!(sup.status().pending_slot, None);
+    assert!(
+        sup.journal_events()
+            .unwrap()
+            .iter()
+            .any(|e| e.contains("\"kind\":\"BootCommitted\"")),
+        "expected BootCommitted before post-boot crash test"
+    );
+
+    // 2. Run committed Slot B with auto-recover enabled -> Slot B exits 101 post-boot ->
+    //    supervisor rolls back B -> A, relaunches Slot A cleanly (exit 0), and logs RuntimeCrashRolledBack!
+    let opts = SuperviseLoopOptions::default()
+        .boot_timeout_ms(3_000)
+        .auto_recover(true)
+        .max_restarts(3);
+    let outcome = sup
+        .supervise_loop(&["post-boot-crash".to_string()], &opts)
+        .expect("supervise_loop should recover from post-boot crash");
+
+    match outcome {
+        SuperviseOutcome::ActiveRan {
+            slot,
+            generation,
+            exit_code,
+            stdout,
+            ..
+        } => {
+            assert_eq!(slot, CoreSlot::A);
+            assert_eq!(generation, 1);
+            assert_eq!(exit_code, 0);
+            assert!(
+                stdout.contains("label=core-a-good slot=A gen=1 args=post-boot-crash"),
+                "expected Slot A fallback output, got: {stdout}"
+            );
+        }
+        other => panic!("expected ActiveRan(A, exit 0) after auto-recover rollback, got {other:?}"),
+    }
+
+    let reloaded = TwinSupervisor::open(&state_dir).expect("reload twin state");
+    assert_eq!(reloaded.status().active_slot, CoreSlot::A);
+    assert_eq!(reloaded.status().total_rollbacks, 1);
+
+    let events = reloaded.journal_events().unwrap();
+    assert!(
+        events.iter().any(|e| {
+            e.contains("\"kind\":\"RuntimeCrashRolledBack\"")
+                && e.contains("\"crashed_slot\":\"B\"")
+                && e.contains("\"rolled_back_to\":\"A\"")
+                && e.contains("\"exit_code\":101")
+                && e.contains("\"restart_count\":1")
+        }),
+        "expected RuntimeCrashRolledBack(B -> A, exit_code=101, restart_count=1) in journal: {events:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 11: Layer 2 auto-recover enforces max_restarts cap (never infinite-loops)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_11_auto_recover_respects_max_restarts_cap() {
+    let tmp = TempDirGuard::new("t11-max-restarts");
+    let state_dir = tmp.path().join("twin_state");
+    let run_log = tmp.path().join("invocations.log");
+
+    // Slot A persistently crashes post-boot with exit 101; no standby Slot B exists.
+    let crashing_core = write_exec_script(
+        tmp.path(),
+        "core_always_crash.sh",
+        &format!(
+            "#!/bin/sh\n\
+             if [ -n \"$KERVEX_TWIN_READY_FILE\" ] && [ -n \"$KERVEX_TWIN_TOKEN\" ]; then\n\
+               printf '%s\\n' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\n\
+             fi\n\
+             echo run >> '{}'\n\
+             echo \"persistent crash\" >&2\n\
+             exit 101\n",
+            run_log.display()
+        ),
+    );
+
+    let mut sup = TwinSupervisor::init(&state_dir, &crashing_core, "crashing v1").expect("init");
+    let opts = SuperviseLoopOptions::default()
+        .boot_timeout_ms(3_000)
+        .auto_recover(true)
+        .max_restarts(2);
+
+    let outcome = sup
+        .supervise_loop(&[], &opts)
+        .expect("supervise_loop should terminate cleanly after max_restarts");
+
+    match outcome {
+        SuperviseOutcome::ActiveRan {
+            slot, exit_code, ..
+        } => {
+            assert_eq!(slot, CoreSlot::A);
+            assert_eq!(exit_code, 101);
+        }
+        other => panic!("expected ActiveRan(A, exit 101) when cap exhausted, got {other:?}"),
+    }
+
+    // 1 initial launch + 2 restarts = exactly 3 total executions.
+    let runs = std::fs::read_to_string(&run_log)
+        .expect("read run log")
+        .lines()
+        .count();
+    assert_eq!(runs, 3, "expected 1 initial launch + 2 restarts = 3 runs");
+
+    let events = sup.journal_events().unwrap();
+    let restart_events: Vec<&String> = events
+        .iter()
+        .filter(|e| e.contains("\"kind\":\"RuntimeCrashRestarted\""))
+        .collect();
+    assert_eq!(
+        restart_events.len(),
+        2,
+        "expected exactly 2 RuntimeCrashRestarted events: {events:?}"
+    );
+    assert!(
+        restart_events[0].contains("\"restart_count\":1")
+            && restart_events[1].contains("\"restart_count\":2"),
+        "expected sequential restart_count 1 and 2: {restart_events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.contains("\"kind\":\"RuntimeCrashRolledBack\"")),
+        "should not roll back when no standby slot exists: {events:?}"
+    );
 }

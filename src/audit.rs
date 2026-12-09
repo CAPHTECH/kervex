@@ -5,7 +5,7 @@
 
 use crate::gate::{
     parse_suite_metadata, verify_attestation, AttestationReport, AttestationRequirement, GateError,
-    ReplayReport, VerificationGate,
+    GateRequest, ReplayReport, VerificationGate,
 };
 use crate::journal::{
     is_valid_sha256_hex, now_unix_ms, sha256_hex, AuditJournal, JournalError, JournalEvent,
@@ -115,6 +115,34 @@ pub struct BundleVerifyReport {
     pub slot_id: String,
     pub files_verified: usize,
     pub findings: Vec<AuditFinding>,
+}
+
+/// Optional live [`VerificationGate`] check executed during [`import_slot_bundle`]
+/// before atomically installing the slot into `slots_dir`.
+pub struct BundleImportVerify<'a> {
+    pub gate: &'a VerificationGate,
+    pub store_dir: &'a Path,
+}
+
+/// Request describing how to import a verified audit bundle into a Kervex `slots/` directory.
+pub struct BundleImportRequest<'a> {
+    pub bundle_dir: PathBuf,
+    pub slots_dir: PathBuf,
+    pub slot_dir_name: Option<String>,
+    pub overwrite: bool,
+    pub verify_gate: Option<BundleImportVerify<'a>>,
+}
+
+/// Result of importing a verified audit bundle via [`import_slot_bundle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleImportReport {
+    pub slot_id: String,
+    pub installed_dir: PathBuf,
+    pub suite_path: PathBuf,
+    pub artifact_path: PathBuf,
+    pub artifact_sha256: String,
+    pub gate_verified: bool,
+    pub files_installed: usize,
 }
 
 /// Errors returned by audit and bundle tooling.
@@ -535,6 +563,308 @@ pub fn verify_slot_bundle(bundle_dir: &Path) -> Result<BundleVerifyReport, Audit
         files_verified,
         findings,
     })
+}
+
+struct TempDirCleanup {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempDirCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempDirCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// Fail-closed import of an exported Kervex audit bundle into `req.slots_dir`.
+///
+/// 1. Verifies every file listed in `bundle_manifest.json` via [`verify_slot_bundle`];
+///    any missing file, path traversal, or SHA-256 mismatch aborts before touching `slots_dir`.
+/// 2. Stages the verified suite, contract, binding, base, and artifact files into a
+///    temporary sibling directory preserving the exact relative paths referenced by
+///    `suite.toml` (so `suite_digest` stays identical and `SlotCatalog::discover` finds
+///    the installed slot immediately).
+/// 3. If `req.verify_gate` is set, executes `VerificationGate::verify_candidate` on the
+///    staged slot before committing; a denied check cleans up the staging directory and
+///    leaves `slots_dir` untouched.
+/// 4. Atomically renames the staging directory into `<slots_dir>/<dir_name>`.
+pub fn import_slot_bundle(req: &BundleImportRequest<'_>) -> Result<BundleImportReport, AuditError> {
+    // Step 1: Fail-closed integrity check BEFORE touching `slots_dir`.
+    let verify_rep = verify_slot_bundle(&req.bundle_dir)?;
+    if !verify_rep.ok {
+        let details: Vec<String> = verify_rep
+            .findings
+            .iter()
+            .map(|f| format!("[{}] {}", f.code, f.detail))
+            .collect();
+        return Err(AuditError::BundleInvalid(format!(
+            "bundle verification failed: {}",
+            details.join("; ")
+        )));
+    }
+
+    let manifest_text = std::fs::read_to_string(req.bundle_dir.join(BUNDLE_MANIFEST_FILENAME))?;
+    let manifest = parse_bundle_manifest(&manifest_text)?;
+
+    let artifact_entry = manifest
+        .files
+        .iter()
+        .find(|f| f.name == "artifact.bin")
+        .ok_or_else(|| {
+            AuditError::BundleInvalid("bundle manifest is missing 'artifact.bin'".to_string())
+        })?;
+    if !manifest.files.iter().any(|f| f.name == "suite.toml") {
+        return Err(AuditError::BundleInvalid(
+            "bundle manifest is missing 'suite.toml'".to_string(),
+        ));
+    }
+
+    let dir_name = match req.slot_dir_name.as_deref() {
+        Some(custom) => {
+            let trimmed = custom.trim();
+            if !is_safe_bundle_filename(trimmed) {
+                return Err(AuditError::BundleInvalid(format!(
+                    "unsafe target slot directory name '{custom}'"
+                )));
+            }
+            trimmed.to_string()
+        }
+        None => sanitize_slot_dir_name(&manifest.slot_id),
+    };
+
+    let target_dir = req.slots_dir.join(&dir_name);
+    if target_dir.exists() && !req.overwrite {
+        return Err(AuditError::BundleInvalid(format!(
+            "target slot directory already exists: {} (enable overwrite to replace)",
+            target_dir.display()
+        )));
+    }
+
+    // Parse suite.toml inside the verified bundle to recover exact relative layout.
+    let bundle_suite_path = req.bundle_dir.join("suite.toml");
+    let suite_meta = parse_suite_metadata(&bundle_suite_path)?;
+
+    let contract_rel = extract_safe_rel_subpath(
+        suite_meta.contract.as_deref(),
+        &req.bundle_dir,
+        Path::new("contract.toml"),
+    )?;
+    let binding_rel = extract_safe_rel_subpath(
+        suite_meta.binding.as_deref(),
+        &req.bundle_dir,
+        Path::new("binding.toml"),
+    )?;
+    let base_rel = extract_safe_rel_subpath(
+        suite_meta.base.as_deref(),
+        &req.bundle_dir,
+        Path::new("base.bin"),
+    )?;
+    let artifact_rel = extract_safe_rel_subpath(
+        suite_meta.artifact_path.as_deref(),
+        &req.bundle_dir,
+        Path::new("artifact.bin"),
+    )?;
+
+    let suite_filename = suite_filename_for_target(&manifest.target);
+
+    // Step 2: Stage into a sibling temp directory inside `slots_dir`.
+    std::fs::create_dir_all(&req.slots_dir)?;
+    let staging_dir = req.slots_dir.join(format!(
+        ".kervex-import-{}-{}-{}",
+        dir_name,
+        std::process::id(),
+        now_unix_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&staging_dir);
+    std::fs::create_dir_all(&staging_dir)?;
+    let mut staging_guard = TempDirCleanup::new(staging_dir.clone());
+
+    let mut files_installed = 0usize;
+
+    let staged_suite_path = staging_dir.join(suite_filename);
+    copy_verified_file(&bundle_suite_path, &staged_suite_path)?;
+    files_installed += 1;
+
+    let staged_artifact_path = staging_dir.join(&artifact_rel);
+    copy_verified_file(&req.bundle_dir.join("artifact.bin"), &staged_artifact_path)?;
+    files_installed += 1;
+
+    if manifest.files.iter().any(|f| f.name == "contract.toml") {
+        copy_verified_file(
+            &req.bundle_dir.join("contract.toml"),
+            &staging_dir.join(&contract_rel),
+        )?;
+        files_installed += 1;
+    }
+    if manifest.files.iter().any(|f| f.name == "binding.toml") {
+        copy_verified_file(
+            &req.bundle_dir.join("binding.toml"),
+            &staging_dir.join(&binding_rel),
+        )?;
+        files_installed += 1;
+    }
+    if manifest.files.iter().any(|f| f.name == "base.bin") {
+        copy_verified_file(&req.bundle_dir.join("base.bin"), &staging_dir.join(&base_rel))?;
+        files_installed += 1;
+    }
+    if manifest.files.iter().any(|f| f.name == "journal_excerpt.jsonl") {
+        copy_verified_file(
+            &req.bundle_dir.join("journal_excerpt.jsonl"),
+            &staging_dir.join("journal_excerpt.jsonl"),
+        )?;
+        files_installed += 1;
+    }
+    copy_verified_file(
+        &req.bundle_dir.join(BUNDLE_MANIFEST_FILENAME),
+        &staging_dir.join(BUNDLE_MANIFEST_FILENAME),
+    )?;
+    files_installed += 1;
+
+    // Step 3: Optional live VerificationGate admission check before atomic install.
+    let mut gate_verified = false;
+    if let Some(ref verify) = req.verify_gate {
+        let gate_req =
+            GateRequest::new(&staged_suite_path, verify.store_dir).artifact(&staged_artifact_path);
+        verify.gate.verify_candidate(&gate_req)?;
+        gate_verified = true;
+    }
+
+    // Step 4: Atomically move staging_dir -> target_dir.
+    if target_dir.exists() {
+        let backup_dir = req.slots_dir.join(format!(
+            ".kervex-import-bak-{}-{}-{}",
+            dir_name,
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&backup_dir);
+        std::fs::rename(&target_dir, &backup_dir).map_err(|e| {
+            AuditError::Io(format!(
+                "failed to back up existing slot dir '{}': {e}",
+                target_dir.display()
+            ))
+        })?;
+        if let Err(err) = std::fs::rename(&staging_dir, &target_dir) {
+            let _ = std::fs::rename(&backup_dir, &target_dir);
+            return Err(AuditError::Io(format!(
+                "failed to install imported slot into '{}': {err}",
+                target_dir.display()
+            )));
+        }
+        let _ = std::fs::remove_dir_all(&backup_dir);
+    } else {
+        std::fs::rename(&staging_dir, &target_dir).map_err(|e| {
+            AuditError::Io(format!(
+                "failed to install imported slot into '{}': {e}",
+                target_dir.display()
+            ))
+        })?;
+    }
+
+    staging_guard.disarm();
+
+    Ok(BundleImportReport {
+        slot_id: manifest.slot_id,
+        suite_path: target_dir.join(suite_filename),
+        artifact_path: target_dir.join(&artifact_rel),
+        installed_dir: target_dir,
+        artifact_sha256: artifact_entry.sha256.clone(),
+        gate_verified,
+        files_installed,
+    })
+}
+
+fn copy_verified_file(src: &Path, dst: &Path) -> Result<(), AuditError> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let bytes = std::fs::read(src).map_err(|e| {
+        AuditError::Io(format!(
+            "failed to read verified bundle file '{}': {e}",
+            src.display()
+        ))
+    })?;
+    pal::fs::atomic_write(dst, &bytes)?;
+    Ok(())
+}
+
+fn extract_safe_rel_subpath(
+    resolved: Option<&Path>,
+    base_dir: &Path,
+    default_rel: &Path,
+) -> Result<PathBuf, AuditError> {
+    let Some(path) = resolved else {
+        return Ok(default_rel.to_path_buf());
+    };
+    let rel = path.strip_prefix(base_dir).map_err(|_| {
+        AuditError::BundleInvalid(format!(
+            "suite.toml path '{}' escapes bundle root",
+            path.display()
+        ))
+    })?;
+    let mut normalized = PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => normalized.push(seg),
+            std::path::Component::CurDir => {}
+            _ => {
+                return Err(AuditError::BundleInvalid(format!(
+                    "suite.toml path '{}' contains forbidden traversal component",
+                    rel.display()
+                )));
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Ok(default_rel.to_path_buf());
+    }
+    Ok(normalized)
+}
+
+fn suite_filename_for_target(target: &str) -> &'static str {
+    let lower = target.to_ascii_lowercase();
+    if lower.contains("arm64") || lower.contains("aarch64") {
+        "suite.aarch64.toml"
+    } else if lower.contains("x86_64") || lower.contains("x64") {
+        "suite.x86_64.toml"
+    } else {
+        match pal::target_info().pal_id {
+            "macos-aarch64" => "suite.aarch64.toml",
+            "linux-x86_64" => "suite.x86_64.toml",
+            _ => "suite.toml",
+        }
+    }
+}
+
+fn sanitize_slot_dir_name(slot_id: &str) -> String {
+    let sanitized: String = slot_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches('_');
+    if trimmed.is_empty() {
+        "imported_slot".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn copy_and_hash(src: &Path, out_dir: &Path, dest_name: &str) -> Result<BundleFileEntry, AuditError> {

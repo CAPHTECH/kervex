@@ -153,7 +153,7 @@ cargo run -- run --slots-dir slots --backend codex --store /tmp/kervex-mukoz-sto
 Supported flags: `--slots-dir <dir>`, `--backend <codex|claude|agy>`, `--store <dir>`, `--journal <dir>`, `--work-dir <dir>`, `--source-dir <dir>`, `--twin-state <dir>`, `--mukoz <bin>`, `--max-iters <n>`, `--optimize`, `--auto-load`, `--once "<instruction>"`.
 
 Inside the REPL:
-- **Operator commands:** `/help`, `/slots`, `/use <codex|claude|agy>`, `/call <slot_id> <text|hex:...>`, `/rewrite <slot_id> <objective>`, `/evolve-core <goal>` (bypasses natural-language routing), `/journal [n]`, `/quit`.
+- **Operator commands:** `/help`, `/slots`, `/use <codex|claude|agy>`, `/call <slot_id> <text|hex:...>`, `/rewrite <slot_id> <objective>`, `/import-bundle <bundle_dir> [slot_dir_name] [--verify] [--overwrite]`, `/evolve-core <goal>` (bypasses natural-language routing), `/journal [n]`, `/quit`.
 - **Natural-language instructions:** routed through the active `AgentBackend` into structured actions (`Dispatch` with automatic `mukoz`-gated self-rewrite auto-healing if a slot is still at `gen-0` safe-mode or traps, `Rewrite` with optional immediate verification dispatch, `Status`, or `Respond`).
 - **Binary overrides:** set `KERVEX_CODEX_BIN`, `KERVEX_CLAUDE_BIN`, or `KERVEX_AGY_BIN` to pin an explicit backend executable path.
 
@@ -182,26 +182,29 @@ target/debug/kervex-supervisor launch --state-dir /tmp/kervex-twin -- twin-statu
 target/debug/kervex-supervisor status --state-dir /tmp/kervex-twin
 target/debug/kervex-supervisor rollback --state-dir /tmp/kervex-twin
 
-# Supervised Core self-evolution: Core A stages Core B via `/evolve-core` (or `kervex evolve-core`),
-# exits with code 75, and `--interactive --follow-handoff` keeps TTY stdin/stdout attached while
-# automatically booting & verifying Slot B
+# Supervised Core self-evolution & 3-Layer Crash Containment:
+# - `--interactive` inherits TTY stdin/stdout for live REPL sessions
+# - `--follow-handoff` automatically boots & verifies a standby Core staged via `/evolve-core` (exit 75)
+# - `--auto-recover` catches post-boot Core crashes, rolls back to the last-known-good Twin Core slot, and restarts
 target/debug/kervex-supervisor launch \
   --state-dir /tmp/kervex-twin \
   --interactive \
   --follow-handoff \
   --max-handoffs 4 \
+  --auto-recover \
+  --max-restarts 3 \
   -- run --slots-dir slots --source-dir . --backend codex
 ```
 
-### Audit & Reproducible Bundle Tooling (`kervex audit`, `export-bundle`, `verify-bundle`)
+### Audit, Component Reuse & Multi-Module Execution (`audit`, `export-bundle`, `import-bundle`, `run-linked`)
 
-Inspect historical Audit Journal & Twin Core provenance, replay counterexamples, check `ssh-keygen -Y` attestations, or export/verify tamper-evident slot evidence bundles:
+Inspect historical Audit Journal & Twin Core provenance, export/import tamper-evident slot bundles across App Seed instances, or execute verified `mukoz.link/1` multi-module assemblies natively with per-module hot-swap:
 
 ```sh
 # Audit journal + Twin Core A/B binary SHA-256 digests
 cargo run -- audit --journal /tmp/kervex-journal --twin-state /tmp/kervex-twin
 
-# Export & independently verify a self-contained slot evidence bundle
+# Export, verify, and import a self-contained slot bundle into another Seed's slots/ dir
 cargo run -- export-bundle \
   --slot slot.copy_bounded \
   --suite slots/copy_bounded/suite.aarch64.toml \
@@ -209,6 +212,16 @@ cargo run -- export-bundle \
   --journal /tmp/kervex-journal \
   --out /tmp/kervex-bundle
 cargo run -- verify-bundle --bundle /tmp/kervex-bundle
+cargo run -- import-bundle \
+  --bundle /tmp/kervex-bundle \
+  --slots-dir /tmp/other-seed/slots \
+  --verify --store /tmp/kervex-mukoz-store
+
+# Execute a verified mukoz.link/1 multi-module assembly natively (uses 0x80000f0000 on macOS arm64)
+cargo run --bin kervex -- run-linked \
+  --link slots/linked_pipeline/link.aarch64.toml \
+  --entry main.run \
+  --arg-u64 21
 ```
 
 ### Optional In-Process `mukoz::api` Fast Path

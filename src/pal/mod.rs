@@ -280,10 +280,108 @@ impl Drop for CodeRegion {
     }
 }
 
+/// Page-aligned non-executable data region supporting fixed-address placement and
+/// `RW <-> RO` protection transitions (used for read-only `mukoz.link/1` import tables).
+#[derive(Debug)]
+pub struct DataRegion {
+    base: *mut u8,
+    size: usize,
+    writable: bool,
+    platform_flags: i32,
+}
+
+unsafe impl Send for DataRegion {}
+unsafe impl Sync for DataRegion {}
+
+impl DataRegion {
+    pub(crate) fn from_raw(base: *mut u8, size: usize, platform_flags: i32) -> Self {
+        Self {
+            base,
+            size,
+            writable: true,
+            platform_flags,
+        }
+    }
+
+    pub(crate) fn base_mut(&mut self) -> *mut u8 {
+        self.base
+    }
+
+    pub(crate) fn set_writable(&mut self, writable: bool) {
+        self.writable = writable;
+    }
+
+    pub(crate) fn take_alloc(&mut self) -> (*mut u8, usize, i32) {
+        let out = (self.base, self.size, self.platform_flags);
+        self.base = ptr::null_mut();
+        self.size = 0;
+        self.writable = false;
+        self.platform_flags = 0;
+        out
+    }
+
+    /// Allocate a page-aligned RW non-executable data region.
+    /// When `hint_addr != 0`, requires exact fixed placement without clobbering existing mappings.
+    pub fn alloc_rw(hint_addr: usize, size: usize) -> Result<Self, PalError> {
+        sys::data_alloc_rw(hint_addr, size)
+    }
+
+    /// Copy bytes into the region while writable (`PROT_READ | PROT_WRITE`).
+    pub fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), PalError> {
+        sys::data_write(self, offset, bytes)
+    }
+
+    /// Transition the region to read-only (`PROT_READ`, strictly non-writable and non-executable).
+    pub fn seal_ro(&mut self) -> Result<(), PalError> {
+        sys::data_seal_ro(self)
+    }
+
+    /// Temporarily restore `PROT_READ | PROT_WRITE` for controlled import-table hot-swap updates.
+    pub fn unseal_rw(&mut self) -> Result<(), PalError> {
+        sys::data_unseal_rw(self)
+    }
+
+    /// Release the underlying OS mapping (idempotent; also invoked automatically on `Drop`).
+    pub fn free(&mut self) -> Result<(), PalError> {
+        sys::data_free(self)
+    }
+
+    pub fn base(&self) -> *const u8 {
+        self.base as *const u8
+    }
+
+    pub fn base_addr(&self) -> usize {
+        self.base as usize
+    }
+
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    pub fn is_writable(&self) -> bool {
+        self.writable
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        if self.base.is_null() || self.size == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.base as *const u8, self.size) }
+        }
+    }
+}
+
+impl Drop for DataRegion {
+    fn drop(&mut self) {
+        let _ = self.free();
+    }
+}
+
 pub mod mem {
     //! `pal_mem` free functions matching `docs/PLATFORM_ABSTRACTION.md`.
 
-    use super::{sys, CodeRegion, PalError};
+    pub use super::{CodeRegion, DataRegion};
+    use super::{sys, PalError};
 
     pub fn page_size() -> usize {
         sys::PAGE_SIZE
@@ -711,6 +809,51 @@ pub fn append_sync(journal_path: &Path, data: &[u8]) -> Result<(), PalError> {
 }
 
 // ---------------------------------------------------------------------------
+// 6. pal_tty — Minimal TTY raw-mode guard for UTF-8/CJK interactive line editing
+// ---------------------------------------------------------------------------
+
+pub mod tty {
+    //! Minimal zero-dependency TTY raw-mode helpers (`isatty`, `tcgetattr`/`tcsetattr`).
+
+    use super::{sys, PalError};
+
+    /// Return `true` iff file descriptor `0` (`stdin`) is connected to a TTY.
+    pub fn is_stdin_tty() -> bool {
+        sys::is_stdin_tty()
+    }
+
+    /// RAII guard that disables `ICANON` and `ECHO` (keeping `ISIG` enabled so Ctrl-C
+    /// works normally, with `VMIN = 1`, `VTIME = 0`) and unconditionally restores the
+    /// saved `termios` state on [`Drop`].
+    #[derive(Debug)]
+    pub struct RawModeGuard {
+        orig: sys::Termios,
+    }
+
+    impl RawModeGuard {
+        /// Enter non-canonical, no-echo TTY mode on stdin if `is_stdin_tty()`.
+        /// Returns `Ok(None)` when stdin is not a TTY (pipes, files, tests).
+        pub fn enter_raw_mode() -> Result<Option<Self>, PalError> {
+            match sys::tty_enter_raw_mode()? {
+                Some(orig) => Ok(Some(Self { orig })),
+                None => Ok(None),
+            }
+        }
+    }
+
+    impl Drop for RawModeGuard {
+        fn drop(&mut self) {
+            sys::tty_restore_mode(&self.orig);
+        }
+    }
+
+    /// Convenience function delegating to [`RawModeGuard::enter_raw_mode`].
+    pub fn enter_raw_mode() -> Result<Option<RawModeGuard>, PalError> {
+        RawModeGuard::enter_raw_mode()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Unit Tests
 // ---------------------------------------------------------------------------
 
@@ -1087,5 +1230,53 @@ mod tests {
             .expect("isolated_call setup ok")
             .expect_err("infinite loop must time out");
         assert_eq!(to.kind, TrapKind::Timeout);
+    }
+
+    #[test]
+    fn test_pal_tty_raw_mode_guard_on_non_tty_or_tty() {
+        // Under cargo test stdin is normally not a TTY; either way enter_raw_mode must
+        // succeed cleanly and restore terminal state on drop without panicking.
+        let guard = tty::enter_raw_mode().expect("enter_raw_mode");
+        assert_eq!(guard.is_some(), tty::is_stdin_tty());
+        drop(guard);
+    }
+
+    #[test]
+    fn test_pal_mem_data_region_fixed_ro_and_unseal() {
+        let info = target_info();
+        let fixed_addr = info.default_code_base + 32 * info.page_size;
+        let mut data = DataRegion::alloc_rw(fixed_addr, info.page_size).expect("alloc data");
+        assert_eq!(data.base_addr(), fixed_addr);
+        assert!(data.is_writable());
+
+        data.write(0, &0x1122_3344_5566_7788u64.to_le_bytes())
+            .expect("write data");
+        data.seal_ro().expect("seal_ro");
+        assert!(!data.is_writable());
+        assert_eq!(
+            &data.as_slice()[..8],
+            &0x1122_3344_5566_7788u64.to_le_bytes()
+        );
+        assert_eq!(data.write(0, &[0u8; 8]), Err(PalError::NotWritable));
+
+        // Hardware write to RO page must fault cleanly under pal_trap
+        let ro_ptr = data.base() as *mut u8;
+        let trap = trap::trap_run(0, || unsafe { std::ptr::write_volatile(ro_ptr, 0x99) })
+            .expect_err("writing sealed RO DataRegion must fault");
+        assert!(matches!(trap.kind, TrapKind::Segv | TrapKind::Bus));
+
+        // Controlled unseal -> rewrite -> reseal works cleanly
+        data.unseal_rw().expect("unseal_rw");
+        assert!(data.is_writable());
+        data.write(0, &0xaabb_ccdd_eeff_0011u64.to_le_bytes())
+            .expect("rewrite data");
+        data.seal_ro().expect("reseal_ro");
+        assert_eq!(
+            &data.as_slice()[..8],
+            &0xaabb_ccdd_eeff_0011u64.to_le_bytes()
+        );
+
+        data.free().expect("free data");
+        data.free().expect("double free data is safe");
     }
 }

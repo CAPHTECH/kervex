@@ -1,0 +1,1018 @@
+//! Runtime `mukoz.link/1` Multi-Module Loader & Per-Module Hot-Swap.
+//!
+//! Maps up to 16 separately compiled/emitted raw machine-code modules into fixed
+//! `W^X` `CodeRegion`s (`code_base + i * 0x10_0000`) connected through a fixed-address
+//! read-only (`PROT_READ`) `DataRegion` import table (`0x80_000f_0000` on `macos-aarch64`,
+//! `0x000f_0000` on `linux-x86_64`), supporting live per-module hot-swapping without
+//! disturbing sibling modules and hardware fault containment via `pal::trap::trap_run`.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use crate::journal::sha256_hex;
+use crate::pal::mem::{CodeRegion, DataRegion};
+use crate::pal::{self, HostCtx, PalError, SlotEntryFn, TrapInfo};
+
+/// Maximum number of modules permitted in a `mukoz.link/1` assembly.
+pub const MAX_LINK_MODULES: usize = 16;
+/// Fixed virtual address stride between adjacent module code slots (1 MiB).
+pub const MODULE_STRIDE: usize = 0x10_0000;
+/// Maximum raw code size per module (1 MiB).
+pub const MAX_MODULE_BYTES: usize = 0x10_0000;
+
+/// Default native-mappable read-only import table address on `macos-aarch64`
+/// (16 KiB aligned, above 4 GiB `__PAGEZERO`, immediately below `CODE_BASE = 0x80_0010_0000`).
+pub const DEFAULT_MACOS_IMPORT_TABLE_ADDR: usize = 0x80_000f_0000;
+/// Default read-only import table address on `linux-x86_64`
+/// (4 KiB aligned, immediately below `CODE_BASE = 0x0010_0000`).
+pub const DEFAULT_LINUX_IMPORT_TABLE_ADDR: usize = 0x000f_0000;
+
+/// Module entry declared under `[[modules]]` in a `mukoz.link/1` manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkModuleSpec {
+    pub name: String,
+    pub path: PathBuf,
+    pub exports: BTreeMap<String, usize>,
+}
+
+/// Parsed `mukoz.link/1` manifest (zero external deps; relative paths resolved
+/// against the manifest's parent directory).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkManifest {
+    pub schema: String,
+    pub import_table_addr: Option<u64>,
+    pub modules: Vec<LinkModuleSpec>,
+    pub imports: BTreeMap<u16, String>,
+    pub monitors: BTreeMap<String, PathBuf>,
+}
+
+/// Errors returned by `parse_link_manifest` and [`LinkedAssembly`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkedError {
+    Io(String),
+    Parse(String),
+    InvalidManifest(String),
+    ImportTableUnmappable {
+        addr: usize,
+        min_addr: usize,
+    },
+    ModuleNotFound(String),
+    SymbolNotFound(String),
+    ModuleTooLarge {
+        module: String,
+        len: usize,
+        max: usize,
+    },
+    Pal(PalError),
+    Trapped(TrapInfo),
+}
+
+impl fmt::Display for LinkedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LinkedError::Io(msg) => write!(f, "linked loader I/O error: {msg}"),
+            LinkedError::Parse(msg) => write!(f, "link manifest parse error: {msg}"),
+            LinkedError::InvalidManifest(msg) => write!(f, "invalid link manifest: {msg}"),
+            LinkedError::ImportTableUnmappable { addr, min_addr } => write!(
+                f,
+                "import table address {addr:#x} cannot be mapped natively on this host (minimum {min_addr:#x})"
+            ),
+            LinkedError::ModuleNotFound(name) => write!(f, "linked module not found: `{name}`"),
+            LinkedError::SymbolNotFound(sym) => write!(f, "linked symbol not found: `{sym}`"),
+            LinkedError::ModuleTooLarge { module, len, max } => write!(
+                f,
+                "module `{module}` size {len} bytes exceeds maximum {max} bytes"
+            ),
+            LinkedError::Pal(err) => write!(f, "PAL error: {err}"),
+            LinkedError::Trapped(info) => write!(f, "linked module trapped: {info}"),
+        }
+    }
+}
+
+impl std::error::Error for LinkedError {}
+
+impl From<PalError> for LinkedError {
+    fn from(err: PalError) -> Self {
+        LinkedError::Pal(err)
+    }
+}
+
+/// Return the default native-mappable import table address for the active host target.
+pub fn default_import_table_addr() -> usize {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        DEFAULT_MACOS_IMPORT_TABLE_ADDR
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        DEFAULT_LINUX_IMPORT_TABLE_ADDR
+    }
+}
+
+/// Parse a `mukoz.link/1` TOML manifest file using pure `std` (zero external deps).
+///
+/// Resolves relative `modules[].path` and `monitors[...]` paths against `path.parent()`.
+pub fn parse_link_manifest(path: &Path) -> Result<LinkManifest, LinkedError> {
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        LinkedError::Io(format!("failed to read link manifest {}: {e}", path.display()))
+    })?;
+    let base_dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+
+    let mut schema = String::new();
+    let mut import_table_addr: Option<u64> = None;
+    let mut modules: Vec<LinkModuleSpec> = Vec::new();
+    let mut imports: BTreeMap<u16, String> = BTreeMap::new();
+    let mut monitors: BTreeMap<String, PathBuf> = BTreeMap::new();
+
+    #[derive(PartialEq, Eq)]
+    enum Section {
+        Top,
+        Module,
+        ModuleExports,
+        Imports,
+        Monitors,
+        Other,
+    }
+    let mut section = Section::Top;
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        if line.starts_with("[[") && line.ends_with("]]") {
+            let hdr = line[2..line.len() - 2].trim();
+            if hdr == "modules" {
+                modules.push(LinkModuleSpec {
+                    name: String::new(),
+                    path: PathBuf::new(),
+                    exports: BTreeMap::new(),
+                });
+                section = Section::Module;
+            } else {
+                section = Section::Other;
+            }
+            continue;
+        }
+
+        if line.starts_with('[') && line.ends_with(']') {
+            let hdr = line[1..line.len() - 1].trim();
+            section = match hdr {
+                "imports" => Section::Imports,
+                "monitors" => Section::Monitors,
+                "modules.exports" => Section::ModuleExports,
+                _ => Section::Other,
+            };
+            continue;
+        }
+
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            return Err(LinkedError::Parse(format!(
+                "{}:{line_no}: expected `key = value`",
+                path.display()
+            )));
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+
+        match section {
+            Section::Top => match key {
+                "schema" => {
+                    schema = parse_toml_string(val).map_err(|e| {
+                        LinkedError::Parse(format!("{}:{line_no}: invalid schema: {e}", path.display()))
+                    })?;
+                }
+                "import_table_addr" => {
+                    import_table_addr = Some(parse_toml_u64(val).map_err(|e| {
+                        LinkedError::Parse(format!(
+                            "{}:{line_no}: invalid import_table_addr: {e}",
+                            path.display()
+                        ))
+                    })?);
+                }
+                _ => {}
+            },
+            Section::Module => {
+                let current = modules.last_mut().ok_or_else(|| {
+                    LinkedError::Parse(format!(
+                        "{}:{line_no}: module field outside [[modules]]",
+                        path.display()
+                    ))
+                })?;
+                match key {
+                    "name" => {
+                        current.name = parse_toml_string(val).map_err(|e| {
+                            LinkedError::Parse(format!(
+                                "{}:{line_no}: invalid module name: {e}",
+                                path.display()
+                            ))
+                        })?;
+                    }
+                    "path" => {
+                        let p = parse_toml_string(val).map_err(|e| {
+                            LinkedError::Parse(format!(
+                                "{}:{line_no}: invalid module path: {e}",
+                                path.display()
+                            ))
+                        })?;
+                        current.path = resolve_relative(base_dir, &p);
+                    }
+                    "exports" => {
+                        current.exports = parse_exports_inline_table(val).map_err(|e| {
+                            LinkedError::Parse(format!(
+                                "{}:{line_no}: invalid exports table: {e}",
+                                path.display()
+                            ))
+                        })?;
+                    }
+                    _ => {}
+                }
+            }
+            Section::ModuleExports => {
+                let current = modules.last_mut().ok_or_else(|| {
+                    LinkedError::Parse(format!(
+                        "{}:{line_no}: [modules.exports] without preceding [[modules]]",
+                        path.display()
+                    ))
+                })?;
+                let sym = parse_toml_key(key);
+                let off = parse_toml_usize(val).map_err(|e| {
+                    LinkedError::Parse(format!(
+                        "{}:{line_no}: invalid export offset for `{sym}`: {e}",
+                        path.display()
+                    ))
+                })?;
+                current.exports.insert(sym, off);
+            }
+            Section::Imports => {
+                let key_str = parse_toml_key(key);
+                let slot_idx = key_str.parse::<u16>().map_err(|_| {
+                    LinkedError::Parse(format!(
+                        "{}:{line_no}: invalid import slot key `{key_str}`",
+                        path.display()
+                    ))
+                })?;
+                let target = parse_toml_string(val).map_err(|e| {
+                    LinkedError::Parse(format!(
+                        "{}:{line_no}: invalid import target: {e}",
+                        path.display()
+                    ))
+                })?;
+                imports.insert(slot_idx, target);
+            }
+            Section::Monitors => {
+                let sym = parse_toml_key(key);
+                let suite = parse_toml_string(val).map_err(|e| {
+                    LinkedError::Parse(format!(
+                        "{}:{line_no}: invalid monitor path for `{sym}`: {e}",
+                        path.display()
+                    ))
+                })?;
+                monitors.insert(sym, resolve_relative(base_dir, &suite));
+            }
+            Section::Other => {}
+        }
+    }
+
+    if schema != "mukoz.link/1" {
+        return Err(LinkedError::InvalidManifest(format!(
+            "unsupported link schema `{schema}` (expected `mukoz.link/1`)"
+        )));
+    }
+
+    Ok(LinkManifest {
+        schema,
+        import_table_addr,
+        modules,
+        imports,
+        monitors,
+    })
+}
+
+struct LoadedModule {
+    name: String,
+    base_addr: usize,
+    exports: BTreeMap<String, usize>,
+    sha256: String,
+    raw_bytes: Vec<u8>,
+    region: CodeRegion,
+}
+
+/// Live natively mapped `mukoz.link/1` multi-module assembly with a read-only
+/// fixed-address import table and live per-module `W^X` hot-swap support.
+pub struct LinkedAssembly {
+    import_table: DataRegion,
+    imports: BTreeMap<u16, String>,
+    modules: Vec<LoadedModule>,
+}
+
+impl LinkedAssembly {
+    /// Load and seal all modules declared in `manifest` (with optional in-memory byte
+    /// overrides in `module_overrides`) into fixed `W^X` `CodeRegion`s plus a sealed
+    /// read-only (`PROT_READ`) `DataRegion` import table.
+    pub fn load_from_manifest(
+        manifest: &LinkManifest,
+        module_overrides: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<Self, LinkedError> {
+        let target = pal::target_info();
+        Self::load_from_manifest_at_base(manifest, module_overrides, target.default_code_base)
+    }
+
+    /// Load a `mukoz.link/1` manifest starting modules at an explicit page-aligned `code_base`.
+    pub fn load_from_manifest_at_base(
+        manifest: &LinkManifest,
+        module_overrides: &BTreeMap<String, Vec<u8>>,
+        code_base: usize,
+    ) -> Result<Self, LinkedError> {
+        if manifest.schema != "mukoz.link/1" {
+            return Err(LinkedError::InvalidManifest(format!(
+                "unsupported schema `{}`",
+                manifest.schema
+            )));
+        }
+        if manifest.modules.is_empty() {
+            return Err(LinkedError::InvalidManifest(
+                "link manifest declares zero modules".to_string(),
+            ));
+        }
+        if manifest.modules.len() > MAX_LINK_MODULES {
+            return Err(LinkedError::InvalidManifest(format!(
+                "link manifest has {} modules (maximum {MAX_LINK_MODULES})",
+                manifest.modules.len()
+            )));
+        }
+
+        let target = pal::target_info();
+        let page_size = target.page_size;
+
+        let import_table_addr = match manifest.import_table_addr {
+            Some(raw) => {
+                let addr = usize::try_from(raw).map_err(|_| {
+                    LinkedError::InvalidManifest(format!("import_table_addr {raw:#x} overflows usize"))
+                })?;
+                if addr < target.min_fixed_addr {
+                    return Err(LinkedError::ImportTableUnmappable {
+                        addr,
+                        min_addr: target.min_fixed_addr,
+                    });
+                }
+                if !addr.is_multiple_of(page_size) {
+                    return Err(LinkedError::InvalidManifest(format!(
+                        "import_table_addr {addr:#x} is not aligned to host page size {page_size:#x}"
+                    )));
+                }
+                addr
+            }
+            None => default_import_table_addr(),
+        };
+
+        let modules_end = code_base
+            .checked_add(manifest.modules.len() * MODULE_STRIDE)
+            .ok_or_else(|| LinkedError::InvalidManifest("module layout address overflow".into()))?;
+        let import_end = import_table_addr
+            .checked_add(page_size)
+            .ok_or_else(|| LinkedError::InvalidManifest("import table address overflow".into()))?;
+        if import_table_addr < modules_end && import_end > code_base {
+            return Err(LinkedError::InvalidManifest(format!(
+                "import_table_addr {import_table_addr:#x} overlaps module code range [{code_base:#x}, {modules_end:#x})"
+            )));
+        }
+
+        // Validate unique module names, read bytes, and validate export offsets BEFORE mapping.
+        let mut seen_names = Vec::with_capacity(manifest.modules.len());
+        let mut staged_inputs: Vec<(&LinkModuleSpec, usize, Vec<u8>)> =
+            Vec::with_capacity(manifest.modules.len());
+
+        for (idx, spec) in manifest.modules.iter().enumerate() {
+            if spec.name.is_empty() {
+                return Err(LinkedError::InvalidManifest(format!(
+                    "module #{idx} has empty name"
+                )));
+            }
+            if seen_names.contains(&spec.name) {
+                return Err(LinkedError::InvalidManifest(format!(
+                    "duplicate module name `{}`",
+                    spec.name
+                )));
+            }
+            seen_names.push(spec.name.clone());
+
+            let bytes = if let Some(ov) = module_overrides.get(&spec.name) {
+                ov.clone()
+            } else {
+                std::fs::read(&spec.path).map_err(|e| {
+                    LinkedError::Io(format!(
+                        "failed to read module `{}` at {}: {e}",
+                        spec.name,
+                        spec.path.display()
+                    ))
+                })?
+            };
+
+            if bytes.is_empty() {
+                return Err(LinkedError::InvalidManifest(format!(
+                    "module `{}` binary is empty",
+                    spec.name
+                )));
+            }
+            if bytes.len() > MAX_MODULE_BYTES {
+                return Err(LinkedError::ModuleTooLarge {
+                    module: spec.name.clone(),
+                    len: bytes.len(),
+                    max: MAX_MODULE_BYTES,
+                });
+            }
+            for (sym, &offset) in &spec.exports {
+                if offset >= bytes.len() {
+                    return Err(LinkedError::InvalidManifest(format!(
+                        "export `{}.{sym}` offset {offset:#x} exceeds module size {}",
+                        spec.name,
+                        bytes.len()
+                    )));
+                }
+            }
+
+            let base_addr = code_base + idx * MODULE_STRIDE;
+            staged_inputs.push((spec, base_addr, bytes));
+        }
+
+        // Validate all import slots resolve to real `module.symbol` exports and fit in one page.
+        let mut resolved_imports: Vec<(usize, usize)> = Vec::with_capacity(manifest.imports.len());
+        for (&slot_idx, target_sym) in &manifest.imports {
+            let byte_off = (slot_idx as usize) * 8;
+            if byte_off + 8 > page_size {
+                return Err(LinkedError::InvalidManifest(format!(
+                    "import slot {slot_idx} offset {byte_off:#x} exceeds page size {page_size:#x}"
+                )));
+            }
+            let (mod_name, sym_name) = split_qualified_symbol(target_sym)?;
+            let Some((spec, base_addr, _)) =
+                staged_inputs.iter().find(|(s, _, _)| s.name == mod_name)
+            else {
+                return Err(LinkedError::SymbolNotFound(target_sym.clone()));
+            };
+            let Some(&exp_off) = spec.exports.get(sym_name) else {
+                return Err(LinkedError::SymbolNotFound(target_sym.clone()));
+            };
+            resolved_imports.push((byte_off, base_addr + exp_off));
+        }
+
+        // Map & seal every module into fixed W^X CodeRegions.
+        let mut loaded_modules = Vec::with_capacity(staged_inputs.len());
+        for (spec, base_addr, bytes) in staged_inputs {
+            let mut region = CodeRegion::alloc_rw(base_addr, bytes.len())?;
+            region.write(0, &bytes)?;
+            region.seal_rx()?;
+            let sha256 = sha256_hex(&bytes);
+            loaded_modules.push(LoadedModule {
+                name: spec.name.clone(),
+                base_addr,
+                exports: spec.exports.clone(),
+                sha256,
+                raw_bytes: bytes,
+                region,
+            });
+        }
+
+        // Map, populate, and seal read-only (PROT_READ) import table DataRegion.
+        let mut import_table = DataRegion::alloc_rw(import_table_addr, page_size)?;
+        for (byte_off, target_addr) in resolved_imports {
+            import_table.write(byte_off, &(target_addr as u64).to_le_bytes())?;
+        }
+        import_table.seal_ro()?;
+
+        Ok(Self {
+            import_table,
+            imports: manifest.imports.clone(),
+            modules: loaded_modules,
+        })
+    }
+
+    /// Replace ONLY `module_name`'s `W^X` `CodeRegion` in place and refresh the read-only
+    /// import table (`unseal_rw` -> rewrite -> `seal_ro`), leaving all other modules untouched.
+    ///
+    /// Returns the new module's lowercase SHA-256 hex digest.
+    pub fn hot_swap_module(
+        &mut self,
+        module_name: &str,
+        new_bytes: &[u8],
+    ) -> Result<String, LinkedError> {
+        let mod_idx = self
+            .modules
+            .iter()
+            .position(|m| m.name == module_name)
+            .ok_or_else(|| LinkedError::ModuleNotFound(module_name.to_string()))?;
+
+        if new_bytes.is_empty() {
+            return Err(LinkedError::InvalidManifest(format!(
+                "replacement binary for `{module_name}` is empty"
+            )));
+        }
+        if new_bytes.len() > MAX_MODULE_BYTES {
+            return Err(LinkedError::ModuleTooLarge {
+                module: module_name.to_string(),
+                len: new_bytes.len(),
+                max: MAX_MODULE_BYTES,
+            });
+        }
+        for (sym, &offset) in &self.modules[mod_idx].exports {
+            if offset >= new_bytes.len() {
+                return Err(LinkedError::InvalidManifest(format!(
+                    "export `{module_name}.{sym}` offset {offset:#x} exceeds replacement size {}",
+                    new_bytes.len()
+                )));
+            }
+        }
+
+        let base_addr = self.modules[mod_idx].base_addr;
+        let old_bytes = self.modules[mod_idx].raw_bytes.clone();
+
+        // Free old mapping at `base_addr` before re-mapping at the same fixed address.
+        self.modules[mod_idx].region.free()?;
+
+        let remap_result = (|| -> Result<CodeRegion, PalError> {
+            let mut region = CodeRegion::alloc_rw(base_addr, new_bytes.len())?;
+            region.write(0, new_bytes)?;
+            region.seal_rx()?;
+            Ok(region)
+        })();
+
+        match remap_result {
+            Ok(new_region) => {
+                let new_sha = sha256_hex(new_bytes);
+                self.modules[mod_idx].region = new_region;
+                self.modules[mod_idx].raw_bytes = new_bytes.to_vec();
+                self.modules[mod_idx].sha256 = new_sha.clone();
+
+                // Controlled import table refresh (`unseal_rw` -> rewrite -> `seal_ro`).
+                self.refresh_import_table()?;
+                Ok(new_sha)
+            }
+            Err(err) => {
+                // Best-effort restore of previous module bytes so the assembly stays intact.
+                if let Ok(mut restored) = CodeRegion::alloc_rw(base_addr, old_bytes.len()) {
+                    if restored.write(0, &old_bytes).is_ok() && restored.seal_rx().is_ok() {
+                        self.modules[mod_idx].region = restored;
+                    }
+                }
+                Err(LinkedError::Pal(err))
+            }
+        }
+    }
+
+    fn refresh_import_table(&mut self) -> Result<(), LinkedError> {
+        let mut updates = Vec::with_capacity(self.imports.len());
+        for (&slot_idx, target_sym) in &self.imports {
+            let addr = self.entry_addr(target_sym)?;
+            updates.push(((slot_idx as usize) * 8, addr));
+        }
+
+        self.import_table.unseal_rw()?;
+        let write_res = (|| -> Result<(), PalError> {
+            for (byte_off, addr) in updates {
+                self.import_table
+                    .write(byte_off, &(addr as u64).to_le_bytes())?;
+            }
+            Ok(())
+        })();
+        let seal_res = self.import_table.seal_ro();
+        write_res?;
+        seal_res?;
+        Ok(())
+    }
+
+    /// Invoke a `bv64 -> bv64` entry symbol (`unsafe extern "C" fn(u64) -> u64`) under
+    /// `pal::trap::trap_run` hardware fault & timeout containment.
+    pub fn call_u64_1(
+        &self,
+        entry_symbol: &str,
+        arg0: u64,
+        timeout_ms: u64,
+    ) -> Result<u64, LinkedError> {
+        let addr = self.entry_addr(entry_symbol)?;
+        let entry: unsafe extern "C" fn(u64) -> u64 =
+            unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(u64) -> u64>(addr) };
+        pal::trap::trap_run(timeout_ms, || unsafe {
+            let ret = entry(arg0);
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            core::arch::asm!("cld", options(nomem, nostack));
+            ret
+        })
+        .map_err(LinkedError::Trapped)
+    }
+
+    /// Invoke a `SlotEntryFn`-shaped entry symbol through `pal::abi::abi_call` under
+    /// `pal::trap::trap_run` hardware fault & timeout containment.
+    ///
+    /// # Safety
+    /// The target entry symbol must conform to the [`SlotEntryFn`] C-ABI contract.
+    pub unsafe fn call_slot_entry(
+        &self,
+        entry_symbol: &str,
+        ctx: *mut HostCtx,
+        input: &[u8],
+        out_buf: &mut [u8],
+        timeout_ms: u64,
+    ) -> Result<i64, LinkedError> {
+        let addr = self.entry_addr(entry_symbol)?;
+        let entry: SlotEntryFn = std::mem::transmute::<usize, SlotEntryFn>(addr);
+        let in_ptr = input.as_ptr();
+        let in_len = input.len();
+        let out_ptr = out_buf.as_mut_ptr();
+        let out_cap = out_buf.len();
+
+        let trapped = pal::trap::trap_run(timeout_ms, || {
+            pal::abi::abi_call(entry, ctx, in_ptr, in_len, out_ptr, out_cap)
+        })
+        .map_err(LinkedError::Trapped)?;
+        trapped.map_err(LinkedError::Pal)
+    }
+
+    pub fn module_sha256(&self, name: &str) -> Option<&str> {
+        self.modules
+            .iter()
+            .find(|m| m.name == name)
+            .map(|m| m.sha256.as_str())
+    }
+
+    pub fn module_base_addr(&self, name: &str) -> Option<usize> {
+        self.modules
+            .iter()
+            .find(|m| m.name == name)
+            .map(|m| m.base_addr)
+    }
+
+    pub fn import_table_addr(&self) -> usize {
+        self.import_table.base_addr()
+    }
+
+    /// Resolve a `"module.symbol"` qualified name to its sealed executable address.
+    pub fn entry_addr(&self, symbol: &str) -> Result<usize, LinkedError> {
+        let (mod_name, sym_name) = split_qualified_symbol(symbol)?;
+        let module = self
+            .modules
+            .iter()
+            .find(|m| m.name == mod_name)
+            .ok_or_else(|| LinkedError::SymbolNotFound(symbol.to_string()))?;
+        let offset = module
+            .exports
+            .get(sym_name)
+            .copied()
+            .ok_or_else(|| LinkedError::SymbolNotFound(symbol.to_string()))?;
+        Ok(module.base_addr + offset)
+    }
+}
+
+fn split_qualified_symbol(symbol: &str) -> Result<(&str, &str), LinkedError> {
+    let Some((m, s)) = symbol.split_once('.') else {
+        return Err(LinkedError::SymbolNotFound(format!(
+            "`{symbol}` (expected `module.symbol`)"
+        )));
+    };
+    if m.is_empty() || s.is_empty() {
+        return Err(LinkedError::SymbolNotFound(symbol.to_string()));
+    }
+    Ok((m, s))
+}
+
+fn resolve_relative(base_dir: Option<&Path>, raw: &str) -> PathBuf {
+    let p = PathBuf::from(raw);
+    if p.is_relative() {
+        if let Some(dir) = base_dir {
+            return dir.join(p);
+        }
+    }
+    p
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (i, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return &line[..i],
+                _ => {}
+            }
+        }
+    }
+    line
+}
+
+fn parse_toml_key(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2 && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\''))) {
+        s[1..s.len() - 1].to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn parse_toml_string(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        return Ok(s[1..s.len() - 1].to_string());
+    }
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let mut out = String::new();
+        let mut chars = s[1..s.len() - 1].chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => return Err(format!("unsupported escape `\\{other}`")),
+                    None => return Err("unterminated escape".to_string()),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Ok(out);
+    }
+    Err(format!("expected quoted string, got `{s}`"))
+}
+
+fn parse_toml_u64(raw: &str) -> Result<u64, String> {
+    let cleaned: String = raw.trim().chars().filter(|&c| c != '_').collect();
+    if let Some(hex) = cleaned
+        .strip_prefix("0x")
+        .or_else(|| cleaned.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16).map_err(|e| format!("invalid hex `{raw}`: {e}"))
+    } else {
+        cleaned
+            .parse::<u64>()
+            .map_err(|e| format!("invalid integer `{raw}`: {e}"))
+    }
+}
+
+fn parse_toml_usize(raw: &str) -> Result<usize, String> {
+    let v = parse_toml_u64(raw)?;
+    usize::try_from(v).map_err(|_| format!("integer `{raw}` overflows usize"))
+}
+
+fn parse_exports_inline_table(raw: &str) -> Result<BTreeMap<String, usize>, String> {
+    let s = raw.trim();
+    let inner = s
+        .strip_prefix('{')
+        .and_then(|x| x.strip_suffix('}'))
+        .ok_or_else(|| format!("expected inline table `{{ ... }}`, got `{s}`"))?;
+    let mut map = BTreeMap::new();
+    for entry in inner.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (k, v) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("expected `symbol = offset`, got `{entry}`"))?;
+        map.insert(parse_toml_key(k), parse_toml_usize(v)?);
+    }
+    Ok(map)
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pal::TrapKind;
+    use std::sync::Mutex;
+
+    // Serialize fixed-address tests so parallel test threads do not collide on fixed VAs.
+    static LINKED_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn native_main_double_inc() -> Vec<u8> {
+        // stp x29, x30, [sp, #-16]! ; mov x29, sp
+        // movz x16, #0x80, lsl #32  ; movk x16, #0x000f, lsl #16
+        // ldr x16, [x16]            ; blr x16
+        // add x0, x0, #1            ; ldp x29, x30, [sp], #16 ; ret
+        [
+            0xa9bf_7bfd_u32,
+            0x9100_03fd,
+            0xd2c0_1010,
+            0xf2a0_01f0,
+            0xf940_0210,
+            0xd63f_0200,
+            0x9100_0400,
+            0xa8c1_7bfd,
+            0xd65f_03c0,
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect()
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn native_transform_x2() -> Vec<u8> {
+        // lsl x0, x0, #1 ; ret
+        [0xd37f_f800_u32, 0xd65f_03c0]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect()
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn native_transform_x3() -> Vec<u8> {
+        // add x0, x0, x0, lsl #1 ; ret
+        [0x8b00_0400_u32, 0xd65f_03c0]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect()
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn native_transform_ill() -> Vec<u8> {
+        // udf #0
+        vec![0x00, 0x00, 0x00, 0x00]
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn native_main_double_inc() -> Vec<u8> {
+        // sub rsp, 8 ; mov eax, 0xf0000 ; call qword ptr [rax] ; add rax, 1 ; add rsp, 8 ; ret
+        vec![
+            0x48, 0x83, 0xec, 0x08, 0xb8, 0x00, 0x00, 0x0f, 0x00, 0xff, 0x10, 0x48, 0x83, 0xc0,
+            0x01, 0x48, 0x83, 0xc4, 0x08, 0xc3,
+        ]
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn native_transform_x2() -> Vec<u8> {
+        // lea rax, [rdi + rdi] ; ret
+        vec![0x48, 0x8d, 0x04, 0x3f, 0xc3]
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn native_transform_x3() -> Vec<u8> {
+        // lea rax, [rdi + rdi*2] ; ret
+        vec![0x48, 0x8d, 0x04, 0x7f, 0xc3]
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn native_transform_ill() -> Vec<u8> {
+        // ud2
+        vec![0x0f, 0x0b]
+    }
+
+    #[test]
+    fn test_parse_link_manifest_reference_linked_pipeline() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let link_path = root.join("slots/linked_pipeline/link.aarch64.toml");
+        let manifest = parse_link_manifest(&link_path).expect("parse link.aarch64.toml");
+
+        assert_eq!(manifest.schema, "mukoz.link/1");
+        assert_eq!(manifest.modules.len(), 2);
+        assert_eq!(manifest.modules[0].name, "main");
+        assert_eq!(manifest.modules[0].exports.get("run"), Some(&0));
+        assert_eq!(manifest.modules[1].name, "transform");
+        assert_eq!(manifest.modules[1].exports.get("apply"), Some(&0));
+        assert_eq!(
+            manifest.imports.get(&0).map(String::as_str),
+            Some("transform.apply")
+        );
+        assert_eq!(
+            manifest.monitors.get("transform.apply"),
+            Some(&root.join("slots/linked_pipeline/transform/suite.aarch64.toml"))
+        );
+    }
+
+    #[test]
+    fn test_linked_assembly_native_exec_hot_swap_and_trap() {
+        let _guard = LINKED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut main_exports = BTreeMap::new();
+        main_exports.insert("run".to_string(), 0);
+        let mut transform_exports = BTreeMap::new();
+        transform_exports.insert("apply".to_string(), 0);
+
+        let mut imports = BTreeMap::new();
+        imports.insert(0, "transform.apply".to_string());
+
+        let manifest = LinkManifest {
+            schema: "mukoz.link/1".to_string(),
+            import_table_addr: Some(default_import_table_addr() as u64),
+            modules: vec![
+                LinkModuleSpec {
+                    name: "main".to_string(),
+                    path: PathBuf::from("main.bin"),
+                    exports: main_exports,
+                },
+                LinkModuleSpec {
+                    name: "transform".to_string(),
+                    path: PathBuf::from("transform.bin"),
+                    exports: transform_exports,
+                },
+            ],
+            imports,
+            monitors: BTreeMap::new(),
+        };
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert("main".to_string(), native_main_double_inc());
+        overrides.insert("transform".to_string(), native_transform_x2());
+
+        let mut assembly =
+            LinkedAssembly::load_from_manifest(&manifest, &overrides).expect("load linked assembly");
+        assert_eq!(assembly.import_table_addr(), default_import_table_addr());
+
+        let main_sha_before = assembly.module_sha256("main").unwrap().to_string();
+        let xform_sha_v1 = assembly.module_sha256("transform").unwrap().to_string();
+
+        // 1. Native two-module execution through read-only import table: 2 * 20 + 1 = 41
+        let r1 = assembly
+            .call_u64_1("main.run", 20, 500)
+            .expect("call main.run v1");
+        assert_eq!(r1, 41);
+
+        // 2. Live per-module hot-swap ONLY `transform` (2*n -> 3*n), leaving `main` untouched!
+        let xform_sha_v2 = assembly
+            .hot_swap_module("transform", &native_transform_x3())
+            .expect("hot_swap_module transform v2");
+        assert_ne!(xform_sha_v2, xform_sha_v1);
+        assert_eq!(assembly.module_sha256("main"), Some(main_sha_before.as_str()));
+
+        // Now `main.run(20)` computes 3 * 20 + 1 = 61!
+        let r2 = assembly
+            .call_u64_1("main.run", 20, 500)
+            .expect("call main.run v2");
+        assert_eq!(r2, 61);
+
+        // 3. Hot-swap a faulting `transform` (`udf #0` / `ud2`) -> contained cleanly via pal_trap!
+        assembly
+            .hot_swap_module("transform", &native_transform_ill())
+            .expect("hot_swap_module fault");
+        let trap_err = assembly
+            .call_u64_1("main.run", 20, 500)
+            .expect_err("faulting callee must be trapped");
+        assert!(matches!(
+            trap_err,
+            LinkedError::Trapped(TrapInfo {
+                kind: TrapKind::Ill,
+                ..
+            })
+        ));
+
+        // 4. Recover by hot-swapping back to valid v2 -> executes cleanly again!
+        assembly
+            .hot_swap_module("transform", &native_transform_x3())
+            .expect("hot_swap_module recover");
+        assert_eq!(assembly.call_u64_1("main.run", 10, 500).unwrap(), 31);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn test_linked_assembly_rejects_low_import_table_on_macos() {
+        let mut exports = BTreeMap::new();
+        exports.insert("run".to_string(), 0);
+        let manifest = LinkManifest {
+            schema: "mukoz.link/1".to_string(),
+            import_table_addr: Some(0x000f_0000), // below macOS 4 GiB __PAGEZERO
+            modules: vec![LinkModuleSpec {
+                name: "main".to_string(),
+                path: PathBuf::from("main.bin"),
+                exports,
+            }],
+            imports: BTreeMap::new(),
+            monitors: BTreeMap::new(),
+        };
+        let mut overrides = BTreeMap::new();
+        overrides.insert("main".to_string(), native_transform_x2());
+
+        let err = match LinkedAssembly::load_from_manifest(&manifest, &overrides) {
+            Ok(_) => panic!("low import table address must fail on macOS"),
+            Err(e) => e,
+        };
+        assert!(matches!(
+            err,
+            LinkedError::ImportTableUnmappable {
+                addr: 0x000f_0000,
+                min_addr: 0x80_0000_0000
+            }
+        ));
+    }
+}

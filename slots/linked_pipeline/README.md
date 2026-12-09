@@ -13,7 +13,7 @@ Demonstrates a two-module peripheral assembly verified with `mukoz.link/1` and b
 - **Link Manifests (`link.aarch64.toml` & `link.x86_64.toml`):**
   - `schema = "mukoz.link/1"`
   - Modules: `main` (`exports = { run = 0 }`) and `transform` (`exports = { apply = 0 }`)
-  - Import table at `0xf0000`: `[imports] 0 = "transform.apply"`
+  - Read-only import table: `import_table_addr = 0x80000f0000` on `macos-aarch64` (16 KiB aligned, above macOS 4 GiB `__PAGEZERO`, natively mappable via `kervex run-linked` and `LinkedAssembly`) and default `0x000f0000` on `linux-x86_64`, with `[imports] 0 = "transform.apply"`
   - Boundary monitor: `[monitors] "transform.apply" = "transform/suite.{aarch64,x86_64}.toml"`
 - **Owner Policy Template (`policy.example.toml`):**
   - Reference `[[native_trial_zones]]` configuration for differential `executors = ["emulated", "native-routine"]` checks.
@@ -26,10 +26,11 @@ Suite: [`suite.aarch64.toml`](./suite.aarch64.toml) | Link: [`link.aarch64.toml`
 
 ### Good Binaries
 
-- `bindings/macos-aarch64/main.bin` (28 bytes, SHA-256 `cdecd5b1...d968c7d3`):
+- `bindings/macos-aarch64/main.bin` (32 bytes, SHA-256 `5bfa3e0b...4017b3a1`):
   ```asm
   stp  x29, x30, [sp, #-16]!
-  movz x16, #0xf, lsl #16      // import table base 0xf0000
+  movz x16, #0x80, lsl #32     // import table base 0x80000f0000 (above macOS __PAGEZERO)
+  movk x16, #0xf, lsl #16
   ldr  x16, [x16, #0]          // slot 0 -> transform.apply
   blr  x16
   add  x0, x0, #1              // 2*n + 1
@@ -47,7 +48,7 @@ Suite: [`suite.aarch64.toml`](./suite.aarch64.toml) | Link: [`link.aarch64.toml`
 | File | Swap Flag | Defect | Expected `mukoz check --gate` |
 | :--- | :--- | :--- | :--- |
 | `mut_bad_transform.bin` (8 B) | `--module transform=...` | Returns `x + 1` instead of `2*x` | Exit `11` — `REJECT`, `link.transform.apply.ensures`, **blame: `callee`** |
-| `mut_bad_caller.bin` (36 B) | `--module main=...` | Adds `0x10000` to `x0` before calling `transform.apply` | Exit `11` — `REJECT`, `link.transform.apply.requires`, **blame: `caller`**, `return_to: "main+0x18"` |
+| `mut_bad_caller.bin` (40 B, SHA-256 `3e32a869...04a0351b`) | `--module main=...` | Adds `0x10000` to `x0` before calling `transform.apply` | Exit `11` — `REJECT`, `link.transform.apply.requires`, **blame: `caller`**, `return_to: "main+0x1c"` |
 
 ---
 
@@ -98,8 +99,14 @@ mukoz check slots/linked_pipeline/suite.aarch64.toml \
   --module transform=slots/linked_pipeline/bindings/macos-aarch64/mut_bad_transform.bin \
   --store "$STORE" --gate
 
-# Caller blame (exit 11, REJECT, link.transform.apply.requires, blame=caller, return_to=main+0x18):
+# Caller blame (exit 11, REJECT, link.transform.apply.requires, blame=caller, return_to=main+0x1c):
 mukoz check slots/linked_pipeline/suite.aarch64.toml \
   --module main=slots/linked_pipeline/bindings/macos-aarch64/mut_bad_caller.bin \
   --store "$STORE" --gate
+
+# Execute the exact verified macOS AArch64 assembly natively via Kervex (returns 2*21 + 1 = 43):
+cargo run --bin kervex -- run-linked \
+  --link slots/linked_pipeline/link.aarch64.toml \
+  --entry main.run \
+  --arg-u64 21
 ```

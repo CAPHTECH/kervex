@@ -29,8 +29,8 @@ use super::posix_common::{
     ISO_FLAG_SANDBOX_APPLIED,
 };
 use super::{
-    CodeRegion, HostCtx, IsolatedCallConfig, IsolatedCallOutcome, PalError, PalTargetInfo,
-    SlotEntryFn, TrapInfo, TrapKind, REGION_FLAG_MACH_VM, REGION_FLAG_MAP_JIT,
+    CodeRegion, DataRegion, HostCtx, IsolatedCallConfig, IsolatedCallOutcome, PalError,
+    PalTargetInfo, SlotEntryFn, TrapInfo, TrapKind, REGION_FLAG_MACH_VM, REGION_FLAG_MAP_JIT,
 };
 
 pub const PAGE_SIZE: usize = 16 * 1024; // 0x4000 (16 KiB)
@@ -66,6 +66,13 @@ const RLIMIT_CPU: i32 = 0;
 const RLIMIT_FSIZE: i32 = 1;
 const RLIMIT_CORE: i32 = 4;
 const PROC_PIDLISTFDS: i32 = 1;
+
+const TTY_ICANON: u64 = 0x100;
+const TTY_ECHO: u64 = 0x8;
+const TTY_ISIG: u64 = 0x80;
+const TTY_VMIN: usize = 16;
+const TTY_VTIME: usize = 17;
+const TCSANOW: i32 = 0;
 
 const PROT_NONE_ALL: i32 = 0x0;
 
@@ -144,6 +151,20 @@ struct ProcFdInfo {
     proc_fdtype: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Termios {
+    pub c_iflag: u64,
+    pub c_oflag: u64,
+    pub c_cflag: u64,
+    pub c_lflag: u64,
+    pub c_cc: [u8; 20],
+    pub c_ispeed: u64,
+    pub c_ospeed: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<Termios>() == 72);
+
 extern "C" {
     static mach_task_self_: MachPort;
 
@@ -186,6 +207,9 @@ extern "C" {
     fn _NSGetEnviron() -> *mut *mut *mut c_char;
     fn sandbox_init(profile: *const c_char, flags: u64, errorbuf: *mut *mut c_char) -> i32;
     fn sandbox_free_error(errorbuf: *mut c_char);
+    fn isatty(fd: i32) -> i32;
+    fn tcgetattr(fd: i32, termios_p: *mut Termios) -> i32;
+    fn tcsetattr(fd: i32, optional_actions: i32, termios_p: *const Termios) -> i32;
 
     fn sigaction(sig: i32, act: *const SigAction, oact: *mut SigAction) -> i32;
     fn sigaltstack(ss: *const StackT, oss: *mut StackT) -> i32;
@@ -452,6 +476,161 @@ pub fn mem_free(region: &mut CodeRegion) -> Result<(), PalError> {
         }
     }
 
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// pal_mem DataRegion (fixed-address RW <-> RO non-executable mapping)
+// ---------------------------------------------------------------------------
+
+pub fn data_alloc_rw(hint_addr: usize, size: usize) -> Result<DataRegion, PalError> {
+    let usable_size = round_up_page(size)?;
+
+    if hint_addr != 0 {
+        if hint_addr < MIN_FIXED_ADDR {
+            return Err(PalError::AddressBelowMin {
+                addr: hint_addr,
+                min: MIN_FIXED_ADDR,
+            });
+        }
+        if !hint_addr.is_multiple_of(PAGE_SIZE) {
+            return Err(PalError::InvalidArgument(
+                "hint_addr must be aligned to 16 KiB page size on macos-aarch64",
+            ));
+        }
+
+        let mut addr = hint_addr as u64;
+        let kr = unsafe {
+            mach_vm_allocate(
+                mach_task_self_,
+                &mut addr,
+                usable_size as u64,
+                VM_FLAGS_FIXED,
+            )
+        };
+        if kr != KERN_SUCCESS {
+            return Err(PalError::FixedPlacementFailed {
+                addr: hint_addr,
+                code: kr,
+            });
+        }
+
+        let base = addr as *mut u8;
+        let rc = unsafe { mprotect(base as *mut c_void, usable_size, PROT_READ | PROT_WRITE) };
+        if rc != 0 {
+            let errno = last_errno();
+            unsafe {
+                let _ = mach_vm_deallocate(mach_task_self_, addr, usable_size as u64);
+            }
+            return Err(PalError::OsError {
+                op: "mprotect(RW)",
+                errno,
+            });
+        }
+
+        return Ok(DataRegion::from_raw(base, usable_size, REGION_FLAG_MACH_VM));
+    }
+
+    let raw = unsafe {
+        mmap(
+            ptr::null_mut(),
+            usable_size,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    if raw == usize::MAX as *mut c_void {
+        return Err(PalError::OsError {
+            op: "mmap(RW)",
+            errno: last_errno(),
+        });
+    }
+    Ok(DataRegion::from_raw(raw as *mut u8, usable_size, 0))
+}
+
+pub fn data_write(region: &mut DataRegion, offset: usize, bytes: &[u8]) -> Result<(), PalError> {
+    if !region.is_writable() {
+        return Err(PalError::NotWritable);
+    }
+    let end = offset
+        .checked_add(bytes.len())
+        .ok_or(PalError::OutOfBounds {
+            offset,
+            len: bytes.len(),
+            capacity: region.size(),
+        })?;
+    if end > region.size() {
+        return Err(PalError::OutOfBounds {
+            offset,
+            len: bytes.len(),
+            capacity: region.size(),
+        });
+    }
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), region.base_mut().add(offset), bytes.len());
+    }
+    Ok(())
+}
+
+pub fn data_seal_ro(region: &mut DataRegion) -> Result<(), PalError> {
+    let base = region.base_mut();
+    if base.is_null() {
+        return Err(PalError::InvalidArgument("cannot seal freed data region"));
+    }
+    let rc = unsafe { mprotect(base as *mut c_void, region.size(), PROT_READ) };
+    if rc != 0 {
+        return Err(PalError::OsError {
+            op: "mprotect(RO)",
+            errno: last_errno(),
+        });
+    }
+    region.set_writable(false);
+    Ok(())
+}
+
+pub fn data_unseal_rw(region: &mut DataRegion) -> Result<(), PalError> {
+    let base = region.base_mut();
+    if base.is_null() {
+        return Err(PalError::InvalidArgument("cannot unseal freed data region"));
+    }
+    let rc = unsafe { mprotect(base as *mut c_void, region.size(), PROT_READ | PROT_WRITE) };
+    if rc != 0 {
+        return Err(PalError::OsError {
+            op: "mprotect(RW)",
+            errno: last_errno(),
+        });
+    }
+    region.set_writable(true);
+    Ok(())
+}
+
+pub fn data_free(region: &mut DataRegion) -> Result<(), PalError> {
+    let (base, size, flags) = region.take_alloc();
+    if base.is_null() || size == 0 {
+        return Ok(());
+    }
+    if (flags & REGION_FLAG_MACH_VM) != 0 {
+        let kr = unsafe { mach_vm_deallocate(mach_task_self_, base as u64, size as u64) };
+        if kr != KERN_SUCCESS {
+            return Err(PalError::MachError {
+                op: "mach_vm_deallocate",
+                kern_return: kr,
+            });
+        }
+    } else {
+        let rc = unsafe { munmap(base as *mut c_void, size) };
+        if rc != 0 {
+            return Err(PalError::OsError {
+                op: "munmap",
+                errno: last_errno(),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -1072,4 +1251,45 @@ pub fn isolated_call(
         cfg,
         "seatbelt_deny_default",
     )
+}
+
+// ---------------------------------------------------------------------------
+// pal_tty — Minimal raw-mode TTY helpers for UTF-8/CJK interactive line editing
+// ---------------------------------------------------------------------------
+
+pub fn is_stdin_tty() -> bool {
+    unsafe { isatty(0) == 1 }
+}
+
+pub(crate) fn tty_enter_raw_mode() -> Result<Option<Termios>, PalError> {
+    if !is_stdin_tty() {
+        return Ok(None);
+    }
+    let mut orig = MaybeUninit::<Termios>::zeroed();
+    if unsafe { tcgetattr(0, orig.as_mut_ptr()) } != 0 {
+        return Err(PalError::OsError {
+            op: "tcgetattr",
+            errno: last_errno(),
+        });
+    }
+    let orig = unsafe { orig.assume_init() };
+    let mut raw = orig;
+    raw.c_lflag &= !(TTY_ICANON | TTY_ECHO);
+    raw.c_lflag |= TTY_ISIG;
+    raw.c_cc[TTY_VMIN] = 1;
+    raw.c_cc[TTY_VTIME] = 0;
+
+    if unsafe { tcsetattr(0, TCSANOW, &raw) } != 0 {
+        return Err(PalError::OsError {
+            op: "tcsetattr(raw)",
+            errno: last_errno(),
+        });
+    }
+    Ok(Some(orig))
+}
+
+pub(crate) fn tty_restore_mode(orig: &Termios) {
+    unsafe {
+        let _ = tcsetattr(0, TCSANOW, orig);
+    }
 }

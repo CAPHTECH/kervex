@@ -86,11 +86,10 @@ The Trusted Core is the Trusted Computing Base (TCB). The AI agent cannot patch,
    - Allocates memory via `pal_mem` under strict `W^X` (Write XOR Execute) discipline: writes occur only in writable non-executable staging pages, which transition to read+execute (with `sys_icache_invalidate` on AArch64) before dispatch.
    - Wraps every peripheral invocation in a fixed C-ABI trampoline (`pal_abi`) enforcing callee-saved register invariants, stack alignment, and bounded buffer pointers across the Core–Periphery boundary.
 
-4. **Fault Containment & Watchdog (`pal::trap` & `TrustedCore::dispatch_isolated`)**
-   - Supports two containment tiers:
-     - **Fast In-Process Containment (`pal::trap::trap_run`):** Installs `SA_SIGINFO | SA_ONSTACK` signal handlers and watchdog timers around `pal::abi::abi_call`.
-     - **Hardened OS-Isolated Worker Mode (`pal::trap::isolated_call` / `TrustedCore::dispatch_isolated`):** Forks an isolated child with closed FDs, scrubbed environment, `rlimit` bounds, `SA_ONSTACK` trap reporting, and OS sandboxing (Seatbelt `(version 1)(deny default)` on `macos-aarch64`; `PR_SET_NO_NEW_PRIVS` + `SECCOMP_MODE_STRICT` on `linux-x86_64`).
-   - Catches memory faults (`SIGSEGV`, `SIGBUS`), illegal instructions (`SIGILL`), arithmetic traps (`SIGFPE`), and watchdog timeouts without crashing the Trusted Core, immediately reverting atomically to the last-known-good generation.
+4. **Three-Layer Fault & Crash Containment (`pal::trap`, `handle_line_guarded`, `kervex-supervisor --auto-recover`)**
+   - **Layer 2 (Periphery Containment):** Fast in-process `pal::trap::trap_run` (`SA_SIGINFO | SA_ONSTACK` + watchdog) and hardened OS-isolated worker mode `pal::trap::isolated_call` / `TrustedCore::dispatch_isolated` (closed FDs, scrubbed env, `rlimit` bounds, Seatbelt `(version 1)(deny default)` on `macos-aarch64` or `PR_SET_NO_NEW_PRIVS` + `SECCOMP_MODE_STRICT` on `linux-x86_64`) catch hardware faults (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, `Timeout`) and immediately revert `SlotRegistry` atomically to the last-known-good generation.
+   - **Layer 1 (Core Turn Containment):** `AgentLoopHost::handle_line_guarded` wraps every interactive turn in `std::panic::catch_unwind` alongside a recoverable input read loop (`InvalidData` / `Interrupted` never terminate the REPL), preserving `last_panic` in the planner prompt so the user can immediately ask the Seed to self-repair via `LoopAction::EvolveCore` or `/evolve-core`.
+   - **Layer 0.5 (Micro-Supervisor Post-Boot Auto-Recovery):** `kervex-supervisor launch --interactive --follow-handoff --auto-recover [--max-restarts 3]` catches uncatchable post-boot Core crashes (`SIGSEGV`, `SIGABRT`, non-zero exit), rolls back to the previously committed Twin Core slot (`RuntimeCrashRolledBack`), and restarts automatically within the bounded restart budget.
 
 5. **Core Bootstrap & Persistent Agent Loop Host (`src/core.rs`, `src/loop_host.rs`, `src/rewrite.rs`, `src/hostcall.rs`, `src/regression.rs`)**
    - Hosts the persistent interactive loop (`AgentLoopHost` / `kervex run`), auto-discovering host-matching Peripheral Slots via `SlotCatalog::discover` (`gate::parse_suite_metadata`), supporting operator slash commands (`/help`, `/slots`, `/use`, `/call`, `/rewrite`, `/journal`, `/quit`), and routing natural-language instructions through the active `AgentBackend` into fail-closed structured `LoopAction`s (including automatic `mukoz`-gated self-rewrite auto-healing when an unpromoted `gen-0` slot is called or a live slot traps).
@@ -98,9 +97,9 @@ The Trusted Core is the Trusted Computing Base (TCB). The AI agent cannot patch,
    - Exposes a narrow, versioned C-ABI **Hostcall Table** (`src/hostcall.rs`, wired via `pal::abi::HostCtx`) providing bounded, prompt-injection-sanitized logging (`log_bytes`), telemetry (`record_metric`), and generation inspection (`get_generation`). Peripherals never perform raw, unmediated OS syscalls outside their verified contract.
    - Captures live runtime trap inputs monotonically into `suite.toml` (`src/regression.rs`, `[generate.vars.<name>] values`) via crash-safe `pal::fs::atomic_write`, never deleting or weakening existing regression cases.
 
-6. **Audit, Rollback Journal & Bundle Tooling (`src/journal.rs`, `src/audit.rs`)**
+6. **Audit, Component Reuse & Bundle Tooling (`src/journal.rs`, `src/audit.rs`)**
    - Maintains an append-only, crash-safe log (`pal_fs`) recording every proposed rewrite, `scope` SHA-256 digests (`artifact`, `contract`, `binding`, `suite`), `mukoz` verdict and `run_id`, counterexample IDs, activation timestamps, and rollback events.
-   - `kervex audit`, `kervex export-bundle`, and `kervex verify-bundle` (`src/audit.rs`) validate journal monotonic sequences, cross-check Twin Core A/B binary digests, replay stored counterexamples, verify `ssh-keygen -Y` attestations, and produce tamper-evident slot evidence bundles.
+   - `kervex audit`, `kervex export-bundle`, `kervex verify-bundle`, and `kervex import-bundle` (plus REPL `/import-bundle`) validate journal monotonic sequences, cross-check Twin Core A/B binary digests, replay stored counterexamples, verify `ssh-keygen -Y` attestations, and fail-closed export/import tamper-evident slot bundles across Kervex App Seed instances.
 
 ### Layer 2: Crystallized Native Periphery (Self-Growing Capability Slots)
 
@@ -112,9 +111,10 @@ The Self-Growing Periphery consists of independent, versioned **Peripheral Slots
 2. **Static Slot Surgery (`[artifact] base` + `slot`, ADR-33):**
    - A prebuilt host image (`base`) containing a fixed byte window (`slot = { offset, len }`).
    - `mukoz` verifies at load time that the candidate artifact has the exact length of `base` and differs *only* inside `[offset, offset + len)` (otherwise failing with `SLOT_MISMATCH`), while executing from the normal entry point so the contract covers the entire integrated routine.
-3. **Multi-Module Programs (`mukoz.link/1` with Boundary `[monitors]`):**
-   - Up to 16 modules (up to 1 MiB each, routed through a read-only import table at `0xf0000`).
+3. **Multi-Module Programs (`mukoz.link/1` with Boundary `[monitors]` & Native `LinkedAssembly`):**
+   - Up to 16 modules (up to 1 MiB each, routed through a read-only import table at `0x80_000f_0000` on `macos-aarch64` via `import_table_addr` above `__PAGEZERO`, or `0x000f_0000` on `linux-x86_64`).
    - Replacing one module uses `mukoz check --module <name>=<file>`. `[monitors]` attaches callee contracts to import calls and assigns precise blame on failure: `link.<symbol>.requires` (caller blame), `link.<symbol>.ensures` (callee blame), or `link.<symbol>.abi` (callee blame).
+   - At runtime, `src/linked.rs` (`LinkedAssembly`, `kervex run-linked`) maps each module into `W^X` `CodeRegion`s and the import table into a read-only `pal::mem::DataRegion`, supporting trap-contained native execution and live `hot_swap_module` without reloading sibling modules.
 
 ---
 

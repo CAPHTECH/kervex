@@ -144,7 +144,7 @@ wall_ms_per_case = 1000
 
 #### 4. Modular Slots (`mukoz.link/1`) & Template Patching (`[[patch]]`)
 
-- **Modular Programs (`mukoz.link/1`):** Larger peripheral subsystems can be split into up to 16 modules (up to 1 MiB each) communicating through a read-only import table at `0xf0000`. `[monitors]` binds callee suites to exported symbols so `mukoz check --module <name>=<file>` checks one replaced module in context and assigns blame (`link.<symbol>.requires` = caller; `link.<symbol>.ensures` / `link.<symbol>.abi` = callee).
+- **Modular Programs (`mukoz.link/1`):** Larger peripheral subsystems can be split into up to 16 modules (up to 1 MiB each) communicating through a read-only import table (`0x000f_0000` by default on `linux-x86_64`, or `import_table_addr = 0x80000f0000` on `macos-aarch64` above `__PAGEZERO` so the exact same verified modules map and execute natively via `src/linked.rs` / `kervex run-linked`). `[monitors]` binds callee suites to exported symbols so `mukoz check --module <name>=<file>` checks one replaced module in context and assigns blame (`link.<symbol>.requires` = caller; `link.<symbol>.ensures` / `link.<symbol>.abi` = callee).
 - **Per-Case Template Patching (`[[patch]]`):** For routines parameterized by compile-time immediates or jump offsets, `binding.toml` can declare `[[patch]]` rules (`aarch64_add_imm12`, `aarch64_movz_movk64`, `aarch64_b_imm26`, `u32_le`, `u64_le`) swept across contract inputs; out-of-range values fail closed (`PATCH_OUT_OF_RANGE` -> `HOLD`).
 
 ---
@@ -208,7 +208,7 @@ Three cross-platform reference slots verified against `mukoz check --gate` on bo
 
 - [`slots/copy_bounded/`](../slots/copy_bounded/README.md) — Standalone bounded byte-copy routine implementing `pal::abi::SlotEntryFn`, with verified good binaries and negative fixtures for `REJECT`, `HOLD` (`BUDGET_EXHAUSTED`), and `SFI_VIOLATION` (`x18` write).
 - [`slots/slot_surgery/`](../slots/slot_surgery/README.md) — Static slot surgery (`[artifact] base` + `slot`, ADR-33) implementing a bytewise XOR (`^ 0x0f`) transform inside a 4-byte replaceable window, with verified `good_slot.bin`, unpatched `base.bin` (`REJECT`), and `bad_outside_slot.bin` (`SLOT_MISMATCH`).
-- [`slots/linked_pipeline/`](../slots/linked_pipeline/README.md) — Multi-module `mukoz.link/1` assembly (`main` -> `transform` via import table at `0xf0000`) with boundary `[monitors]` exercising `--module <name>=<file>`, `FindingSummary.{blame, return_to}` (`caller` vs. `callee` blame fed directly into `SelfRewritingLoop`), and a `policy.example.toml` (`[[native_trial_zones]]`) template.
+- [`slots/linked_pipeline/`](../slots/linked_pipeline/README.md) — Multi-module `mukoz.link/1` assembly (`main` -> `transform` via `import_table_addr = 0x80000f0000` on `macos-aarch64` and `0x000f0000` on `linux-x86_64`, natively executable via `kervex run-linked`) with boundary `[monitors]` exercising `--module <name>=<file>`, `FindingSummary.{blame, return_to}` (`caller` vs. `callee` blame fed directly into `SelfRewritingLoop`), and a `policy.example.toml` (`[[native_trial_zones]]`) template.
 
 ### Fail-Closed Verdict Policy
 

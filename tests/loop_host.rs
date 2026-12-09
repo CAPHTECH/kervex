@@ -29,14 +29,14 @@ use kervex::gate::{
 };
 use kervex::journal::{hex_encode, sha256_hex};
 use kervex::loop_host::{
-    parse_loop_action, try_parse_loop_action, AgentLoopHost, LoopAction, LoopHostConfig,
-    SlotCatalog,
+    char_display_width, decode_line_bytes_utf8_safe, parse_loop_action, read_tty_line_from_bytes,
+    try_parse_loop_action, AgentLoopHost, LoopAction, LoopHostConfig, SlotCatalog,
 };
 use kervex::pal;
 use kervex::slot::GenerationId;
 use kervex::twin::TwinSupervisor;
 use std::collections::BTreeMap;
-use std::io::Cursor;
+use std::io::{self, BufRead, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -736,6 +736,293 @@ fn offline_natural_language_evolve_core_fails_closed_without_twin_state() {
         !reqs[0].prompt.contains("\"action\":\"evolve_core\""),
         "router prompt must NOT advertise evolve_core when source_dir/twin_state_dir are unconfigured"
     );
+}
+
+#[test]
+fn offline_decode_line_bytes_utf8_safe_handles_cjk_del_empty_and_invalid_utf8() {
+    // Valid Japanese UTF-8
+    assert_eq!(decode_line_bytes_utf8_safe("あい\n".as_bytes()), "あい");
+
+    // Single DEL / BS pops one complete multi-byte Japanese char
+    let mut del_one = "あい".as_bytes().to_vec();
+    del_one.push(0x7F);
+    assert_eq!(decode_line_bytes_utf8_safe(&del_one), "あ");
+
+    let mut bs_one = "漢字".as_bytes().to_vec();
+    bs_one.extend_from_slice(&[0x08, b'\r', b'\n']);
+    assert_eq!(decode_line_bytes_utf8_safe(&bs_one), "漢");
+
+    // Deleting ALL Japanese characters + Return yields clean empty string
+    let mut del_all = "あい".as_bytes().to_vec();
+    del_all.extend_from_slice(&[0x7F, 0x7F, b'\n']);
+    assert_eq!(decode_line_bytes_utf8_safe(&del_all), "");
+
+    // Extra backspaces past start of line do not panic or corrupt
+    let mut over_del = "あ".as_bytes().to_vec();
+    over_del.extend_from_slice(&[0x7F, 0x7F, 0x7F, b'\n']);
+    assert_eq!(decode_line_bytes_utf8_safe(&over_del), "");
+
+    // Truncated/invalid UTF-8 bytes never panic or error
+    assert_eq!(decode_line_bytes_utf8_safe(&[0xE3, 0x81, b'\n']), "");
+
+    // Valid prefix + truncated multi-byte tail strips only the incomplete tail
+    assert_eq!(
+        decode_line_bytes_utf8_safe(&[0xE3, 0x81, 0x82, 0xE3, 0x81, b'\n']),
+        "あ"
+    );
+
+    // Partial UTF-8 bytes followed by DEL cleanly removes the partial sequence
+    assert_eq!(
+        decode_line_bytes_utf8_safe(&[0xE3, 0x81, 0x82, 0xE3, 0x81, 0x7F, b'\n']),
+        "あ"
+    );
+
+    // Invalid interior byte decodes lossily instead of failing
+    assert_eq!(
+        decode_line_bytes_utf8_safe(&[b'a', 0xFF, b'b', b'\n']),
+        "a\u{FFFD}b"
+    );
+}
+
+#[test]
+fn offline_read_tty_line_from_bytes_single_backspace_cjk_and_controls() {
+    // Display width checks
+    assert_eq!(char_display_width('あ'), 2);
+    assert_eq!(char_display_width('漢'), 2);
+    assert_eq!(char_display_width('。'), 2);
+    assert_eq!(char_display_width('！'), 2);
+    assert_eq!(char_display_width('a'), 1);
+    assert_eq!(char_display_width('ｱ'), 1); // halfwidth katakana is 1 column
+    assert_eq!(char_display_width('\u{3099}'), 0); // combining dakuten is 0 columns
+
+    // 1. "あい" + 1 Backspace (0x7f) + Return -> returns "あ" AND emits 2-column erase!
+    let mut input = "あい".as_bytes().to_vec();
+    input.extend_from_slice(&[0x7F, b'\r']);
+    let mut out = Vec::new();
+    let line = read_tty_line_from_bytes(&mut Cursor::new(input), &mut out).expect("read tty line");
+    assert_eq!(line.as_deref(), Some("あ"));
+    let mut expected_out = "あい".as_bytes().to_vec();
+    expected_out.extend_from_slice(b"\x08\x08  \x08\x08\n");
+    assert_eq!(out, expected_out);
+
+    // 2. "あい" + 2 Backspaces + Return -> returns "" cleanly with two 2-column erases!
+    let mut input = "あい".as_bytes().to_vec();
+    input.extend_from_slice(&[0x7F, 0x7F, b'\n']);
+    let mut out = Vec::new();
+    let line = read_tty_line_from_bytes(&mut Cursor::new(input), &mut out).expect("read tty line");
+    assert_eq!(line.as_deref(), Some(""));
+    let mut expected_out = "あい".as_bytes().to_vec();
+    expected_out.extend_from_slice(b"\x08\x08  \x08\x08\x08\x08  \x08\x08\n");
+    assert_eq!(out, expected_out);
+
+    // 3. Extra Backspaces at empty line do not over-erase
+    let mut input = "あ".as_bytes().to_vec();
+    input.extend_from_slice(&[0x7F, 0x7F, 0x7F, b'\r']);
+    let mut out = Vec::new();
+    let line = read_tty_line_from_bytes(&mut Cursor::new(input), &mut out).expect("read tty line");
+    assert_eq!(line.as_deref(), Some(""));
+    let mut expected_out = "あ".as_bytes().to_vec();
+    expected_out.extend_from_slice(b"\x08\x08  \x08\x08\n");
+    assert_eq!(out, expected_out);
+
+    // 4. ASCII "ab" + 1 Backspace -> emits 1-column erase ("\x08 \x08")
+    let mut out = Vec::new();
+    let line =
+        read_tty_line_from_bytes(&mut Cursor::new(b"ab\x7f\r".as_slice()), &mut out).expect("tty");
+    assert_eq!(line.as_deref(), Some("a"));
+    assert_eq!(out, b"ab\x08 \x08\n");
+
+    // 5. Ctrl-U clears entire CJK line (4 columns) cleanly
+    let mut input = "あい".as_bytes().to_vec();
+    input.push(0x15);
+    input.extend_from_slice(b"ok\r");
+    let mut out = Vec::new();
+    let line = read_tty_line_from_bytes(&mut Cursor::new(input), &mut out).expect("tty ctrl-u");
+    assert_eq!(line.as_deref(), Some("ok"));
+    let mut expected_out = "あい".as_bytes().to_vec();
+    expected_out.extend_from_slice(b"\x08\x08\x08\x08    \x08\x08\x08\x08ok\n");
+    assert_eq!(out, expected_out);
+
+    // 6. Ctrl-D on empty line returns EOF (None); on non-empty line is ignored
+    let mut out = Vec::new();
+    assert_eq!(
+        read_tty_line_from_bytes(&mut Cursor::new([0x04]), &mut out).expect("ctrl-d eof"),
+        None
+    );
+    let mut out = Vec::new();
+    assert_eq!(
+        read_tty_line_from_bytes(&mut Cursor::new(b"a\x04b\r".as_slice()), &mut out)
+            .expect("ctrl-d non-empty")
+            .as_deref(),
+        Some("ab")
+    );
+
+    // 7. Escape sequences (arrows / delete / SS3) and truncated UTF-8 never crash or corrupt
+    let mut input = b"\x1b[A\x1b[3~\x1bOA".to_vec();
+    input.extend_from_slice("日本語".as_bytes());
+    input.push(b'\r');
+    let mut out = Vec::new();
+    assert_eq!(
+        read_tty_line_from_bytes(&mut Cursor::new(input), &mut out)
+            .expect("escape seq")
+            .as_deref(),
+        Some("日本語")
+    );
+
+    // Truncated UTF-8 followed immediately by '\n' does NOT swallow '\n'
+    let mut out = Vec::new();
+    assert_eq!(
+        read_tty_line_from_bytes(&mut Cursor::new([0xE3, 0x81, b'\n']), &mut out)
+            .expect("truncated utf8")
+            .as_deref(),
+        Some("")
+    );
+}
+
+#[test]
+fn offline_run_repl_survives_piped_invalid_utf8_and_japanese_backspace() {
+    let dir = TempDirGuard::new("repl-invalid-utf8");
+    let slots_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");
+    let core = TrustedCore::new(dir.path().join("state")).expect("init core");
+    let gate = VerificationGate::from_driver(MockShaDriver::accepting(vec![]));
+    let cfg = LoopHostConfig::new(&slots_dir, dir.path().join("store"), dir.path().join("work"));
+    let mut host = AgentLoopHost::new(core, gate, cfg).expect("init loop host");
+
+    // Raw bytes: truncated Japanese UTF-8 + newline, Japanese deleted completely + newline,
+    // invalid 0xFF/0xFE bytes + newline (empty after slash? no -> send /slots with DEL then /quit!)
+    let mut script = Vec::new();
+    script.extend_from_slice(&[0xE3, 0x81, b'\n']); // truncated UTF-8 -> empty line (no-op!)
+    script.extend_from_slice("あい".as_bytes());
+    script.extend_from_slice(&[0x7F, 0x7F, b'\n']); // deleted all Japanese chars -> empty line (no-op!)
+    script.extend_from_slice(b"/slots");
+    script.extend_from_slice("あ".as_bytes());
+    script.extend_from_slice(&[0x7F, b'\n']); // "/slotsあ\x7f\n" -> "/slots"
+    script.extend_from_slice(b"/quit\n");
+
+    let mut out = Vec::new();
+    host.run_repl(Cursor::new(script), &mut out)
+        .expect("run_repl must NOT fail on invalid UTF-8 bytes");
+
+    let text = String::from_utf8(out).expect("utf8 output");
+    assert!(text.contains("slot.copy_bounded"));
+    assert!(text.contains("Goodbye."));
+}
+
+#[test]
+fn offline_turn_panic_is_caught_keeps_session_alive_and_exposes_last_panic() {
+    let dir = TempDirGuard::new("turn-panic-catch");
+    let slots_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");
+
+    let seen = Arc::new(Mutex::new(Vec::<SynthesisRequest>::new()));
+    let agent = ScriptedAgent::with_recorder(
+        vec![mock_resp(
+            Some("after-panic"),
+            "KERVEX_ACTION: {\"action\":\"respond\",\"message\":\"I see the panic\"}",
+            None,
+        )],
+        Arc::clone(&seen),
+    );
+
+    let core =
+        TrustedCore::with_backend(dir.path().join("state"), Box::new(agent)).expect("init core");
+    let gate = VerificationGate::from_driver(MockShaDriver::accepting(vec![]));
+    let cfg = LoopHostConfig::new(&slots_dir, dir.path().join("store"), dir.path().join("work"));
+    let mut host = AgentLoopHost::new(core, gate, cfg).expect("init host");
+
+    assert_eq!(host.last_panic(), None);
+
+    // Inject a real panic inside a guarded turn
+    let panic_rep = host.run_guarded_turn(|_| {
+        panic!("byte index 1 is not a char boundary");
+    });
+    assert!(!panic_rep.ok);
+    assert_eq!(panic_rep.action_taken, "recovered_panic");
+    assert!(!panic_rep.exit_requested);
+    assert!(panic_rep.output.contains("[RECOVERED PANIC]"));
+    assert!(panic_rep
+        .output
+        .contains("byte index 1 is not a char boundary"));
+    assert_eq!(
+        host.last_panic(),
+        Some("byte index 1 is not a char boundary")
+    );
+
+    // Subsequent operator turn succeeds cleanly (session stayed alive!)
+    let slots_rep = host.handle_line_guarded("/slots");
+    assert!(slots_rep.ok);
+    assert!(slots_rep.output.contains("slot.copy_bounded"));
+
+    // Subsequent natural-language turn surfaces [Last Recovered Core Panic] to the planner
+    let nl_rep = host.handle_line_guarded("直前のパニックを直して");
+    assert!(nl_rep.ok);
+    assert_eq!(nl_rep.action_taken, "respond");
+
+    let reqs = seen.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert!(
+        reqs[0].prompt.contains("[Last Recovered Core Panic]"),
+        "router prompt must include [Last Recovered Core Panic]"
+    );
+    assert!(
+        reqs[0]
+            .prompt
+            .contains("byte index 1 is not a char boundary"),
+        "router prompt must surface exact last_panic text"
+    );
+}
+
+struct FaultyFirstReadBuf {
+    failed_once: bool,
+    inner: Cursor<Vec<u8>>,
+}
+
+impl Read for FaultyFirstReadBuf {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl BufRead for FaultyFirstReadBuf {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if !self.failed_once {
+            self.failed_once = true;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8",
+            ));
+        }
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.inner.consume(amt);
+    }
+}
+
+#[test]
+fn offline_repl_recovers_from_invalid_data_read_error() {
+    let dir = TempDirGuard::new("repl-invalid-data-recover");
+    let slots_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");
+    let core = TrustedCore::new(dir.path().join("state")).expect("init core");
+    let gate = VerificationGate::from_driver(MockShaDriver::accepting(vec![]));
+    let cfg = LoopHostConfig::new(&slots_dir, dir.path().join("store"), dir.path().join("work"));
+    let mut host = AgentLoopHost::new(core, gate, cfg).expect("init loop host");
+
+    let reader = FaultyFirstReadBuf {
+        failed_once: false,
+        inner: Cursor::new(b"/slots\n/quit\n".to_vec()),
+    };
+    let mut out = Vec::new();
+    host.run_repl(reader, &mut out)
+        .expect("REPL must recover from InvalidData read error");
+
+    let text = String::from_utf8(out).expect("utf8 output");
+    assert!(
+        text.contains("[RECOVERED INPUT ERROR]"),
+        "expected [RECOVERED INPUT ERROR] banner:\n{text}"
+    );
+    assert!(text.contains("slot.copy_bounded"));
+    assert!(text.contains("Goodbye."));
 }
 
 // ---------------------------------------------------------------------------

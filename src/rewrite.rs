@@ -1416,6 +1416,7 @@ mod tests {
                 artifact_path: "iter_1.bin".to_string(),
                 artifact_digest: "dd".repeat(32),
                 artifact_bytes: 52,
+                modules: Vec::new(),
                 cases_planned: 272,
                 cases_completed: 1,
                 cases_failed: 1,

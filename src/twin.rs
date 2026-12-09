@@ -41,6 +41,8 @@ pub const DEFAULT_BOOT_TIMEOUT_MS: u64 = 5_000;
 pub const TWIN_HANDOFF_EXIT_CODE: i32 = 75;
 /// Default cap on consecutive A/B handoffs followed in one `supervise_with_handoff` call.
 pub const DEFAULT_MAX_HANDOFFS: usize = 4;
+/// Default cap on consecutive post-boot crash recoveries in [`TwinSupervisor::supervise_loop`].
+pub const DEFAULT_MAX_RESTARTS: usize = 3;
 
 const STATE_FILENAME: &str = "twin_state.json";
 const JOURNAL_FILENAME: &str = "twin_journal.jsonl";
@@ -202,6 +204,19 @@ pub enum TwinJournalEvent {
         to_slot: CoreSlot,
         to_generation: u64,
     },
+    RuntimeCrashRolledBack {
+        crashed_slot: CoreSlot,
+        rolled_back_to: CoreSlot,
+        exit_code: i32,
+        restart_count: usize,
+        timestamp_unix_ms: u64,
+    },
+    RuntimeCrashRestarted {
+        slot: CoreSlot,
+        exit_code: i32,
+        restart_count: usize,
+        timestamp_unix_ms: u64,
+    },
 }
 
 impl TwinJournalEvent {
@@ -215,6 +230,8 @@ impl TwinJournalEvent {
             TwinJournalEvent::BootCommitted { .. } => "BootCommitted",
             TwinJournalEvent::BootRolledBack { .. } => "BootRolledBack",
             TwinJournalEvent::ManualRollback { .. } => "ManualRollback",
+            TwinJournalEvent::RuntimeCrashRolledBack { .. } => "RuntimeCrashRolledBack",
+            TwinJournalEvent::RuntimeCrashRestarted { .. } => "RuntimeCrashRestarted",
         }
     }
 
@@ -327,6 +344,39 @@ impl TwinJournalEvent {
                 out.push_str(",\"to_generation\":");
                 out.push_str(&to_generation.to_string());
             }
+            TwinJournalEvent::RuntimeCrashRolledBack {
+                crashed_slot,
+                rolled_back_to,
+                exit_code,
+                restart_count,
+                timestamp_unix_ms,
+            } => {
+                out.push_str(",\"crashed_slot\":");
+                write_json_str(crashed_slot.as_str(), &mut out);
+                out.push_str(",\"rolled_back_to\":");
+                write_json_str(rolled_back_to.as_str(), &mut out);
+                out.push_str(",\"exit_code\":");
+                out.push_str(&exit_code.to_string());
+                out.push_str(",\"restart_count\":");
+                out.push_str(&restart_count.to_string());
+                out.push_str(",\"timestamp_unix_ms\":");
+                out.push_str(&timestamp_unix_ms.to_string());
+            }
+            TwinJournalEvent::RuntimeCrashRestarted {
+                slot,
+                exit_code,
+                restart_count,
+                timestamp_unix_ms,
+            } => {
+                out.push_str(",\"slot\":");
+                write_json_str(slot.as_str(), &mut out);
+                out.push_str(",\"exit_code\":");
+                out.push_str(&exit_code.to_string());
+                out.push_str(",\"restart_count\":");
+                out.push_str(&restart_count.to_string());
+                out.push_str(",\"timestamp_unix_ms\":");
+                out.push_str(&timestamp_unix_ms.to_string());
+            }
         }
         out.push('}');
         out
@@ -400,6 +450,63 @@ impl PreflightPolicy {
 
     pub fn verify_sha256_before_launch(mut self, enable: bool) -> Self {
         self.verify_sha256_before_launch = enable;
+        self
+    }
+}
+
+/// Options controlling [`TwinSupervisor::supervise_loop`] (A/B handoffs, post-boot crash
+/// auto-recovery, restart caps, and interactive TTY inheritance).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuperviseLoopOptions {
+    pub boot_timeout_ms: u64,
+    pub follow_handoff: bool,
+    pub max_handoffs: usize,
+    pub auto_recover: bool,
+    pub max_restarts: usize,
+    pub interactive: bool,
+}
+
+impl Default for SuperviseLoopOptions {
+    fn default() -> Self {
+        Self {
+            boot_timeout_ms: DEFAULT_BOOT_TIMEOUT_MS,
+            follow_handoff: false,
+            max_handoffs: DEFAULT_MAX_HANDOFFS,
+            auto_recover: false,
+            max_restarts: DEFAULT_MAX_RESTARTS,
+            interactive: false,
+        }
+    }
+}
+
+impl SuperviseLoopOptions {
+    pub fn boot_timeout_ms(mut self, ms: u64) -> Self {
+        self.boot_timeout_ms = ms;
+        self
+    }
+
+    pub fn follow_handoff(mut self, enable: bool) -> Self {
+        self.follow_handoff = enable;
+        self
+    }
+
+    pub fn max_handoffs(mut self, max: usize) -> Self {
+        self.max_handoffs = max;
+        self
+    }
+
+    pub fn auto_recover(mut self, enable: bool) -> Self {
+        self.auto_recover = enable;
+        self
+    }
+
+    pub fn max_restarts(mut self, max: usize) -> Self {
+        self.max_restarts = max;
+        self
+    }
+
+    pub fn interactive(mut self, enable: bool) -> Self {
+        self.interactive = enable;
         self
     }
 }
@@ -958,6 +1065,137 @@ impl TwinSupervisor {
         }
     }
 
+    /// Launch under supervision in a bounded control loop supporting both A/B handoffs
+    /// (`TWIN_HANDOFF_EXIT_CODE = 75`) and Layer 2 post-boot crash auto-recovery (`--auto-recover`).
+    ///
+    /// - Clean exit (`0`) or exhausted handoff/restart budgets always terminate cleanly
+    ///   (never infinite-loops).
+    /// - On unexpected non-zero exit (or pre-ready crash of the active slot) when
+    ///   `opts.auto_recover` is enabled and `restarts < opts.max_restarts`:
+    ///   - If the standby slot (`active.other()`) has a previously committed
+    ///     (`committed_at_unix_ms.is_some()`) binary whose on-disk SHA-256 matches its
+    ///     recorded digest and has not already crashed in this recovery loop, atomically
+    ///     flips `active_slot = standby`, increments `total_rollbacks`, logs
+    ///     [`TwinJournalEvent::RuntimeCrashRolledBack`], and relaunches immediately.
+    ///   - Otherwise logs [`TwinJournalEvent::RuntimeCrashRestarted`] and relaunches
+    ///     `active_slot`.
+    pub fn supervise_loop(
+        &mut self,
+        args: &[String],
+        opts: &SuperviseLoopOptions,
+    ) -> Result<SuperviseOutcome, TwinError> {
+        let mut handoffs = 0usize;
+        let mut restarts = 0usize;
+        let mut crashed_slots = [false; 2];
+
+        loop {
+            match self.supervise_launch_with_io(args, opts.boot_timeout_ms, opts.interactive) {
+                Ok(outcome) => {
+                    let exit_code = match &outcome {
+                        SuperviseOutcome::ActiveRan { exit_code, .. }
+                        | SuperviseOutcome::Promoted { exit_code, .. } => *exit_code,
+                        SuperviseOutcome::RolledBackToActive {
+                            fallback_exit_code, ..
+                        } => *fallback_exit_code,
+                    };
+
+                    if exit_code == 0 {
+                        return Ok(outcome);
+                    }
+
+                    if exit_code == TWIN_HANDOFF_EXIT_CODE && opts.follow_handoff {
+                        self.reload_state()?;
+                        if self.state.pending_slot.is_some() && handoffs < opts.max_handoffs {
+                            handoffs += 1;
+                            crashed_slots = [false, false];
+                            continue;
+                        }
+                        return Ok(outcome);
+                    }
+
+                    if opts.auto_recover && restarts < opts.max_restarts {
+                        restarts += 1;
+                        self.recover_after_runtime_crash(
+                            exit_code,
+                            restarts,
+                            &mut crashed_slots,
+                        )?;
+                        continue;
+                    }
+
+                    return Ok(outcome);
+                }
+                Err(TwinError::FallbackFailed(reason))
+                    if opts.auto_recover
+                        && restarts < opts.max_restarts
+                        && self.state.pending_slot.is_none() =>
+                {
+                    let _ = reason;
+                    restarts += 1;
+                    self.recover_after_runtime_crash(-1, restarts, &mut crashed_slots)?;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn recover_after_runtime_crash(
+        &mut self,
+        exit_code: i32,
+        restart_count: usize,
+        crashed_slots: &mut [bool; 2],
+    ) -> Result<(), TwinError> {
+        let active = self.state.active_slot;
+        crashed_slots[slot_index(active)] = true;
+        eprintln!(
+            "[kervex-supervisor] active core slot {active} exited unexpectedly (code={exit_code}); recovering..."
+        );
+
+        let standby = active.other();
+        let standby_candidate = if !crashed_slots[slot_index(standby)] {
+            self.state
+                .slot_record(standby)
+                .cloned()
+                .filter(|rec| rec.committed_at_unix_ms.is_some())
+                .filter(|rec| verify_slot_sha256_strict(rec).is_ok())
+        } else {
+            None
+        };
+
+        let ts = now_unix_ms();
+        if let Some(standby_rec) = standby_candidate {
+            self.state.active_slot = standby;
+            self.state.pending_slot = None;
+            self.state.total_rollbacks = self.state.total_rollbacks.saturating_add(1);
+            self.state.last_event = format!(
+                "RuntimeCrashRolledBack Slot {active} (exit={exit_code}) -> Slot {standby} (gen-{})",
+                standby_rec.generation
+            );
+            self.save_state()?;
+            self.append_journal(&TwinJournalEvent::RuntimeCrashRolledBack {
+                crashed_slot: active,
+                rolled_back_to: standby,
+                exit_code,
+                restart_count,
+                timestamp_unix_ms: ts,
+            })?;
+        } else {
+            self.state.last_event = format!(
+                "RuntimeCrashRestarted Slot {active} (exit={exit_code}, restart={restart_count})"
+            );
+            self.save_state()?;
+            self.append_journal(&TwinJournalEvent::RuntimeCrashRestarted {
+                slot: active,
+                exit_code,
+                restart_count,
+                timestamp_unix_ms: ts,
+            })?;
+        }
+
+        Ok(())
+    }
+
     /// Launch under supervision and automatically follow A/B handoffs when a running
     /// Core stages a new candidate into `pending_slot` and exits with
     /// [`TWIN_HANDOFF_EXIT_CODE`] (`75`).
@@ -980,27 +1218,13 @@ impl TwinSupervisor {
         max_handoffs: usize,
         interactive: bool,
     ) -> Result<SuperviseOutcome, TwinError> {
-        let mut handoffs = 0usize;
-        loop {
-            let outcome = self.supervise_launch_with_io(args, boot_timeout_ms, interactive)?;
-            let exit_code = match &outcome {
-                SuperviseOutcome::ActiveRan { exit_code, .. }
-                | SuperviseOutcome::Promoted { exit_code, .. } => *exit_code,
-                SuperviseOutcome::RolledBackToActive {
-                    fallback_exit_code, ..
-                } => *fallback_exit_code,
-            };
-
-            if exit_code != TWIN_HANDOFF_EXIT_CODE || handoffs >= max_handoffs {
-                return Ok(outcome);
-            }
-
-            self.reload_state()?;
-            if self.state.pending_slot.is_none() {
-                return Ok(outcome);
-            }
-            handoffs += 1;
-        }
+        let opts = SuperviseLoopOptions::default()
+            .boot_timeout_ms(boot_timeout_ms)
+            .follow_handoff(true)
+            .max_handoffs(max_handoffs)
+            .auto_recover(false)
+            .interactive(interactive);
+        self.supervise_loop(args, &opts)
     }
 
     /// Manually flip `active_slot` back to the previously committed standby slot
@@ -1254,6 +1478,13 @@ impl TwinSupervisor {
         line.push('\n');
         append_sync(&self.state_dir.join(JOURNAL_FILENAME), line.as_bytes())?;
         Ok(())
+    }
+}
+
+fn slot_index(slot: CoreSlot) -> usize {
+    match slot {
+        CoreSlot::A => 0,
+        CoreSlot::B => 1,
     }
 }
 

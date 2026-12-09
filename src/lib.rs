@@ -8,6 +8,7 @@
 //! - `journal`: Crash-safe append-only Audit & Rollback Journal.
 //! - `audit`: Reproducible Audit Journal, Twin Core, attestation & bundle verifier.
 //! - `slot`: Slot Registry, Generation Table, atomic swap & rollback.
+//! - `linked`: Runtime `mukoz.link/1` multi-module loader & per-module hot-swap.
 //! - `gate`: Fail-closed `mukoz` Verification Gate (CLI default + excluded `kervex-mukoz-api`).
 //! - `regression`: Monotonic `suite.toml` runtime-fault regression capture.
 //! - `rewrite`: Raw-binary autonomous self-rewriting loop (Option B, no assembler).
@@ -22,6 +23,7 @@ pub mod evolve;
 pub mod gate;
 pub mod hostcall;
 pub mod journal;
+pub mod linked;
 pub mod loop_host;
 pub mod pal;
 pub mod regression;

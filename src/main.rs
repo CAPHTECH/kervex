@@ -14,12 +14,15 @@
 //! - `audit`         — Audit journal/manifest/Twin Core provenance, attestations, and replay counterexamples.
 //! - `export-bundle` — Export a self-contained SHA-256-sealed slot audit bundle.
 //! - `verify-bundle` — Verify all files and SHA-256 digests in an exported audit bundle.
+//! - `import-bundle` — Verify and import an audit bundle into a Kervex `slots/` directory.
+//! - `run-linked`    — Load and execute a `mukoz.link/1` multi-module assembly natively.
 //! - `evolve-core`   — Propose, test, build, and stage a verified Twin Core upgrade in isolation.
 
 use kervex::agent::BackendRegistry;
 use kervex::audit::{
-    audit_attestation, audit_journal, export_slot_bundle, replay_audit_counterexamples,
-    verify_slot_bundle, BundleExportRequest,
+    audit_attestation, audit_journal, export_slot_bundle, import_slot_bundle,
+    replay_audit_counterexamples, verify_slot_bundle, BundleExportRequest, BundleImportRequest,
+    BundleImportVerify,
 };
 use kervex::core::{CoreError, TrustedCore};
 use kervex::evolve::{CoreEvolveConfig, CoreEvolver, DEFAULT_EVOLVE_TURN_TIMEOUT_MS};
@@ -28,6 +31,7 @@ use kervex::gate::{
     VerificationGate,
 };
 use kervex::journal::{AuditJournal, JournalEvent};
+use kervex::linked::{parse_link_manifest, LinkedAssembly};
 use kervex::loop_host::{AgentLoopHost, LoopHostConfig};
 use kervex::pal::{self, HostCtx, TrapKind};
 use kervex::rewrite::{RewriteConfig, RewriteError, RewriteOutcome, SelfRewritingLoop};
@@ -38,6 +42,7 @@ use kervex::twin::{
 };
 
 const TWIN_HANDOFF_EXIT_U8: u8 = TWIN_HANDOFF_EXIT_CODE as u8;
+use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -88,6 +93,8 @@ fn main() -> ExitCode {
         "audit" => cmd_audit(rest),
         "export-bundle" => cmd_export_bundle(rest),
         "verify-bundle" => cmd_verify_bundle(rest),
+        "import-bundle" => cmd_import_bundle(rest),
+        "run-linked" => cmd_run_linked(rest),
         "evolve-core" => cmd_evolve_core(rest),
         "-h" | "--help" | "help" => {
             print_usage();
@@ -121,6 +128,8 @@ fn print_usage() {
          \x20 audit          Audit journal, Twin Core binaries, attestation, and counterexample replay\n\
          \x20 export-bundle  Export a reproducible SHA-256-sealed slot audit bundle\n\
          \x20 verify-bundle  Verify integrity of an exported slot audit bundle\n\
+         \x20 import-bundle  Verify and import an exported audit bundle into slots/\n\
+         \x20 run-linked     Load and execute a mukoz.link/1 multi-module assembly natively\n\
          \x20 evolve-core    Propose, test, build, and stage a verified Twin Core upgrade\n\
          \x20 help           Print this help message",
         env!("CARGO_PKG_VERSION")
@@ -1086,9 +1095,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
                     "Kervex App Seed v{} — Verified Self-Growing Kernel (Kernel + Verify + Extend)",
                     env!("CARGO_PKG_VERSION")
                 );
-                let stdin = std::io::stdin();
-                let stdout = std::io::stdout();
-                match host.run_repl_with_handoff(stdin.lock(), stdout.lock()) {
+                match host.run_repl_stdio_with_handoff() {
                     Ok(true) => ExitCode::from(TWIN_HANDOFF_EXIT_U8),
                     Ok(false) => ExitCode::SUCCESS,
                     Err(err) => {
@@ -1466,6 +1473,276 @@ fn cmd_verify_bundle(args: &[String]) -> ExitCode {
         }
         Err(err) => {
             eprintln!("[FAIL] verify-bundle failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_import_bundle(args: &[String]) -> ExitCode {
+    let mut bundle_dir: Option<PathBuf> = None;
+    let mut slots_dir: Option<PathBuf> = None;
+    let mut slot_dir_name: Option<String> = None;
+    let mut overwrite = false;
+    let mut run_verify = false;
+    let mut store: Option<PathBuf> = None;
+    let mut mukoz_bin: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bundle" => match next_arg(args, &mut i, "--bundle") {
+                Ok(v) => bundle_dir = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--slots-dir" => match next_arg(args, &mut i, "--slots-dir") {
+                Ok(v) => slots_dir = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--name" => match next_arg(args, &mut i, "--name") {
+                Ok(v) => slot_dir_name = Some(v.to_string()),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--verify" => run_verify = true,
+            "--overwrite" => overwrite = true,
+            "--store" => match next_arg(args, &mut i, "--store") {
+                Ok(v) => store = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--mukoz" => match next_arg(args, &mut i, "--mukoz") {
+                Ok(v) => mukoz_bin = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: kervex import-bundle --bundle <dir> --slots-dir <dir> [--name <slot_dir>] [--verify --store <dir> [--mukoz <bin>]] [--overwrite]"
+                );
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("Unknown option for import-bundle: '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let (Some(bundle_dir), Some(slots_dir)) = (bundle_dir, slots_dir) else {
+        eprintln!("Error: --bundle <dir> and --slots-dir <dir> are required");
+        return ExitCode::from(2);
+    };
+
+    let gate_holder = if run_verify {
+        Some(make_cli_gate(mukoz_bin.as_deref()))
+    } else {
+        None
+    };
+    let store_path = store.unwrap_or_else(|| env::temp_dir().join("kervex-mukoz-store"));
+    let verify_gate = gate_holder.as_ref().map(|gate| BundleImportVerify {
+        gate,
+        store_dir: &store_path,
+    });
+
+    let req = BundleImportRequest {
+        bundle_dir,
+        slots_dir,
+        slot_dir_name,
+        overwrite,
+        verify_gate,
+    };
+
+    match import_slot_bundle(&req) {
+        Ok(report) => {
+            println!("[OK] Imported slot bundle '{}'", report.slot_id);
+            println!("  Installed Dir:  {}", report.installed_dir.display());
+            println!("  Suite:          {}", report.suite_path.display());
+            println!("  Artifact:       {}", report.artifact_path.display());
+            println!("  SHA-256:        {}", report.artifact_sha256);
+            println!(
+                "  Gate Verified:  {}",
+                if report.gate_verified {
+                    "yes (ACCEPT_WITHIN_SCOPE)"
+                } else {
+                    "no (bundle SHA-256 verified)"
+                }
+            );
+            println!("  Files Installed: {}", report.files_installed);
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("[FAIL] import-bundle failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn parse_u64_dec_or_hex(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16).map_err(|e| format!("invalid hex u64 '{raw}': {e}"))
+    } else {
+        trimmed
+            .parse::<u64>()
+            .map_err(|e| format!("invalid u64 '{raw}': {e}"))
+    }
+}
+
+fn cmd_run_linked(args: &[String]) -> ExitCode {
+    let mut link_path: Option<PathBuf> = None;
+    let mut entry: Option<String> = None;
+    let mut arg_u64: Option<u64> = None;
+    let mut module_override_paths: Vec<(String, PathBuf)> = Vec::new();
+    let mut timeout_ms: u64 = 500;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--link" => match next_arg(args, &mut i, "--link") {
+                Ok(v) => link_path = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--entry" => match next_arg(args, &mut i, "--entry") {
+                Ok(v) => entry = Some(v.to_string()),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--arg-u64" => match next_arg(args, &mut i, "--arg-u64") {
+                Ok(v) => match parse_u64_dec_or_hex(v) {
+                    Ok(n) => arg_u64 = Some(n),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        return ExitCode::from(2);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--module" => match next_arg(args, &mut i, "--module") {
+                Ok(v) => match v.split_once('=') {
+                    Some((name, file)) if !name.trim().is_empty() && !file.trim().is_empty() => {
+                        module_override_paths
+                            .push((name.trim().to_string(), PathBuf::from(file.trim())));
+                    }
+                    _ => {
+                        eprintln!("Error: --module expects <name>=<file>, got '{v}'");
+                        return ExitCode::from(2);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--timeout-ms" => match next_arg(args, &mut i, "--timeout-ms") {
+                Ok(v) => match v.parse::<u64>() {
+                    Ok(ms) if ms > 0 => timeout_ms = ms,
+                    _ => {
+                        eprintln!("Error: --timeout-ms must be a positive integer");
+                        return ExitCode::from(2);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: kervex run-linked --link <link.toml> --entry <module.symbol> --arg-u64 <n> [--module <name>=<file>]... [--timeout-ms <ms>]"
+                );
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("Unknown option for run-linked: '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let (Some(link_path), Some(entry), Some(arg_u64)) = (link_path, entry, arg_u64) else {
+        eprintln!("Error: --link <link.toml>, --entry <module.symbol>, and --arg-u64 <n> are required");
+        return ExitCode::from(2);
+    };
+
+    let manifest = match parse_link_manifest(&link_path) {
+        Ok(m) => m,
+        Err(err) => {
+            eprintln!("[FAIL] Failed to parse link manifest '{}': {err}", link_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut overrides = BTreeMap::new();
+    for (name, path) in &module_override_paths {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                overrides.insert(name.clone(), bytes);
+            }
+            Err(err) => {
+                eprintln!(
+                    "[FAIL] Failed to read --module override '{name}' ({}): {err}",
+                    path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let assembly = match LinkedAssembly::load_from_manifest(&manifest, &overrides) {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("[FAIL] Failed to load linked assembly: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match assembly.call_u64_1(&entry, arg_u64, timeout_ms) {
+        Ok(result) => {
+            println!("Link Manifest:  {}", link_path.display());
+            println!("Import Table:   {:#x}", assembly.import_table_addr());
+            println!("Entry:          {entry}");
+            println!("Modules:");
+            for m in &manifest.modules {
+                let base = assembly.module_base_addr(&m.name).unwrap_or(0);
+                let sha = assembly.module_sha256(&m.name).unwrap_or("-");
+                println!(
+                    "  - {:<16} base={:#x} sha256={}..",
+                    m.name,
+                    base,
+                    &sha[..12.min(sha.len())]
+                );
+            }
+            println!("Input (u64):    {arg_u64}");
+            println!("Result (u64):   {result}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("[FAIL] Linked execution failed: {err}");
             ExitCode::FAILURE
         }
     }

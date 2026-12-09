@@ -15,6 +15,7 @@
 //!   promotes into `W^X` memory, and retries the dispatch.
 
 use crate::agent::SynthesisRequest;
+use crate::audit::{import_slot_bundle, BundleImportRequest, BundleImportVerify};
 use crate::core::{CoreError, TrustedCore};
 use crate::evolve::{
     validate_editable_path, CoreEvolveConfig, CoreEvolver, DEFAULT_EVOLVE_TURN_TIMEOUT_MS,
@@ -28,7 +29,7 @@ use crate::slot::{DispatchError, GenerationId};
 use crate::twin::ENV_TWIN_STATE;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Default maximum bytes for dispatch output buffers in the Agent Loop Host.
@@ -208,6 +209,26 @@ impl SlotCatalog {
 
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
+    }
+
+    /// Re-scan `slots_dir` for host-compatible slots, preserving runtime stats
+    /// for existing slots and returning newly discovered slot IDs.
+    pub fn reload(
+        &mut self,
+        slots_dir: &Path,
+        host_pal_id: &str,
+    ) -> Result<Vec<String>, LoopHostError> {
+        let mut fresh = Self::discover(slots_dir, host_pal_id)?;
+        let mut newly_discovered = Vec::new();
+        for (slot_id, slot) in &mut fresh.slots {
+            if let Some(prev) = self.slots.get(slot_id) {
+                slot.stats = prev.stats.clone();
+            } else {
+                newly_discovered.push(slot_id.clone());
+            }
+        }
+        self.slots = fresh.slots;
+        Ok(newly_discovered)
     }
 }
 
@@ -598,6 +619,7 @@ pub struct AgentLoopHost {
     config: LoopHostConfig,
     planner_session_id: Option<String>,
     turn_counter: u64,
+    last_panic: Option<String>,
 }
 
 impl AgentLoopHost {
@@ -645,6 +667,7 @@ impl AgentLoopHost {
             config,
             planner_session_id: None,
             turn_counter: 0,
+            last_panic: None,
         })
     }
 
@@ -666,6 +689,40 @@ impl AgentLoopHost {
 
     pub fn config(&self) -> &LoopHostConfig {
         &self.config
+    }
+
+    /// Return the most recently recovered Core turn panic message, if any.
+    pub fn last_panic(&self) -> Option<&str> {
+        self.last_panic.as_deref()
+    }
+
+    /// Execute a single turn closure inside `catch_unwind`, keeping the REPL
+    /// session alive on unexpected Rust panics and recording the panic message
+    /// in [`Self::last_panic`] so the user can immediately ask Kervex to fix it.
+    pub fn run_guarded_turn<F>(&mut self, f: F) -> LoopTurnReport
+    where
+        F: FnOnce(&mut Self) -> LoopTurnReport,
+    {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))) {
+            Ok(report) => report,
+            Err(payload) => {
+                let msg = extract_panic_message(payload.as_ref());
+                self.last_panic = Some(msg.clone());
+                LoopTurnReport::err(
+                    "recovered_panic",
+                    format!(
+                        "[RECOVERED PANIC] {msg}\n\
+                         Session kept alive. Describe the fix or run /evolve-core to repair this bug."
+                    ),
+                )
+            }
+        }
+    }
+
+    /// Guarded wrapper around [`Self::handle_line`] that catches unexpected turn
+    /// panics via [`Self::run_guarded_turn`] instead of terminating the REPL.
+    pub fn handle_line_guarded(&mut self, line: &str) -> LoopTurnReport {
+        self.run_guarded_turn(|host| host.handle_line(line))
     }
 
     /// Process a single operator command (`/...`) or natural-language instruction.
@@ -713,17 +770,108 @@ impl AgentLoopHost {
             "Type /help for operator commands, /quit to exit, or enter a natural-language instruction."
         )?;
 
-        let mut buf = String::new();
+        let mut raw = Vec::new();
         loop {
             write!(writer, "kervex> ")?;
             writer.flush()?;
-            buf.clear();
-            let n = reader.read_line(&mut buf)?;
+            raw.clear();
+            let n = match reader.read_until(b'\n', &mut raw) {
+                Ok(n) => n,
+                Err(err) if is_recoverable_read_error(&err) => {
+                    writeln!(writer, "[RECOVERED INPUT ERROR] {err} — continuing session.")?;
+                    writer.flush()?;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             if n == 0 {
                 writeln!(writer)?;
                 return Ok(false);
             }
-            let report = self.handle_line(&buf);
+            let line = decode_line_bytes_utf8_safe(&raw);
+            let report = self.handle_line_guarded(&line);
+            if !report.output.is_empty() {
+                writeln!(writer, "{}", report.output)?;
+            }
+            writer.flush()?;
+            if report.handoff_requested {
+                return Ok(true);
+            }
+            if report.exit_requested {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Run an interactive REPL attached to process stdio.
+    ///
+    /// When stdin is a real interactive TTY (`pal::tty::is_stdin_tty()`), enters
+    /// non-canonical raw mode (`RawModeGuard::enter_raw_mode()`) during each line
+    /// read and uses [`read_tty_line_from_bytes`] so a single Backspace cleanly
+    /// deletes one complete UTF-8 / 2-column CJK character in both memory and
+    /// terminal display, restoring original `termios` settings before executing
+    /// each turn (and unconditionally on `Drop`).
+    ///
+    /// When stdin is piped or redirected, falls back cleanly to
+    /// [`Self::run_repl_with_handoff`].
+    pub fn run_repl_stdio_with_handoff(&mut self) -> std::io::Result<bool> {
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+
+        if !crate::pal::tty::is_stdin_tty() {
+            return self.run_repl_with_handoff(stdin.lock(), stdout.lock());
+        }
+
+        let mut reader = stdin.lock();
+        let mut writer = stdout.lock();
+
+        writeln!(
+            writer,
+            "Kervex Agent Loop Host v{} (target={}, agent={}, slots={})",
+            env!("CARGO_PKG_VERSION"),
+            self.core.target().pal_id,
+            self.core.agent().kind(),
+            self.catalog.len()
+        )?;
+        writeln!(
+            writer,
+            "Type /help for operator commands, /quit to exit, or enter a natural-language instruction."
+        )?;
+
+        loop {
+            write!(writer, "kervex> ")?;
+            writer.flush()?;
+
+            let line_res = match crate::pal::tty::RawModeGuard::enter_raw_mode() {
+                Ok(Some(_raw_guard)) => read_tty_line_from_bytes(&mut reader, &mut writer),
+                Ok(None) | Err(_) => {
+                    let mut raw = Vec::new();
+                    match reader.read_until(b'\n', &mut raw) {
+                        Ok(0) => {
+                            writeln!(writer)?;
+                            Ok(None)
+                        }
+                        Ok(_) => Ok(Some(decode_line_bytes_utf8_safe(&raw))),
+                        Err(err) => Err(err),
+                    }
+                }
+            };
+
+            let line_opt = match line_res {
+                Ok(opt) => opt,
+                Err(err) if is_recoverable_read_error(&err) => {
+                    writeln!(writer, "[RECOVERED INPUT ERROR] {err} — continuing session.")?;
+                    writer.flush()?;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+
+            let Some(line) = line_opt else {
+                return Ok(false);
+            };
+
+            let report = self.handle_line_guarded(&line);
             if !report.output.is_empty() {
                 writeln!(writer, "{}", report.output)?;
             }
@@ -751,6 +899,7 @@ impl AgentLoopHost {
                  \x20 /use <codex|claude|agy>          Switch the active synthesis agent backend\n\
                  \x20 /call <slot_id> <text|hex:...>   Dispatch a slot under pal_trap with hostcalls & regression capture\n\
                  \x20 /rewrite <slot_id> <objective>   Run the verified raw-binary self-rewriting loop\n\
+                 \x20 /import-bundle <dir> [name]      Verify & import a slot audit bundle into slots/ and register it\n\
                  \x20 /evolve-core <goal>              Propose, test, build, and stage a Twin Core upgrade (bypasses NL router)\n\
                  \x20 /journal [n]                     Show the last n audit journal entries (default 10)\n\
                  \x20 /quit                            Exit the REPL\n\
@@ -804,6 +953,7 @@ impl AgentLoopHost {
                 }
                 self.execute_rewrite(slot_id, objective, None)
             }
+            "/import-bundle" => self.execute_import_bundle(rest),
             "/evolve-core" => {
                 if rest.is_empty() {
                     return LoopTurnReport::err("evolve_core", "Usage: /evolve-core <goal>");
@@ -1057,6 +1207,105 @@ impl AgentLoopHost {
         }
     }
 
+    /// Re-scan `config.slots_dir` and register any newly discovered slots in `TrustedCore`.
+    pub fn reload_slots(&mut self) -> Result<Vec<String>, LoopHostError> {
+        let host_pal = self.core.target().pal_id;
+        let newly_discovered = self.catalog.reload(&self.config.slots_dir, host_pal)?;
+        for slot in self.catalog.slots() {
+            if self.core.slot_status(&slot.slot_id).is_err() {
+                self.core.register_slot(&slot.slot_id)?;
+            }
+        }
+        Ok(newly_discovered)
+    }
+
+    fn execute_import_bundle(&mut self, rest: &str) -> LoopTurnReport {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        let mut positional: Vec<&str> = Vec::new();
+        let mut overwrite = false;
+        let mut run_verify = false;
+
+        for tok in tokens {
+            match tok {
+                "--overwrite" => overwrite = true,
+                "--verify" => run_verify = true,
+                other if other.starts_with('-') => {
+                    return LoopTurnReport::err(
+                        "import_bundle",
+                        format!(
+                            "Unknown flag '{other}'. Usage: /import-bundle <bundle_dir> [slot_dir_name] [--verify] [--overwrite]"
+                        ),
+                    );
+                }
+                other => positional.push(other),
+            }
+        }
+
+        let Some(&bundle_dir) = positional.first() else {
+            return LoopTurnReport::err(
+                "import_bundle",
+                "Usage: /import-bundle <bundle_dir> [slot_dir_name] [--verify] [--overwrite]",
+            );
+        };
+        if positional.len() > 2 {
+            return LoopTurnReport::err(
+                "import_bundle",
+                "Too many positional arguments. Usage: /import-bundle <bundle_dir> [slot_dir_name] [--verify] [--overwrite]",
+            );
+        }
+        let slot_dir_name = positional.get(1).map(|s| (*s).to_string());
+
+        let verify_gate = if run_verify {
+            Some(BundleImportVerify {
+                gate: &self.gate,
+                store_dir: &self.config.store_dir,
+            })
+        } else {
+            None
+        };
+
+        let req = BundleImportRequest {
+            bundle_dir: PathBuf::from(bundle_dir),
+            slots_dir: self.config.slots_dir.clone(),
+            slot_dir_name,
+            overwrite,
+            verify_gate,
+        };
+
+        match import_slot_bundle(&req) {
+            Ok(imported) => {
+                if let Err(err) = self.reload_slots() {
+                    return LoopTurnReport::err(
+                        "import_bundle",
+                        format!(
+                            "Imported '{}' to {}, but failed to reload catalog: {err}",
+                            imported.slot_id,
+                            imported.installed_dir.display()
+                        ),
+                    );
+                }
+                let gate_tag = if imported.gate_verified {
+                    "gate=ACCEPT_WITHIN_SCOPE"
+                } else {
+                    "sha256=VERIFIED"
+                };
+                LoopTurnReport::ok(
+                    "import_bundle",
+                    format!(
+                        "[IMPORTED] Slot '{}' -> {} ({} files, artifact={}.., {})\nSuite: {}",
+                        imported.slot_id,
+                        imported.installed_dir.display(),
+                        imported.files_installed,
+                        &imported.artifact_sha256[..12.min(imported.artifact_sha256.len())],
+                        gate_tag,
+                        imported.suite_path.display()
+                    ),
+                )
+            }
+            Err(err) => LoopTurnReport::err("import_bundle", format!("[DENIED] {err}")),
+        }
+    }
+
     fn execute_evolve_core(&mut self, goal: &str) -> LoopTurnReport {
         self.execute_evolve_core_with_focus(goal, &[])
     }
@@ -1099,6 +1348,7 @@ impl AgentLoopHost {
 
         match CoreEvolver::evolve(self.core.agent(), &cfg) {
             Ok(outcome) => {
+                self.last_panic = None;
                 let files: Vec<String> = outcome
                     .edited_files
                     .iter()
@@ -1329,9 +1579,14 @@ impl AgentLoopHost {
             "- Show slot status:\n\
                KERVEX_ACTION: {\"action\":\"status\"}\n\
              - Reply directly:\n\
-               KERVEX_ACTION: {\"action\":\"respond\",\"message\":\"<text>\"}\n\n\
-             User instruction:\n",
+               KERVEX_ACTION: {\"action\":\"respond\",\"message\":\"<text>\"}\n",
         );
+        if let Some(ref panic_msg) = self.last_panic {
+            out.push_str("\n[Last Recovered Core Panic]\n");
+            out.push_str(panic_msg);
+            out.push('\n');
+        }
+        out.push_str("\nUser instruction:\n");
         out.push_str(instruction);
         out.push('\n');
         out
@@ -1784,6 +2039,309 @@ impl<'a> JsonParser<'a> {
             }
         }
         Err("unterminated string".to_string())
+    }
+}
+
+fn extract_panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+fn is_recoverable_read_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::InvalidData
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::TimedOut
+    )
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 & CJK Display-Width-Aware Line Input (Pipe-Safe & Raw-TTY Single-BS)
+// ---------------------------------------------------------------------------
+
+/// Return the terminal cell width (0, 1, or 2 columns) of a Unicode scalar value.
+///
+/// Covers East Asian Wide/Fullwidth ranges (CJK Unified Ideographs, Hiragana,
+/// Katakana, CJK Symbols & Punctuation, Fullwidth ASCII/punctuation, Hangul
+/// Syllables, common Emoji blocks) as 2 columns, combining marks and control
+/// characters as 0 columns, and all other characters as 1 column.
+pub fn char_display_width(ch: char) -> usize {
+    let cp = ch as u32;
+    if ch.is_control()
+        || matches!(
+            cp,
+            0x0300..=0x036F // Combining Diacritical Marks
+                | 0x1AB0..=0x1AFF // Combining Diacritical Marks Extended
+                | 0x1DC0..=0x1DFF // Combining Diacritical Marks Supplement
+                | 0x200B..=0x200F // Zero-width space / joiners / directional marks
+                | 0x2060..=0x2064 // Word joiner / invisible operators
+                | 0x20D0..=0x20FF // Combining Diacritical Marks for Symbols
+                | 0x3099..=0x309A // Combining Katakana-Hiragana Voiced Sound Marks
+                | 0xFE00..=0xFE0F // Variation Selectors
+                | 0xFE20..=0xFE2F // Combining Half Marks
+                | 0xFEFF // BOM / ZWNBSP
+                | 0xE0100..=0xE01EF // Variation Selectors Supplement
+        )
+    {
+        return 0;
+    }
+
+    if matches!(
+        cp,
+        0x1100..=0x115F // Hangul Jamo init
+            | 0x2329..=0x232A // Angle brackets
+            | 0x2E80..=0x303E // CJK Radicals .. CJK Symbols & Punctuation
+            | 0x3040..=0xA4CF // Hiragana, Katakana, Bopomofo, CJK Unified Ideographs, Yi
+            | 0xA960..=0xA97C // Hangul Jamo Extended-A
+            | 0xAC00..=0xD7A3 // Hangul Syllables
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0xFE10..=0xFE19 // Vertical Forms
+            | 0xFE30..=0xFE6F // CJK Compatibility Forms
+            | 0xFF00..=0xFF60 // Fullwidth ASCII & Punctuation
+            | 0xFFE0..=0xFFE6 // Fullwidth Symbol Variants
+            | 0x1F300..=0x1F64F // Misc Symbols & Pictographs / Emoticons
+            | 0x1F680..=0x1F6FF // Transport & Map Symbols
+            | 0x1F900..=0x1F9FF // Supplemental Symbols & Pictographs
+            | 0x1FA70..=0x1FAFF // Symbols & Pictographs Extended-A
+            | 0x20000..=0x2FFFD // CJK Unified Ideographs Ext B..F & Compat Supp
+            | 0x30000..=0x3FFFD // CJK Unified Ideographs Ext G..
+    ) {
+        return 2;
+    }
+
+    1
+}
+
+/// Expected UTF-8 byte length for a valid leading byte, or `None` for
+/// continuation / invalid bytes.
+fn utf8_lead_len(lead: u8) -> Option<usize> {
+    match lead {
+        0x00..=0x7F => Some(1),
+        0xC2..=0xDF => Some(2),
+        0xE0..=0xEF => Some(3),
+        0xF0..=0xF4 => Some(4),
+        _ => None,
+    }
+}
+
+/// Pop one complete (or trailing partial) UTF-8 character from a byte buffer.
+fn pop_utf8_char_bytes(buf: &mut Vec<u8>) {
+    let mut popped_cont = 0usize;
+    while popped_cont < 3 {
+        match buf.last().copied() {
+            Some(b) if (b & 0xC0) == 0x80 => {
+                buf.pop();
+                popped_cont += 1;
+            }
+            _ => break,
+        }
+    }
+    if let Some(&last) = buf.last() {
+        // Pop the preceding lead/ASCII byte (or a single byte if nothing was popped yet).
+        if (last & 0xC0) != 0x80 || popped_cont == 0 {
+            buf.pop();
+        }
+    }
+}
+
+/// Strip a trailing incomplete multi-byte UTF-8 sequence (if any) from `buf`.
+fn strip_trailing_incomplete_utf8(buf: &mut Vec<u8>) {
+    let len = buf.len();
+    let max_back = len.min(3);
+    for back in 1..=max_back {
+        let idx = len - back;
+        let b = buf[idx];
+        if (b & 0xC0) == 0x80 {
+            // Continuation byte — keep scanning backward for its lead byte.
+            continue;
+        }
+        if let Some(expected) = utf8_lead_len(b) {
+            if expected > back {
+                buf.truncate(idx);
+            }
+        }
+        break;
+    }
+}
+
+/// Decode a raw line of bytes (as returned by `BufRead::read_until(b'\n', ...)`)
+/// safely into a UTF-8 `String` without ever failing on invalid or truncated
+/// UTF-8 sequences.
+///
+/// - Strips trailing `\r\n` / `\n`.
+/// - Processes raw `0x08` (BS) and `0x7f` (DEL) bytes on full UTF-8 character
+///   boundaries (and cleans up partial multi-byte sequences cleanly).
+/// - Strips trailing incomplete multi-byte UTF-8 sequences and decodes any
+///   remaining invalid interior bytes lossily.
+pub fn decode_line_bytes_utf8_safe(raw: &[u8]) -> String {
+    let trimmed = raw.strip_suffix(b"\n").unwrap_or(raw);
+    let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+
+    let mut buf = Vec::with_capacity(trimmed.len());
+    for &b in trimmed {
+        if b == 0x08 || b == 0x7F {
+            pop_utf8_char_bytes(&mut buf);
+        } else {
+            buf.push(b);
+        }
+    }
+
+    strip_trailing_incomplete_utf8(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn read_one_byte_raw<R: Read>(
+    reader: &mut R,
+    pending: &mut Option<u8>,
+) -> std::io::Result<Option<u8>> {
+    if let Some(b) = pending.take() {
+        return Ok(Some(b));
+    }
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => return Ok(None),
+            Ok(_) => return Ok(Some(byte[0])),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn erase_terminal_columns<W: Write>(writer: &mut W, cols: usize) -> std::io::Result<()> {
+    if cols == 0 {
+        return Ok(());
+    }
+    let bs = "\x08".repeat(cols);
+    let sp = " ".repeat(cols);
+    writer.write_all(bs.as_bytes())?;
+    writer.write_all(sp.as_bytes())?;
+    writer.write_all(bs.as_bytes())?;
+    writer.flush()
+}
+
+/// Read a single line from a raw-mode TTY byte stream with full UTF-8 & CJK
+/// display-width-aware single-Backspace editing.
+///
+/// - Assembles complete 1–4 byte UTF-8 characters into a `Vec<char>` and echoes
+///   valid characters immediately.
+/// - Backspace (`0x7f` / `0x08`) pops ONE complete `char` and erases its exact
+///   terminal column width (`char_display_width(ch)` — 2 columns for CJK,
+///   1 column for ASCII) so a single Backspace cleanly removes one Japanese
+///   character in both memory and terminal display.
+/// - Ctrl-U (`0x15`) clears the entire current line visually and in memory.
+/// - Ctrl-D (`0x04`) returns `Ok(None)` (EOF) when the line is empty.
+/// - Enter (`\r` / `\n`) echoes `\n` and returns `Ok(Some(line))`.
+/// - Ignores ANSI escape sequences (`\x1b[...`, `\x1bO.`) and invalid/truncated
+///   UTF-8 byte sequences cleanly without crashing.
+pub fn read_tty_line_from_bytes<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+) -> std::io::Result<Option<String>> {
+    let mut chars: Vec<char> = Vec::new();
+    let mut pending: Option<u8> = None;
+
+    loop {
+        let Some(first) = read_one_byte_raw(reader, &mut pending)? else {
+            if chars.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(chars.into_iter().collect()));
+        };
+
+        match first {
+            b'\r' | b'\n' => {
+                writer.write_all(b"\n")?;
+                writer.flush()?;
+                return Ok(Some(chars.into_iter().collect()));
+            }
+            0x04 => {
+                // Ctrl-D: EOF only on an empty line
+                if chars.is_empty() {
+                    writer.write_all(b"\n")?;
+                    writer.flush()?;
+                    return Ok(None);
+                }
+            }
+            0x7F | 0x08 => {
+                // Backspace / DEL: pop one complete Unicode scalar value & erase its exact width
+                if let Some(ch) = chars.pop() {
+                    erase_terminal_columns(writer, char_display_width(ch))?;
+                }
+            }
+            0x15 => {
+                // Ctrl-U: clear entire line visually and in memory
+                let total_cols: usize = chars.iter().map(|&c| char_display_width(c)).sum();
+                chars.clear();
+                erase_terminal_columns(writer, total_cols)?;
+            }
+            0x1B => {
+                // Ignore escape sequences (e.g. arrow keys `\x1b[A`, `\x1b[3~`, SS3 `\x1bOA`)
+                if let Some(b2) = read_one_byte_raw(reader, &mut pending)? {
+                    if b2 == b'[' {
+                        for _ in 0..32 {
+                            match read_one_byte_raw(reader, &mut pending)? {
+                                Some(b) if (0x40..=0x7E).contains(&b) => break,
+                                Some(_) => continue,
+                                None => break,
+                            }
+                        }
+                    } else if b2 == b'O' {
+                        let _ = read_one_byte_raw(reader, &mut pending)?;
+                    }
+                }
+            }
+            0x00..=0x1F => {
+                // Ignore other control characters cleanly
+            }
+            0x20..=0x7E => {
+                let ch = first as char;
+                chars.push(ch);
+                writer.write_all(&[first])?;
+                writer.flush()?;
+            }
+            0x80..=0xFF => {
+                let Some(expected) = utf8_lead_len(first) else {
+                    // Stray continuation byte or invalid UTF-8 lead — ignore safely
+                    continue;
+                };
+                let mut seq = [0u8; 4];
+                seq[0] = first;
+                let mut complete = true;
+                for slot in seq.iter_mut().take(expected).skip(1) {
+                    match read_one_byte_raw(reader, &mut pending)? {
+                        Some(b) if (b & 0xC0) == 0x80 => *slot = b,
+                        Some(b) => {
+                            // Truncated sequence followed by a non-continuation byte (e.g. `\n` or `\x7f`);
+                            // preserve that byte for the next loop iteration so we never swallow Enter/BS!
+                            pending = Some(b);
+                            complete = false;
+                            break;
+                        }
+                        None => {
+                            complete = false;
+                            break;
+                        }
+                    }
+                }
+                if complete {
+                    if let Ok(s) = std::str::from_utf8(&seq[..expected]) {
+                        for ch in s.chars() {
+                            chars.push(ch);
+                        }
+                        writer.write_all(&seq[..expected])?;
+                        writer.flush()?;
+                    }
+                }
+            }
+        }
     }
 }
 

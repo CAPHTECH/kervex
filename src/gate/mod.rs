@@ -133,6 +133,15 @@ pub struct DriverCheckOutput {
     pub raw_stdout: String,
 }
 
+/// Per-module provenance reported under `assessment.scope.modules` for `mukoz.link/1` suites.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleScopeInfo {
+    pub name: String,
+    pub base: String,
+    pub bytes: usize,
+    pub digest: String,
+}
+
 /// Structured `scope` provenance extracted from a `mukoz check` result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopeInfo {
@@ -146,6 +155,7 @@ pub struct ScopeInfo {
     pub artifact_path: String,
     pub artifact_digest: String,
     pub artifact_bytes: usize,
+    pub modules: Vec<ModuleScopeInfo>,
     pub cases_planned: u64,
     pub cases_completed: u64,
     pub cases_failed: u64,
@@ -923,24 +933,91 @@ impl VerificationGate {
             return Err(GateError::FailFastDisallowedForAdmission);
         }
 
-        // Verify on-disk candidate SHA-256 against `scope.artifact.digest`.
-        let artifact_path = resolve_artifact_path(req, &report.scope.artifact_path)?;
-        let disk_bytes = std::fs::read(&artifact_path).map_err(|e| {
-            GateError::Io(format!(
-                "failed to read candidate artifact {} for SHA-256 verification: {e}",
-                artifact_path.display()
-            ))
-        })?;
-        let disk_sha = sha256_hex(&disk_bytes);
-        report.disk_artifact_sha256 = Some(disk_sha.clone());
+        // Verify on-disk candidate SHA-256 against `scope.artifact.digest` (single-artifact suite)
+        // or `scope.modules[]` + composite `scope.artifact.digest` (`mukoz.link/1` multi-module suite).
+        if report.scope.modules.is_empty() {
+            let artifact_path = resolve_artifact_path(req, &report.scope.artifact_path)?;
+            let disk_bytes = std::fs::read(&artifact_path).map_err(|e| {
+                GateError::Io(format!(
+                    "failed to read candidate artifact {} for SHA-256 verification: {e}",
+                    artifact_path.display()
+                ))
+            })?;
+            let disk_sha = sha256_hex(&disk_bytes);
+            report.disk_artifact_sha256 = Some(disk_sha.clone());
 
-        if report.scope.artifact_digest.is_empty() || disk_sha != report.scope.artifact_digest {
-            return Err(GateError::DigestMismatch {
-                field: "artifact",
-                expected: report.scope.artifact_digest.clone(),
-                actual: disk_sha,
-                report: Box::new(report),
-            });
+            if report.scope.artifact_digest.is_empty() || disk_sha != report.scope.artifact_digest {
+                return Err(GateError::DigestMismatch {
+                    field: "artifact",
+                    expected: report.scope.artifact_digest.clone(),
+                    actual: disk_sha,
+                    report: Box::new(report),
+                });
+            }
+        } else {
+            if report.scope.artifact_digest.is_empty() {
+                return Err(GateError::DigestMismatch {
+                    field: "artifact",
+                    expected: String::new(),
+                    actual: String::new(),
+                    report: Box::new(report),
+                });
+            }
+
+            // Every explicitly overridden module must match its reported `scope.modules[]` digest.
+            for (mod_name, mod_path) in &req.modules {
+                let mod_bytes = std::fs::read(mod_path).map_err(|e| {
+                    GateError::Io(format!(
+                        "failed to read module override `{mod_name}` at {} for SHA-256 verification: {e}",
+                        mod_path.display()
+                    ))
+                })?;
+                let mod_sha = sha256_hex(&mod_bytes);
+                let expected = report
+                    .scope
+                    .modules
+                    .iter()
+                    .find(|m| &m.name == mod_name)
+                    .map(|m| m.digest.clone())
+                    .unwrap_or_default();
+                if expected.is_empty() || mod_sha != expected {
+                    return Err(GateError::DigestMismatch {
+                        field: "module",
+                        expected,
+                        actual: mod_sha,
+                        report: Box::new(report),
+                    });
+                }
+            }
+
+            // If an artifact path is present (typically the entry module `main.bin`), verify
+            // its on-disk SHA-256 matches either the composite digest or one of `scope.modules[]`.
+            if req.artifact.is_some() || !report.scope.artifact_path.is_empty() {
+                let artifact_path = resolve_artifact_path(req, &report.scope.artifact_path)?;
+                let disk_bytes = std::fs::read(&artifact_path).map_err(|e| {
+                    GateError::Io(format!(
+                        "failed to read linked artifact {} for SHA-256 verification: {e}",
+                        artifact_path.display()
+                    ))
+                })?;
+                let disk_sha = sha256_hex(&disk_bytes);
+                report.disk_artifact_sha256 = Some(disk_sha.clone());
+
+                let matches_composite = disk_sha == report.scope.artifact_digest;
+                let matches_module = report
+                    .scope
+                    .modules
+                    .iter()
+                    .any(|m| !m.digest.is_empty() && m.digest == disk_sha);
+                if !matches_composite && !matches_module {
+                    return Err(GateError::DigestMismatch {
+                        field: "artifact",
+                        expected: report.scope.artifact_digest.clone(),
+                        actual: disk_sha,
+                        report: Box::new(report),
+                    });
+                }
+            }
         }
 
         // Verify target if caller specified expected_target.
@@ -1174,6 +1251,23 @@ fn parse_gate_report(output: &DriverCheckOutput) -> Result<GateReport, GateError
     })?;
 
     let artifact_obj = scope_val.get("artifact");
+    let mut modules = Vec::new();
+    if let Some(arr) = scope_val.get("modules").and_then(json::JsonValue::as_array) {
+        for item in arr {
+            let name = str_field(item, "name");
+            if !name.is_empty() {
+                modules.push(ModuleScopeInfo {
+                    name,
+                    base: str_field(item, "base"),
+                    bytes: item
+                        .get("bytes")
+                        .and_then(json::JsonValue::as_u64)
+                        .unwrap_or(0) as usize,
+                    digest: str_field(item, "digest"),
+                });
+            }
+        }
+    }
     let scope = ScopeInfo {
         contract_id: str_field(scope_val, "contract"),
         binding_id: str_field(scope_val, "binding"),
@@ -1190,6 +1284,7 @@ fn parse_gate_report(output: &DriverCheckOutput) -> Result<GateReport, GateError
             .and_then(|a| a.get("bytes"))
             .and_then(json::JsonValue::as_u64)
             .unwrap_or(0) as usize,
+        modules,
         cases_planned: u64_field(scope_val, "cases_planned"),
         cases_completed: u64_field(scope_val, "cases_completed"),
         cases_failed: u64_field(scope_val, "cases_failed"),
@@ -2288,5 +2383,109 @@ slot = { offset = 0x40, len = 0x10 }
         assert_eq!(report.findings[0].return_to.as_deref(), Some("main+0x18"));
         assert_eq!(report.findings[1].blame.as_deref(), Some("callee"));
         assert_eq!(report.findings[1].return_to.as_deref(), Some("main+0x18"));
+    }
+
+    #[test]
+    fn test_linked_multi_module_digest_verification_and_tamper_rejection() {
+        let dir = temp_dir("linked_modules_digest");
+        let main_bin = dir.join("main.bin");
+        let xform_bin = dir.join("transform.bin");
+        let tampered_bin = dir.join("tampered.bin");
+        std::fs::write(&main_bin, b"\x01\x02\x03\x04").unwrap();
+        std::fs::write(&xform_bin, b"\x05\x06\x07\x08").unwrap();
+        std::fs::write(&tampered_bin, b"\xff\xff\xff\xff").unwrap();
+
+        let main_sha = sha256_hex(b"\x01\x02\x03\x04");
+        let xform_sha = sha256_hex(b"\x05\x06\x07\x08");
+        let composite_sha = "7".repeat(64);
+
+        let accept_json = format!(
+            r#"{{
+                "run_id": "run-linked-ok",
+                "assessment": {{
+                    "admission": "ACCEPT_WITHIN_SCOPE",
+                    "reasons": [],
+                    "release_authorized": false,
+                    "scope": {{
+                        "contract": "pipeline.double_inc",
+                        "binding": "pipeline.double_inc@macos-aarch64",
+                        "contract_digest": "{c}",
+                        "binding_digest": "{b}",
+                        "suite_digest": "{s}",
+                        "evaluator": "mukoz-0.1.0",
+                        "target": "aarch64/raw/apple-arm64/none",
+                        "artifact": {{ "path": "{p}", "digest": "{comp}", "bytes": 4 }},
+                        "modules": [
+                            {{ "name": "main", "base": "0x8000100000", "bytes": 4, "digest": "{m}" }},
+                            {{ "name": "transform", "base": "0x8000200000", "bytes": 4, "digest": "{x}" }}
+                        ],
+                        "cases_planned": 10,
+                        "cases_completed": 10,
+                        "cases_failed": 0,
+                        "cases_skipped": 0
+                    }},
+                    "limitations": []
+                }},
+                "claims": [],
+                "findings": []
+            }}"#,
+            c = "a".repeat(64),
+            b = "b".repeat(64),
+            s = "c".repeat(64),
+            p = main_bin.display(),
+            comp = composite_sha,
+            m = main_sha,
+            x = xform_sha,
+        );
+
+        let make_gate = || {
+            VerificationGate::from_driver(MockDriver {
+                check_result: Ok(DriverCheckOutput {
+                    exit_code: Some(0),
+                    raw_stdout: accept_json.clone(),
+                    data_json: accept_json.clone(),
+                }),
+                qualify_passed: true,
+            })
+        };
+
+        // 1. Valid multi-module suite (composite artifact.digest + entry main.bin + matching --module override) -> ACCEPT
+        let req_ok = GateRequest::new(dir.join("suite.toml"), &dir)
+            .module("transform", &xform_bin);
+        let rep = make_gate()
+            .verify_candidate(&req_ok)
+            .expect("linked multi-module verification must succeed");
+        assert_eq!(rep.scope.modules.len(), 2);
+        assert_eq!(rep.scope.modules[0].name, "main");
+        assert_eq!(rep.scope.modules[0].base, "0x8000100000");
+        assert_eq!(rep.scope.modules[0].bytes, 4);
+        assert_eq!(rep.scope.modules[0].digest, main_sha);
+        assert_eq!(rep.scope.modules[1].name, "transform");
+        assert_eq!(rep.scope.modules[1].digest, xform_sha);
+        assert_eq!(rep.disk_artifact_sha256.as_deref(), Some(main_sha.as_str()));
+
+        // 2. Tampered --module override -> fail closed with DigestMismatch { field: "module" }
+        let req_bad_mod = GateRequest::new(dir.join("suite.toml"), &dir)
+            .module("transform", &tampered_bin);
+        let err_mod = make_gate()
+            .verify_candidate(&req_bad_mod)
+            .expect_err("tampered module override must be rejected");
+        assert!(
+            matches!(err_mod, GateError::DigestMismatch { field: "module", .. }),
+            "expected DigestMismatch(module), got {err_mod:?}"
+        );
+
+        // 3. Tampered entry artifact (matches neither composite nor any module digest) -> DigestMismatch { field: "artifact" }
+        let req_bad_art = GateRequest::new(dir.join("suite.toml"), &dir)
+            .artifact(&tampered_bin);
+        let err_art = make_gate()
+            .verify_candidate(&req_bad_art)
+            .expect_err("tampered entry artifact must be rejected");
+        assert!(
+            matches!(err_art, GateError::DigestMismatch { field: "artifact", .. }),
+            "expected DigestMismatch(artifact), got {err_art:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

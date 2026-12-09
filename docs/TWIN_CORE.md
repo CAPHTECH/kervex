@@ -141,14 +141,17 @@ kervex-supervisor stage \
   [--attest-sig <sig> --allowed-signers <file> --signer <id> [--attest-namespace kervex-core-attestation]]
 
 # Launch pending (or active) Core under the readiness watchdog with automatic rollback
-# Add --interactive to inherit TTY stdin/stdout/stderr for `kervex run` REPL sessions,
-# and --follow-handoff to automatically relaunch & verify a newly staged standby Core on exit code 75
+# - `--interactive`: inherit TTY stdin/stdout/stderr for `kervex run` REPL sessions
+# - `--follow-handoff`: automatically relaunch & verify a newly staged standby Core on exit code 75
+# - `--auto-recover`: catch post-boot Core crashes, roll back to the last-known-good slot, and restart
 kervex-supervisor launch \
   --state-dir /tmp/kervex-twin \
   --boot-timeout-ms 5000 \
   [--interactive] \
   [--follow-handoff] \
   [--max-handoffs 4] \
+  [--auto-recover] \
+  [--max-restarts 3] \
   -- twin-status
 
 # Manually flip active slot back to the previously committed standby slot
@@ -224,13 +227,27 @@ kervex evolve-core \
   [--skip-clippy] \
   --goal "Improve REPL status formatting"
 
-# Supervised interactive REPL with TTY inheritance and automatic A <-> B Core self-evolution handoff
+# Supervised interactive REPL with TTY inheritance, A <-> B self-evolution handoff, and post-boot crash auto-recovery
 kervex-supervisor launch \
   --state-dir /tmp/kervex-twin \
   --interactive \
   --follow-handoff \
   --max-handoffs 4 \
+  --auto-recover \
+  --max-restarts 3 \
   -- run --slots-dir slots --source-dir . --backend codex
 # Inside REPL:
 #   kervex> /evolve-core <goal>
 ```
+
+---
+
+## Three-Layer Crash Containment
+
+Twin Core completes Kervex's defense-in-depth containment stack so neither peripheral faults, Core panics, nor uncatchable Core crashes can leave the App Seed unresponsive:
+
+| Layer | Mechanism | What It Catches | Recovery Action |
+| :--- | :--- | :--- | :--- |
+| **Layer 2 (Periphery)** | `pal::trap::trap_run` / `isolated_call` (`Seatbelt` / `SECCOMP_MODE_STRICT`) | Hardware faults (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, `Timeout`) inside native peripheral slots | Atomic `SlotRegistry` rollback to last-known-good generation + monotonic `suite.toml` regression append |
+| **Layer 1 (Core Turn)** | `AgentLoopHost::handle_line_guarded` (`catch_unwind` + recoverable read loop) | Unexpected Rust panics or `InvalidData`/`Interrupted` input errors during a REPL turn | Keeps session alive, prints `[RECOVERED PANIC]`, and exposes `last_panic` to the planner so the user can trigger self-repair (`/evolve-core` or natural-language `evolve_core`) |
+| **Layer 0.5 (Micro-Supervisor)** | `kervex-supervisor launch --auto-recover --max-restarts 3` (`supervise_loop`) | Uncatchable post-boot Core crashes (`SIGSEGV`, `SIGABRT`, non-zero exit) after a slot has already committed | Verifies standby slot SHA-256, flips active slot back (`RuntimeCrashRolledBack`), and restarts automatically (bounded by `--max-restarts`, or logs `RuntimeCrashRestarted` when no prior standby exists) |

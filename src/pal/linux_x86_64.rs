@@ -28,8 +28,8 @@ use super::posix_common::{
     ISO_FLAG_SANDBOX_APPLIED,
 };
 use super::{
-    CodeRegion, HostCtx, IsolatedCallConfig, IsolatedCallOutcome, PalError, PalTargetInfo,
-    SlotEntryFn, TrapInfo, TrapKind, REGION_FLAG_FIXED, REGION_FLAG_GUARDED,
+    CodeRegion, DataRegion, HostCtx, IsolatedCallConfig, IsolatedCallOutcome, PalError,
+    PalTargetInfo, SlotEntryFn, TrapInfo, TrapKind, REGION_FLAG_FIXED, REGION_FLAG_GUARDED,
 };
 
 pub const PAGE_SIZE: usize = 4 * 1024; // 0x1000 (4 KiB)
@@ -69,6 +69,13 @@ const PR_SET_SECCOMP: i32 = 22;
 const PR_SET_NO_NEW_PRIVS: i32 = 38;
 const SECCOMP_MODE_STRICT: usize = 1;
 const SC_OPEN_MAX: i32 = 4;
+
+const TTY_ICANON: u32 = 0x2;
+const TTY_ECHO: u32 = 0x8;
+const TTY_ISIG: u32 = 0x1;
+const TTY_VMIN: usize = 6;
+const TTY_VTIME: usize = 5;
+const TCSANOW: i32 = 0;
 
 const PROT_NONE: i32 = 0x0;
 const PROT_READ: i32 = 0x1;
@@ -135,6 +142,21 @@ struct RLimit {
     rlim_max: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Termios {
+    pub c_iflag: u32,
+    pub c_oflag: u32,
+    pub c_cflag: u32,
+    pub c_lflag: u32,
+    pub c_line: u8,
+    pub c_cc: [u8; 32],
+    pub c_ispeed: u32,
+    pub c_ospeed: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<Termios>() == 60);
+
 extern "C" {
     fn __errno_location() -> *mut i32;
     fn mmap(
@@ -158,6 +180,9 @@ extern "C" {
     fn setrlimit(resource: i32, rlp: *const RLimit) -> i32;
     fn clearenv() -> i32;
     fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+    fn isatty(fd: i32) -> i32;
+    fn tcgetattr(fd: i32, termios_p: *mut Termios) -> i32;
+    fn tcsetattr(fd: i32, optional_actions: i32, termios_p: *const Termios) -> i32;
 
     fn sigaction(sig: i32, act: *const SigAction, oact: *mut SigAction) -> i32;
     fn sigaltstack(ss: *const StackT, oss: *mut StackT) -> i32;
@@ -347,6 +372,151 @@ pub fn mem_free(region: &mut CodeRegion) -> Result<(), PalError> {
     }
 
     let rc = unsafe { munmap(alloc_base as *mut c_void, alloc_size) };
+    if rc != 0 {
+        return Err(PalError::OsError {
+            op: "munmap",
+            errno: last_errno(),
+        });
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// pal_mem DataRegion (fixed-address RW <-> RO non-executable mapping)
+// ---------------------------------------------------------------------------
+
+pub fn data_alloc_rw(hint_addr: usize, size: usize) -> Result<DataRegion, PalError> {
+    let usable_size = round_up_page(size)?;
+
+    if hint_addr != 0 {
+        if hint_addr < MIN_FIXED_ADDR {
+            return Err(PalError::AddressBelowMin {
+                addr: hint_addr,
+                min: MIN_FIXED_ADDR,
+            });
+        }
+        if !hint_addr.is_multiple_of(PAGE_SIZE) {
+            return Err(PalError::InvalidArgument(
+                "hint_addr must be aligned to 4 KiB page size on linux-x86_64",
+            ));
+        }
+
+        let ptr = unsafe {
+            mmap(
+                hint_addr as *mut c_void,
+                usable_size,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        if ptr == usize::MAX as *mut c_void {
+            return Err(PalError::FixedPlacementFailed {
+                addr: hint_addr,
+                code: last_errno(),
+            });
+        }
+        if ptr as usize != hint_addr {
+            unsafe {
+                let _ = munmap(ptr, usable_size);
+            }
+            return Err(PalError::FixedPlacementFailed {
+                addr: hint_addr,
+                code: 17,
+            });
+        }
+        return Ok(DataRegion::from_raw(
+            ptr as *mut u8,
+            usable_size,
+            REGION_FLAG_FIXED,
+        ));
+    }
+
+    let raw = unsafe {
+        mmap(
+            ptr::null_mut(),
+            usable_size,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if raw == usize::MAX as *mut c_void {
+        return Err(PalError::OsError {
+            op: "mmap(RW)",
+            errno: last_errno(),
+        });
+    }
+    Ok(DataRegion::from_raw(raw as *mut u8, usable_size, 0))
+}
+
+pub fn data_write(region: &mut DataRegion, offset: usize, bytes: &[u8]) -> Result<(), PalError> {
+    if !region.is_writable() {
+        return Err(PalError::NotWritable);
+    }
+    let end = offset
+        .checked_add(bytes.len())
+        .ok_or(PalError::OutOfBounds {
+            offset,
+            len: bytes.len(),
+            capacity: region.size(),
+        })?;
+    if end > region.size() {
+        return Err(PalError::OutOfBounds {
+            offset,
+            len: bytes.len(),
+            capacity: region.size(),
+        });
+    }
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), region.base_mut().add(offset), bytes.len());
+    }
+    Ok(())
+}
+
+pub fn data_seal_ro(region: &mut DataRegion) -> Result<(), PalError> {
+    let base = region.base_mut();
+    if base.is_null() {
+        return Err(PalError::InvalidArgument("cannot seal freed data region"));
+    }
+    let rc = unsafe { mprotect(base as *mut c_void, region.size(), PROT_READ) };
+    if rc != 0 {
+        return Err(PalError::OsError {
+            op: "mprotect(RO)",
+            errno: last_errno(),
+        });
+    }
+    region.set_writable(false);
+    Ok(())
+}
+
+pub fn data_unseal_rw(region: &mut DataRegion) -> Result<(), PalError> {
+    let base = region.base_mut();
+    if base.is_null() {
+        return Err(PalError::InvalidArgument("cannot unseal freed data region"));
+    }
+    let rc = unsafe { mprotect(base as *mut c_void, region.size(), PROT_READ | PROT_WRITE) };
+    if rc != 0 {
+        return Err(PalError::OsError {
+            op: "mprotect(RW)",
+            errno: last_errno(),
+        });
+    }
+    region.set_writable(true);
+    Ok(())
+}
+
+pub fn data_free(region: &mut DataRegion) -> Result<(), PalError> {
+    let (base, size, _flags) = region.take_alloc();
+    if base.is_null() || size == 0 {
+        return Ok(());
+    }
+    let rc = unsafe { munmap(base as *mut c_void, size) };
     if rc != 0 {
         return Err(PalError::OsError {
             op: "munmap",
@@ -947,4 +1117,45 @@ pub fn isolated_call(
         let _ = close(pipe_wr);
     }
     isolated_parent_wait(pid, pipe_rd, effective_out_cap, cfg, "seccomp_strict")
+}
+
+// ---------------------------------------------------------------------------
+// pal_tty — Minimal raw-mode TTY helpers for UTF-8/CJK interactive line editing
+// ---------------------------------------------------------------------------
+
+pub fn is_stdin_tty() -> bool {
+    unsafe { isatty(0) == 1 }
+}
+
+pub(crate) fn tty_enter_raw_mode() -> Result<Option<Termios>, PalError> {
+    if !is_stdin_tty() {
+        return Ok(None);
+    }
+    let mut orig = MaybeUninit::<Termios>::zeroed();
+    if unsafe { tcgetattr(0, orig.as_mut_ptr()) } != 0 {
+        return Err(PalError::OsError {
+            op: "tcgetattr",
+            errno: last_errno(),
+        });
+    }
+    let orig = unsafe { orig.assume_init() };
+    let mut raw = orig;
+    raw.c_lflag &= !(TTY_ICANON | TTY_ECHO);
+    raw.c_lflag |= TTY_ISIG;
+    raw.c_cc[TTY_VMIN] = 1;
+    raw.c_cc[TTY_VTIME] = 0;
+
+    if unsafe { tcsetattr(0, TCSANOW, &raw) } != 0 {
+        return Err(PalError::OsError {
+            op: "tcsetattr(raw)",
+            errno: last_errno(),
+        });
+    }
+    Ok(Some(orig))
+}
+
+pub(crate) fn tty_restore_mode(orig: &Termios) {
+    unsafe {
+        let _ = tcsetattr(0, TCSANOW, orig);
+    }
 }
