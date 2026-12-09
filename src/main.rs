@@ -1,0 +1,1729 @@
+//! Minimal CLI entrypoint for Kervex Trusted Core (Phase 1 + Phase 2 + Phase 3).
+//!
+//! Subcommands:
+//! - `status`     — Print host PAL target metadata, page size, default & available agent backends.
+//! - `backends`   — List all supported synthesis agent backends, capabilities, and probe status.
+//! - `self-test`  — Run live W^X staging, atomic swap, fault containment (`SIGILL`),
+//!   deterministic rollback, and Audit Journal reload verification.
+//! - `qualify`    — Run `mukoz platform probe` + `mukoz platform qualify` for the target ISA.
+//! - `gate-check` — Run fail-closed `mukoz` verification (or `--fail-fast` diagnostic check).
+//! - `promote`    — Verify a candidate via `mukoz`, promote into `W^X` memory, and smoke-dispatch.
+//! - `rewrite`     — Run the raw-binary self-rewriting loop (Synthesize -> Verify -> Optimize -> Promote).
+//! - `run`           — Start the persistent interactive Agent Loop Host REPL (or `--once` instruction).
+//! - `twin-status`   — Show Twin Core supervision status (`KERVEX_TWIN_SLOT`, generation, state dir).
+//! - `audit`         — Audit journal/manifest/Twin Core provenance, attestations, and replay counterexamples.
+//! - `export-bundle` — Export a self-contained SHA-256-sealed slot audit bundle.
+//! - `verify-bundle` — Verify all files and SHA-256 digests in an exported audit bundle.
+
+use kervex::agent::BackendRegistry;
+use kervex::audit::{
+    audit_attestation, audit_journal, export_slot_bundle, replay_audit_counterexamples,
+    verify_slot_bundle, BundleExportRequest,
+};
+use kervex::core::{CoreError, TrustedCore};
+use kervex::gate::{
+    Admission, AttestationRequirement, CliMukozDriver, GateError, GateReport, GateRequest,
+    VerificationGate,
+};
+use kervex::journal::{AuditJournal, JournalEvent};
+use kervex::loop_host::{AgentLoopHost, LoopHostConfig};
+use kervex::pal::{self, HostCtx, TrapKind};
+use kervex::rewrite::{RewriteConfig, RewriteError, RewriteOutcome, SelfRewritingLoop};
+use kervex::slot::{DispatchError, GenerationId};
+use kervex::twin::{
+    ENV_TWIN_GENERATION, ENV_TWIN_READY_FILE, ENV_TWIN_SLOT, ENV_TWIN_STATE, ENV_TWIN_TOKEN,
+};
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn signal_twin_ready_if_supervised() {
+    if let (Ok(ready_file), Ok(token)) = (env::var(ENV_TWIN_READY_FILE), env::var(ENV_TWIN_TOKEN)) {
+        if !ready_file.is_empty() && !token.is_empty() {
+            let mut payload = token;
+            payload.push('\n');
+            let _ = pal::fs::atomic_write(Path::new(&ready_file), payload.as_bytes());
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    signal_twin_ready_if_supervised();
+
+    let args: Vec<String> = env::args().skip(1).collect();
+    let cmd = args.first().map(String::as_str).unwrap_or("status");
+    let rest = if args.len() > 1 { &args[1..] } else { &[] };
+
+    match cmd {
+        "status" => {
+            cmd_status();
+            ExitCode::SUCCESS
+        }
+        "twin-status" => {
+            cmd_twin_status();
+            ExitCode::SUCCESS
+        }
+        "backends" => {
+            cmd_backends();
+            ExitCode::SUCCESS
+        }
+        "self-test" => match cmd_self_test() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("[FAIL] self-test failed: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        "qualify" => cmd_qualify(rest),
+        "gate-check" => cmd_gate_check(rest),
+        "promote" => cmd_promote(rest),
+        "rewrite" => cmd_rewrite(rest),
+        "run" => cmd_run(rest),
+        "audit" => cmd_audit(rest),
+        "export-bundle" => cmd_export_bundle(rest),
+        "verify-bundle" => cmd_verify_bundle(rest),
+        "-h" | "--help" | "help" => {
+            print_usage();
+            ExitCode::SUCCESS
+        }
+        other => {
+            eprintln!("Unknown subcommand: '{other}'\n");
+            print_usage();
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn print_usage() {
+    println!(
+        "kervex {} — Verified extensible kernel for a self-rewriting AI agent\n\
+         \n\
+         USAGE:\n\
+         \x20 kervex <SUBCOMMAND> [OPTIONS]\n\
+         \n\
+         SUBCOMMANDS:\n\
+         \x20 status       Show host PAL target metadata, page size, and agent backend status\n\
+         \x20 backends     List supported AI synthesis backends and local availability\n\
+         \x20 self-test    Run live W^X load, atomic swap, fault containment, and rollback smoke test\n\
+         \x20 qualify      Probe host & qualify mukoz emulator [--isa <aarch64|x86_64>] [--store <dir>] [--mukoz <bin>]\n\
+         \x20 gate-check   Verify a candidate artifact via mukoz --suite <toml> --artifact <file> [options]\n\
+         \x20 promote      Verify via mukoz, stage W^X, activate slot, and smoke-dispatch --slot <id> --suite <toml> --artifact <file>\n\
+         \x20 rewrite      Run raw-binary self-rewriting loop --slot <id> --suite <toml> [options]\n\
+         \x20 run          Start persistent Agent Loop Host REPL (or --once \"<instruction>\")\n\
+         \x20 twin-status    Show Twin Core supervision slot, generation, and state directory\n\
+         \x20 audit          Audit journal, Twin Core binaries, attestation, and counterexample replay\n\
+         \x20 export-bundle  Export a reproducible SHA-256-sealed slot audit bundle\n\
+         \x20 verify-bundle  Verify integrity of an exported slot audit bundle\n\
+         \x20 help           Print this help message",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn host_isa() -> &'static str {
+    #[cfg(target_arch = "aarch64")]
+    {
+        "aarch64"
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        "x86_64"
+    }
+}
+
+fn make_cli_gate(mukoz_bin: Option<&Path>) -> VerificationGate {
+    let driver = match mukoz_bin {
+        Some(bin) => CliMukozDriver::with_binary(bin),
+        None => CliMukozDriver::from_env_or_default(),
+    };
+    VerificationGate::with_cli(driver)
+}
+
+fn next_arg<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *idx += 1;
+    args.get(*idx)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn build_attestation(
+    sig: Option<PathBuf>,
+    allowed: Option<PathBuf>,
+    signer: Option<String>,
+    signed_json: Option<PathBuf>,
+) -> Result<Option<AttestationRequirement>, String> {
+    if sig.is_none() && allowed.is_none() && signer.is_none() && signed_json.is_none() {
+        return Ok(None);
+    }
+    let sig_path = sig.ok_or_else(|| "--attest-sig is required for attestation".to_string())?;
+    let allowed_path =
+        allowed.ok_or_else(|| "--allowed-signers is required with --attest-sig".to_string())?;
+    let signer_id = signer.ok_or_else(|| "--signer is required with --attest-sig".to_string())?;
+    let json_path = match signed_json {
+        Some(p) => p,
+        None => {
+            let s = sig_path.to_string_lossy();
+            if let Some(stripped) = s.strip_suffix(".sig") {
+                PathBuf::from(stripped)
+            } else {
+                return Err(
+                    "--signed-json is required when --attest-sig does not end in '.sig'"
+                        .to_string(),
+                );
+            }
+        }
+    };
+    Ok(Some(AttestationRequirement::new(
+        sig_path,
+        allowed_path,
+        signer_id,
+        json_path,
+    )))
+}
+
+fn exit_code_for_gate_error(err: &GateError) -> ExitCode {
+    match err {
+        GateError::AdmissionDenied { admission, .. } => {
+            ExitCode::from(admission.gate_exit_code() as u8)
+        }
+        GateError::DriverError {
+            exit_code: Some(code),
+            ..
+        } if (1..=255).contains(code) => ExitCode::from(*code as u8),
+        _ => ExitCode::from(2),
+    }
+}
+
+fn print_gate_report(report: &GateReport) {
+    println!("Admission:          {}", report.admission);
+    println!("Run ID:             {}", report.run_id);
+    println!("Release Authorized: {}", report.release_authorized);
+    println!("Target:             {}", report.scope.target);
+    println!("Artifact SHA-256:   {}", report.scope.artifact_digest);
+    if !report.scope.contract_digest.is_empty() {
+        println!("Contract Digest:    {}", report.scope.contract_digest);
+    }
+    if !report.scope.binding_digest.is_empty() {
+        println!("Binding Digest:     {}", report.scope.binding_digest);
+    }
+    if !report.scope.suite_digest.is_empty() {
+        println!("Suite Digest:       {}", report.scope.suite_digest);
+    }
+    println!(
+        "Cases:              {}/{} completed ({} failed, {} skipped)",
+        report.scope.cases_completed,
+        report.scope.cases_planned,
+        report.scope.cases_failed,
+        report.scope.cases_skipped
+    );
+    if !report.limitations.is_empty() {
+        println!("Limitations:        {}", report.limitations.join(", "));
+    }
+    if !report.reasons.is_empty() {
+        println!("Reasons:            {}", report.reasons.join(", "));
+    }
+    if !report.counterexample_ids.is_empty() {
+        println!("Counterexamples:    {}", report.counterexample_ids.join(", "));
+    }
+    if let Some(ref att) = report.attestation {
+        println!(
+            "Attestation:        VERIFIED (signer={}, namespace={})",
+            att.signer_identity, att.namespace
+        );
+    }
+}
+
+fn cmd_qualify(args: &[String]) -> ExitCode {
+    let mut isa = host_isa().to_string();
+    let mut store = PathBuf::from(".mukoz");
+    let mut mukoz_bin: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--isa" => match next_arg(args, &mut i, "--isa") {
+                Ok(v) => isa = v.to_string(),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--store" => match next_arg(args, &mut i, "--store") {
+                Ok(v) => store = PathBuf::from(v),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--mukoz" => match next_arg(args, &mut i, "--mukoz") {
+                Ok(v) => mukoz_bin = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: kervex qualify [--isa <aarch64|x86_64>] [--store <dir>] [--mukoz <bin>]"
+                );
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("Unknown option for qualify: '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let gate = make_cli_gate(mukoz_bin.as_deref());
+    match gate.ensure_qualified(&isa, &store) {
+        Ok(rep) => {
+            println!(
+                "[OK] Host qualified via {} (isa={}, passed={}, store={})",
+                gate.driver().name(),
+                rep.isa,
+                rep.passed,
+                store.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("[FAIL] qualify failed: {err}");
+            exit_code_for_gate_error(&err)
+        }
+    }
+}
+
+fn cmd_gate_check(args: &[String]) -> ExitCode {
+    let mut suite: Option<PathBuf> = None;
+    let mut artifact: Option<PathBuf> = None;
+    let mut store = PathBuf::from(".mukoz");
+    let mut mukoz_bin: Option<PathBuf> = None;
+    let mut policy: Option<PathBuf> = None;
+    let mut fail_fast = false;
+    let mut attest_sig: Option<PathBuf> = None;
+    let mut allowed_signers: Option<PathBuf> = None;
+    let mut signer: Option<String> = None;
+    let mut signed_json: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--suite" => match next_arg(args, &mut i, "--suite") {
+                Ok(v) => suite = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--artifact" => match next_arg(args, &mut i, "--artifact") {
+                Ok(v) => artifact = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--store" => match next_arg(args, &mut i, "--store") {
+                Ok(v) => store = PathBuf::from(v),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--mukoz" => match next_arg(args, &mut i, "--mukoz") {
+                Ok(v) => mukoz_bin = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--policy" => match next_arg(args, &mut i, "--policy") {
+                Ok(v) => policy = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--fail-fast" => fail_fast = true,
+            "--attest-sig" => match next_arg(args, &mut i, "--attest-sig") {
+                Ok(v) => attest_sig = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--allowed-signers" => match next_arg(args, &mut i, "--allowed-signers") {
+                Ok(v) => allowed_signers = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--signer" => match next_arg(args, &mut i, "--signer") {
+                Ok(v) => signer = Some(v.to_string()),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--signed-json" => match next_arg(args, &mut i, "--signed-json") {
+                Ok(v) => signed_json = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: kervex gate-check --suite <suite.toml> --artifact <file> [--store <dir>] [--mukoz <bin>] [--fail-fast] [--attest-sig <sig> --allowed-signers <file> --signer <id> [--signed-json <file>]]"
+                );
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("Unknown option for gate-check: '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let Some(suite_path) = suite else {
+        eprintln!("Error: --suite <suite.toml> is required");
+        return ExitCode::from(2);
+    };
+
+    let attestation = match build_attestation(attest_sig, allowed_signers, signer, signed_json) {
+        Ok(att) => att,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let mut req = GateRequest::new(suite_path, store);
+    if let Some(art) = artifact {
+        req = req.artifact(art);
+    }
+    if let Some(pol) = policy {
+        req = req.policy(pol);
+    }
+    if let Some(att) = attestation {
+        req = req.attestation(att);
+    }
+
+    let gate = make_cli_gate(mukoz_bin.as_deref());
+    if fail_fast {
+        match gate.diagnose_fast(&req) {
+            Ok(report) => {
+                println!("[DIAGNOSTIC --fail-fast] Not valid for admission/promotion.");
+                print_gate_report(&report);
+                ExitCode::from(report.admission.gate_exit_code() as u8)
+            }
+            Err(err) => {
+                eprintln!("[FAIL] gate-check --fail-fast failed: {err}");
+                exit_code_for_gate_error(&err)
+            }
+        }
+    } else {
+        match gate.verify_candidate(&req) {
+            Ok(report) => {
+                print_gate_report(&report);
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                if let Some(report) = err.report() {
+                    print_gate_report(report);
+                }
+                eprintln!("[DENIED] {err}");
+                exit_code_for_gate_error(&err)
+            }
+        }
+    }
+}
+
+fn cmd_promote(args: &[String]) -> ExitCode {
+    let mut slot_id: Option<String> = None;
+    let mut suite: Option<PathBuf> = None;
+    let mut artifact: Option<PathBuf> = None;
+    let mut store = PathBuf::from(".mukoz");
+    let mut journal_dir: Option<PathBuf> = None;
+    let mut mukoz_bin: Option<PathBuf> = None;
+    let mut attest_sig: Option<PathBuf> = None;
+    let mut allowed_signers: Option<PathBuf> = None;
+    let mut signer: Option<String> = None;
+    let mut signed_json: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--slot" => match next_arg(args, &mut i, "--slot") {
+                Ok(v) => slot_id = Some(v.to_string()),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--suite" => match next_arg(args, &mut i, "--suite") {
+                Ok(v) => suite = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--artifact" => match next_arg(args, &mut i, "--artifact") {
+                Ok(v) => artifact = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--store" => match next_arg(args, &mut i, "--store") {
+                Ok(v) => store = PathBuf::from(v),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--journal" => match next_arg(args, &mut i, "--journal") {
+                Ok(v) => journal_dir = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--mukoz" => match next_arg(args, &mut i, "--mukoz") {
+                Ok(v) => mukoz_bin = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--attest-sig" => match next_arg(args, &mut i, "--attest-sig") {
+                Ok(v) => attest_sig = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--allowed-signers" => match next_arg(args, &mut i, "--allowed-signers") {
+                Ok(v) => allowed_signers = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--signer" => match next_arg(args, &mut i, "--signer") {
+                Ok(v) => signer = Some(v.to_string()),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--signed-json" => match next_arg(args, &mut i, "--signed-json") {
+                Ok(v) => signed_json = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: kervex promote --slot <id> --suite <suite.toml> --artifact <file> [--store <dir>] [--journal <dir>] [--mukoz <bin>]"
+                );
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("Unknown option for promote: '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let Some(slot_id) = slot_id else {
+        eprintln!("Error: --slot <id> is required");
+        return ExitCode::from(2);
+    };
+    let Some(suite_path) = suite else {
+        eprintln!("Error: --suite <suite.toml> is required");
+        return ExitCode::from(2);
+    };
+    let Some(artifact_path) = artifact else {
+        eprintln!("Error: --artifact <file> is required");
+        return ExitCode::from(2);
+    };
+
+    let attestation = match build_attestation(attest_sig, allowed_signers, signer, signed_json) {
+        Ok(att) => att,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let (state_dir, cleanup_temp) = match journal_dir {
+        Some(dir) => (dir, false),
+        None => {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (
+                env::temp_dir().join(format!("kervex-promote-{}-{}", std::process::id(), nonce)),
+                true,
+            )
+        }
+    };
+
+    let code = run_promote(
+        &state_dir,
+        &slot_id,
+        &suite_path,
+        &artifact_path,
+        &store,
+        mukoz_bin.as_deref(),
+        attestation,
+    );
+
+    if cleanup_temp {
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+    code
+}
+
+fn run_promote(
+    state_dir: &Path,
+    slot_id: &str,
+    suite_path: &Path,
+    artifact_path: &Path,
+    store: &Path,
+    mukoz_bin: Option<&Path>,
+    attestation: Option<AttestationRequirement>,
+) -> ExitCode {
+    let core = match TrustedCore::new(state_dir) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("[FAIL] TrustedCore init failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(err) = core.register_slot(slot_id) {
+        eprintln!("[FAIL] register_slot failed: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    let mut req = GateRequest::new(suite_path, store).artifact(artifact_path);
+    if let Some(att) = attestation {
+        req = req.attestation(att);
+    }
+
+    let gate = make_cli_gate(mukoz_bin);
+    match core.verify_and_promote_slot(slot_id, &gate, &req) {
+        Ok(promo) => {
+            assert_eq!(promo.report.admission, Admission::AcceptWithinScope);
+            println!("[PROMOTED] Slot '{}' -> {}", promo.slot_id, promo.generation.id);
+            print_gate_report(&promo.report);
+            println!("Journal Path:       {}", core.journal().journal_path().display());
+
+            // Live W^X smoke dispatch under pal_trap containment
+            let mut ctx = HostCtx::empty();
+            let input = b"kervex";
+            let mut out = [0u8; 64];
+            match core.dispatch(slot_id, &mut ctx, input, &mut out, 500) {
+                Ok(ret) => {
+                    let preview_len = if ret > 0 {
+                        (ret as usize).min(out.len())
+                    } else {
+                        0
+                    };
+                    println!(
+                        "Smoke Dispatch:     OK (ret={}, out_hex={})",
+                        ret,
+                        kervex::journal::hex_encode(&out[..preview_len])
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("[FAIL] Smoke dispatch trapped/failed: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Err(CoreError::Gate(gate_err)) => {
+            if let Some(report) = gate_err.report() {
+                print_gate_report(report);
+            }
+            eprintln!("[DENIED] Promotion blocked (fail-closed): {gate_err}");
+            exit_code_for_gate_error(&gate_err)
+        }
+        Err(err) => {
+            eprintln!("[FAIL] Promotion failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_rewrite(args: &[String]) -> ExitCode {
+    let mut slot_id: Option<String> = None;
+    let mut suite: Option<PathBuf> = None;
+    let mut contract: Option<PathBuf> = None;
+    let mut binding: Option<PathBuf> = None;
+    let mut backend = "codex".to_string();
+    let mut store = PathBuf::from(".mukoz");
+    let mut journal_dir: Option<PathBuf> = None;
+    let mut work_dir: Option<PathBuf> = None;
+    let mut mukoz_bin: Option<PathBuf> = None;
+    let mut max_iters: usize = 5;
+    let mut enable_optimize = false;
+    let mut prompt = "Synthesize raw machine code bytes satisfying the contract and binding."
+        .to_string();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--slot" => match next_arg(args, &mut i, "--slot") {
+                Ok(v) => slot_id = Some(v.to_string()),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--suite" => match next_arg(args, &mut i, "--suite") {
+                Ok(v) => suite = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--contract" => match next_arg(args, &mut i, "--contract") {
+                Ok(v) => contract = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--binding" => match next_arg(args, &mut i, "--binding") {
+                Ok(v) => binding = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--backend" => match next_arg(args, &mut i, "--backend") {
+                Ok(v) => backend = v.to_string(),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--store" => match next_arg(args, &mut i, "--store") {
+                Ok(v) => store = PathBuf::from(v),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--journal" => match next_arg(args, &mut i, "--journal") {
+                Ok(v) => journal_dir = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--work-dir" => match next_arg(args, &mut i, "--work-dir") {
+                Ok(v) => work_dir = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--mukoz" => match next_arg(args, &mut i, "--mukoz") {
+                Ok(v) => mukoz_bin = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--max-iters" => match next_arg(args, &mut i, "--max-iters") {
+                Ok(v) => match v.parse::<usize>() {
+                    Ok(n) if n > 0 => max_iters = n,
+                    _ => {
+                        eprintln!("Error: --max-iters must be a positive integer");
+                        return ExitCode::from(2);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--optimize" => enable_optimize = true,
+            "--prompt" => match next_arg(args, &mut i, "--prompt") {
+                Ok(v) => prompt = v.to_string(),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: kervex rewrite --slot <id> --suite <suite.toml> [--contract <file>] [--binding <file>] [--backend codex|claude|agy] [--store <dir>] [--journal <dir>] [--work-dir <dir>] [--mukoz <bin>] [--max-iters N] [--optimize] [--prompt \"...\"]"
+                );
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("Unknown option for rewrite: '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let Some(slot_id) = slot_id else {
+        eprintln!("Error: --slot <id> is required");
+        return ExitCode::from(2);
+    };
+    let Some(suite_path) = suite else {
+        eprintln!("Error: --suite <suite.toml> is required");
+        return ExitCode::from(2);
+    };
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    let (state_dir, cleanup_journal) = match journal_dir {
+        Some(dir) => (dir, false),
+        None => (
+            env::temp_dir().join(format!("kervex-rewrite-journal-{}-{}", std::process::id(), nonce)),
+            true,
+        ),
+    };
+    let (work_path, cleanup_work) = match work_dir {
+        Some(dir) => (dir, false),
+        None => (
+            env::temp_dir().join(format!("kervex-rewrite-work-{}-{}", std::process::id(), nonce)),
+            true,
+        ),
+    };
+
+    let core = match TrustedCore::with_backend_name(&state_dir, &backend) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("[FAIL] TrustedCore init failed: {err}");
+            if cleanup_journal {
+                let _ = std::fs::remove_dir_all(&state_dir);
+            }
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(err) = core.register_slot(&slot_id) {
+        eprintln!("[FAIL] register_slot failed: {err}");
+        if cleanup_journal {
+            let _ = std::fs::remove_dir_all(&state_dir);
+        }
+        return ExitCode::FAILURE;
+    }
+
+    let mut cfg = RewriteConfig::new(&slot_id, &suite_path, &store, &work_path, &prompt)
+        .max_iterations(max_iters)
+        .enable_optimize(enable_optimize);
+    if let Some(c) = contract {
+        cfg = cfg.contract_path(c);
+    }
+    if let Some(b) = binding {
+        cfg = cfg.binding_path(b);
+    }
+
+    let gate = make_cli_gate(mukoz_bin.as_deref());
+    let code = match SelfRewritingLoop::run_with_core_agent(&core, &gate, &cfg) {
+        Ok(RewriteOutcome::Promoted {
+            promotion,
+            iterations_used,
+            artifact_path,
+            optimized,
+            ..
+        }) => {
+            println!(
+                "[PROMOTED] Slot '{}' -> {} after {} iteration(s) via {}",
+                promotion.slot_id,
+                promotion.generation.id,
+                iterations_used,
+                core.agent().name()
+            );
+            println!("Artifact Path:      {}", artifact_path.display());
+            if let Some(opt) = optimized {
+                println!(
+                    "Optimized:          {:?} -> {:?} bytes (checks={:?})",
+                    opt.seed_bytes, opt.best_bytes, opt.checks_used
+                );
+            }
+            print_gate_report(&promotion.report);
+            ExitCode::SUCCESS
+        }
+        Err(RewriteError::NonRecoverableHold { reasons, report, .. }) => {
+            print_gate_report(&report);
+            eprintln!("[HOLD] Non-recoverable hold: {}", reasons.join(", "));
+            ExitCode::from(10)
+        }
+        Err(RewriteError::Gate(gate_err)) => {
+            if let Some(report) = gate_err.report() {
+                print_gate_report(report);
+            }
+            eprintln!("[DENIED] {gate_err}");
+            exit_code_for_gate_error(&gate_err)
+        }
+        Err(err) => {
+            eprintln!("[FAIL] rewrite failed: {err}");
+            ExitCode::FAILURE
+        }
+    };
+
+    if cleanup_journal {
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+    if cleanup_work {
+        let _ = std::fs::remove_dir_all(&work_path);
+    }
+    code
+}
+
+fn cmd_run(args: &[String]) -> ExitCode {
+    let mut slots_dir = PathBuf::from("slots");
+    let mut backend = "codex".to_string();
+    let mut store = PathBuf::from(".mukoz");
+    let mut journal_dir: Option<PathBuf> = None;
+    let mut work_dir: Option<PathBuf> = None;
+    let mut mukoz_bin: Option<PathBuf> = None;
+    let mut max_iters: usize = 5;
+    let mut enable_optimize = false;
+    let mut auto_load = false;
+    let mut once: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--slots-dir" => match next_arg(args, &mut i, "--slots-dir") {
+                Ok(v) => slots_dir = PathBuf::from(v),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--backend" => match next_arg(args, &mut i, "--backend") {
+                Ok(v) => backend = v.to_string(),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--store" => match next_arg(args, &mut i, "--store") {
+                Ok(v) => store = PathBuf::from(v),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--journal" => match next_arg(args, &mut i, "--journal") {
+                Ok(v) => journal_dir = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--work-dir" => match next_arg(args, &mut i, "--work-dir") {
+                Ok(v) => work_dir = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--mukoz" => match next_arg(args, &mut i, "--mukoz") {
+                Ok(v) => mukoz_bin = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--max-iters" => match next_arg(args, &mut i, "--max-iters") {
+                Ok(v) => match v.parse::<usize>() {
+                    Ok(n) if n > 0 => max_iters = n,
+                    _ => {
+                        eprintln!("Error: --max-iters must be a positive integer");
+                        return ExitCode::from(2);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--optimize" => enable_optimize = true,
+            "--auto-load" => auto_load = true,
+            "--once" => match next_arg(args, &mut i, "--once") {
+                Ok(v) => once = Some(v.to_string()),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: kervex run [--slots-dir slots] [--backend codex|claude|agy] [--store <dir>] [--journal <dir>] [--work-dir <dir>] [--mukoz <bin>] [--max-iters N] [--optimize] [--auto-load] [--once \"<instruction>\"]"
+                );
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("Unknown option for run: '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    let (state_dir, cleanup_journal) = match journal_dir {
+        Some(dir) => (dir, false),
+        None => (
+            env::temp_dir().join(format!("kervex-run-journal-{}-{}", std::process::id(), nonce)),
+            true,
+        ),
+    };
+    let (work_path, cleanup_work) = match work_dir {
+        Some(dir) => (dir, false),
+        None => (
+            env::temp_dir().join(format!("kervex-run-work-{}-{}", std::process::id(), nonce)),
+            true,
+        ),
+    };
+
+    let core = match TrustedCore::with_backend_name(&state_dir, &backend) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("[FAIL] TrustedCore init failed: {err}");
+            if cleanup_journal {
+                let _ = std::fs::remove_dir_all(&state_dir);
+            }
+            return ExitCode::from(2);
+        }
+    };
+
+    let gate = make_cli_gate(mukoz_bin.as_deref());
+    let cfg = LoopHostConfig::new(slots_dir, store, &work_path)
+        .max_iterations(max_iters)
+        .enable_optimize(enable_optimize)
+        .auto_load(auto_load);
+
+    let code = match AgentLoopHost::new(core, gate, cfg) {
+        Ok(mut host) => {
+            if let Some(instr) = once {
+                let report = host.handle_line(&instr);
+                if !report.output.is_empty() {
+                    println!("{}", report.output);
+                }
+                if report.ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            } else {
+                let stdin = std::io::stdin();
+                let stdout = std::io::stdout();
+                match host.run_repl(stdin.lock(), stdout.lock()) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("[FAIL] REPL I/O error: {err}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("[FAIL] AgentLoopHost init failed: {err}");
+            ExitCode::FAILURE
+        }
+    };
+
+    if cleanup_journal {
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+    if cleanup_work {
+        let _ = std::fs::remove_dir_all(&work_path);
+    }
+    code
+}
+
+fn cmd_audit(args: &[String]) -> ExitCode {
+    let mut journal_dir: Option<PathBuf> = None;
+    let mut twin_state: Option<PathBuf> = None;
+    let mut replay_store: Option<PathBuf> = None;
+    let mut counterexamples: Vec<String> = Vec::new();
+    let mut artifact: Option<PathBuf> = None;
+    let mut mukoz_bin: Option<PathBuf> = None;
+    let mut attest_sig: Option<PathBuf> = None;
+    let mut allowed_signers: Option<PathBuf> = None;
+    let mut signer: Option<String> = None;
+    let mut signed_json: Option<PathBuf> = None;
+    let mut expected_digest: Option<String> = None;
+    let mut expected_target: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--journal" => match next_arg(args, &mut i, "--journal") {
+                Ok(v) => journal_dir = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--twin-state" => match next_arg(args, &mut i, "--twin-state") {
+                Ok(v) => twin_state = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--replay-store" => match next_arg(args, &mut i, "--replay-store") {
+                Ok(v) => replay_store = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--counterexample" => match next_arg(args, &mut i, "--counterexample") {
+                Ok(v) => counterexamples.push(v.to_string()),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--artifact" => match next_arg(args, &mut i, "--artifact") {
+                Ok(v) => artifact = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--mukoz" => match next_arg(args, &mut i, "--mukoz") {
+                Ok(v) => mukoz_bin = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--attest-sig" => match next_arg(args, &mut i, "--attest-sig") {
+                Ok(v) => attest_sig = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--allowed-signers" => match next_arg(args, &mut i, "--allowed-signers") {
+                Ok(v) => allowed_signers = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--signer" => match next_arg(args, &mut i, "--signer") {
+                Ok(v) => signer = Some(v.to_string()),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--signed-json" => match next_arg(args, &mut i, "--signed-json") {
+                Ok(v) => signed_json = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--expected-digest" => match next_arg(args, &mut i, "--expected-digest") {
+                Ok(v) => expected_digest = Some(v.to_string()),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--expected-target" => match next_arg(args, &mut i, "--expected-target") {
+                Ok(v) => expected_target = Some(v.to_string()),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: kervex audit --journal <dir> [--twin-state <dir>] [--replay-store <dir> --counterexample <id>... [--artifact <file>]] [--mukoz <bin>] [--attest-sig <sig> --allowed-signers <file> --signer <id> --signed-json <file> --expected-digest <hex> --expected-target <tuple>]"
+                );
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("Unknown option for audit: '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let Some(journal_dir) = journal_dir else {
+        eprintln!("Error: --journal <dir> is required");
+        return ExitCode::from(2);
+    };
+
+    let mut report = match audit_journal(&journal_dir, twin_state.as_deref()) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("[FAIL] audit failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if attest_sig.is_some()
+        || allowed_signers.is_some()
+        || signer.is_some()
+        || signed_json.is_some()
+    {
+        let att_req = match build_attestation(attest_sig, allowed_signers, signer, signed_json) {
+            Ok(Some(r)) => r,
+            Ok(None) => unreachable!(),
+            Err(e) => {
+                eprintln!("Error: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let Some(exp_digest) = expected_digest else {
+            eprintln!("Error: --expected-digest <hex> is required with --attest-sig");
+            return ExitCode::from(2);
+        };
+        let exp_target = expected_target
+            .unwrap_or_else(|| pal::target_info().mukoz_routine_target.to_string());
+        match audit_attestation(&att_req, &exp_digest, &exp_target) {
+            Ok(att_rep) => {
+                report.attestation_ok = Some(true);
+                println!(
+                    "Attestation:          VERIFIED (signer={}, namespace={})",
+                    att_rep.signer_identity, att_rep.namespace
+                );
+            }
+            Err(err) => {
+                report.attestation_ok = Some(false);
+                report.ok = false;
+                eprintln!("[FAIL] attestation check failed: {err}");
+            }
+        }
+    }
+
+    if !counterexamples.is_empty() {
+        let Some(store) = replay_store else {
+            eprintln!("Error: --replay-store <dir> is required with --counterexample");
+            return ExitCode::from(2);
+        };
+        let gate = make_cli_gate(mukoz_bin.as_deref());
+        match replay_audit_counterexamples(&gate, &store, &counterexamples, artifact.as_deref()) {
+            Ok(replays) => {
+                report.replay_checked = replays.len();
+            }
+            Err(err) => {
+                report.ok = false;
+                eprintln!("[FAIL] counterexample replay failed: {err}");
+            }
+        }
+    }
+
+    println!("Audit Status:         {}", if report.ok { "PASS" } else { "FAIL" });
+    println!("Journal Records:      {}", report.journal_records);
+    println!("Verifications:        {}", report.verifications_checked);
+    println!("Activations:          {}", report.activations_checked);
+    println!("Rollbacks Observed:   {}", report.rollbacks_seen);
+    if report.twin_checked {
+        println!(
+            "Twin Core Active:     {}",
+            report
+                .twin_active_slot
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "none".to_string())
+        );
+    }
+    if report.replay_checked > 0 {
+        println!("Counterexamples Replayed: {}", report.replay_checked);
+    }
+    for f in &report.findings {
+        println!("  [{}] {}: {}", f.severity, f.code, f.detail);
+    }
+
+    if report.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn cmd_export_bundle(args: &[String]) -> ExitCode {
+    let mut slot_id: Option<String> = None;
+    let mut suite: Option<PathBuf> = None;
+    let mut artifact: Option<PathBuf> = None;
+    let mut journal_dir: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--slot" => match next_arg(args, &mut i, "--slot") {
+                Ok(v) => slot_id = Some(v.to_string()),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--suite" => match next_arg(args, &mut i, "--suite") {
+                Ok(v) => suite = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--artifact" => match next_arg(args, &mut i, "--artifact") {
+                Ok(v) => artifact = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--journal" => match next_arg(args, &mut i, "--journal") {
+                Ok(v) => journal_dir = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--out" => match next_arg(args, &mut i, "--out") {
+                Ok(v) => out_dir = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: kervex export-bundle --slot <id> --suite <suite.toml> --artifact <file> --journal <dir> --out <dir>"
+                );
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("Unknown option for export-bundle: '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let (Some(slot_id), Some(suite_path), Some(artifact_path), Some(journal_dir), Some(out_dir)) =
+        (slot_id, suite, artifact, journal_dir, out_dir)
+    else {
+        eprintln!(
+            "Error: --slot, --suite, --artifact, --journal, and --out are all required"
+        );
+        return ExitCode::from(2);
+    };
+
+    let req = BundleExportRequest {
+        slot_id,
+        suite_path,
+        artifact_path,
+        journal_dir,
+        out_dir,
+    };
+
+    match export_slot_bundle(&req) {
+        Ok(manifest) => {
+            println!(
+                "[OK] Exported audit bundle for '{}' to {} ({} files)",
+                manifest.slot_id,
+                req.out_dir.display(),
+                manifest.files.len()
+            );
+            for f in &manifest.files {
+                println!("  - {:<24} {} ({} B)", f.name, f.sha256, f.size_bytes);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("[FAIL] export-bundle failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_verify_bundle(args: &[String]) -> ExitCode {
+    let mut bundle_dir: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bundle" => match next_arg(args, &mut i, "--bundle") {
+                Ok(v) => bundle_dir = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "-h" | "--help" => {
+                println!("USAGE: kervex verify-bundle --bundle <dir>");
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("Unknown option for verify-bundle: '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let Some(bundle_dir) = bundle_dir else {
+        eprintln!("Error: --bundle <dir> is required");
+        return ExitCode::from(2);
+    };
+
+    match verify_slot_bundle(&bundle_dir) {
+        Ok(report) => {
+            println!(
+                "Bundle Verify:        {} (slot='{}', files_verified={})",
+                if report.ok { "PASS" } else { "FAIL" },
+                report.slot_id,
+                report.files_verified
+            );
+            for f in &report.findings {
+                println!("  [{}] {}: {}", f.severity, f.code, f.detail);
+            }
+            if report.ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            eprintln!("[FAIL] verify-bundle failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_twin_status() {
+    let slot = env::var(ENV_TWIN_SLOT).ok().filter(|s| !s.is_empty());
+    let generation = env::var(ENV_TWIN_GENERATION).ok().filter(|s| !s.is_empty());
+    let state = env::var(ENV_TWIN_STATE).ok().filter(|s| !s.is_empty());
+
+    match (slot, generation, state) {
+        (Some(s), g, st) => {
+            println!("Twin Core Mode:       supervised");
+            println!("Twin Slot:            {s}");
+            println!(
+                "Twin Generation:      {}",
+                g.unwrap_or_else(|| "unknown".to_string())
+            );
+            println!(
+                "Twin State Dir:       {}",
+                st.unwrap_or_else(|| "unknown".to_string())
+            );
+        }
+        (None, _, _) => {
+            println!("Twin Core Mode:       unsupervised");
+        }
+    }
+}
+
+fn cmd_status() {
+    let target = pal::target_info();
+    let registry = BackendRegistry::new();
+    let backends = registry.list();
+
+    println!("Kervex Trusted Core v{}", env!("CARGO_PKG_VERSION"));
+    println!("PAL Target:           {}", target.pal_id);
+    println!("mukoz Routine Target: {}", target.mukoz_routine_target);
+    println!("mukoz Process Target: {}", target.mukoz_process_target);
+    println!("Calling Convention:   {}", target.abi);
+    println!("OS Page Size:         {} bytes", target.page_size);
+    println!("Min Fixed Address:    {:#x}", target.min_fixed_addr);
+    println!("Default Code Base:    {:#x}", target.default_code_base);
+    println!("Default Agent:        {}", registry.default_kind());
+    println!("Agent Backends:");
+    for b in backends {
+        let marker = if b.is_default { " (default)" } else { "" };
+        let avail = if b.health.available {
+            "available"
+        } else {
+            "unavailable"
+        };
+        println!(
+            "  - {:<18} [{}] {}{} — {}",
+            b.kind.as_str(),
+            avail,
+            b.name,
+            marker,
+            b.health.detail
+        );
+    }
+}
+
+fn cmd_backends() {
+    let registry = BackendRegistry::new();
+    let backends = registry.list();
+
+    println!("Supported Kervex Synthesis Agent Backends:");
+    for b in backends {
+        let default_tag = if b.is_default { " [DEFAULT]" } else { "" };
+        let status = if b.health.available {
+            "AVAILABLE"
+        } else {
+            "NOT FOUND"
+        };
+        println!("\n* {} ({}){}", b.name, b.kind.as_str(), default_tag);
+        println!("  Protocol:   {}", b.capabilities.protocol);
+        println!("  Streaming:  {}", b.capabilities.supports_streaming);
+        println!("  Sessions:   {}", b.capabilities.supports_sessions);
+        println!("  Status:     {} — {}", status, b.health.detail);
+        if let Some(path) = b.health.binary_path {
+            println!("  Binary:     {}", path.display());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host Native Machine Code Payloads for `kervex self-test`
+// ---------------------------------------------------------------------------
+
+/// Gen 1: Bounded copy `in_ptr[0..n]` -> `out_ptr[0..n]`, where `n = min(in_len, out_cap)`.
+/// Returns `n` as `i64`.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn code_gen1_copy() -> Vec<u8> {
+    let insns: &[u32] = &[
+        0xEB04_005F, // cmp x2, x4
+        0x9A84_9042, // csel x2, x2, x4, ls
+        0xD280_0005, // mov x5, #0
+        0xEB02_00BF, // loop: cmp x5, x2
+        0x5400_00A2, // b.hs done (+20 bytes)
+        0x3865_6826, // ldrb w6, [x1, x5]
+        0x3825_6866, // strb w6, [x3, x5]
+        0x9100_04A5, // add x5, x5, #1
+        0x17FF_FFFB, // b loop (-20 bytes)
+        0xAA05_03E0, // done: mov x0, x5
+        0xD65F_03C0, // ret
+    ];
+    insns.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// Gen 2: Bounded transform `out_ptr[i] = in_ptr[i].wrapping_add(1)` for `i < min(in_len, out_cap)`.
+/// Returns `n` as `i64`.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn code_gen2_inc() -> Vec<u8> {
+    let insns: &[u32] = &[
+        0xEB04_005F, // cmp x2, x4
+        0x9A84_9042, // csel x2, x2, x4, ls
+        0xD280_0005, // mov x5, #0
+        0xEB02_00BF, // loop: cmp x5, x2
+        0x5400_00C2, // b.hs done (+24 bytes)
+        0x3865_6826, // ldrb w6, [x1, x5]
+        0x1100_04C6, // add w6, w6, #1
+        0x3825_6866, // strb w6, [x3, x5]
+        0x9100_04A5, // add x5, x5, #1
+        0x17FF_FFFA, // b loop (-24 bytes)
+        0xAA05_03E0, // done: mov x0, x5
+        0xD65F_03C0, // ret
+    ];
+    insns.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn code_gen3_sigill() -> Vec<u8> {
+    // udf #0
+    0x0000_0000u32.to_le_bytes().to_vec()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn code_gen1_copy() -> Vec<u8> {
+    vec![
+        0x4C, 0x39, 0xC2, // cmp rdx, r8
+        0x49, 0x0F, 0x47, 0xD0, // cmova rdx, r8
+        0x31, 0xC0, // xor eax, eax
+        0x48, 0x39, 0xD0, // loop: cmp rax, rdx
+        0x73, 0x0D, // jae done (+13)
+        0x44, 0x8A, 0x0C, 0x06, // mov r9b, [rsi + rax]
+        0x44, 0x88, 0x0C, 0x01, // mov [rcx + rax], r9b
+        0x48, 0xFF, 0xC0, // inc rax
+        0xEB, 0xEE, // jmp loop (-18)
+        0xC3, // done: ret
+    ]
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn code_gen2_inc() -> Vec<u8> {
+    vec![
+        0x4C, 0x39, 0xC2, // cmp rdx, r8
+        0x49, 0x0F, 0x47, 0xD0, // cmova rdx, r8
+        0x31, 0xC0, // xor eax, eax
+        0x48, 0x39, 0xD0, // loop: cmp rax, rdx
+        0x73, 0x10, // jae done (+16)
+        0x44, 0x8A, 0x0C, 0x06, // mov r9b, [rsi + rax]
+        0x41, 0xFE, 0xC1, // inc r9b
+        0x44, 0x88, 0x0C, 0x01, // mov [rcx + rax], r9b
+        0x48, 0xFF, 0xC0, // inc rax
+        0xEB, 0xEB, // jmp loop (-21)
+        0xC3, // done: ret
+    ]
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn code_gen3_sigill() -> Vec<u8> {
+    // ud2
+    vec![0x0F, 0x0B]
+}
+
+fn cmd_self_test() -> Result<(), String> {
+    let target = pal::target_info();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let state_dir = env::temp_dir().join(format!(
+        "kervex-selftest-{}-{}",
+        std::process::id(),
+        nonce
+    ));
+
+    let result = run_self_test(&state_dir, target.pal_id);
+    let _ = std::fs::remove_dir_all(&state_dir);
+    result
+}
+
+fn run_self_test(state_dir: &Path, pal_id: &str) -> Result<(), String> {
+    println!("Running Kervex Phase 1 self-test on target '{pal_id}'...");
+
+    let core = TrustedCore::new(state_dir).map_err(|e| e.to_string())?;
+    let slot_id = "slot.selftest";
+    core.register_slot(slot_id).map_err(|e| e.to_string())?;
+
+    let mut ctx = HostCtx::empty();
+    let input = b"kervex";
+    let mut out = [0u8; 16];
+
+    // 1. Stage & seal (W^X) Gen 1 copy routine
+    let gen1 = core
+        .stage_and_activate(slot_id, &code_gen1_copy(), "selftest gen1 copy")
+        .map_err(|e| e.to_string())?;
+    let n1 = core
+        .dispatch(slot_id, &mut ctx, input, &mut out, 500)
+        .map_err(|e| e.to_string())?;
+    if n1 != input.len() as i64 || &out[..input.len()] != input {
+        return Err(format!(
+            "gen1 dispatch mismatch: ret={n1}, out={:?}",
+            &out[..input.len()]
+        ));
+    }
+    println!(
+        "  [OK] W^X Gen 1 ({}, sha256={}..) copied {} bytes",
+        gen1.id,
+        &gen1.sha256[..12],
+        n1
+    );
+
+    // 2. Atomically swap to Gen 2 (+1 byte transform)
+    out.fill(0);
+    let gen2 = core
+        .stage_and_activate(slot_id, &code_gen2_inc(), "selftest gen2 inc")
+        .map_err(|e| e.to_string())?;
+    let n2 = core
+        .dispatch(slot_id, &mut ctx, input, &mut out, 500)
+        .map_err(|e| e.to_string())?;
+    let expected_gen2: Vec<u8> = input.iter().map(|b| b.wrapping_add(1)).collect();
+    if n2 != input.len() as i64 || &out[..input.len()] != expected_gen2.as_slice() {
+        return Err(format!("gen2 dispatch mismatch: ret={n2}"));
+    }
+    println!(
+        "  [OK] Atomic swap to Gen 2 ({}, sha256={}..) transformed {} bytes",
+        gen2.id,
+        &gen2.sha256[..12],
+        n2
+    );
+
+    // 3. Inject SIGILL in Gen 3 -> verify containment + atomic rollback to Gen 2
+    let gen3 = core
+        .stage_and_activate(slot_id, &code_gen3_sigill(), "selftest gen3 sigill")
+        .map_err(|e| e.to_string())?;
+    match core.dispatch(slot_id, &mut ctx, input, &mut out, 500) {
+        Err(DispatchError::TrappedAndRolledBack {
+            trapped_generation,
+            rolled_back_to,
+            trap_info,
+            ..
+        }) => {
+            if trapped_generation != gen3.id
+                || rolled_back_to != GenerationId::new(2)
+                || trap_info.kind != TrapKind::Ill
+            {
+                return Err(format!(
+                    "unexpected rollback details: trapped={trapped_generation}, to={rolled_back_to}, trap={trap_info}"
+                ));
+            }
+            println!(
+                "  [OK] Caught {} in {} -> atomically rolled back to {}",
+                trap_info.kind, trapped_generation, rolled_back_to
+            );
+        }
+        other => {
+            return Err(format!(
+                "expected TrappedAndRolledBack(SIGILL), got {other:?}"
+            ));
+        }
+    }
+
+    // 4. Subsequent dispatch succeeds with Gen 2
+    out.fill(0);
+    let n_after = core
+        .dispatch(slot_id, &mut ctx, input, &mut out, 500)
+        .map_err(|e| e.to_string())?;
+    if n_after != input.len() as i64 || &out[..input.len()] != expected_gen2.as_slice() {
+        return Err(format!("post-rollback dispatch mismatch: ret={n_after}"));
+    }
+    println!("  [OK] Post-rollback dispatch succeeded with Gen 2");
+
+    // 5. Reload Audit Journal from disk & verify provenance + rollback trail
+    let reloaded = AuditJournal::reload(state_dir).map_err(|e| e.to_string())?;
+    let has_fault = reloaded.records().iter().any(|r| {
+        matches!(
+            &r.event,
+            JournalEvent::SlotTrapFault {
+                generation: 3,
+                trap_kind,
+                ..
+            } if trap_kind == "SIGILL"
+        )
+    });
+    let has_rollback = reloaded.records().iter().any(|r| {
+        matches!(
+            &r.event,
+            JournalEvent::SlotRolledBack {
+                from_generation: 3,
+                to_generation: 2,
+                ..
+            }
+        )
+    });
+    if !has_fault || !has_rollback {
+        return Err("reloaded journal missing fault/rollback trail".to_string());
+    }
+    println!(
+        "  [OK] Reloaded Audit Journal ({} records validated)",
+        reloaded.len()
+    );
+    println!("[PASS] Kervex Phase 1 self-test passed.");
+    Ok(())
+}

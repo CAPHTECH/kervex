@@ -1,0 +1,1521 @@
+//! Raw-binary autonomous Self-Rewriting Loop (Phase 3 — Option B).
+//!
+//! Orchestrates the full Kervex synthesis & verification cycle:
+//! ```text
+//! Observe -> Synthesize (AgentBackend, raw machine-code bytes only)
+//!         -> Fast Verify (mukoz --fail-fast; show --disasm + shrink on REJECT)
+//!         -> Optional Deletion Search (mukoz optimize)
+//!         -> Full Fail-Closed Confirmation Gate & Atomic W^X Promotion
+//! ```
+//!
+//! **Strict Option B Invariant:** This module NEVER invokes an assembler or
+//! compiler. Every candidate emitted by an [`AgentBackend`] must already be raw
+//! machine-code bytes (`SynthesisResponse::artifact_bytes`, a `.bin` file via
+//! `SynthesisResponse::artifact_path`, or an explicit hex block). Any assembly
+//! source or non-hex text fails closed with [`RewriteError::InvalidRawArtifact`].
+
+use crate::agent::{AgentBackend, AgentError, SynthesisRequest, SynthesisResponse};
+use crate::core::{CoreError, PromotionResult, TrustedCore};
+use crate::gate::{
+    parse_suite_metadata, Admission, AttestationRequirement, CounterexampleDiagnostic, GateError,
+    GateReport, GateRequest, OptimizeReport, SuiteMetadata, VerificationGate,
+};
+use crate::journal::sha256_hex;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// Maximum raw artifact size accepted by the rewrite loop (16 MiB).
+const MAX_RAW_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum sanitized snippet length included from `mukoz show` / `mukoz shrink`
+/// JSON in repair feedback prompts.
+const MAX_FEEDBACK_SNIPPET_CHARS: usize = 2_048;
+
+/// Default maximum synthesis/repair iterations per rewrite attempt.
+pub const DEFAULT_MAX_ITERATIONS: usize = 5;
+
+/// Default total wall-clock budget for a rewrite loop (5 minutes).
+pub const DEFAULT_TOTAL_TIMEOUT_MS: u64 = 300_000;
+
+/// Default per-turn timeout for agent synthesis and gate checks (60 seconds).
+pub const DEFAULT_PER_TURN_TIMEOUT_MS: u64 = 60_000;
+
+/// File extensions explicitly refused as non-binary source/text artifacts.
+const FORBIDDEN_SOURCE_EXTENSIONS: &[&str] = &[
+    "s", "asm", "c", "cc", "cpp", "cxx", "h", "hpp", "rs", "py", "sh", "zsh", "bash", "txt", "md",
+    "toml", "json", "yaml", "yml", "ll", "bc",
+];
+
+/// Non-recoverable `HOLD` reasons where retrying agent synthesis cannot fix the
+/// underlying environment or policy blocker.
+const NON_RECOVERABLE_HOLD_MARKERS: &[&str] = &[
+    "ENGINE_NOT_QUALIFIED",
+    "NATIVE_NOT_PERMITTED",
+    "HOST_CANNOT_EXECUTE_TARGET",
+    "REQUIRED_CAPABILITY_UNAVAILABLE",
+    "REGRESSION_LIMIT_EXCEEDED",
+    "VACUOUS_SCOPE",
+    "LOW_ADMITTED_CASES",
+];
+
+/// Recoverable load-time driver error codes that an agent can fix by emitting a
+/// conforming raw binary on the next turn.
+const RECOVERABLE_LOAD_ERROR_CODES: &[&str] = &[
+    "SFI_VIOLATION",
+    "SLOT_MISMATCH",
+    "ARTIFACT_TOO_LARGE",
+    "FORMAT_MISMATCH",
+];
+
+/// Configuration for [`SelfRewritingLoop::run`].
+#[derive(Debug, Clone)]
+pub struct RewriteConfig {
+    /// Target peripheral slot identifier (e.g. `"slot.copy_bounded"`).
+    pub slot_id: String,
+    /// Path to the slot's `suite.toml` (read-only context + gate verification).
+    pub suite_path: PathBuf,
+    /// Optional path to `contract.toml` for read-only agent context.
+    pub contract_path: Option<PathBuf>,
+    /// Optional path to `binding.toml` for read-only agent context.
+    pub binding_path: Option<PathBuf>,
+    /// Directory for the `mukoz` evidence/qualification store.
+    pub store_dir: PathBuf,
+    /// Scratch directory where per-iteration raw candidate binaries (`iter_<n>.bin`) are written.
+    pub work_dir: PathBuf,
+    /// Synthesis task description / optimization objective.
+    pub objective: String,
+    /// Maximum synthesis/repair iterations (`>= 1`).
+    pub max_iterations: usize,
+    /// Total wall-clock timeout across all iterations in milliseconds.
+    pub total_timeout_ms: u64,
+    /// Timeout per agent turn and per gate check in milliseconds.
+    pub per_turn_timeout_ms: u64,
+    /// Optional execution budget passed to `mukoz shrink` (`None` skips shrinking).
+    pub shrink_budget: Option<usize>,
+    /// Whether to run `mukoz optimize` before full confirmation promotion.
+    pub enable_optimize: bool,
+    /// Optional check budget passed to `mukoz optimize`.
+    pub optimize_budget: Option<usize>,
+    /// Expected `mukoz` target tuple (defaults to host PAL routine target if `None`).
+    pub expected_target: Option<String>,
+    /// Optional pinned canonical `contract.toml` SHA-256 digest.
+    pub expected_contract_digest: Option<String>,
+    /// Optional pinned canonical `binding.toml` SHA-256 digest.
+    pub expected_binding_digest: Option<String>,
+    /// Optional pinned canonical `suite.toml` SHA-256 digest.
+    pub expected_suite_digest: Option<String>,
+    /// Optional `mukoz.link/1` module name to replace via `--module <name>=<file>`.
+    pub module_name: Option<String>,
+    /// Optional owner `policy.toml` path forwarded via `--policy <file>` (e.g., native trial zones).
+    pub policy_path: Option<PathBuf>,
+    /// Optional `ssh-keygen -Y verify -n mukoz-attestation` requirement for promotion.
+    pub attestation: Option<AttestationRequirement>,
+}
+
+impl RewriteConfig {
+    /// Constructs a [`RewriteConfig`] with safe defaults (`max_iterations = 5`,
+    /// `enable_optimize = false`, `shrink_budget = Some(200)`).
+    pub fn new(
+        slot_id: impl Into<String>,
+        suite_path: impl Into<PathBuf>,
+        store_dir: impl Into<PathBuf>,
+        work_dir: impl Into<PathBuf>,
+        objective: impl Into<String>,
+    ) -> Self {
+        Self {
+            slot_id: slot_id.into(),
+            suite_path: suite_path.into(),
+            contract_path: None,
+            binding_path: None,
+            store_dir: store_dir.into(),
+            work_dir: work_dir.into(),
+            objective: objective.into(),
+            max_iterations: DEFAULT_MAX_ITERATIONS,
+            total_timeout_ms: DEFAULT_TOTAL_TIMEOUT_MS,
+            per_turn_timeout_ms: DEFAULT_PER_TURN_TIMEOUT_MS,
+            shrink_budget: Some(200),
+            enable_optimize: false,
+            optimize_budget: Some(64),
+            expected_target: None,
+            expected_contract_digest: None,
+            expected_binding_digest: None,
+            expected_suite_digest: None,
+            module_name: None,
+            policy_path: None,
+            attestation: None,
+        }
+    }
+
+    pub fn contract_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.contract_path = Some(path.into());
+        self
+    }
+
+    pub fn binding_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.binding_path = Some(path.into());
+        self
+    }
+
+    pub fn max_iterations(mut self, max_iterations: usize) -> Self {
+        self.max_iterations = max_iterations;
+        self
+    }
+
+    pub fn total_timeout_ms(mut self, total_timeout_ms: u64) -> Self {
+        self.total_timeout_ms = total_timeout_ms;
+        self
+    }
+
+    pub fn per_turn_timeout_ms(mut self, per_turn_timeout_ms: u64) -> Self {
+        self.per_turn_timeout_ms = per_turn_timeout_ms;
+        self
+    }
+
+    pub fn shrink_budget(mut self, shrink_budget: Option<usize>) -> Self {
+        self.shrink_budget = shrink_budget;
+        self
+    }
+
+    pub fn enable_optimize(mut self, enable: bool) -> Self {
+        self.enable_optimize = enable;
+        self
+    }
+
+    pub fn optimize_budget(mut self, optimize_budget: Option<usize>) -> Self {
+        self.optimize_budget = optimize_budget;
+        self
+    }
+
+    pub fn expected_target(mut self, target: impl Into<String>) -> Self {
+        self.expected_target = Some(target.into());
+        self
+    }
+
+    pub fn expected_contract_digest(mut self, digest: impl Into<String>) -> Self {
+        self.expected_contract_digest = Some(digest.into());
+        self
+    }
+
+    pub fn expected_binding_digest(mut self, digest: impl Into<String>) -> Self {
+        self.expected_binding_digest = Some(digest.into());
+        self
+    }
+
+    pub fn expected_suite_digest(mut self, digest: impl Into<String>) -> Self {
+        self.expected_suite_digest = Some(digest.into());
+        self
+    }
+
+    pub fn module_name(mut self, module_name: impl Into<String>) -> Self {
+        self.module_name = Some(module_name.into());
+        self
+    }
+
+    pub fn policy_path(mut self, policy_path: impl Into<PathBuf>) -> Self {
+        self.policy_path = Some(policy_path.into());
+        self
+    }
+
+    pub fn attestation(mut self, attestation: AttestationRequirement) -> Self {
+        self.attestation = Some(attestation);
+        self
+    }
+}
+
+/// Outcome recorded for a single iteration of [`SelfRewritingLoop`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RewriteIterationOutcome {
+    Rejected {
+        reasons: Vec<String>,
+        counterexample_id: Option<String>,
+    },
+    HoldRecoverable {
+        reasons: Vec<String>,
+    },
+    LoadRejected {
+        code: String,
+        message: String,
+    },
+    InvalidArtifact {
+        reason: String,
+    },
+    Promoted {
+        generation_id: u64,
+        artifact_sha256: String,
+        optimized: bool,
+    },
+}
+
+/// Per-iteration audit trace captured by [`SelfRewritingLoop`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewriteIterationRecord {
+    pub iteration: usize,
+    pub session_id: Option<String>,
+    pub artifact_path: Option<PathBuf>,
+    pub artifact_bytes_len: Option<usize>,
+    pub artifact_sha256: Option<String>,
+    pub outcome: RewriteIterationOutcome,
+    pub feedback_sent: Option<String>,
+}
+
+/// Successful terminal outcome of [`SelfRewritingLoop::run`].
+#[derive(Debug, Clone)]
+pub enum RewriteOutcome {
+    Promoted {
+        promotion: PromotionResult,
+        iterations_used: usize,
+        session_id: Option<String>,
+        artifact_path: PathBuf,
+        optimized: Option<OptimizeReport>,
+        history: Vec<RewriteIterationRecord>,
+    },
+}
+
+/// Fail-closed error taxonomy for [`SelfRewritingLoop`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RewriteError {
+    InvalidConfig(String),
+    Io(String),
+    Timeout {
+        elapsed_ms: u64,
+        budget_ms: u64,
+        history: Vec<RewriteIterationRecord>,
+    },
+    Agent(AgentError),
+    InvalidRawArtifact(String),
+    NonRecoverableHold {
+        reasons: Vec<String>,
+        report: Box<GateReport>,
+        history: Vec<RewriteIterationRecord>,
+    },
+    Gate(GateError),
+    Core(CoreError),
+    MaxIterationsExceeded {
+        max_iterations: usize,
+        history: Vec<RewriteIterationRecord>,
+    },
+}
+
+impl fmt::Display for RewriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RewriteError::InvalidConfig(msg) => write!(f, "invalid rewrite config: {msg}"),
+            RewriteError::Io(msg) => write!(f, "rewrite I/O error: {msg}"),
+            RewriteError::Timeout {
+                elapsed_ms,
+                budget_ms,
+                history,
+            } => write!(
+                f,
+                "rewrite loop timed out after {elapsed_ms} ms (budget {budget_ms} ms, {} iterations completed)",
+                history.len()
+            ),
+            RewriteError::Agent(err) => write!(f, "synthesis agent error: {err}"),
+            RewriteError::InvalidRawArtifact(msg) => {
+                write!(f, "invalid raw machine-code artifact (Option B): {msg}")
+            }
+            RewriteError::NonRecoverableHold { reasons, .. } => {
+                write!(f, "non-recoverable mukoz HOLD: {reasons:?}")
+            }
+            RewriteError::Gate(err) => write!(f, "verification gate error: {err}"),
+            RewriteError::Core(err) => write!(f, "trusted core error: {err}"),
+            RewriteError::MaxIterationsExceeded {
+                max_iterations,
+                history,
+            } => write!(
+                f,
+                "rewrite loop exhausted max_iterations={max_iterations} without ACCEPT_WITHIN_SCOPE ({} attempts recorded)",
+                history.len()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RewriteError {}
+
+impl From<AgentError> for RewriteError {
+    fn from(err: AgentError) -> Self {
+        RewriteError::Agent(err)
+    }
+}
+
+impl From<GateError> for RewriteError {
+    fn from(err: GateError) -> Self {
+        RewriteError::Gate(err)
+    }
+}
+
+impl From<CoreError> for RewriteError {
+    fn from(err: CoreError) -> Self {
+        RewriteError::Core(err)
+    }
+}
+
+/// Strictly extracts raw machine-code bytes from a [`SynthesisResponse`] under
+/// Kervex Option B (zero assembler, zero compiler).
+///
+/// Resolution order:
+/// 1. `resp.artifact_bytes` (must be non-empty).
+/// 2. `resp.artifact_path` (must be an existing non-empty binary file; source
+///    extensions such as `.s`/`.asm`/`.c`/`.rs`/`.txt` are rejected).
+/// 3. Explicit hex payload inside `resp.proposed_summary` or `resp.raw_output`:
+///    - A line beginning with `KERVEX_ARTIFACT_HEX: <hex>`, OR
+///    - A fenced code block ```` ```hex ... ``` ```` / ```` ```binhex ... ``` ````.
+///
+/// Any assembly source, empty payload, odd-length hex, or non-hex token fails
+/// closed with [`RewriteError::InvalidRawArtifact`].
+pub fn extract_raw_artifact_bytes(resp: &SynthesisResponse) -> Result<Vec<u8>, RewriteError> {
+    if let Some(ref bytes) = resp.artifact_bytes {
+        return validate_raw_bytes(bytes.clone(), "response.artifact_bytes");
+    }
+
+    if let Some(ref path) = resp.artifact_path {
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            let ext_lower = ext.to_ascii_lowercase();
+            if FORBIDDEN_SOURCE_EXTENSIONS.contains(&ext_lower.as_str()) {
+                return Err(RewriteError::InvalidRawArtifact(format!(
+                    "refusing source/text file '{}' (extension '.{ext_lower}'): Option B requires raw machine-code bytes, no assembler/compiler",
+                    path.display()
+                )));
+            }
+        }
+        let meta = std::fs::metadata(path).map_err(|e| {
+            RewriteError::InvalidRawArtifact(format!(
+                "artifact_path '{}' is unreadable: {e}",
+                path.display()
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(RewriteError::InvalidRawArtifact(format!(
+                "artifact_path '{}' is not a regular file",
+                path.display()
+            )));
+        }
+        if meta.len() as usize > MAX_RAW_ARTIFACT_BYTES {
+            return Err(RewriteError::InvalidRawArtifact(format!(
+                "artifact_path '{}' exceeds {} bytes",
+                path.display(),
+                MAX_RAW_ARTIFACT_BYTES
+            )));
+        }
+        let bytes = std::fs::read(path).map_err(|e| {
+            RewriteError::InvalidRawArtifact(format!(
+                "failed to read artifact_path '{}': {e}",
+                path.display()
+            ))
+        })?;
+        let has_binary_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| matches!(e.to_ascii_lowercase().as_str(), "bin" | "raw" | "code"))
+            .unwrap_or(false);
+        if !has_binary_ext && looks_like_text_source(&bytes) {
+            return Err(RewriteError::InvalidRawArtifact(format!(
+                "artifact_path '{}' appears to contain ASCII text/assembly rather than raw machine code",
+                path.display()
+            )));
+        }
+        return validate_raw_bytes(bytes, "response.artifact_path");
+    }
+
+    // Try explicit hex payloads in proposed_summary first, then raw_output.
+    for (source_name, text) in [
+        ("proposed_summary", resp.proposed_summary.as_str()),
+        ("raw_output", resp.raw_output.as_str()),
+    ] {
+        if let Some(hex_res) = extract_hex_from_text(text) {
+            let bytes = hex_res?;
+            return validate_raw_bytes(bytes, source_name);
+        }
+    }
+
+    Err(RewriteError::InvalidRawArtifact(
+        "agent response contained neither artifact_bytes, a .bin artifact_path, KERVEX_ARTIFACT_HEX:, nor a ```hex / ```binhex block (assembly/source text is rejected under Option B)"
+            .to_string(),
+    ))
+}
+
+fn validate_raw_bytes(bytes: Vec<u8>, source: &str) -> Result<Vec<u8>, RewriteError> {
+    if bytes.is_empty() {
+        return Err(RewriteError::InvalidRawArtifact(format!(
+            "{source} produced 0 bytes"
+        )));
+    }
+    if bytes.len() > MAX_RAW_ARTIFACT_BYTES {
+        return Err(RewriteError::InvalidRawArtifact(format!(
+            "{source} produced {} bytes (limit {MAX_RAW_ARTIFACT_BYTES})",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
+}
+
+fn looks_like_text_source(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let lower = text.to_ascii_lowercase();
+    lower.contains(".text")
+        || lower.contains(".global")
+        || lower.contains("mov ")
+        || lower.contains("ret\n")
+        || lower.contains("fn ")
+        || lower.contains("int ")
+}
+
+/// Searches `text` for either a `KERVEX_ARTIFACT_HEX:` line or a fenced
+/// ```` ```hex ```` / ```` ```binhex ```` block.
+///
+/// Returns:
+/// - `None` if no explicit hex marker/fence is present.
+/// - `Some(Ok(bytes))` if valid raw bytes were decoded.
+/// - `Some(Err(RewriteError::InvalidRawArtifact(_)))` if a marker/fence was
+///   found but contained invalid/empty/odd-length hex.
+fn extract_hex_from_text(text: &str) -> Option<Result<Vec<u8>, RewriteError>> {
+    // 1. Explicit marker line: `KERVEX_ARTIFACT_HEX: <hex>`
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("KERVEX_ARTIFACT_HEX:") {
+            return Some(decode_strict_hex(rest, "KERVEX_ARTIFACT_HEX"));
+        }
+    }
+
+    // 2. Fenced ```hex or ```binhex block
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if let Some(fence_lang) = trimmed.strip_prefix("```") {
+            let lang = fence_lang.trim().to_ascii_lowercase();
+            if lang == "hex" || lang == "binhex" {
+                let mut body = String::new();
+                let mut closed = false;
+                for inner in lines.by_ref() {
+                    if inner.trim().starts_with("```") {
+                        closed = true;
+                        break;
+                    }
+                    body.push_str(inner);
+                    body.push('\n');
+                }
+                if !closed {
+                    return Some(Err(RewriteError::InvalidRawArtifact(
+                        "unterminated ```hex fenced block".to_string(),
+                    )));
+                }
+                return Some(decode_strict_hex(&body, "```hex block"));
+            }
+        }
+    }
+
+    None
+}
+
+fn decode_strict_hex(raw: &str, label: &str) -> Result<Vec<u8>, RewriteError> {
+    let mut cleaned = String::new();
+    for token in raw.split_whitespace() {
+        let stripped = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+            .unwrap_or(token);
+        if stripped.is_empty() {
+            return Err(RewriteError::InvalidRawArtifact(format!(
+                "empty hex token in {label}"
+            )));
+        }
+        for ch in stripped.chars() {
+            if !ch.is_ascii_hexdigit() {
+                return Err(RewriteError::InvalidRawArtifact(format!(
+                    "non-hex character '{ch}' in {label} (assembly/text is not permitted)"
+                )));
+            }
+            cleaned.push(ch);
+        }
+    }
+
+    if cleaned.is_empty() {
+        return Err(RewriteError::InvalidRawArtifact(format!(
+            "empty hex payload in {label}"
+        )));
+    }
+    if !cleaned.len().is_multiple_of(2) {
+        return Err(RewriteError::InvalidRawArtifact(format!(
+            "odd number of hex digits ({}) in {label}",
+            cleaned.len()
+        )));
+    }
+
+    let bytes = cleaned.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for &[hi_b, lo_b] in bytes.as_chunks::<2>().0 {
+        let hi = (hi_b as char)
+            .to_digit(16)
+            .ok_or_else(|| RewriteError::InvalidRawArtifact(format!("invalid hex in {label}")))?;
+        let lo = (lo_b as char)
+            .to_digit(16)
+            .ok_or_else(|| RewriteError::InvalidRawArtifact(format!("invalid hex in {label}")))?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Ok(out)
+}
+
+/// Sanitizes untrusted strings (subject outputs, counterexample fields, stderr)
+/// before injecting them into agent prompts (`docs/08` §8.6 prompt-injection
+/// hygiene): strips ANSI CSI sequences, escapes control bytes, and truncates
+/// cleanly at a UTF-8 char boundary.
+pub fn sanitize_untrusted_text(input: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut chars = input.chars().peekable();
+    let mut count = 0usize;
+
+    while let Some(ch) = chars.next() {
+        if count >= max_chars {
+            out.push_str("...[truncated]");
+            break;
+        }
+        // Strip ANSI escape sequences (`ESC [ ... final_byte`).
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        match ch {
+            '\n' | '\t' => {
+                out.push(ch);
+                count += 1;
+            }
+            '\r' => {}
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                let esc = format!("\\u{{{:04x}}}", c as u32);
+                out.push_str(&esc);
+                count += esc.len();
+            }
+            c => {
+                out.push(c);
+                count += 1;
+            }
+        }
+    }
+
+    out
+}
+
+/// Returns `true` if a `HOLD` report represents an environmental or policy
+/// blocker that retrying synthesis cannot resolve.
+pub fn is_non_recoverable_hold(report: &GateReport) -> bool {
+    if report.admission != Admission::Hold {
+        return false;
+    }
+    let has_marker = |s: &str| {
+        NON_RECOVERABLE_HOLD_MARKERS
+            .iter()
+            .any(|marker| s.contains(marker))
+    };
+    report.reasons.iter().any(|r| has_marker(r)) || report.limitations.iter().any(|l| has_marker(l))
+}
+
+/// Formats structured repair guidance from a [`GateReport`] and optional
+/// [`CounterexampleDiagnostic`] (`mukoz show --disasm` + `mukoz shrink`).
+pub fn format_report_feedback(
+    report: &GateReport,
+    diag: Option<&CounterexampleDiagnostic>,
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Verification failed with admission={} (run_id={}, target={}).\n",
+        report.admission,
+        sanitize_untrusted_text(&report.run_id, 128),
+        sanitize_untrusted_text(&report.scope.target, 128),
+    ));
+
+    if !report.reasons.is_empty() {
+        out.push_str("Reasons:\n");
+        for reason in report.reasons.iter().take(8) {
+            out.push_str("  - ");
+            out.push_str(&sanitize_untrusted_text(reason, 256));
+            out.push('\n');
+        }
+    }
+
+    if !report.findings.is_empty() {
+        out.push_str("Findings:\n");
+        for finding in report.findings.iter().take(4) {
+            out.push_str(&format!(
+                "  - property={} case={} counterexample={}",
+                sanitize_untrusted_text(&finding.property, 128),
+                sanitize_untrusted_text(&finding.case_id, 128),
+                sanitize_untrusted_text(&finding.counterexample_id, 128),
+            ));
+            if let Some(ref blame) = finding.blame {
+                out.push_str(" blame=");
+                out.push_str(&sanitize_untrusted_text(blame, 64));
+            }
+            if let Some(ref return_to) = finding.return_to {
+                out.push_str(" return_to=");
+                out.push_str(&sanitize_untrusted_text(return_to, 128));
+            }
+            if let Some(ref reason) = finding.reason {
+                out.push_str(" reason=");
+                out.push_str(&sanitize_untrusted_text(reason, 256));
+            }
+            out.push('\n');
+        }
+        // Surface explicit boundary-blame repair guidance for `mukoz.link/1` monitors.
+        let mut saw_caller = false;
+        let mut saw_callee = false;
+        for finding in &report.findings {
+            match finding.blame.as_deref() {
+                Some("caller") => saw_caller = true,
+                Some("callee") => saw_callee = true,
+                _ => {}
+            }
+        }
+        if saw_caller {
+            out.push_str(
+                "Boundary Blame Hint (caller): A callee precondition (`requires`) was violated by the caller; inspect arguments passed at `return_to`.\n",
+            );
+        }
+        if saw_callee {
+            out.push_str(
+                "Boundary Blame Hint (callee): The callee violated its own `ensures` contract or callee-saved ABI; fix the callee module implementation.\n",
+            );
+        }
+    } else if !report.counterexample_ids.is_empty() {
+        out.push_str("Counterexample IDs: ");
+        let ids: Vec<String> = report
+            .counterexample_ids
+            .iter()
+            .take(4)
+            .map(|id| sanitize_untrusted_text(id, 128))
+            .collect();
+        out.push_str(&ids.join(", "));
+        out.push('\n');
+    }
+
+    if let Some(d) = diag {
+        out.push_str(&format!(
+            "\n[Counterexample Show ({})]\n{}\n",
+            sanitize_untrusted_text(&d.counterexample_id, 128),
+            sanitize_untrusted_text(&d.show_json, MAX_FEEDBACK_SNIPPET_CHARS)
+        ));
+        if let Some(ref shrink) = d.shrink_json {
+            out.push_str(&format!(
+                "\n[Shrunk Counterexample]\n{}\n",
+                sanitize_untrusted_text(shrink, MAX_FEEDBACK_SNIPPET_CHARS)
+            ));
+        }
+    }
+
+    out.push_str(
+        "\nRepair Requirement (Option B): Emit ONLY corrected raw machine-code bytes via `artifact_bytes`, a `.bin` `artifact_path`, `KERVEX_ARTIFACT_HEX: <hex>`, or a ```hex block. Do NOT emit assembly or source code.\n",
+    );
+    out
+}
+
+/// Formats structured repair guidance from a [`GateError`] and optional
+/// [`CounterexampleDiagnostic`].
+pub fn format_counterexample_feedback(
+    gate_err: &GateError,
+    diag: Option<&CounterexampleDiagnostic>,
+) -> String {
+    if let Some(report) = gate_err.report() {
+        let mut text = format_report_feedback(report, diag);
+        if matches!(
+            gate_err,
+            GateError::DigestMismatch { .. } | GateError::TargetMismatch { .. }
+        ) {
+            text.push_str("Integrity detail: ");
+            text.push_str(&sanitize_untrusted_text(&gate_err.to_string(), 512));
+            text.push('\n');
+        }
+        return text;
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Verification rejected candidate with error code {}:\n  {}\n",
+        sanitize_untrusted_text(gate_err.error_code(), 128),
+        sanitize_untrusted_text(&gate_err.to_string(), 1024),
+    ));
+
+    if let Some(d) = diag {
+        out.push_str(&format!(
+            "\n[Counterexample Show ({})]\n{}\n",
+            sanitize_untrusted_text(&d.counterexample_id, 128),
+            sanitize_untrusted_text(&d.show_json, MAX_FEEDBACK_SNIPPET_CHARS)
+        ));
+        if let Some(ref shrink) = d.shrink_json {
+            out.push_str(&format!(
+                "\n[Shrunk Counterexample]\n{}\n",
+                sanitize_untrusted_text(shrink, MAX_FEEDBACK_SNIPPET_CHARS)
+            ));
+        }
+    }
+
+    out.push_str(
+        "\nRepair Requirement (Option B): Fix the violation and emit ONLY raw machine-code bytes (via `artifact_bytes`, a `.bin` `artifact_path`, `KERVEX_ARTIFACT_HEX: <hex>`, or a ```hex block). Do NOT emit assembly or source code.\n",
+    );
+    out
+}
+
+/// Autonomous Phase 3 Self-Rewriting Loop orchestrator.
+pub struct SelfRewritingLoop;
+
+impl SelfRewritingLoop {
+    /// Runs the autonomous Observe -> Synthesize -> Verify (`--fail-fast` +
+    /// `show`/`shrink`) -> optional `mukoz optimize` -> Full Confirmation Gate
+    /// & Atomic `W^X` Promotion loop using `core.agent()`.
+    pub fn run_with_core_agent(
+        core: &TrustedCore,
+        gate: &VerificationGate,
+        cfg: &RewriteConfig,
+    ) -> Result<RewriteOutcome, RewriteError> {
+        Self::run(core, core.agent(), gate, cfg)
+    }
+
+    /// Runs the autonomous self-rewriting loop against an explicit
+    /// [`AgentBackend`], [`VerificationGate`], and [`TrustedCore`].
+    pub fn run(
+        core: &TrustedCore,
+        backend: &dyn AgentBackend,
+        gate: &VerificationGate,
+        cfg: &RewriteConfig,
+    ) -> Result<RewriteOutcome, RewriteError> {
+        if cfg.slot_id.trim().is_empty() {
+            return Err(RewriteError::InvalidConfig(
+                "slot_id must not be empty".to_string(),
+            ));
+        }
+        if cfg.max_iterations == 0 {
+            return Err(RewriteError::InvalidConfig(
+                "max_iterations must be >= 1".to_string(),
+            ));
+        }
+
+        std::fs::create_dir_all(&cfg.work_dir).map_err(|e| {
+            RewriteError::Io(format!(
+                "failed to create rewrite work_dir {}: {e}",
+                cfg.work_dir.display()
+            ))
+        })?;
+
+        let suite_meta = parse_suite_metadata(&cfg.suite_path).ok();
+        let suite_context = read_optional_context(&cfg.suite_path)?;
+        let resolved_contract = cfg
+            .contract_path
+            .as_deref()
+            .or_else(|| suite_meta.as_ref().and_then(|m| m.contract.as_deref()));
+        let resolved_binding = cfg
+            .binding_path
+            .as_deref()
+            .or_else(|| suite_meta.as_ref().and_then(|m| m.binding.as_deref()));
+        let contract_context = resolved_contract
+            .map(read_optional_context)
+            .transpose()?
+            .flatten();
+        let binding_context = resolved_binding
+            .map(read_optional_context)
+            .transpose()?
+            .flatten();
+
+        let target_tuple = cfg
+            .expected_target
+            .clone()
+            .unwrap_or_else(|| core.target().mukoz_routine_target.to_string());
+
+        let mut base_prompt =
+            build_option_b_prompt(&cfg.objective, &target_tuple, suite_meta.as_ref());
+        if let Some(ref mod_name) = cfg.module_name {
+            base_prompt.push_str(&format!(
+                "\n\n[Multi-Module Target (mukoz.link/1)]\n- Target module to replace via `--module {mod_name}=<file>`: `{mod_name}`.\n- Satisfy all boundary `[monitors]` (`requires`, `ensures`, and callee-saved ABI) across the import table at `0xf0000`."
+            ));
+        }
+
+        let started = Instant::now();
+        let mut session_id: Option<String> = None;
+        let mut prior_feedback: Option<String> = None;
+        let mut history: Vec<RewriteIterationRecord> = Vec::new();
+
+        for iter in 1..=cfg.max_iterations {
+            check_total_deadline(started, cfg.total_timeout_ms, &history)?;
+
+            let remaining_ms = remaining_budget_ms(started, cfg.total_timeout_ms);
+            let turn_timeout = cfg.per_turn_timeout_ms.min(remaining_ms).max(1);
+
+            let mut synth_req = SynthesisRequest::new(&cfg.slot_id, &target_tuple, &base_prompt);
+            synth_req.contract_context = contract_context.clone();
+            synth_req.binding_context = binding_context.clone();
+            synth_req.suite_context = suite_context.clone();
+            synth_req.prior_feedback = prior_feedback.clone();
+            synth_req.session_id = session_id.clone();
+            synth_req.working_dir = Some(cfg.work_dir.clone());
+            synth_req.timeout_ms = turn_timeout;
+
+            let resp = backend.synthesize(&synth_req)?;
+            if let Some(ref sid) = resp.session_id {
+                if !sid.is_empty() {
+                    session_id = Some(sid.clone());
+                }
+            }
+
+            // Strict Option B: extract raw machine-code bytes only (zero assembler/compiler).
+            let raw_bytes = match extract_raw_artifact_bytes(&resp) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    return Err(err);
+                }
+            };
+
+            let artifact_sha = sha256_hex(&raw_bytes);
+            let candidate_path = cfg.work_dir.join(format!("iter_{iter}.bin"));
+            std::fs::write(&candidate_path, &raw_bytes).map_err(|e| {
+                RewriteError::Io(format!(
+                    "failed to write candidate {}: {e}",
+                    candidate_path.display()
+                ))
+            })?;
+
+            check_total_deadline(started, cfg.total_timeout_ms, &history)?;
+
+            // Stage 3a: Fast iterative check (`--fail-fast`).
+            let fast_timeout = cfg
+                .per_turn_timeout_ms
+                .min(remaining_budget_ms(started, cfg.total_timeout_ms))
+                .max(1);
+            let fast_req = build_gate_request(cfg, &candidate_path, &target_tuple, true, fast_timeout);
+
+            match gate.diagnose_fast(&fast_req) {
+                Ok(report) => match report.admission {
+                    Admission::AcceptWithinScope => {
+                        // Passed fast loop — continue to optional optimize + full gate confirmation.
+                    }
+                    Admission::Reject => {
+                        let cx_id = first_counterexample_id(&report);
+                        let diag = cx_id.as_deref().and_then(|id| {
+                            gate.diagnose_counterexample(id, &cfg.store_dir, cfg.shrink_budget, true)
+                                .ok()
+                        });
+                        let feedback = format_report_feedback(&report, diag.as_ref());
+                        history.push(RewriteIterationRecord {
+                            iteration: iter,
+                            session_id: session_id.clone(),
+                            artifact_path: Some(candidate_path),
+                            artifact_bytes_len: Some(raw_bytes.len()),
+                            artifact_sha256: Some(artifact_sha),
+                            outcome: RewriteIterationOutcome::Rejected {
+                                reasons: report.reasons.clone(),
+                                counterexample_id: cx_id,
+                            },
+                            feedback_sent: Some(feedback.clone()),
+                        });
+                        prior_feedback = Some(feedback);
+                        continue;
+                    }
+                    Admission::Hold => {
+                        if is_non_recoverable_hold(&report) {
+                            return Err(RewriteError::NonRecoverableHold {
+                                reasons: report.reasons.clone(),
+                                report: Box::new(report),
+                                history,
+                            });
+                        }
+                        let feedback = format_report_feedback(&report, None);
+                        history.push(RewriteIterationRecord {
+                            iteration: iter,
+                            session_id: session_id.clone(),
+                            artifact_path: Some(candidate_path),
+                            artifact_bytes_len: Some(raw_bytes.len()),
+                            artifact_sha256: Some(artifact_sha),
+                            outcome: RewriteIterationOutcome::HoldRecoverable {
+                                reasons: report.reasons.clone(),
+                            },
+                            feedback_sent: Some(feedback.clone()),
+                        });
+                        prior_feedback = Some(feedback);
+                        continue;
+                    }
+                },
+                Err(gate_err) => {
+                    if let GateError::DriverError {
+                        ref code,
+                        ref message,
+                        ..
+                    } = gate_err
+                    {
+                        if is_recoverable_load_error(code) {
+                            let feedback = format_counterexample_feedback(&gate_err, None);
+                            history.push(RewriteIterationRecord {
+                                iteration: iter,
+                                session_id: session_id.clone(),
+                                artifact_path: Some(candidate_path),
+                                artifact_bytes_len: Some(raw_bytes.len()),
+                                artifact_sha256: Some(artifact_sha),
+                                outcome: RewriteIterationOutcome::LoadRejected {
+                                    code: code.clone(),
+                                    message: message.clone(),
+                                },
+                                feedback_sent: Some(feedback.clone()),
+                            });
+                            prior_feedback = Some(feedback);
+                            continue;
+                        }
+                    }
+                    return Err(RewriteError::Gate(gate_err));
+                }
+            }
+
+            check_total_deadline(started, cfg.total_timeout_ms, &history)?;
+
+            // Stage 3b: Optional `mukoz optimize` deletion search.
+            let mut promote_path = candidate_path.clone();
+            let mut optimized_report: Option<OptimizeReport> = None;
+            if cfg.enable_optimize {
+                let opt_path = cfg.work_dir.join(format!("iter_{iter}_opt.bin"));
+                if let Ok(opt) = gate.optimize_candidate(
+                    &cfg.suite_path,
+                    &candidate_path,
+                    &opt_path,
+                    cfg.optimize_budget,
+                    &cfg.store_dir,
+                ) {
+                    if opt.admission == Some(Admission::AcceptWithinScope)
+                        && std::fs::metadata(&opt_path)
+                            .map(|m| m.is_file() && m.len() > 0)
+                            .unwrap_or(false)
+                    {
+                        promote_path = opt_path;
+                        optimized_report = Some(opt);
+                    }
+                }
+            }
+
+            check_total_deadline(started, cfg.total_timeout_ms, &history)?;
+
+            // Stage 3c + 4: Full confirmation gate (NO `--fail-fast`) & atomic W^X promotion.
+            let full_timeout = cfg
+                .per_turn_timeout_ms
+                .min(remaining_budget_ms(started, cfg.total_timeout_ms))
+                .max(1);
+            let full_req =
+                build_gate_request(cfg, &promote_path, &target_tuple, false, full_timeout);
+
+            match core.verify_and_promote_slot(&cfg.slot_id, gate, &full_req) {
+                Ok(promotion) => {
+                    let final_bytes = std::fs::read(&promote_path).unwrap_or(raw_bytes);
+                    let final_sha = sha256_hex(&final_bytes);
+                    history.push(RewriteIterationRecord {
+                        iteration: iter,
+                        session_id: session_id.clone(),
+                        artifact_path: Some(promote_path.clone()),
+                        artifact_bytes_len: Some(final_bytes.len()),
+                        artifact_sha256: Some(final_sha.clone()),
+                        outcome: RewriteIterationOutcome::Promoted {
+                            generation_id: promotion.generation.id.as_u64(),
+                            artifact_sha256: final_sha,
+                            optimized: optimized_report.is_some(),
+                        },
+                        feedback_sent: None,
+                    });
+                    return Ok(RewriteOutcome::Promoted {
+                        promotion,
+                        iterations_used: iter,
+                        session_id,
+                        artifact_path: promote_path,
+                        optimized: optimized_report,
+                        history,
+                    });
+                }
+                Err(CoreError::Gate(GateError::AdmissionDenied {
+                    admission: Admission::Reject,
+                    report,
+                })) => {
+                    let cx_id = first_counterexample_id(&report);
+                    let diag = cx_id.as_deref().and_then(|id| {
+                        gate.diagnose_counterexample(id, &cfg.store_dir, cfg.shrink_budget, true)
+                            .ok()
+                    });
+                    let feedback = format_report_feedback(&report, diag.as_ref());
+                    history.push(RewriteIterationRecord {
+                        iteration: iter,
+                        session_id: session_id.clone(),
+                        artifact_path: Some(promote_path),
+                        artifact_bytes_len: Some(raw_bytes.len()),
+                        artifact_sha256: Some(artifact_sha),
+                        outcome: RewriteIterationOutcome::Rejected {
+                            reasons: report.reasons.clone(),
+                            counterexample_id: cx_id,
+                        },
+                        feedback_sent: Some(feedback.clone()),
+                    });
+                    prior_feedback = Some(feedback);
+                }
+                Err(CoreError::Gate(GateError::AdmissionDenied {
+                    admission: Admission::Hold,
+                    report,
+                })) => {
+                    if is_non_recoverable_hold(&report) {
+                        return Err(RewriteError::NonRecoverableHold {
+                            reasons: report.reasons.clone(),
+                            report,
+                            history,
+                        });
+                    }
+                    let feedback = format_report_feedback(&report, None);
+                    history.push(RewriteIterationRecord {
+                        iteration: iter,
+                        session_id: session_id.clone(),
+                        artifact_path: Some(promote_path),
+                        artifact_bytes_len: Some(raw_bytes.len()),
+                        artifact_sha256: Some(artifact_sha),
+                        outcome: RewriteIterationOutcome::HoldRecoverable {
+                            reasons: report.reasons.clone(),
+                        },
+                        feedback_sent: Some(feedback.clone()),
+                    });
+                    prior_feedback = Some(feedback);
+                }
+                Err(core_err) => {
+                    return Err(RewriteError::Core(core_err));
+                }
+            }
+        }
+
+        Err(RewriteError::MaxIterationsExceeded {
+            max_iterations: cfg.max_iterations,
+            history,
+        })
+    }
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Builds a calibrated Option B raw-machine-code synthesis prompt enriched with
+/// target ABI register mapping, `max_bytes`, `sfi_profile` rules, and ADR-33
+/// `base.bin` + `slot = { offset, len }` byte-window hex when configured.
+pub fn build_option_b_prompt(
+    objective: &str,
+    target_tuple: &str,
+    suite_meta: Option<&SuiteMetadata>,
+) -> String {
+    let mut out = String::new();
+    out.push_str(objective.trim());
+    out.push_str("\n\n[Target & C-ABI Contract]\n");
+    out.push_str(&format!("- Target tuple: {target_tuple}\n"));
+    if target_tuple.starts_with("aarch64/") {
+        out.push_str(
+            "- SlotEntryFn C-ABI (apple-arm64): x0=ctx, x1=in_ptr (src), x2=in_len, x3=out_ptr (dst), x4=out_cap -> return i64 in x0.\n",
+        );
+        out.push_str("- Little-endian 32-bit AArch64 instruction words.\n");
+    } else if target_tuple.starts_with("x86_64/") {
+        out.push_str(
+            "- SlotEntryFn C-ABI (sysv-x86_64): rdi=ctx, rsi=in_ptr (src), rdx=in_len, rcx=out_ptr (dst), r8=out_cap -> return i64 in rax.\n",
+        );
+        out.push_str("- Preserve callee-saved registers (rbx, rbp, r12-r15) and keep DF=0.\n");
+    }
+
+    if let Some(meta) = suite_meta {
+        if let Some(max_bytes) = meta.max_bytes {
+            out.push_str(&format!("- Maximum artifact size: {max_bytes} bytes.\n"));
+        }
+        if let Some(ref profile) = meta.sfi_profile {
+            out.push_str(&format!("- SFI profile: {profile}\n"));
+            if profile.starts_with("aarch64-") {
+                out.push_str(
+                    "  * SFI rules: every 4-byte word must be in the allowlist; NEVER write x18 (Darwin reserved) or x30 (no BL/BLR); all direct branch targets must be 4-byte aligned within [0, len); the final 4-byte word MUST be `B` or `RET` (c0035fd6).\n",
+                );
+            }
+        }
+        if let (Some(ref base_path), Some((offset, len))) = (&meta.base, meta.slot) {
+            let end = offset.saturating_add(len);
+            out.push_str("\n[Static Slot Surgery Constraints (ADR-33)]\n");
+            out.push_str(&format!(
+                "- Editable byte window: offset={offset} (0x{offset:x}), len={len}, range=[{offset}, {end}) (0x{offset:x}..0x{end:x}).\n"
+            ));
+            if let Ok(base_bytes) = std::fs::read(base_path) {
+                out.push_str(&format!(
+                    "- Exact required binary length: {} bytes (MUST match base.bin byte-for-byte outside [{offset}, {end})).\n",
+                    base_bytes.len()
+                ));
+                out.push_str(&format!(
+                    "- Full base.bin hex ({} bytes): {}\n",
+                    base_bytes.len(),
+                    encode_hex_lower(&base_bytes)
+                ));
+                if end <= base_bytes.len() {
+                    out.push_str(&format!(
+                        "- Current placeholder bytes at [{offset}..{end}): {}\n",
+                        encode_hex_lower(&base_bytes[offset..end])
+                    ));
+                }
+            }
+            out.push_str(
+                "- Return the COMPLETE candidate binary hex with ONLY bytes in the slot window modified.\n",
+            );
+        }
+    }
+
+    out.push_str(
+        "\n[Output Format — STRICT Option B (Raw Machine Code Only)]\n\
+         - Emit ONLY raw executable machine-code bytes as a single line:\n\
+           KERVEX_ARTIFACT_HEX: <lowercase_hex_bytes>\n\
+           (or a ```hex ... ``` fenced block).\n\
+         - Do NOT emit assembly or source code, and do NOT run shell/file tools; Kervex never invokes an assembler or compiler.\n\
+         - Candidate must satisfy contract.toml, binding.toml, and suite.toml constraints.",
+    );
+    out
+}
+
+fn read_optional_context(path: &Path) -> Result<Option<String>, RewriteError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        RewriteError::Io(format!(
+            "failed to read spec context {}: {e}",
+            path.display()
+        ))
+    })?;
+    Ok(Some(text))
+}
+
+fn build_gate_request(
+    cfg: &RewriteConfig,
+    artifact_path: &Path,
+    target_tuple: &str,
+    fail_fast: bool,
+    timeout_ms: u64,
+) -> GateRequest {
+    let mut req = GateRequest::new(&cfg.suite_path, &cfg.store_dir)
+        .fail_fast(fail_fast)
+        .timeout_ms(timeout_ms)
+        .expected_target(target_tuple);
+
+    if let Some(ref mod_name) = cfg.module_name {
+        req = req.module(mod_name.clone(), artifact_path);
+    } else {
+        req = req.artifact(artifact_path);
+    }
+    if let Some(ref policy_path) = cfg.policy_path {
+        req = req.policy(policy_path.clone());
+    }
+    if let Some(ref d) = cfg.expected_contract_digest {
+        req = req.expected_contract_digest(d.clone());
+    }
+    if let Some(ref d) = cfg.expected_binding_digest {
+        req = req.expected_binding_digest(d.clone());
+    }
+    if let Some(ref d) = cfg.expected_suite_digest {
+        req = req.expected_suite_digest(d.clone());
+    }
+    if !fail_fast {
+        if let Some(ref att) = cfg.attestation {
+            req = req.attestation(att.clone());
+        }
+    }
+    req
+}
+
+fn first_counterexample_id(report: &GateReport) -> Option<String> {
+    report
+        .counterexample_ids
+        .first()
+        .cloned()
+        .or_else(|| {
+            report
+                .findings
+                .first()
+                .map(|f| f.counterexample_id.clone())
+        })
+        .filter(|s| !s.is_empty())
+}
+
+fn is_recoverable_load_error(code: &str) -> bool {
+    RECOVERABLE_LOAD_ERROR_CODES
+        .iter()
+        .any(|c| code.eq_ignore_ascii_case(c))
+}
+
+fn remaining_budget_ms(started: Instant, total_timeout_ms: u64) -> u64 {
+    if total_timeout_ms == 0 {
+        return DEFAULT_TOTAL_TIMEOUT_MS;
+    }
+    let elapsed = started.elapsed().as_millis() as u64;
+    total_timeout_ms.saturating_sub(elapsed)
+}
+
+fn check_total_deadline(
+    started: Instant,
+    total_timeout_ms: u64,
+    history: &[RewriteIterationRecord],
+) -> Result<(), RewriteError> {
+    if total_timeout_ms == 0 {
+        return Ok(());
+    }
+    let elapsed = started.elapsed().as_millis() as u64;
+    if elapsed >= total_timeout_ms {
+        return Err(RewriteError::Timeout {
+            elapsed_ms: elapsed,
+            budget_ms: total_timeout_ms,
+            history: history.to_vec(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::BackendKind;
+    use crate::gate::{FindingSummary, ScopeInfo};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn make_response(
+        summary: &str,
+        raw_output: &str,
+        artifact_bytes: Option<Vec<u8>>,
+        artifact_path: Option<PathBuf>,
+    ) -> SynthesisResponse {
+        SynthesisResponse {
+            backend_kind: BackendKind::CodexAppServer,
+            session_id: Some("thr_test".to_string()),
+            proposed_summary: summary.to_string(),
+            raw_output: raw_output.to_string(),
+            artifact_bytes,
+            artifact_path,
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    fn temp_file(ext: &str, contents: &[u8]) -> PathBuf {
+        let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "kervex-rewrite-unit-{}-{id}.{ext}",
+            std::process::id()
+        ));
+        std::fs::write(&p, contents).expect("write temp file");
+        p
+    }
+
+    #[test]
+    fn extract_accepts_inline_artifact_bytes_and_rejects_empty() {
+        let resp = make_response("ok", "", Some(vec![0xc0, 0x03, 0x5f, 0xd6]), None);
+        let bytes = extract_raw_artifact_bytes(&resp).expect("inline bytes");
+        assert_eq!(bytes, vec![0xc0, 0x03, 0x5f, 0xd6]);
+
+        let empty = make_response("ok", "", Some(Vec::new()), None);
+        assert!(matches!(
+            extract_raw_artifact_bytes(&empty),
+            Err(RewriteError::InvalidRawArtifact(_))
+        ));
+    }
+
+    #[test]
+    fn extract_accepts_bin_path_and_rejects_assembly_source_paths() {
+        let bin_path = temp_file("bin", &[0x00, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6]);
+        let resp = make_response("ok", "", None, Some(bin_path.clone()));
+        let bytes = extract_raw_artifact_bytes(&resp).expect("bin file");
+        assert_eq!(bytes.len(), 8);
+        let _ = std::fs::remove_file(&bin_path);
+
+        let asm_path = temp_file("s", b".text\nmov x0, #0\nret\n");
+        let resp_asm = make_response("ok", "", None, Some(asm_path.clone()));
+        assert!(matches!(
+            extract_raw_artifact_bytes(&resp_asm),
+            Err(RewriteError::InvalidRawArtifact(_))
+        ));
+        let _ = std::fs::remove_file(&asm_path);
+    }
+
+    #[test]
+    fn extract_accepts_marker_and_hex_fences_and_rejects_assembly_or_odd_hex() {
+        let resp_marker = make_response(
+            "Candidate ready.\nKERVEX_ARTIFACT_HEX: 0x000080d2 c0035fd6\n",
+            "",
+            None,
+            None,
+        );
+        assert_eq!(
+            extract_raw_artifact_bytes(&resp_marker).unwrap(),
+            vec![0x00, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6]
+        );
+
+        let resp_fence = make_response(
+            "Here is the machine code:\n```binhex\n48 c7 c0 00 00 00 00\nc3\n```\n",
+            "",
+            None,
+            None,
+        );
+        assert_eq!(
+            extract_raw_artifact_bytes(&resp_fence).unwrap(),
+            vec![0x48, 0xc7, 0xc0, 0x00, 0x00, 0x00, 0x00, 0xc3]
+        );
+
+        // Reject assembly text
+        let resp_asm = make_response("```asm\nmov x0, #0\nret\n```", "", None, None);
+        assert!(matches!(
+            extract_raw_artifact_bytes(&resp_asm),
+            Err(RewriteError::InvalidRawArtifact(_))
+        ));
+
+        // Reject odd-length hex
+        let resp_odd = make_response("KERVEX_ARTIFACT_HEX: abc", "", None, None);
+        assert!(matches!(
+            extract_raw_artifact_bytes(&resp_odd),
+            Err(RewriteError::InvalidRawArtifact(_))
+        ));
+
+        // Reject non-hex inside ```hex fence
+        let resp_bad_fence = make_response("```hex\nmov x0, #0\n```", "", None, None);
+        assert!(matches!(
+            extract_raw_artifact_bytes(&resp_bad_fence),
+            Err(RewriteError::InvalidRawArtifact(_))
+        ));
+    }
+
+    #[test]
+    fn sanitize_strips_ansi_escapes_controls_and_truncates() {
+        let dirty = "\x1b[31mINJECT\x1b[0m\x00\x07hello\nworld";
+        let clean = sanitize_untrusted_text(dirty, 100);
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\x00'));
+        assert!(clean.contains("INJECT\\u{0000}\\u{0007}hello\nworld"));
+
+        let short = sanitize_untrusted_text("abcdefghij", 4);
+        assert_eq!(short, "abcd...[truncated]");
+    }
+
+    #[test]
+    fn feedback_and_hold_classification_work() {
+        let report = GateReport {
+            run_id: "run_42".to_string(),
+            admission: Admission::Reject,
+            release_authorized: false,
+            scope: ScopeInfo {
+                contract_id: "slot.copy_bounded".to_string(),
+                binding_id: "slot.copy_bounded@macos-aarch64".to_string(),
+                contract_digest: "aa".repeat(32),
+                binding_digest: "bb".repeat(32),
+                suite_digest: "cc".repeat(32),
+                evaluator: "mukoz".to_string(),
+                target: "aarch64/raw/apple-arm64/none".to_string(),
+                artifact_path: "iter_1.bin".to_string(),
+                artifact_digest: "dd".repeat(32),
+                artifact_bytes: 52,
+                cases_planned: 272,
+                cases_completed: 1,
+                cases_failed: 1,
+                cases_skipped: 271,
+            },
+            limitations: vec!["fail_fast_skipped_271".to_string()],
+            reasons: vec!["VIOLATED: slot.copy_bounded/written_or_error".to_string()],
+            counterexample_ids: vec!["cx_1".to_string()],
+            findings: vec![FindingSummary {
+                counterexample_id: "cx_1".to_string(),
+                property: "slot.copy_bounded/written_or_error".to_string(),
+                case_id: "case_0".to_string(),
+                reason: Some("expected 0, got 1".to_string()),
+                blame: Some("callee".to_string()),
+                return_to: Some("main+0x18".to_string()),
+            }],
+            disk_artifact_sha256: None,
+            attestation: None,
+            raw_data_json: "{}".to_string(),
+            raw_output: "{}".to_string(),
+        };
+
+        let diag = CounterexampleDiagnostic {
+            counterexample_id: "cx_1".to_string(),
+            show_json: "{\"disasm\":\"add x0, x2, #1\"}".to_string(),
+            shrink_json: Some("{\"src\":\"\"}".to_string()),
+        };
+
+        let fb = format_report_feedback(&report, Some(&diag));
+        assert!(fb.contains("admission=REJECT"));
+        assert!(fb.contains("cx_1"));
+        assert!(fb.contains("blame=callee"));
+        assert!(fb.contains("return_to=main+0x18"));
+        assert!(fb.contains("Boundary Blame Hint (callee)"));
+        assert!(fb.contains("add x0, x2, #1"));
+        assert!(fb.contains("Option B"));
+
+        // Verify caller blame hint & module/policy GateRequest forwarding
+        let mut caller_report = report.clone();
+        caller_report.findings[0].blame = Some("caller".to_string());
+        let caller_fb = format_report_feedback(&caller_report, None);
+        assert!(caller_fb.contains("blame=caller"));
+        assert!(caller_fb.contains("Boundary Blame Hint (caller)"));
+
+        let mod_cfg = RewriteConfig::new("pipeline.double_inc", "suite.toml", "store", "work", "fix")
+            .module_name("transform")
+            .policy_path("policy.toml");
+        let greq = build_gate_request(
+            &mod_cfg,
+            Path::new("iter_1.bin"),
+            "aarch64/raw/apple-arm64/none",
+            true,
+            5_000,
+        );
+        assert!(greq.artifact.is_none());
+        assert_eq!(
+            greq.modules,
+            vec![("transform".to_string(), PathBuf::from("iter_1.bin"))]
+        );
+        assert_eq!(greq.policy.as_deref(), Some(Path::new("policy.toml")));
+
+        let mut non_rec = report.clone();
+        non_rec.admission = Admission::Hold;
+        non_rec.reasons = vec!["ENGINE_NOT_QUALIFIED".to_string()];
+        assert!(is_non_recoverable_hold(&non_rec));
+
+        let mut rec = report;
+        rec.admission = Admission::Hold;
+        rec.reasons = vec!["INCONCLUSIVE: machine.returned (BUDGET_EXHAUSTED)".to_string()];
+        assert!(!is_non_recoverable_hold(&rec));
+    }
+
+    #[test]
+    fn build_option_b_prompt_includes_abi_sfi_and_slot_surgery_hex() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+        let cb_meta =
+            parse_suite_metadata(&root.join("slots/copy_bounded/suite.aarch64.toml")).unwrap();
+        let cb_prompt = build_option_b_prompt(
+            "Synthesize copy_bounded",
+            "aarch64/raw/apple-arm64/none",
+            Some(&cb_meta),
+        );
+        assert!(cb_prompt.contains("x0=ctx, x1=in_ptr"));
+        assert!(cb_prompt.contains("Maximum artifact size: 256 bytes"));
+        assert!(cb_prompt.contains("SFI profile: aarch64-leaf-v1"));
+        assert!(cb_prompt.contains("NEVER write x18"));
+        assert!(cb_prompt.contains("KERVEX_ARTIFACT_HEX:"));
+
+        let ss_meta =
+            parse_suite_metadata(&root.join("slots/slot_surgery/suite.aarch64.toml")).unwrap();
+        let ss_prompt = build_option_b_prompt(
+            "Patch XOR 0x0f into slot",
+            "aarch64/raw/apple-arm64/none",
+            Some(&ss_meta),
+        );
+        assert!(ss_prompt.contains("Static Slot Surgery Constraints (ADR-33)"));
+        assert!(ss_prompt.contains("offset=24 (0x18), len=4, range=[24, 28)"));
+        assert!(ss_prompt.contains("Exact required binary length: 56 bytes"));
+        assert!(ss_prompt.contains("1f2003d5"));
+        assert!(ss_prompt.contains("5f0004eb"));
+    }
+}

@@ -1,0 +1,602 @@
+//! End-to-end integration tests for the Persistent Interactive Agent Loop Host
+//! (`src/loop_host.rs` / `kervex run`).
+//!
+//! Covers:
+//! 1. Offline deterministic tests (strict sandbox safe):
+//!    - `SlotCatalog::discover` against `slots/` (`slot.copy_bounded`, `slot.xor_transform`).
+//!    - Piped REPL slash commands (`/help`, `/slots`, `/use claude`, `/use codex`, `/journal`, `/quit`).
+//!    - Natural-language auto-heal E2E: user asks to transform `"kervex"` while `slot.xor_transform`
+//!      is at unpromoted `gen-0` -> planner routes `Dispatch { auto_heal: true }` -> host
+//!      automatically invokes `SelfRewritingLoop` (turn 1 buggy -> `REJECT` -> turn 2 repaired)
+//!      -> promotes verified binary -> retries dispatch -> returns exact `"dj}yjw"`!
+//!    - Natural-language `Rewrite` + `verify_input`: routes `Rewrite { verify_input: "hello" }` ->
+//!      promotes -> live `W^X` dispatch returns `"hello"`.
+//!    - Fail-closed safety: denied rewrite or malformed planner JSON leaves active generation
+//!      intact and REPL healthy.
+//! 2. Real live `mukoz` E2E test (gracefully skips only if `mukoz` is unavailable in strict
+//!    sandbox; runs in full with `../mukoz`):
+//!    - Copies `slots/slot_surgery/` to a temp dir, runs `AgentLoopHost` with a natural-language
+//!      instruction -> real `mukoz` repair loop (`base.bin` `REJECT` -> `good_slot.bin`
+//!      `ACCEPT_WITHIN_SCOPE`) -> `W^X` hot-swap -> live dispatch returns exact XOR output!
+
+use kervex::agent::{
+    AgentBackend, AgentError, BackendCapabilities, BackendHealth, BackendKind, SynthesisRequest,
+    SynthesisResponse,
+};
+use kervex::core::TrustedCore;
+use kervex::gate::{
+    CliMukozDriver, DriverCheckOutput, DriverCheckRequest, GateError, MukozDriver, VerificationGate,
+};
+use kervex::journal::{hex_encode, sha256_hex};
+use kervex::loop_host::{AgentLoopHost, LoopHostConfig, SlotCatalog};
+use kervex::pal;
+use kervex::slot::GenerationId;
+use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kervex-loop-e2e-{}-{}-{}",
+            tag,
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native Payloads (matching host ISA & exact `SlotEntryFn` ABI)
+// ---------------------------------------------------------------------------
+
+fn host_binding_dir() -> &'static str {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        "macos-aarch64"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        "linux-x86_64"
+    }
+}
+
+fn host_isa() -> &'static str {
+    #[cfg(target_arch = "aarch64")]
+    {
+        "aarch64"
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        "x86_64"
+    }
+}
+
+fn read_slot_bin(rel: &str) -> Vec<u8> {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel);
+    std::fs::read(&p).unwrap_or_else(|e| panic!("read {}: {e}", p.display()))
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).expect("mkdir dst");
+    for entry in std::fs::read_dir(src).expect("read_dir src") {
+        let entry = entry.expect("dir entry");
+        let ty = entry.file_type().expect("file_type");
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &dst_path);
+        } else {
+            std::fs::copy(entry.path(), dst_path).expect("copy file");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scripted Mock Agent & Mock Gate Driver
+// ---------------------------------------------------------------------------
+
+struct ScriptedAgent {
+    responses: Mutex<Vec<SynthesisResponse>>,
+}
+
+impl ScriptedAgent {
+    fn new(responses: Vec<SynthesisResponse>) -> Self {
+        Self {
+            responses: Mutex::new(responses),
+        }
+    }
+}
+
+impl AgentBackend for ScriptedAgent {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Custom("loop-mock".to_string())
+    }
+
+    fn name(&self) -> &str {
+        "Loop Mock Agent"
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            supports_streaming: false,
+            supports_sessions: true,
+            protocol: "in-memory-mock".to_string(),
+        }
+    }
+
+    fn probe(&self) -> BackendHealth {
+        BackendHealth {
+            available: true,
+            binary_path: None,
+            detail: "in-memory test mock".to_string(),
+        }
+    }
+
+    fn synthesize(&self, _req: &SynthesisRequest) -> Result<SynthesisResponse, AgentError> {
+        let mut q = self.responses.lock().unwrap();
+        if q.is_empty() {
+            return Err(AgentError::InvalidResponse {
+                backend: "loop-mock".to_string(),
+                detail: "no scripted responses left".to_string(),
+            });
+        }
+        Ok(q.remove(0))
+    }
+}
+
+fn mock_resp(session: Option<&str>, raw_output: &str, bytes: Option<Vec<u8>>) -> SynthesisResponse {
+    SynthesisResponse {
+        backend_kind: BackendKind::Custom("loop-mock".to_string()),
+        session_id: session.map(str::to_string),
+        proposed_summary: raw_output.to_string(),
+        raw_output: raw_output.to_string(),
+        artifact_bytes: bytes,
+        artifact_path: None,
+        metadata: BTreeMap::new(),
+    }
+}
+
+struct MockShaDriver {
+    accepted_shas: Vec<String>,
+}
+
+impl MockShaDriver {
+    fn accepting(shas: Vec<String>) -> Self {
+        Self { accepted_shas: shas }
+    }
+}
+
+impl MukozDriver for MockShaDriver {
+    fn name(&self) -> &str {
+        "mock-sha-driver"
+    }
+
+    fn platform_probe(&self, _store: &Path) -> Result<String, GateError> {
+        Ok("{\"host\":\"mock\"}".to_string())
+    }
+
+    fn platform_qualify(&self, isa: &str, _store: &Path) -> Result<String, GateError> {
+        Ok(format!("{{\"isa\":\"{isa}\",\"passed\":true}}"))
+    }
+
+    fn check(&self, req: &DriverCheckRequest) -> Result<DriverCheckOutput, GateError> {
+        let art = req.artifact.as_ref().expect("artifact path");
+        let bytes = std::fs::read(art).unwrap();
+        let sha = sha256_hex(&bytes);
+        let target = pal::target_info().mukoz_routine_target;
+        let cd = sha256_hex(b"mock-contract");
+        let bd = sha256_hex(b"mock-binding");
+        let sd = sha256_hex(b"mock-suite");
+
+        let accepted = self.accepted_shas.contains(&sha);
+        let (exit_code, admission, reasons, findings, failed) = if accepted {
+            (0, "ACCEPT_WITHIN_SCOPE", "[]", "[]", 0)
+        } else {
+            (
+                11,
+                "REJECT",
+                "[\"ensures mismatch\"]",
+                "[{\"counterexample_id\":\"cex-loop-1\",\"property\":\"ensures.xor\",\"case_id\":\"case-0\",\"reason\":\"output mismatch\"}]",
+                1,
+            )
+        };
+
+        let data_json = format!(
+            "{{\
+              \"run_id\":\"run-loop-mock\",\
+              \"assessment\":{{\
+                \"admission\":\"{admission}\",\
+                \"release_authorized\":false,\
+                \"reasons\":{reasons},\
+                \"limitations\":[],\
+                \"scope\":{{\
+                  \"contract\":\"slot.mock\",\
+                  \"binding\":\"slot.mock@host\",\
+                  \"contract_digest\":\"{cd}\",\
+                  \"binding_digest\":\"{bd}\",\
+                  \"suite_digest\":\"{sd}\",\
+                  \"evaluator\":\"emulated\",\
+                  \"target\":\"{target}\",\
+                  \"artifact\":{{\"path\":\"{}\",\"digest\":\"{sha}\",\"bytes\":{}}},\
+                  \"cases_planned\":64,\
+                  \"cases_completed\":64,\
+                  \"cases_failed\":{failed},\
+                  \"cases_skipped\":0\
+                }}\
+              }},\
+              \"findings\":{findings}\
+            }}",
+            art.display(),
+            bytes.len()
+        );
+        Ok(DriverCheckOutput {
+            exit_code: Some(exit_code),
+            raw_stdout: data_json.clone(),
+            data_json,
+        })
+    }
+
+    fn show(&self, id: &str, _disasm: bool, _store: &Path) -> Result<String, GateError> {
+        Ok(format!("{{\"id\":\"{id}\",\"disasm\":\"nop\"}}"))
+    }
+
+    fn shrink(
+        &self,
+        counterexample_id: &str,
+        _budget: Option<usize>,
+        _store: &Path,
+    ) -> Result<String, GateError> {
+        Ok(format!("{{\"id\":\"{counterexample_id}\",\"shrunk\":true}}"))
+    }
+
+    fn replay(
+        &self,
+        counterexample_id: &str,
+        _artifact: Option<&Path>,
+        _store: &Path,
+    ) -> Result<String, GateError> {
+        Ok(format!("{{\"id\":\"{counterexample_id}\",\"passed\":true}}"))
+    }
+
+    fn sfi_check(&self, _artifact: &Path, _profile: Option<&str>) -> Result<String, GateError> {
+        Ok("{\"allowed\":true}".to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Offline Deterministic Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn offline_catalog_discovers_reference_slots() {
+    let slots_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");
+    let catalog = SlotCatalog::discover(&slots_dir, pal::target_info().pal_id)
+        .expect("discover reference slots");
+
+    assert_eq!(catalog.len(), 3);
+    let cb = catalog
+        .get("slot.copy_bounded")
+        .expect("slot.copy_bounded discovered");
+    assert_eq!(cb.regression_var, "src");
+    assert!(cb.contract_path.as_deref().unwrap().is_file());
+    assert!(cb.binding_path.as_deref().unwrap().is_file());
+
+    let xor = catalog
+        .get("slot.xor_transform")
+        .expect("slot.xor_transform discovered");
+    assert_eq!(xor.regression_var, "src");
+    assert!(xor.metadata.base.is_some());
+    assert!(xor.metadata.slot.is_some());
+
+    assert!(
+        catalog.get("pipeline.double_inc").is_some(),
+        "linked_pipeline slot should be discovered"
+    );
+}
+
+#[test]
+fn offline_repl_slash_commands_work_over_piped_stdio() {
+    let dir = TempDirGuard::new("repl-slash");
+    let slots_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");
+    let core = TrustedCore::new(dir.path().join("state")).expect("init core");
+    let gate = VerificationGate::from_driver(MockShaDriver::accepting(vec![]));
+    let cfg = LoopHostConfig::new(&slots_dir, dir.path().join("store"), dir.path().join("work"));
+    let mut host = AgentLoopHost::new(core, gate, cfg).expect("init loop host");
+
+    let script = "/help\n/slots\n/use claude\n/use codex\n/journal\n/quit\n";
+    let mut out = Vec::new();
+    host.run_repl(Cursor::new(script.as_bytes()), &mut out)
+        .expect("run_repl");
+
+    let text = String::from_utf8(out).expect("utf8 output");
+    assert!(text.contains("Kervex Agent Loop Host"));
+    assert!(text.contains("/slots"));
+    assert!(text.contains("slot.copy_bounded"));
+    assert!(text.contains("slot.xor_transform"));
+    assert!(text.contains("claude-code"));
+    assert!(text.contains("codex-app-server"));
+    assert!(text.contains("Goodbye."));
+}
+
+#[test]
+fn offline_natural_language_auto_heal_promotes_and_dispatches_xor() {
+    let dir = TempDirGuard::new("nl-auto-heal");
+    let slots_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");
+
+    let bad_xor = read_slot_bin(&format!(
+        "slots/slot_surgery/bindings/{}/base.bin",
+        host_binding_dir()
+    ));
+    let good_xor = read_slot_bin(&format!(
+        "slots/slot_surgery/bindings/{}/good_slot.bin",
+        host_binding_dir()
+    ));
+    let good_sha = sha256_hex(&good_xor);
+
+    let agent = ScriptedAgent::new(vec![
+        // 1. Planner routes free-form instruction to Dispatch with auto_heal=true
+        mock_resp(
+            Some("plan-1"),
+            "KERVEX_ACTION: {\"action\":\"dispatch\",\"slot_id\":\"slot.xor_transform\",\"input\":\"kervex\",\"auto_heal\":true}",
+            None,
+        ),
+        // 2. Auto-heal rewrite turn 1: buggy base.bin -> REJECT
+        mock_resp(Some("rw-1"), "attempt 1", Some(bad_xor)),
+        // 3. Auto-heal rewrite turn 2: good_slot.bin via hex -> ACCEPT -> promote -> retry dispatch!
+        mock_resp(
+            Some("rw-1"),
+            &format!("KERVEX_ARTIFACT_HEX: {}", hex_encode(&good_xor)),
+            None,
+        ),
+    ]);
+
+    let core =
+        TrustedCore::with_backend(dir.path().join("state"), Box::new(agent)).expect("init core");
+    let gate = VerificationGate::from_driver(MockShaDriver::accepting(vec![good_sha]));
+    let cfg = LoopHostConfig::new(&slots_dir, dir.path().join("store"), dir.path().join("work"))
+        .max_iterations(3);
+    let mut host = AgentLoopHost::new(core, gate, cfg).expect("init host");
+
+    // Starts at safe-mode baseline gen-0
+    assert_eq!(
+        host.core()
+            .slot_status("slot.xor_transform")
+            .unwrap()
+            .active_generation,
+        GenerationId::BASELINE
+    );
+
+    let report = host.handle_line("Transform 'kervex' with slot.xor_transform");
+    assert!(report.ok, "auto-heal dispatch failed: {}", report.output);
+    assert_eq!(report.action_taken, "auto_heal_dispatch");
+    assert_eq!(report.promoted_generation, Some(1));
+    assert_eq!(report.dispatch_status, Some(6));
+
+    // "kervex" XOR 0x0f == "dj}yjw"
+    let expected: Vec<u8> = b"kervex".iter().map(|b| b ^ 0x0f).collect();
+    assert_eq!(expected, b"dj}yjw");
+    assert_eq!(report.dispatch_output.as_deref(), Some(b"dj}yjw".as_slice()));
+    assert!(report.output.contains("dj}yjw"));
+    assert_eq!(
+        host.core()
+            .slot_status("slot.xor_transform")
+            .unwrap()
+            .active_generation,
+        GenerationId::new(1)
+    );
+}
+
+#[test]
+fn offline_natural_language_rewrite_and_verify_dispatch() {
+    let dir = TempDirGuard::new("nl-rewrite-verify");
+    let slots_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");
+
+    let good_copy = read_slot_bin(&format!(
+        "slots/copy_bounded/bindings/{}/copy_bounded.bin",
+        host_binding_dir()
+    ));
+    let good_sha = sha256_hex(&good_copy);
+
+    let agent = ScriptedAgent::new(vec![
+        mock_resp(
+            Some("plan-2"),
+            "```json\n{\"action\":\"rewrite\",\"slot_id\":\"slot.copy_bounded\",\"objective\":\"copy bounded bytes\",\"verify_input\":\"hello\"}\n```",
+            None,
+        ),
+        mock_resp(Some("rw-2"), "good copy bytes", Some(good_copy)),
+    ]);
+
+    let core =
+        TrustedCore::with_backend(dir.path().join("state"), Box::new(agent)).expect("init core");
+    let gate = VerificationGate::from_driver(MockShaDriver::accepting(vec![good_sha]));
+    let cfg = LoopHostConfig::new(&slots_dir, dir.path().join("store"), dir.path().join("work"));
+    let mut host = AgentLoopHost::new(core, gate, cfg).expect("init host");
+
+    let report = host.handle_line("Rewrite slot.copy_bounded and verify with 'hello'");
+    assert!(report.ok, "rewrite+verify failed: {}", report.output);
+    assert_eq!(report.action_taken, "rewrite");
+    assert_eq!(report.promoted_generation, Some(1));
+    assert_eq!(report.dispatch_status, Some(5));
+    assert_eq!(report.dispatch_output.as_deref(), Some(b"hello".as_slice()));
+    assert!(report.output.contains("hello"));
+}
+
+#[test]
+fn offline_fail_closed_on_malformed_planner_and_denied_rewrite() {
+    let dir = TempDirGuard::new("fail-closed");
+    let slots_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");
+    let bad_copy = read_slot_bin(&format!(
+        "slots/copy_bounded/bindings/{}/mut_wrong_result.bin",
+        host_binding_dir()
+    ));
+
+    let agent = ScriptedAgent::new(vec![
+        // 1. Malformed planner JSON -> safely degrades to Respond without touching pal::mem
+        mock_resp(None, "KERVEX_ACTION: {broken json", None),
+        // 2. Denied rewrite -> gate rejects every attempt; active gen remains gen-0!
+        mock_resp(
+            None,
+            "KERVEX_ACTION: {\"action\":\"rewrite\",\"slot_id\":\"slot.copy_bounded\",\"objective\":\"try bad\"}",
+            None,
+        ),
+        mock_resp(None, "bad bytes", Some(bad_copy)),
+    ]);
+
+    let core =
+        TrustedCore::with_backend(dir.path().join("state"), Box::new(agent)).expect("init core");
+    let gate = VerificationGate::from_driver(MockShaDriver::accepting(vec![]));
+    let cfg = LoopHostConfig::new(&slots_dir, dir.path().join("store"), dir.path().join("work"))
+        .max_iterations(1);
+    let mut host = AgentLoopHost::new(core, gate, cfg).expect("init host");
+
+    let r1 = host.handle_line("Say something weird");
+    assert!(r1.ok);
+    assert_eq!(r1.action_taken, "respond");
+    assert_eq!(
+        host.core()
+            .slot_status("slot.copy_bounded")
+            .unwrap()
+            .active_generation,
+        GenerationId::BASELINE
+    );
+
+    let r2 = host.handle_line("Rewrite slot.copy_bounded with broken code");
+    assert!(!r2.ok);
+    assert_eq!(r2.action_taken, "rewrite");
+    assert_eq!(
+        host.core()
+            .slot_status("slot.copy_bounded")
+            .unwrap()
+            .active_generation,
+        GenerationId::BASELINE
+    );
+
+    // REPL remains completely healthy after denied rewrite
+    let r3 = host.handle_line("/slots");
+    assert!(r3.ok);
+    assert!(r3.output.contains("slot.copy_bounded"));
+}
+
+// ---------------------------------------------------------------------------
+// 2. Real Live `mukoz` E2E Test
+// ---------------------------------------------------------------------------
+
+fn is_executable_and_runnable(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    Command::new(path)
+        .arg("--help")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn find_live_mukoz_bin() -> Option<PathBuf> {
+    if let Ok(env_bin) = std::env::var("MUKOZ_BIN") {
+        let p = PathBuf::from(env_bin);
+        if is_executable_and_runnable(&p) {
+            return Some(p);
+        }
+    }
+    let sibling = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../mukoz/target/release/mukoz");
+    if is_executable_and_runnable(&sibling) {
+        return Some(sibling);
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("mukoz");
+            if is_executable_and_runnable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn live_mukoz_loop_host_natural_language_auto_heal_slot_surgery() {
+    let Some(mukoz_bin) = find_live_mukoz_bin() else {
+        eprintln!(
+            "[skip] live mukoz binary not accessible in this environment; skipping live loop_host E2E test"
+        );
+        return;
+    };
+
+    let tmp = TempDirGuard::new("live-loop-surgery");
+    let temp_slots = tmp.path().join("slots");
+    copy_dir_recursive(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots/slot_surgery"),
+        &temp_slots.join("slot_surgery"),
+    );
+
+    let store_dir = tmp.path().join("mukoz_store");
+    let state_dir = tmp.path().join("core_state");
+    let work_dir = tmp.path().join("work");
+
+    let gate = VerificationGate::with_cli(CliMukozDriver::with_binary(&mukoz_bin));
+    let qual = gate
+        .ensure_qualified(host_isa(), &store_dir)
+        .expect("live mukoz qualify");
+    assert!(qual.passed);
+
+    let bad_base = read_slot_bin(&format!(
+        "slots/slot_surgery/bindings/{}/base.bin",
+        host_binding_dir()
+    ));
+    let good_slot = read_slot_bin(&format!(
+        "slots/slot_surgery/bindings/{}/good_slot.bin",
+        host_binding_dir()
+    ));
+
+    let agent = ScriptedAgent::new(vec![
+        // Planner routes natural-language instruction to Dispatch (auto_heal=true)
+        mock_resp(
+            Some("live-plan"),
+            "KERVEX_ACTION: {\"action\":\"dispatch\",\"slot_id\":\"slot.xor_transform\",\"input\":\"kervex\",\"auto_heal\":true}",
+            None,
+        ),
+        // Auto-heal turn 1: unpatched base.bin -> REAL mukoz REJECT + show --disasm + shrink
+        mock_resp(Some("live-rw"), "try base", Some(bad_base)),
+        // Auto-heal turn 2: good_slot.bin -> REAL mukoz ACCEPT_WITHIN_SCOPE -> W^X promote -> live dispatch!
+        mock_resp(
+            Some("live-rw"),
+            &format!("```hex\n{}\n```", hex_encode(&good_slot)),
+            None,
+        ),
+    ]);
+
+    let core = TrustedCore::with_backend(&state_dir, Box::new(agent)).expect("init core");
+    let cfg = LoopHostConfig::new(&temp_slots, &store_dir, &work_dir).max_iterations(3);
+    let mut host = AgentLoopHost::new(core, gate, cfg).expect("init live loop host");
+
+    let report = host.handle_line("Apply XOR transform to 'kervex' using slot.xor_transform");
+    assert!(report.ok, "live auto-heal failed: {}", report.output);
+    assert_eq!(report.action_taken, "auto_heal_dispatch");
+    assert_eq!(report.promoted_generation, Some(1));
+    assert_eq!(report.dispatch_status, Some(6));
+    assert_eq!(report.dispatch_output.as_deref(), Some(b"dj}yjw".as_slice()));
+}
