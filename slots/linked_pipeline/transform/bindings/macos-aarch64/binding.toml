@@ -1,0 +1,20 @@
+schema = "mukoz.binding/1"
+id = "pipeline.transform_apply@macos-aarch64"
+contract = "pipeline.transform_apply"
+target = "aarch64/raw/apple-arm64/none"
+
+[entry]
+kind = "raw_offset"
+offset = 0
+
+[arguments]
+x0 = "input.x"
+
+[results]
+y = "x0"
+
+[stack]
+bytes = 16384
+
+[completion]
+kind = "return_to_sentinel"

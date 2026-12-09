@@ -1,0 +1,17 @@
+schema = "mukoz.link/1"
+
+[[modules]]
+name = "main"
+path = "bindings/linux-x86_64/main.bin"
+exports = { run = 0 }
+
+[[modules]]
+name = "transform"
+path = "bindings/linux-x86_64/transform.bin"
+exports = { apply = 0 }
+
+[imports]
+0 = "transform.apply"
+
+[monitors]
+"transform.apply" = "transform/suite.x86_64.toml"

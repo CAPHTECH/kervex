@@ -1,0 +1,20 @@
+schema = "mukoz.suite/1"
+id = "slot.copy_bounded.aarch64"
+contract = "contract.toml"
+binding = "bindings/macos-aarch64/binding.toml"
+executors = ["emulated"]
+
+[artifact]
+path = "bindings/macos-aarch64/copy_bounded.bin"
+max_bytes = 256
+sfi_profile = "aarch64-leaf-v1"
+
+[generate]
+seed = "20261209"
+boundary = "product"
+random_cases = 256
+placement = "varied"
+
+[limits]
+instructions_per_case = 10000
+wall_ms_per_case = 1000

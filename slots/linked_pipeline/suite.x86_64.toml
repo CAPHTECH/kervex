@@ -1,0 +1,17 @@
+schema = "mukoz.suite/1"
+id = "pipeline.double_inc.x86_64"
+contract = "contract.toml"
+binding = "bindings/linux-x86_64/binding.toml"
+executors = ["emulated"]
+
+[generate]
+seed = "20261209"
+boundary = "product"
+random_cases = 256
+
+[generate.vars.n]
+max = "bv64(0xffff)"
+
+[limits]
+instructions_per_case = 10000
+wall_ms_per_case = 1000

@@ -1,0 +1,20 @@
+schema = "mukoz.binding/1"
+id = "pipeline.transform_apply@linux-x86_64"
+contract = "pipeline.transform_apply"
+target = "x86_64/raw/sysv-x86_64/none"
+
+[entry]
+kind = "raw_offset"
+offset = 0
+
+[arguments]
+rdi = "input.x"
+
+[results]
+y = "rax"
+
+[stack]
+bytes = 16384
+
+[completion]
+kind = "return_to_sentinel"

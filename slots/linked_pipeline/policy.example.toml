@@ -1,0 +1,29 @@
+# Owner-managed Mukoz native trial-zone policy template (docs/08-security.md §8.4).
+# Keep the real policy.toml strictly unreadable/unwritable by synthesis agents.
+# Enables differential verification (`executors = ["emulated", "native-routine"]`)
+# only when the host probe confirms all required OS isolation mechanisms.
+
+[[native_trial_zones]]
+id = "kervex-macos-aarch64-routine"
+artifact_dir = "slots/"
+executors = ["native-routine"]
+targets = ["aarch64/raw/apple-arm64/none"]
+require_isolation = [
+  "network_restriction",
+  "filesystem_restriction",
+  "resource_limits",
+  "descendant_process_control",
+  "credential_isolation",
+]
+max_wall_ms_per_case = 1000
+
+[[native_trial_zones]]
+id = "kervex-linux-x86_64-routine"
+artifact_dir = "slots/"
+executors = ["native-routine"]
+targets = ["x86_64/raw/sysv-x86_64/none"]
+require_isolation = [
+  "resource_limits",
+  "credential_isolation",
+]
+max_wall_ms_per_case = 1000

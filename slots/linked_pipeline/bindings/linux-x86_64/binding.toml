@@ -1,0 +1,21 @@
+schema = "mukoz.binding/1"
+id = "pipeline.double_inc@linux-x86_64"
+contract = "pipeline.double_inc"
+target = "x86_64/raw/sysv-x86_64/none"
+link = "../../link.x86_64.toml"
+
+[entry]
+kind = "symbol"
+symbol = "main.run"
+
+[arguments]
+rdi = "input.n"
+
+[results]
+out = "rax"
+
+[stack]
+bytes = 16384
+
+[completion]
+kind = "return_to_sentinel"

@@ -1,0 +1,22 @@
+schema = "mukoz.suite/1"
+id = "pipeline.transform_apply.aarch64"
+contract = "contract.toml"
+binding = "bindings/macos-aarch64/binding.toml"
+executors = ["emulated"]
+
+[artifact]
+path = "../bindings/macos-aarch64/transform.bin"
+max_bytes = 256
+sfi_profile = "aarch64-leaf-v1"
+
+[generate]
+seed = "20261209"
+boundary = "product"
+random_cases = 128
+
+[generate.vars.x]
+max = "bv64(0xffff)"
+
+[limits]
+instructions_per_case = 10000
+wall_ms_per_case = 1000

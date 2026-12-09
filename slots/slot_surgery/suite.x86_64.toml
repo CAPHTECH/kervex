@@ -1,0 +1,21 @@
+schema = "mukoz.suite/1"
+id = "slot.xor_transform.x86_64"
+contract = "contract.toml"
+binding = "bindings/linux-x86_64/binding.toml"
+executors = ["emulated"]
+
+[artifact]
+path = "bindings/linux-x86_64/good_slot.bin"
+max_bytes = 256
+base = "bindings/linux-x86_64/base.bin"
+slot = { offset = 16, len = 4 }
+
+[generate]
+seed = "20261209"
+boundary = "product"
+random_cases = 256
+placement = "varied"
+
+[limits]
+instructions_per_case = 10000
+wall_ms_per_case = 1000

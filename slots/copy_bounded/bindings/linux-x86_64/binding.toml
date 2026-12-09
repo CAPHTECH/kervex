@@ -1,0 +1,35 @@
+schema = "mukoz.binding/1"
+id = "slot.copy_bounded@linux-x86_64"
+contract = "slot.copy_bounded"
+target = "x86_64/raw/sysv-x86_64/none"
+
+[entry]
+kind = "raw_offset"
+offset = 0
+
+[regions.src]
+size = "len(input.src)"
+init = "input.src"
+access = "r"
+
+[regions.dst]
+size = "len(before.dst)"
+init = "before.dst"
+access = "rw"
+observe_as = "after.dst"
+
+[arguments]
+rdi = "bv64(0)"
+rsi = "addr(src)"
+rdx = "len(input.src)"
+rcx = "addr(dst)"
+r8 = "len(before.dst)"
+
+[results]
+written = "rax"
+
+[stack]
+bytes = 16384
+
+[completion]
+kind = "return_to_sentinel"

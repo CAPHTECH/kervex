@@ -1,0 +1,23 @@
+schema = "mukoz.contract/1"
+id = "pipeline.transform_apply"
+boundary = "routine"
+
+[inputs]
+x = "bv64"
+
+[results]
+y = "bv64"
+
+[[requires]]
+id = "in_range"
+expr = "ult(input.x, bv64(0x10000))"
+
+[[ensures]]
+id = "doubles"
+expr = "result.y == (input.x + input.x)"
+
+[effects]
+allow = []
+
+[termination]
+kind = "must_return"

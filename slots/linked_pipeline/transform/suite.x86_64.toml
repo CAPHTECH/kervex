@@ -1,0 +1,21 @@
+schema = "mukoz.suite/1"
+id = "pipeline.transform_apply.x86_64"
+contract = "contract.toml"
+binding = "bindings/linux-x86_64/binding.toml"
+executors = ["emulated"]
+
+[artifact]
+path = "../bindings/linux-x86_64/transform.bin"
+max_bytes = 256
+
+[generate]
+seed = "20261209"
+boundary = "product"
+random_cases = 128
+
+[generate.vars.x]
+max = "bv64(0xffff)"
+
+[limits]
+instructions_per_case = 10000
+wall_ms_per_case = 1000

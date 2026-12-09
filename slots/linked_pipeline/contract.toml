@@ -1,0 +1,23 @@
+schema = "mukoz.contract/1"
+id = "pipeline.double_inc"
+boundary = "routine"
+
+[inputs]
+n = "bv64"
+
+[results]
+out = "bv64"
+
+[[requires]]
+id = "bounded"
+expr = "ult(input.n, bv64(0x10000))"
+
+[[ensures]]
+id = "double_plus_one"
+expr = "result.out == (input.n + input.n + bv64(1))"
+
+[effects]
+allow = []
+
+[termination]
+kind = "must_return"

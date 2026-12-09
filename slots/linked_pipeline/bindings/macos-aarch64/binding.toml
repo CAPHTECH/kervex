@@ -1,0 +1,21 @@
+schema = "mukoz.binding/1"
+id = "pipeline.double_inc@macos-aarch64"
+contract = "pipeline.double_inc"
+target = "aarch64/raw/apple-arm64/none"
+link = "../../link.aarch64.toml"
+
+[entry]
+kind = "symbol"
+symbol = "main.run"
+
+[arguments]
+x0 = "input.n"
+
+[results]
+out = "x0"
+
+[stack]
+bytes = 16384
+
+[completion]
+kind = "return_to_sentinel"

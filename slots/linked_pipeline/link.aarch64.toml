@@ -1,0 +1,17 @@
+schema = "mukoz.link/1"
+
+[[modules]]
+name = "main"
+path = "bindings/macos-aarch64/main.bin"
+exports = { run = 0 }
+
+[[modules]]
+name = "transform"
+path = "bindings/macos-aarch64/transform.bin"
+exports = { apply = 0 }
+
+[imports]
+0 = "transform.apply"
+
+[monitors]
+"transform.apply" = "transform/suite.aarch64.toml"
