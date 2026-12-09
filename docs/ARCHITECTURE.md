@@ -1,0 +1,175 @@
+# Kervex Architecture
+
+## Overview & Design Goals
+
+**Kervex** (*Kernel + Verify + Extend*) is an architecture for a self-rewriting AI agent that separates **immutable trust roots** from **agent-mutable capabilities**.
+
+Traditional self-modifying agents face a fundamental dilemma: allowing an AI agent to rewrite its own code introduces severe risks of silent corruption, memory safety violations, ABI mismatches, and unrecoverable crashes. Conversely, locking down the agent prevents it from optimizing performance-critical routines or extending its own capabilities.
+
+Kervex resolves this tension with three design goals:
+
+1. **Isolate the Trust Root:** Keep the **Trusted Core (Kernel)** minimal, deterministic, and strictly immutable to the agent.
+2. **Verify Before Promotion:** Require every self-written peripheral artifact—including raw machine-code routines, slot patches, and multi-module extensions—to pass **[CAPHTECH/mukoz](https://github.com/CAPHTECH/mukoz)** contract verification in fail-closed mode before entering executable memory. Because `mukoz` is strictly an evidence engine (`release_authorized` is always `false`, and it intentionally provides no loader per ADR-30), Kervex's Trusted Core owns admission policy, loading, and execution.
+3. **Contain and Recover:** Because `mukoz` checks enumerated cases (`ACCEPT_WITHIN_SCOPE` is not an unbounded mathematical proof), Kervex backs every activated peripheral with runtime fault containment, execution timeouts, and atomic generation rollback.
+
+---
+
+## Layered Architecture
+
+Kervex is organized into three layers with strict downward dependencies and enforced privilege boundaries.
+
+```text
+=========================================================================
+ Layer 2: Self-Rewriting Periphery (Agent-Mutable, Contract-Bound)
+   - Standalone raw routines (routines / ELF ET_REL object_symbol)
+   - Static slot surgery ([artifact] base + slot = { offset, len })
+   - Modular builds (mukoz.link/1 with [monitors] & --module)
+=========================================================================
+          | Fixed C-ABI / Hostcall Boundary |
+          v                                 ^
+=========================================================================
+ Layer 1: Twin Core / Kernel (Core Slot A <==> Core Slot B)
+   - Slot Registry & Generation Table
+   - Verification Gate (mukoz CLI --gate or crates/kervex-mukoz-api)
+   - Artifact Loader & ABI Trampoline
+   - Fault Containment & Watchdog
+   - Core Bootstrap & Agent Loop Host (`kervex run`)
+   - Audit & Rollback Journal
+=========================================================================
+          | Process Boundary / Watchdog / Pre-Exec SHA-256 |
+          v                                                ^
+=========================================================================
+ Layer 0.5: Immutable Micro-Supervisor (`kervex-supervisor`)
+   - Tiny, zero-LLM, agent-immutable A/B Core supervisor (`src/twin.rs`)
+   - Manages Core Slot A / B manifest, preflight `self-test` + attestation,
+     boot readiness handshake, atomic commit & automatic fallback relaunch
+=========================================================================
+          | Thin PAL Primitives |
+          v
+=========================================================================
+ Layer 0: Platform Abstraction Layer (PAL)
+   - macos-aarch64 (apple-arm64, 16 KiB pages, layout >= 0x80_0000_0000)
+   - linux-x86_64  (sysv-x86_64, 4 KiB pages, code base 0x100000)
+=========================================================================
+```
+
+### Layer 0: Platform Abstraction Layer (PAL)
+
+The PAL is a deliberately thin OS and ISA shim exposing only the primitives required by the Trusted Core: `W^X` executable memory management (`pal_mem`), C-ABI trampolines (`pal_abi`), synchronous trap and timeout containment (`pal_trap`), clean verifier subprocess spawning (`pal_proc`), and crash-safe persistence (`pal_fs`).
+
+For full interface contracts and per-target implementations, see [PLATFORM_ABSTRACTION.md](./PLATFORM_ABSTRACTION.md).
+
+### Layer 0.5: Immutable Micro-Supervisor & Twin Core (A/B)
+
+To make Kervex's Core itself upgradeable and crash-resilient without exposing the verification gate to self-modification ("Trusting Trust" / verification-gutting), an immutable **Micro-Supervisor** (`kervex-supervisor`, backed by `src/twin.rs`) sits beneath two symmetric Core slots (**Core Slot A** and **Core Slot B**). Candidate Core binaries stage strictly into the standby slot, pass preflight `self-test` (and optional `ssh-keygen -Y verify -n kervex-core-attestation`), undergo pre-exec TOCTOU SHA-256 verification, and must complete a per-boot `KERVEX_TWIN_READY_FILE` handshake within `boot_timeout_ms` to commit atomically; any crash, hang, or tamper triggers immediate rollback and relaunch of the intact active slot.
+
+For the full A/B state machine, trust invariants, and `kervex-supervisor` CLI reference, see [TWIN_CORE.md](./TWIN_CORE.md).
+
+### Layer 1: Trusted Core (Kernel)
+
+The Trusted Core is the Trusted Computing Base (TCB). The AI agent cannot patch, overwrite, or bypass any component in Layer 1.
+
+1. **Slot Registry & Generation Table**
+   - Tracks every registered **Peripheral Slot** by identifier, active generation number, fallback (last-known-good) generation, and SHA-256 artifact digest.
+   - Performs atomic active-pointer / generation switches so in-flight or subsequent dispatches see either the previous valid generation or the newly committed generation—never a torn state.
+   - Retains immutable generation history on disk to support deterministic rollback.
+
+2. **Verification Gate**
+   - Invokes `mukoz` on candidate peripheral artifacts against the slot's immutable `contract.toml`, target-specific `binding.toml`, and `suite.toml` (plus `link.toml` for multi-module slots).
+   - Supports two integration paths provided by `mukoz`:
+     - **CLI (`mukoz check <suite.toml> --artifact <file> --gate`)**: Returns the `mukoz/1` JSON envelope on stdout and maps admission to process exit codes (`0` = `ACCEPT_WITHIN_SCOPE`, `10` = `HOLD`, `11` = `REJECT`, `2` = load/usage error such as `SFI_VIOLATION` or `SLOT_MISMATCH`).
+     - **Rust Library (`mukoz::api::check`, ADR-29)**: Calls `mukoz::api::check(suite, artifact, store)` directly inside the Trusted Core process, reusing a persistent `mukoz-emu-icicle` worker child for sub-millisecond warm checks (while keeping the emulator isolated as a separate process).
+   - Enforces a strict **fail-closed** admission policy: only `ACCEPT_WITHIN_SCOPE` (with `ok == true`, no `HOLD`, and no unaccepted `limitations` per policy) allows staging.
+   - Verifies cryptographic provenance: compares `scope.artifact.digest`, `scope.contract_digest`, `scope.binding_digest`, `scope.suite_digest`, and `scope.target` against the candidate files, and optionally verifies an owner-signed attestation (`ssh-keygen -Y verify -n mukoz-attestation`) when operator sign-off is required.
+
+3. **Artifact Loader & ABI Trampoline**
+   - Allocates memory via `pal_mem` under strict `W^X` (Write XOR Execute) discipline: writes occur only in writable non-executable staging pages, which transition to read+execute (with `sys_icache_invalidate` on AArch64) before dispatch.
+   - Wraps every peripheral invocation in a fixed C-ABI trampoline (`pal_abi`) enforcing callee-saved register invariants, stack alignment, and bounded buffer pointers across the Core–Periphery boundary.
+
+4. **Fault Containment & Watchdog (`pal::trap` & `TrustedCore::dispatch_isolated`)**
+   - Supports two containment tiers:
+     - **Fast In-Process Containment (`pal::trap::trap_run`):** Installs `SA_SIGINFO | SA_ONSTACK` signal handlers and watchdog timers around `pal::abi::abi_call`.
+     - **Hardened OS-Isolated Worker Mode (`pal::trap::isolated_call` / `TrustedCore::dispatch_isolated`):** Forks an isolated child with closed FDs, scrubbed environment, `rlimit` bounds, `SA_ONSTACK` trap reporting, and OS sandboxing (Seatbelt `(version 1)(deny default)` on `macos-aarch64`; `PR_SET_NO_NEW_PRIVS` + `SECCOMP_MODE_STRICT` on `linux-x86_64`).
+   - Catches memory faults (`SIGSEGV`, `SIGBUS`), illegal instructions (`SIGILL`), arithmetic traps (`SIGFPE`), and watchdog timeouts without crashing the Trusted Core, immediately reverting atomically to the last-known-good generation.
+
+5. **Core Bootstrap & Persistent Agent Loop Host (`src/core.rs`, `src/loop_host.rs`, `src/rewrite.rs`, `src/hostcall.rs`, `src/regression.rs`)**
+   - Hosts the persistent interactive loop (`AgentLoopHost` / `kervex run`), auto-discovering host-matching Peripheral Slots via `SlotCatalog::discover` (`gate::parse_suite_metadata`), supporting operator slash commands (`/help`, `/slots`, `/use`, `/call`, `/rewrite`, `/journal`, `/quit`), and routing natural-language instructions through the active `AgentBackend` into fail-closed structured `LoopAction`s (including automatic `mukoz`-gated self-rewrite auto-healing when an unpromoted `gen-0` slot is called or a live slot traps).
+   - Drives the autonomous self-rewriting loop (`SelfRewritingLoop::run`) under strict **Option B (raw machine-code bytes only — zero assembler or compiler in the Core)**. Synthesis prompts are calibrated from `SuiteMetadata` (exact target ABI, `max_bytes`, `sfi_profile` rules, and ADR-33 `base.bin` + `[offset, offset + len)` slot hex). Candidate artifacts must arrive as raw bytes (`artifact_bytes`, a `.bin` `artifact_path`, or an explicit `KERVEX_ARTIFACT_HEX:` / ```` ```hex ```` block); assembly or source text fails closed.
+   - Exposes a narrow, versioned C-ABI **Hostcall Table** (`src/hostcall.rs`, wired via `pal::abi::HostCtx`) providing bounded, prompt-injection-sanitized logging (`log_bytes`), telemetry (`record_metric`), and generation inspection (`get_generation`). Peripherals never perform raw, unmediated OS syscalls outside their verified contract.
+   - Captures live runtime trap inputs monotonically into `suite.toml` (`src/regression.rs`, `[generate.vars.<name>] values`) via crash-safe `pal::fs::atomic_write`, never deleting or weakening existing regression cases.
+
+6. **Audit, Rollback Journal & Bundle Tooling (`src/journal.rs`, `src/audit.rs`)**
+   - Maintains an append-only, crash-safe log (`pal_fs`) recording every proposed rewrite, `scope` SHA-256 digests (`artifact`, `contract`, `binding`, `suite`), `mukoz` verdict and `run_id`, counterexample IDs, activation timestamps, and rollback events.
+   - `kervex audit`, `kervex export-bundle`, and `kervex verify-bundle` (`src/audit.rs`) validate journal monotonic sequences, cross-check Twin Core A/B binary digests, replay stored counterexamples, verify `ssh-keygen -Y` attestations, and produce tamper-evident slot evidence bundles.
+
+### Layer 2: Self-Rewriting Periphery
+
+The Self-Rewriting Periphery consists of independent, versioned **Peripheral Slots** surrounding the kernel. Each slot maps onto one of three concrete extension structures supported by `mukoz`:
+
+1. **Standalone Raw Routines (or Relocatable `object_symbol` Functions):**
+   - Self-contained native machine-code routines (`aarch64/raw/apple-arm64/none` or `x86_64/raw/sysv-x86_64/none`) or single-function ELF `ET_REL` objects (`[entry] kind = "object_symbol"` without relocations).
+   - Ideal for tool parsers, tokenizers, scoring heuristics, and native compute kernels.
+2. **Static Slot Surgery (`[artifact] base` + `slot`, ADR-33):**
+   - A prebuilt host image (`base`) containing a fixed byte window (`slot = { offset, len }`).
+   - `mukoz` verifies at load time that the candidate artifact has the exact length of `base` and differs *only* inside `[offset, offset + len)` (otherwise failing with `SLOT_MISMATCH`), while executing from the normal entry point so the contract covers the entire integrated routine.
+3. **Multi-Module Programs (`mukoz.link/1` with Boundary `[monitors]`):**
+   - Up to 16 modules (up to 1 MiB each, routed through a read-only import table at `0xf0000`).
+   - Replacing one module uses `mukoz check --module <name>=<file>`. `[monitors]` attaches callee contracts to import calls and assigns precise blame on failure: `link.<symbol>.requires` (caller blame), `link.<symbol>.ensures` (callee blame), or `link.<symbol>.abi` (callee blame).
+
+---
+
+## Self-Rewriting Lifecycle
+
+Every modification to a Peripheral Slot follows a five-stage state machine:
+
+```text
+  +-----------+     +--------------+     +----------------------------------+
+  | 1.Observe | --> | 2.Synthesize | --> | 3.Verify (mukoz)                 |
+  +-----------+     +--------------+     |  a) --fail-fast loop (show/shrink|
+        ^                                |  b) optional: mukoz optimize     |
+        |                                |  c) full check (no --fail-fast)  |
+        |                                +----------------+-----------------+
+        |                                                 |
+        |                        +------------------------+------------------------+
+        |                        |                                                 |
+        |           REJECT / HOLD|                                                 | ACCEPT_WITHIN_SCOPE
+        |                        v                                                 v
+        |            +-----------------------+                          +-------------------+
+        |            | Return diagnostics    |                          | 4.Stage & Commit  |
+        +------------| (.mukoz/regressions/  |                          | (W^X + atomic swap|
+        |            |  auto-updated)        |                          +---------+---------+
+        |            +-----------------------+                                    |
+        |                                                                         v
+        |            +-----------------------+                          +-------------------+
+        +------------| Rollback + feed input | <-- Fault / Timeout / ---| 5.Monitor &       |
+                     | to suite.toml values  |     Invariant Violation  |   Health Check    |
+                     +-----------------------+                          +-------------------+
+```
+
+1. **Observe:** The agent or Core telemetry detects a bottleneck, unhandled edge case, bug, or missing capability in a Peripheral Slot.
+2. **Synthesize:** The AI agent generates raw machine-code bytes targeting the slot's `contract.toml` and the host's PAL target (`macos-aarch64` or `linux-x86_64`) without invoking any assembler or compiler inside the Trusted Core (strict Option B).
+3. **Verify:**
+   - **Fast Iterative Repair:** `SelfRewritingLoop` runs `mukoz check suite.toml --artifact <candidate> --fail-fast` via `VerificationGate::diagnose_fast`. On `REJECT`, `mukoz` automatically stores the counterexample under `.mukoz/regressions/<contract_digest>/<target>/` and returns its ID. The Core runs `mukoz show <id> --disasm` and `mukoz shrink <id>`, sanitizes untrusted text (`docs/08` §8.6), and feeds structured diagnostics back to the agent while preserving its session/thread ID. Recoverable load errors (`SFI_VIOLATION`, `SLOT_MISMATCH`, `ARTIFACT_TOO_LARGE`) and `BUDGET_EXHAUSTED` holds are fed back for repair; environmental/policy holds (`ENGINE_NOT_QUALIFIED`, `NATIVE_NOT_PERMITTED`) fail closed immediately.
+   - **Optional Deletion Search (`mukoz optimize`):** For AArch64 raw routines at entry offset `0`, `VerificationGate::optimize_candidate` can optionally minimize code size by greedily deleting instructions while preserving `ACCEPT_WITHIN_SCOPE`.
+   - **Full Gate Confirmation:** Before promotion, the Trusted Core runs a complete check **without `--fail-fast`** (`TrustedCore::verify_and_promote_slot`) so every planned and regression case executes. Only `ACCEPT_WITHIN_SCOPE` admits the artifact.
+4. **Stage & Commit:** The Artifact Loader checks `scope` digests (and optional `ssh-keygen` attestation), maps the verified bytes into `W^X` memory (`pal_mem`), invalidates instruction caches if required, records the provenance entry in the Audit Journal (`pal_fs`), and atomically advances the Slot Registry's active generation pointer.
+5. **Monitor & Rollback:** The Core runs post-activation sanity checks and continuous watchdog monitoring (`pal_trap`). If a runtime trap, timeout, or postcondition failure occurs:
+   - The Core atomically reverts the slot to its prior last-known-good generation (or baseline safe-mode stub).
+   - Because live runtime faults occur outside `mukoz`'s own check run, the Core captures the triggering input and appends it to the slot's `suite.toml` (`[generate.vars.<name>] values`)—and optionally triggers a `mukoz replay`—so future checks reject the defect before admission.
+
+---
+
+## Mutability & Trust Matrix
+
+| Component | Who May Modify | Verification / Integrity Control | Rollback Mechanism |
+| :--- | :--- | :--- | :--- |
+| **Trusted Core (Kernel)** | Human maintainers only (agent read-only / immutable) | Build-time review, tests, host signing | Standard OS/package deployment |
+| **Platform Abstraction Layer (PAL)** | Human maintainers only (agent immutable) | Cross-target CI (`macos-aarch64`, `linux-x86_64`) | Standard OS/package deployment |
+| **Peripheral Slot Code / Modules** | AI Agent (via Synthesis Loop) | Mandatory full `mukoz check` returning `ACCEPT_WITHIN_SCOPE` | Atomic generation pointer swap + journal |
+| **`contract.toml`** | Human maintainers (or operator-approved monotonic additions) | Monotonic policy; `scope.contract_digest` tracked by Core | Versioned contract rollback |
+| **`binding.toml` / `link.toml`** | Human maintainers / Core template (per target ABI) | Verified against PAL ABI invariants & `scope.binding_digest` | Target binding version rollback |
+| **`suite.toml`** | Human maintainers + Core append of runtime fault inputs | Monotonic policy: existing cases may never be deleted by agent | Journaled suite snapshot |
+| **`.mukoz/` Store & Regressions** | Managed exclusively by `mukoz` (agent read-only) | Content-addressed digests; regressions pruned only by operator (`mukoz regressions prune`) | Immutable store history |
+| **`policy.toml` & Attestation Keys** | Host owner only (strictly unreadable by agent) | Native trial zones (`[[native_trial_zones]]`) & `ssh-keygen -Y` keys isolated from agent | Host owner administration |
+
+For details on the verification pipeline, schemas, and security invariants, see [VERIFICATION.md](./VERIFICATION.md). For platform-specific memory, ABI, and trap semantics, see [PLATFORM_ABSTRACTION.md](./PLATFORM_ABSTRACTION.md).

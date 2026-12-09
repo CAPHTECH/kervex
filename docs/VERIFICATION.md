@@ -1,0 +1,280 @@
+# Verification with CAPHTECH/mukoz
+
+## Why `CAPHTECH/mukoz`
+
+When an AI agent writes or optimizes its own extensions—especially low-level parsers, indexers, or native compute routines—source-level testing alone has a fundamental blind spot. If an agent emits native machine code directly, or if a compiler/linker alters register usage or memory layout, source-level checks do not prove that the final executable bytes respect memory boundaries, ABI calling conventions, or functional contracts.
+
+Kervex uses **[CAPHTECH/mukoz](https://github.com/CAPHTECH/mukoz)** (`v0.1.0+`) as its mandatory **Verification Gate**:
+
+- **Source-Free Binary & Machine-Code Inspection:** `mukoz` executes and evaluates raw machine-code routines, ELF relocatable object functions (`ET_REL`), static Linux ELF executables (`ET_EXEC`), and Mach-O arm64 executables (`MH_EXECUTE`), as well as multi-module programs (`mukoz.link/1`), directly against declarative contracts without requiring source code or debug info.
+- **Byte-Level Memory & ABI Enforcement:** In `emulated` mode (`mukoz-emu-icicle`, built on Ghidra SLEIGH/p-code), `mukoz` monitors every instruction and memory access down to a single byte (finer than hardware page protection), varies region alignment (`placement = "varied"`) to expose alignment assumptions, and checks callee-saved registers, stack pointer restoration, reserved registers (`x18` on `apple-arm64`), Apple AMX disablement (`AMX_LEFT_ENABLED`), and x86 `DF` flag hygiene.
+- **Evidence Engine vs. Core Loader (ADR-30):** `mukoz` strictly provides evidence (`release_authorized` is always `false`) and intentionally provides no executable loader. Kervex's Trusted Core owns admission policy, cryptographic attestation checks, `W^X` loading (`pal_mem`), and atomic rollback.
+
+---
+
+## Slot Specification Layout & Schemas
+
+Every Peripheral Slot in Kervex is structured around the `mukoz` TOML schemas (`mukoz.contract/1`, `mukoz.binding/1`, `mukoz.suite/1`, and optionally `mukoz.link/1`):
+
+```text
+slots/<slot_id>/
+├── contract.toml                     # schema = "mukoz.contract/1" (ISA-independent)
+├── suite.x86_64.toml                 # schema = "mukoz.suite/1" -> linux-x86_64
+├── suite.aarch64.toml                # schema = "mukoz.suite/1" -> macos-aarch64
+└── bindings/
+    ├── macos-aarch64/
+    │   ├── binding.toml              # schema = "mukoz.binding/1" (apple-arm64)
+    │   └── candidate.bin             # Agent-proposed AArch64 artifact
+    └── linux-x86_64/
+        ├── binding.toml              # schema = "mukoz.binding/1" (sysv-x86_64)
+        └── candidate.bin             # Agent-proposed x86-64 artifact
+```
+
+> **Note:** In `mukoz` `0.1.0`, `suite.toml` references `contract` and `binding` by **relative file path** (referencing by ID is not implemented). A `binding.toml` never hardcodes the candidate artifact path—the path is supplied by `[artifact] path` in the suite or overridden at runtime via `--artifact <file>`.
+
+### Concrete `mukoz.contract/1`, `mukoz.binding/1`, and `mukoz.suite/1` Examples
+
+#### 1. `contract.toml` (`mukoz.contract/1`)
+
+Defines **what must hold**, independent of any CPU architecture or binary layout. Expressions are strongly typed over bit-vectors (`bvN`), `bool`, and `bytes` (integer literals require explicit width such as `bv64(0)`; Community Core does not include floating-point contract values).
+
+```toml
+schema = "mukoz.contract/1"
+id = "slot.copy_bounded"
+boundary = "routine"
+modifies = ["dst"]
+
+[inputs]
+src = { type = "bytes", max_len = 256 }
+
+[state]
+dst = { type = "bytes", max_len = 256 }
+
+[results]
+written = "bv64"
+
+[[requires]]
+id = "same_len"
+expr = "len(before.dst) == len(input.src)"
+
+[[ensures]]
+id = "copied"
+expr = "after.dst == input.src and result.written == len(input.src)"
+
+[effects]
+allow = []
+
+[termination]
+kind = "must_return"
+```
+
+#### 2. `binding.toml` (`mukoz.binding/1`)
+
+Maps the ISA-independent contract onto a concrete target `<isa>/<format>/<abi>/<os>` and declares bounded memory regions. `mukoz` places each region separately with unallocated guard zones between them and checks every byte access against `access`.
+
+```toml
+# bindings/macos-aarch64/binding.toml
+schema = "mukoz.binding/1"
+id = "slot.copy_bounded@macos-aarch64"
+contract = "slot.copy_bounded"
+target = "aarch64/raw/apple-arm64/none"
+
+[entry]
+kind = "raw_offset"
+offset = 0
+
+[regions.dst]
+size = "len(before.dst)"
+init = "before.dst"
+access = "rw"
+observe_as = "after.dst"
+
+[regions.src]
+size = "len(input.src)"
+init = "input.src"
+access = "r"
+
+[arguments]
+x0 = "addr(dst)"
+x1 = "addr(src)"
+x2 = "len(input.src)"
+
+[results]
+written = "x0"
+
+[stack]
+bytes = 16384
+
+[completion]
+kind = "return_to_sentinel"
+```
+
+For `linux-x86_64`, the companion `bindings/linux-x86_64/binding.toml` sets `target = "x86_64/raw/sysv-x86_64/none"` and maps `rdi`, `rsi`, `rdx`, and `rax` to the exact same `contract.toml`.
+
+#### 3. `suite.toml` (`mukoz.suite/1`)
+
+Specifies the executors, case generation parameters, execution limits, and optional load-time artifact policies (`max_bytes`, `sfi_profile`, and static slot surgery via `base` + `slot`):
+
+```toml
+# suite.aarch64.toml
+schema = "mukoz.suite/1"
+id = "slot.copy_bounded.aarch64"
+contract = "contract.toml"
+binding = "bindings/macos-aarch64/binding.toml"
+executors = ["emulated"]
+
+[artifact]
+path = "bindings/macos-aarch64/candidate.bin"
+max_bytes = 256
+sfi_profile = "aarch64-leaf-v1"
+# Optional static slot surgery (ADR-33):
+# base = "bindings/macos-aarch64/prebuilt_host.bin"
+# slot = { offset = 0x40, len = 64 }
+
+[generate]
+seed = "20261209"
+boundary = "product"
+random_cases = 2048
+placement = "varied"
+
+[limits]
+instructions_per_case = 10000
+wall_ms_per_case = 1000
+```
+
+#### 4. Modular Slots (`mukoz.link/1`) & Template Patching (`[[patch]]`)
+
+- **Modular Programs (`mukoz.link/1`):** Larger peripheral subsystems can be split into up to 16 modules (up to 1 MiB each) communicating through a read-only import table at `0xf0000`. `[monitors]` binds callee suites to exported symbols so `mukoz check --module <name>=<file>` checks one replaced module in context and assigns blame (`link.<symbol>.requires` = caller; `link.<symbol>.ensures` / `link.<symbol>.abi` = callee).
+- **Per-Case Template Patching (`[[patch]]`):** For routines parameterized by compile-time immediates or jump offsets, `binding.toml` can declare `[[patch]]` rules (`aarch64_add_imm12`, `aarch64_movz_movk64`, `aarch64_b_imm26`, `u32_le`, `u64_le`) swept across contract inputs; out-of-range values fail closed (`PATCH_OUT_OF_RANGE` -> `HOLD`).
+
+---
+
+## Executors, Qualification & AArch64 `sfi` Policy
+
+### Host Qualification (`mukoz platform`)
+
+Before `emulated` checks can pass on a host, Kervex runs (or requires):
+1. `mukoz platform probe` — probes host CPU, OS, and OS isolation capabilities (`HostProbe`).
+2. `mukoz platform qualify --isa <x86_64|aarch64>` — runs known-answer instruction reference tests for `mukoz-emu-icicle` (`EngineQualification`).
+
+If qualification is missing or fails, `mukoz` refuses to guess and returns `HOLD` (`ENGINE_NOT_QUALIFIED`). `mukoz` **never falls back** automatically from one executor to another.
+
+### Executor Modes
+
+| Executor | Engine / Mechanism | Use in Kervex |
+| :--- | :--- | :--- |
+| **`emulated`** *(default)* | `mukoz-emu-icicle` (MIT/Apache-2.0, separate child process via `mukoz-emu/1`; optional `mukoz-emu` Unicorn GPL) | Primary verification gate on both `macos-aarch64` and `linux-x86_64`. Enforces byte-level `machine.memory.access`, `machine.abi.*`, `machine.returned`, and syscall effect models. |
+| **`native-routine`** | Host CPU inside owner-configured `[[native_trial_zones]]` (`policy.toml`) | Optional differential cross-check (`executors = ["emulated", "native-routine"]` adds claim `differential.emulated_vs_native-routine`). Requires `seccomp_strict` on Linux or `seatbelt_deny_default` + closed FDs + rlimits on `macos-aarch64` (`apple-arm64` only). |
+| **`native-process`** | Host OS isolated child (`memfd` + `execveat` + namespaces + `chroot` on Linux) | Differential verification for `x86_64/elf/sysv-x86_64/linux` process slots (`executors = ["emulated", "native-process"]`). Not supported natively on macOS (`HOST_CANNOT_EXECUTE_TARGET`). |
+
+### What `mukoz sfi check` Does (and Does Not) Guarantee
+
+`mukoz sfi check <file> [--profile <name>]` and `[artifact] sfi_profile` enforce a **fail-closed AArch64 instruction-subset / closed-control-flow allowlist** (ADR-28):
+
+- **Supported Profiles:** `aarch64-leaf-v1`, `aarch64-leaf-nopad-v1` (omits NOP/BTI padding), and `aarch64-apple-amx-leaf-v1` (adds Apple AMX encodings).
+- **Enforced Properties:** Every 32-bit word must match the allowlist (unmatched words fail with `SFI_VIOLATION` at load time, exit `2`); writes to `x18` and `x30` (including `BL`) are forbidden; direct branches must stay 4-byte aligned inside `[0, len)`; the final word must be `B` or `RET`.
+- **Important Boundary:** `mukoz sfi` is **not** NaCl-style memory isolation, and **x86-64 SFI is intentionally omitted** because overlapping x86 instructions defeat linear-sweep decoding (ADR-28 / `docs/13` §2 B4–B5). Dynamic byte-level memory isolation is always enforced by `emulated` (`machine.memory.access`), backed at runtime by `pal_mem` guard pages and `pal_trap`.
+
+---
+
+## Verification Gate Protocol & Verdicts
+
+### Invocation Modes & Exit Codes (Hybrid Verification Gate)
+
+Kervex implements a **hybrid Verification Gate** (`src/gate/`) behind a uniform `MukozDriver` trait so both execution paths share identical fail-closed admission logic, SHA-256 provenance checks, and attestation verification:
+
+- **Default Zero-Dependency CLI Path (`CliMukozDriver`):**
+  The default `kervex` build has **zero external crate dependencies**, keeping the Trusted Core TCB minimal. `CliMukozDriver` invokes the `mukoz` CLI via `pal::proc::proc_run`:
+  ```sh
+  mukoz check <suite.toml> --artifact <candidate.bin> --store <store_dir> --gate
+  ```
+  `mukoz` writes one JSON envelope to stdout: `{"api_version": "mukoz/1", "command": "check", "ok": ..., "data": ..., "errors": [...]}`.
+  - **`ok: true` means the tool completed, NOT that the binary passed.** Always inspect `data.assessment.admission` (and note `data.assessment.release_authorized` is always `false`).
+  - **Exit Codes under `--gate`:**
+    - `0`: `ACCEPT_WITHIN_SCOPE`
+    - `10`: `HOLD`
+    - `11`: `REJECT`
+    - `2`: Usage or load-time rejection (`FORMAT_MISMATCH`, `ARTIFACT_TOO_LARGE`, `SFI_VIOLATION`, `SLOT_MISMATCH`, `BINDING_MISMATCH`, `CONTRACT_GAP`)
+    - `3`: Internal `mukoz` error
+    - `4`: Saving evidence to `.mukoz/` failed
+- **Optional Rust Library Fast Path (`crates/kervex-mukoz-api`, `InProcessMukozDriver`, ADR-29):**
+  To keep root `kervex` 100% standalone and zero-dependency (never requiring a sibling `../mukoz` checkout during default builds), the in-process library adapter lives in an excluded companion crate [`crates/kervex-mukoz-api`](../crates/kervex-mukoz-api/Cargo.toml) linking `kervex`, `mukoz`, and `serde_json`. It exposes `InProcessMukozDriver` (implementing `kervex::gate::MukozDriver`) and `inproc_gate(...)`, calling `mukoz::api::check_with_options(suite, artifact, store, &CheckOptions { policy, modules, fail_fast })` alongside `mukoz::api::{platform_probe, platform_qualify, show, shrink, replay, sfi_check}` directly in-process. This reuses the persistent `mukoz-emu-icicle` child worker across checks (~0.34–0.55 ms warm p50 vs ~100 ms cold SLEIGH compile) while keeping the emulator isolated in its own OS process.
+  - Because `mukoz` specifies `rust-version = "1.97"`, building the companion crate requires Rust 1.97+ (e.g. `cargo +1.98.0 test --manifest-path crates/kervex-mukoz-api/Cargo.toml`) and `MUKOZ_EMU` pointing at `mukoz-emu-icicle` when the emulator is not sibling to the executable.
+  - `--fail-fast` (`CheckOptions::fail_fast = true`) is permitted only for diagnostic/repair loops; promotion through `VerificationGate` always requires a full check with `fail_fast == false`.
+
+### Reference Peripheral Slots
+
+Three cross-platform reference slots verified against `mukoz check --gate` on both `macos-aarch64` (`apple-arm64` + `sfi_profile = "aarch64-leaf-v1"`) and `linux-x86_64` (`sysv-x86_64`) are included in this repository:
+
+- [`slots/copy_bounded/`](../slots/copy_bounded/README.md) — Standalone bounded byte-copy routine implementing `pal::abi::SlotEntryFn`, with verified good binaries and negative fixtures for `REJECT`, `HOLD` (`BUDGET_EXHAUSTED`), and `SFI_VIOLATION` (`x18` write).
+- [`slots/slot_surgery/`](../slots/slot_surgery/README.md) — Static slot surgery (`[artifact] base` + `slot`, ADR-33) implementing a bytewise XOR (`^ 0x0f`) transform inside a 4-byte replaceable window, with verified `good_slot.bin`, unpatched `base.bin` (`REJECT`), and `bad_outside_slot.bin` (`SLOT_MISMATCH`).
+- [`slots/linked_pipeline/`](../slots/linked_pipeline/README.md) — Multi-module `mukoz.link/1` assembly (`main` -> `transform` via import table at `0xf0000`) with boundary `[monitors]` exercising `--module <name>=<file>`, `FindingSummary.{blame, return_to}` (`caller` vs. `callee` blame fed directly into `SelfRewritingLoop`), and a `policy.example.toml` (`[[native_trial_zones]]`) template.
+
+### Fail-Closed Verdict Policy
+
+| `mukoz` Verdict | Meaning | Kervex Core Action |
+| :--- | :--- | :--- |
+| **`ACCEPT_WITHIN_SCOPE`** | Every planned and regression case satisfied every required claim within `scope` on the evaluated executors. | **Admit (subject to policy):** Verify `scope` digests (`artifact.digest`, `contract_digest`, `binding_digest`, `suite_digest`, `target`, `evaluator`) and check `limitations`, log to Audit Journal, stage in `pal_mem`, and atomically swap slot generation. |
+| **`REJECT`** | At least one property (`ensures`, `machine.memory.access`, `machine.abi.*`, `effects.no_forbidden`, etc.) failed. | **Deny:** Do not stage. Inspect via `mukoz show <id> --disasm`, minimize via `mukoz shrink <id>`, and return structured counterexample JSON to the agent. |
+| **`HOLD`** | Evaluation was incomplete or blocked (`BUDGET_EXHAUSTED`, `UNSUPPORTED_DURING_RUN`, `ENGINE_NOT_QUALIFIED`, `NATIVE_NOT_PERMITTED`, `VACUOUS_SCOPE`, `LOW_ADMITTED_CASES`). | **Deny (Fail-Closed):** Never treat `HOLD` as pass. Abort promotion, surface the `HOLD` reason to the agent or operator, and retain the active slot generation. |
+
+---
+
+## Agent Refinement & Regression Feedback Loop
+
+```text
+  Agent proposes candidate binary
+         |
+         v
+  [Fast loop] mukoz check <suite> --artifact <cand> --fail-fast
+    |
+    |-- REJECT --> Auto-stored in .mukoz/regressions/<contract>/<target>/
+    |              Core runs: mukoz show <id> --disasm / mukoz shrink <id>
+    |              Agent fixes binary & verifies with: mukoz replay <id> --artifact <fixed>
+    |
+    '-- ACCEPT_WITHIN_SCOPE (on --fail-fast)
+         |
+         v
+  [Optional] mukoz optimize <suite> --artifact <cand> --out <opt.bin>
+         |
+         v
+  [Gate] Full mukoz check (NO --fail-fast, --gate) or mukoz::api::check
+         |
+         |-- ACCEPT_WITHIN_SCOPE --> Core verifies scope digests -> Stage & Swap
+         |                                                            |
+         '-- HOLD / REJECT --> Deny                                   v
+                                                              Runtime Monitor (pal_trap)
+                                                                      |
+                                                        Fault/Timeout |
+                                                        or Violation  v
+                                                           Atomic Rollback + Append
+                                                           input to suite.toml values
+```
+
+1. **Automatic Counterexample Regressions (`.mukoz/regressions/`):** Every `REJECT` counterexample is persisted automatically by `mukoz` under `.mukoz/regressions/<contract_digest>/<target>/<case_digest>.json`. Subsequent checks run these `reg-*` cases **first**. (The default cap is 1,024 stored regressions per contract/target; exceeding it fails closed with `REGRESSION_LIMIT_EXCEEDED` until pruned explicitly by an operator via `mukoz regressions prune`.)
+2. **Confirmation Without `--fail-fast`:** `--fail-fast` accelerates agent iteration, but Kervex's Trusted Core requires a full confirmation check without `--fail-fast` before promoting any slot generation.
+3. **Runtime Fault Feedback:** Because `ACCEPT_WITHIN_SCOPE` is scoped to enumerated cases, any input that triggers a `pal_trap` fault, watchdog timeout, or invariant violation at runtime triggers an immediate atomic rollback and is appended by the Core to the slot's `suite.toml` (`[generate.vars.<name>] values`) so future `mukoz check` runs cover it permanently.
+
+---
+
+## Security & Integrity Controls
+
+### Threat Model
+
+- **Invalid/privileged instructions & unclosed control flow:** Caught statically by `mukoz sfi check` (AArch64) and dynamically by `mukoz-emu-icicle` / `pal_trap` (`SIGILL`).
+- **Out-of-bounds memory accesses:** Caught down to 1 byte by `emulated` (`machine.memory.access`) and at page granularity by `pal_mem` guard pages + `pal_trap` (`SIGSEGV`/`SIGBUS`).
+- **ABI / reserved-register corruption:** Caught by `emulated` (`machine.abi.callee_saved`, `machine.abi.flags`, `machine.abi.reserved` including `x18` and `AMX_LEFT_ENABLED`) and `pal_abi` trampolines.
+- **Non-termination & runaway syscalls:** Bounded by `instructions_per_case` / `wall_ms_per_case` (`HOLD: BUDGET_EXHAUSTED`), `[effects] allow` (`UNSUPPORTED_DURING_RUN` -> `HOLD` or `effects.no_forbidden` -> `REJECT`), and `pal_trap` runtime watchdogs.
+- **Untrusted output / prompt injection (`docs/08` §8.6):** `mukoz` isolates subject-controlled strings in escaped fields marked `untrusted`; Kervex's Core never parses subject stdout as agent instructions or admission metadata.
+
+### Specification Immutability & Cryptographic Attestation (`docs/08` §8.8)
+
+- **Protected Specifications & Store:** The AI agent has **read-only** access to `contract.toml`, `binding.toml`, `link.toml`, `policy.toml`, and `.mukoz/`. It cannot weaken `ensures`, drop `[effects] allow = []`, or delete regression cases.
+- **Canonical Digest Binding:** The `scope` object in `mukoz check` outputs `artifact.digest`, `contract_digest`, `binding_digest`, `suite_digest` (canonical JSON SHA-256 of parsed TOML), `target`, and `evaluator`. Kervex verifies all of these against the on-disk slot files before staging.
+- **Operator Attestation (`ssh-keygen -Y`):** When human or CI sign-off is required before loading a high-privilege peripheral, an external owner signs the exact `mukoz check --gate` stdout bytes with `ssh-keygen -Y sign -n mukoz-attestation` using a key **inaccessible to the generating agent** (`ssh-agent`, CI secret, or FIDO `ed25519-sk`). Kervex's Core verifies the signature with `ssh-keygen -Y verify -n mukoz-attestation` and validates `scope.artifact.digest` and `scope.target` prior to `pal_mem` mapping.
+
+### Known Scope Boundaries (`mukoz` Community Core)
+
+- No floating-point contract types or operations in Community Core (AArch64 SIMD/Crypto/FP SLEIGH pack, `fold` & IEEE-754 builtins, and coverage audit belong to `mukoz` Enterprise via `--features enterprise`).
+- No dynamic linking, PIE (`ET_DYN`), or Windows PE binaries.
+- Not a constant-time / timing-side-channel verifier or an exhaustive formal proof engine.
