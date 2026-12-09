@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+static LINKED_FIXED_LAYOUT_LOCK: Mutex<()> = Mutex::new(());
 
 struct TempDirGuard(PathBuf);
 
@@ -346,6 +347,9 @@ fn test_1_discover_detects_linked_pipeline_modules_entry_and_import_table() {
 
 #[test]
 fn test_2_repl_slots_and_call_execute_linked_pipeline_natively() {
+    let _fixed_layout_guard = LINKED_FIXED_LAYOUT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let tmp = TempDirGuard::new("t2-repl-linked-call");
     let slots_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");
     let core = TrustedCore::new(tmp.path().join("state")).expect("init core");
@@ -388,6 +392,9 @@ fn test_2_repl_slots_and_call_execute_linked_pipeline_natively() {
 
 #[test]
 fn test_3_natural_language_targeted_module_rewrite_hot_swaps_live_to_64() {
+    let _fixed_layout_guard = LINKED_FIXED_LAYOUT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let tmp = TempDirGuard::new("t3-nl-module-hotswap");
     let slots_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");
 
@@ -530,6 +537,9 @@ fn find_live_mukoz_bin() -> Option<PathBuf> {
 
 #[test]
 fn test_4_live_mukoz_blame_repair_and_live_hotswap_native_exec() {
+    let _fixed_layout_guard = LINKED_FIXED_LAYOUT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let Some(mukoz_bin) = find_live_mukoz_bin() else {
         eprintln!(
             "[skip] live mukoz binary not accessible in this environment; skipping live multimodule_first E2E test"

@@ -33,8 +33,10 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+static LINKED_FIXED_LAYOUT_LOCK: Mutex<()> = Mutex::new(());
 
 struct TempDirGuard(PathBuf);
 
@@ -405,6 +407,9 @@ fn test_3_repl_import_bundle_dynamically_registers_and_lists_in_slots() {
 
 #[test]
 fn test_4_linked_assembly_native_execution_and_live_module_hot_swap() {
+    let _fixed_layout_guard = LINKED_FIXED_LAYOUT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let link_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("slots/linked_pipeline")
         .join(host_link_filename());
@@ -487,6 +492,9 @@ fn find_live_mukoz_bin() -> Option<PathBuf> {
 
 #[test]
 fn test_5_live_mukoz_verified_linked_pipeline_executes_natively() {
+    let _fixed_layout_guard = LINKED_FIXED_LAYOUT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let Some(mukoz_bin) = find_live_mukoz_bin() else {
         eprintln!(
             "[skip] live mukoz binary not accessible in this environment; skipping live linked_pipeline E2E test"
