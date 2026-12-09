@@ -227,28 +227,31 @@ pub enum LoopAction {
     },
 }
 
+/// Attempt to parse a structured [`LoopAction`] from `raw`, returning `Some`
+/// **only** when a valid `KERVEX_ACTION` / JSON action object is recognized.
+/// Non-action JSON objects (such as raw JSON-RPC protocol frames) return `None`.
+pub fn try_parse_loop_action(raw: &str) -> Option<LoopAction> {
+    let json_slice = extract_action_json(raw)?;
+    let val = parse_json(json_slice).ok()?;
+    interpret_action_value(&val)
+}
+
 /// Fail-closed parser extracting a structured [`LoopAction`] from agent output.
 ///
 /// Accepts `KERVEX_ACTION: { ... }`, a fenced ```` ```json ... ``` ```` block, or a
 /// raw JSON object. Malformed, unknown, or non-JSON text never panics or touches
 /// executable memory—it safely degrades to [`LoopAction::Respond`].
 pub fn parse_loop_action(raw: &str) -> LoopAction {
-    if let Some(json_slice) = extract_action_json(raw) {
-        if let Ok(val) = parse_json(json_slice) {
-            if let Some(action) = interpret_action_value(&val) {
-                return action;
-            }
+    try_parse_loop_action(raw).unwrap_or_else(|| {
+        let safe_msg = sanitize_untrusted_text(raw.trim(), 1024);
+        LoopAction::Respond {
+            message: if safe_msg.is_empty() {
+                "(no response from agent)".to_string()
+            } else {
+                safe_msg
+            },
         }
-    }
-
-    let safe_msg = sanitize_untrusted_text(raw.trim(), 1024);
-    LoopAction::Respond {
-        message: if safe_msg.is_empty() {
-            "(no response from agent)".to_string()
-        } else {
-            safe_msg
-        },
-    }
+    })
 }
 
 fn interpret_action_value(val: &JsonValue) -> Option<LoopAction> {
@@ -778,18 +781,23 @@ impl AgentLoopHost {
             self.planner_session_id = Some(sid);
         }
 
-        let action = if extract_action_json(&resp.raw_output).is_some() {
-            parse_loop_action(&resp.raw_output)
-        } else if extract_action_json(&resp.proposed_summary).is_some() {
-            parse_loop_action(&resp.proposed_summary)
-        } else {
-            let fallback = if !resp.proposed_summary.trim().is_empty() {
-                &resp.proposed_summary
-            } else {
-                &resp.raw_output
-            };
-            parse_loop_action(fallback)
-        };
+        let action = try_parse_loop_action(&resp.proposed_summary)
+            .or_else(|| try_parse_loop_action(&resp.raw_output))
+            .unwrap_or_else(|| {
+                let fallback = if !resp.proposed_summary.trim().is_empty() {
+                    &resp.proposed_summary
+                } else {
+                    &resp.raw_output
+                };
+                let safe_msg = sanitize_untrusted_text(fallback.trim(), 1024);
+                LoopAction::Respond {
+                    message: if safe_msg.is_empty() {
+                        "(no response from agent)".to_string()
+                    } else {
+                        safe_msg
+                    },
+                }
+            });
 
         match action {
             LoopAction::Dispatch {

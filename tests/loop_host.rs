@@ -498,6 +498,59 @@ fn offline_fail_closed_on_malformed_planner_and_denied_rewrite() {
     assert!(r3.output.contains("slot.copy_bounded"));
 }
 
+#[test]
+fn offline_planner_prefers_proposed_summary_over_jsonrpc_raw_output() {
+    let dir = TempDirGuard::new("prefer-summary");
+    let slots_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");
+
+    let wire_transcript = "{\"id\":1,\"result\":{\"userAgent\":\"kervex\"}}\n\
+                           {\"method\":\"configWarning\",\"params\":{\"message\":\"test\"}}";
+
+    let agent = ScriptedAgent::new(vec![
+        // Case 1: proposed_summary contains KERVEX_ACTION while raw_output starts with JSON-RPC frame
+        SynthesisResponse {
+            backend_kind: BackendKind::CodexAppServer,
+            session_id: Some("codex-thread-1".to_string()),
+            proposed_summary:
+                "KERVEX_ACTION: {\"action\":\"respond\",\"message\":\"こんにちは！\"}".to_string(),
+            raw_output: wire_transcript.to_string(),
+            artifact_bytes: None,
+            artifact_path: None,
+            metadata: BTreeMap::new(),
+        },
+        // Case 2: proposed_summary is plain conversational text while raw_output starts with JSON-RPC frame
+        SynthesisResponse {
+            backend_kind: BackendKind::CodexAppServer,
+            session_id: Some("codex-thread-1".to_string()),
+            proposed_summary: "こんにちは！".to_string(),
+            raw_output: wire_transcript.to_string(),
+            artifact_bytes: None,
+            artifact_path: None,
+            metadata: BTreeMap::new(),
+        },
+    ]);
+
+    let core =
+        TrustedCore::with_backend(dir.path().join("state"), Box::new(agent)).expect("init core");
+    let gate = VerificationGate::from_driver(MockShaDriver::accepting(vec![]));
+    let cfg = LoopHostConfig::new(&slots_dir, dir.path().join("store"), dir.path().join("work"));
+    let mut host = AgentLoopHost::new(core, gate, cfg).expect("init host");
+
+    let r1 = host.handle_line("こんにちは");
+    assert!(r1.ok);
+    assert_eq!(r1.action_taken, "respond");
+    assert_eq!(r1.output, "こんにちは！");
+    assert!(!r1.output.contains("userAgent"));
+    assert!(!r1.output.contains("configWarning"));
+
+    let r2 = host.handle_line("もう一度挨拶して");
+    assert!(r2.ok);
+    assert_eq!(r2.action_taken, "respond");
+    assert_eq!(r2.output, "こんにちは！");
+    assert!(!r2.output.contains("userAgent"));
+    assert!(!r2.output.contains("configWarning"));
+}
+
 // ---------------------------------------------------------------------------
 // 2. Real Live `mukoz` E2E Test
 // ---------------------------------------------------------------------------
