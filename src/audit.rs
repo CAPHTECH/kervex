@@ -1,0 +1,886 @@
+//! Reproducible Audit Journal, Twin Core, Attestation, Counterexample Replay,
+//! and Self-Contained Audit Bundle tooling for Kervex (Phase 4).
+//!
+//! Pure `std` (zero external dependencies).
+
+use crate::gate::{
+    parse_suite_metadata, verify_attestation, AttestationReport, AttestationRequirement, GateError,
+    ReplayReport, VerificationGate,
+};
+use crate::journal::{
+    is_valid_sha256_hex, now_unix_ms, sha256_hex, AuditJournal, JournalError, JournalEvent,
+};
+use crate::pal::{self, PalError};
+use crate::twin::{CoreSlot, TwinError, TwinSupervisor};
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+pub const BUNDLE_SCHEMA: &str = "kervex.audit_bundle/1";
+const BUNDLE_MANIFEST_FILENAME: &str = "bundle_manifest.json";
+
+/// Severity of an individual finding emitted by audit or bundle verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditSeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+impl AuditSeverity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AuditSeverity::Info => "INFO",
+            AuditSeverity::Warning => "WARN",
+            AuditSeverity::Error => "ERROR",
+        }
+    }
+}
+
+impl fmt::Display for AuditSeverity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Structured diagnostic finding from [`audit_journal`] or [`verify_slot_bundle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditFinding {
+    pub severity: AuditSeverity,
+    pub code: String,
+    pub detail: String,
+}
+
+impl AuditFinding {
+    pub fn new(
+        severity: AuditSeverity,
+        code: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            severity,
+            code: code.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Aggregate result of auditing a Kervex Audit Journal and optional Twin Core state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditReport {
+    pub ok: bool,
+    pub journal_records: usize,
+    pub verifications_checked: usize,
+    pub activations_checked: usize,
+    pub rollbacks_seen: usize,
+    pub twin_checked: bool,
+    pub twin_active_slot: Option<CoreSlot>,
+    pub attestation_ok: Option<bool>,
+    pub replay_checked: usize,
+    pub findings: Vec<AuditFinding>,
+}
+
+/// Request describing a self-contained reproducible audit bundle to export.
+#[derive(Debug, Clone)]
+pub struct BundleExportRequest {
+    pub slot_id: String,
+    pub suite_path: PathBuf,
+    pub artifact_path: PathBuf,
+    pub journal_dir: PathBuf,
+    pub out_dir: PathBuf,
+}
+
+/// Provenance entry for a single file inside an exported audit bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleFileEntry {
+    pub name: String,
+    pub sha256: String,
+    pub size_bytes: usize,
+}
+
+/// Manifest written atomically as `bundle_manifest.json` inside an exported bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleManifest {
+    pub schema: String,
+    pub slot_id: String,
+    pub created_at_unix_ms: u64,
+    pub target: String,
+    pub files: Vec<BundleFileEntry>,
+}
+
+/// Result of verifying an exported audit bundle via [`verify_slot_bundle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleVerifyReport {
+    pub ok: bool,
+    pub slot_id: String,
+    pub files_verified: usize,
+    pub findings: Vec<AuditFinding>,
+}
+
+/// Errors returned by audit and bundle tooling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuditError {
+    Journal(JournalError),
+    Twin(TwinError),
+    Gate(GateError),
+    Pal(PalError),
+    Io(String),
+    BundleInvalid(String),
+}
+
+impl fmt::Display for AuditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AuditError::Journal(err) => write!(f, "journal audit error: {err}"),
+            AuditError::Twin(err) => write!(f, "twin core audit error: {err}"),
+            AuditError::Gate(err) => write!(f, "gate audit error: {err}"),
+            AuditError::Pal(err) => write!(f, "PAL error: {err}"),
+            AuditError::Io(msg) => write!(f, "audit I/O error: {msg}"),
+            AuditError::BundleInvalid(msg) => write!(f, "invalid audit bundle: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for AuditError {}
+
+impl From<JournalError> for AuditError {
+    fn from(err: JournalError) -> Self {
+        AuditError::Journal(err)
+    }
+}
+
+impl From<TwinError> for AuditError {
+    fn from(err: TwinError) -> Self {
+        AuditError::Twin(err)
+    }
+}
+
+impl From<GateError> for AuditError {
+    fn from(err: GateError) -> Self {
+        AuditError::Gate(err)
+    }
+}
+
+impl From<PalError> for AuditError {
+    fn from(err: PalError) -> Self {
+        AuditError::Pal(err)
+    }
+}
+
+impl From<std::io::Error> for AuditError {
+    fn from(err: std::io::Error) -> Self {
+        AuditError::Io(err.to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Audit Journal & Twin Core Auditing
+// ---------------------------------------------------------------------------
+
+/// Reload and validate the append-only Audit Journal, cross-check manifest vs
+/// staged/activated SHA-256 provenance digests, and optionally audit Twin Core
+/// state and on-disk Slot A/B binary SHA-256 digests.
+pub fn audit_journal(
+    journal_dir: &Path,
+    twin_state_dir: Option<&Path>,
+) -> Result<AuditReport, AuditError> {
+    let journal = AuditJournal::reload(journal_dir)?;
+    let records = journal.records();
+
+    let mut findings = Vec::new();
+    let mut ok = true;
+    let mut verifications_checked = 0usize;
+    let mut activations_checked = 0usize;
+    let mut rollbacks_seen = 0usize;
+
+    // Track (slot_id, generation) -> staged sha256 and latest active generation per slot.
+    let mut staged_digests: HashMap<(String, u64), String> = HashMap::new();
+    let mut latest_active: HashMap<String, (u64, String)> = HashMap::new();
+
+    for rec in &records {
+        match &rec.event {
+            JournalEvent::VerificationRecorded {
+                slot_id,
+                artifact_sha256,
+                ..
+            } => {
+                verifications_checked += 1;
+                if !is_valid_sha256_hex(artifact_sha256) {
+                    ok = false;
+                    findings.push(AuditFinding::new(
+                        AuditSeverity::Error,
+                        "INVALID_VERIFICATION_DIGEST",
+                        format!("seq {}: invalid SHA-256 for slot '{slot_id}'", rec.seq),
+                    ));
+                }
+            }
+            JournalEvent::SlotStaged {
+                slot_id,
+                generation,
+                artifact_sha256,
+                ..
+            } => {
+                staged_digests.insert((slot_id.clone(), *generation), artifact_sha256.clone());
+            }
+            JournalEvent::SlotActivated {
+                slot_id,
+                generation,
+                artifact_sha256,
+                ..
+            } => {
+                activations_checked += 1;
+                if *generation > 0 {
+                    match staged_digests.get(&(slot_id.clone(), *generation)) {
+                        Some(staged_sha) if staged_sha == artifact_sha256 => {}
+                        Some(staged_sha) => {
+                            ok = false;
+                            findings.push(AuditFinding::new(
+                                AuditSeverity::Error,
+                                "ACTIVATION_STAGE_DIGEST_MISMATCH",
+                                format!(
+                                    "seq {}: slot '{slot_id}' gen-{generation} activated sha={artifact_sha256} != staged sha={staged_sha}",
+                                    rec.seq
+                                ),
+                            ));
+                        }
+                        None => {
+                            ok = false;
+                            findings.push(AuditFinding::new(
+                                AuditSeverity::Error,
+                                "ACTIVATION_WITHOUT_STAGE",
+                                format!(
+                                    "seq {}: slot '{slot_id}' gen-{generation} activated without prior SlotStaged record",
+                                    rec.seq
+                                ),
+                            ));
+                        }
+                    }
+                }
+                latest_active.insert(slot_id.clone(), (*generation, artifact_sha256.clone()));
+            }
+            JournalEvent::SlotRolledBack {
+                slot_id,
+                to_generation,
+                ..
+            } => {
+                rollbacks_seen += 1;
+                if let Some(staged_sha) = staged_digests.get(&(slot_id.clone(), *to_generation)) {
+                    latest_active.insert(slot_id.clone(), (*to_generation, staged_sha.clone()));
+                } else if *to_generation == 0 {
+                    let baseline_sha = sha256_hex(format!("kervex:baseline:{slot_id}").as_bytes());
+                    latest_active.insert(slot_id.clone(), (0, baseline_sha));
+                }
+            }
+            JournalEvent::SlotTrapFault { .. } => {}
+        }
+    }
+
+    // Cross-check persisted manifest snapshot (if present) against journal trail.
+    if let Some(manifest) = journal.load_manifest()? {
+        for entry in &manifest.slots {
+            if let Some((expected_gen, expected_sha)) = latest_active.get(&entry.slot_id) {
+                if entry.active_generation != *expected_gen || &entry.active_sha256 != expected_sha
+                {
+                    ok = false;
+                    findings.push(AuditFinding::new(
+                        AuditSeverity::Error,
+                        "MANIFEST_JOURNAL_MISMATCH",
+                        format!(
+                            "manifest slot '{}' reports gen-{} ({}) but journal ends at gen-{} ({})",
+                            entry.slot_id,
+                            entry.active_generation,
+                            entry.active_sha256,
+                            expected_gen,
+                            expected_sha
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Optional Twin Core state & on-disk A/B binary integrity audit.
+    let mut twin_checked = false;
+    let mut twin_active_slot = None;
+    if let Some(twin_dir) = twin_state_dir {
+        twin_checked = true;
+        let sup = TwinSupervisor::open(twin_dir)?;
+        let st = sup.status();
+        twin_active_slot = Some(st.active_slot);
+
+        let twin_events = sup.journal_events()?;
+        for (idx, line) in twin_events.iter().enumerate() {
+            if parse_json(line).is_err() {
+                ok = false;
+                findings.push(AuditFinding::new(
+                    AuditSeverity::Error,
+                    "TWIN_JOURNAL_CORRUPT",
+                    format!("twin_journal.jsonl line {} is not valid JSON", idx + 1),
+                ));
+            }
+        }
+
+        for slot in [CoreSlot::A, CoreSlot::B] {
+            if let Some(rec) = st.slot_record(slot) {
+                match std::fs::read(&rec.binary_path) {
+                    Ok(bytes) => {
+                        let actual = sha256_hex(&bytes);
+                        if actual != rec.sha256 {
+                            ok = false;
+                            findings.push(AuditFinding::new(
+                                AuditSeverity::Error,
+                                "TWIN_BINARY_TAMPERED",
+                                format!(
+                                    "Twin Core Slot {} ({}) SHA-256 mismatch: expected={}, actual={}",
+                                    slot,
+                                    rec.binary_path.display(),
+                                    rec.sha256,
+                                    actual
+                                ),
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        ok = false;
+                        findings.push(AuditFinding::new(
+                            AuditSeverity::Error,
+                            "TWIN_BINARY_MISSING",
+                            format!(
+                                "Twin Core Slot {} binary unreadable ({}): {err}",
+                                slot,
+                                rec.binary_path.display()
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(AuditReport {
+        ok,
+        journal_records: records.len(),
+        verifications_checked,
+        activations_checked,
+        rollbacks_seen,
+        twin_checked,
+        twin_active_slot,
+        attestation_ok: None,
+        replay_checked: 0,
+        findings,
+    })
+}
+
+/// Verify an OpenSSH `ssh-keygen -Y verify` operator attestation for an audited artifact.
+pub fn audit_attestation(
+    req: &AttestationRequirement,
+    expected_artifact_digest: &str,
+    expected_target: &str,
+) -> Result<AttestationReport, AuditError> {
+    verify_attestation(req, expected_artifact_digest, expected_target).map_err(AuditError::Gate)
+}
+
+/// Replay one or more historical counterexamples through `VerificationGate` (`mukoz replay`).
+pub fn replay_audit_counterexamples(
+    gate: &VerificationGate,
+    store_dir: &Path,
+    counterexample_ids: &[String],
+    artifact: Option<&Path>,
+) -> Result<Vec<ReplayReport>, AuditError> {
+    let mut reports = Vec::with_capacity(counterexample_ids.len());
+    for id in counterexample_ids {
+        let rep = gate.replay_counterexample(id, artifact, store_dir)?;
+        reports.push(rep);
+    }
+    Ok(reports)
+}
+
+// ---------------------------------------------------------------------------
+// Reproducible Audit Bundle Export & Verification
+// ---------------------------------------------------------------------------
+
+/// Export a self-contained, SHA-256-sealed audit bundle for `req.slot_id` into `req.out_dir`.
+pub fn export_slot_bundle(req: &BundleExportRequest) -> Result<BundleManifest, AuditError> {
+    std::fs::create_dir_all(&req.out_dir)?;
+
+    let meta = parse_suite_metadata(&req.suite_path)?;
+    let mut files = Vec::new();
+
+    // Always include suite.toml and artifact.bin
+    files.push(copy_and_hash(&req.suite_path, &req.out_dir, "suite.toml")?);
+    files.push(copy_and_hash(
+        &req.artifact_path,
+        &req.out_dir,
+        "artifact.bin",
+    )?);
+
+    if let Some(ref contract) = meta.contract {
+        if contract.is_file() {
+            files.push(copy_and_hash(contract, &req.out_dir, "contract.toml")?);
+        }
+    }
+    if let Some(ref binding) = meta.binding {
+        if binding.is_file() {
+            files.push(copy_and_hash(binding, &req.out_dir, "binding.toml")?);
+        }
+    }
+    if let Some(ref base) = meta.base {
+        if base.is_file() {
+            files.push(copy_and_hash(base, &req.out_dir, "base.bin")?);
+        }
+    }
+
+    // Filter journal records for this slot into journal_excerpt.jsonl
+    let journal = AuditJournal::reload(&req.journal_dir)?;
+    let slot_records = journal.records_for_slot(&req.slot_id);
+    let mut excerpt = String::new();
+    for rec in &slot_records {
+        excerpt.push_str(&rec.to_json_line());
+        excerpt.push('\n');
+    }
+    let excerpt_bytes = excerpt.as_bytes();
+    pal::fs::atomic_write(&req.out_dir.join("journal_excerpt.jsonl"), excerpt_bytes)?;
+    files.push(BundleFileEntry {
+        name: "journal_excerpt.jsonl".to_string(),
+        sha256: sha256_hex(excerpt_bytes),
+        size_bytes: excerpt_bytes.len(),
+    });
+
+    let manifest = BundleManifest {
+        schema: BUNDLE_SCHEMA.to_string(),
+        slot_id: req.slot_id.clone(),
+        created_at_unix_ms: now_unix_ms(),
+        target: pal::target_info().mukoz_routine_target.to_string(),
+        files,
+    };
+
+    let manifest_json = serialize_bundle_manifest(&manifest);
+    pal::fs::atomic_write(
+        &req.out_dir.join(BUNDLE_MANIFEST_FILENAME),
+        manifest_json.as_bytes(),
+    )?;
+
+    Ok(manifest)
+}
+
+/// Verify every file listed in `<bundle_dir>/bundle_manifest.json` against its
+/// recorded SHA-256 digest and byte size (fail-closed).
+pub fn verify_slot_bundle(bundle_dir: &Path) -> Result<BundleVerifyReport, AuditError> {
+    let manifest_path = bundle_dir.join(BUNDLE_MANIFEST_FILENAME);
+    if !manifest_path.is_file() {
+        return Err(AuditError::BundleInvalid(format!(
+            "missing {BUNDLE_MANIFEST_FILENAME} in {}",
+            bundle_dir.display()
+        )));
+    }
+    let text = std::fs::read_to_string(&manifest_path)?;
+    let manifest = parse_bundle_manifest(&text)?;
+    if manifest.schema != BUNDLE_SCHEMA {
+        return Err(AuditError::BundleInvalid(format!(
+            "unsupported bundle schema '{}' (expected '{BUNDLE_SCHEMA}')",
+            manifest.schema
+        )));
+    }
+
+    let mut findings = Vec::new();
+    let mut ok = true;
+    let mut files_verified = 0usize;
+
+    for entry in &manifest.files {
+        if !is_safe_bundle_filename(&entry.name) {
+            ok = false;
+            findings.push(AuditFinding::new(
+                AuditSeverity::Error,
+                "UNSAFE_BUNDLE_PATH",
+                format!("rejected unsafe bundle filename '{}'", entry.name),
+            ));
+            continue;
+        }
+        let path = bundle_dir.join(&entry.name);
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let actual_sha = sha256_hex(&bytes);
+                if bytes.len() != entry.size_bytes || actual_sha != entry.sha256 {
+                    ok = false;
+                    findings.push(AuditFinding::new(
+                        AuditSeverity::Error,
+                        "BUNDLE_FILE_TAMPERED",
+                        format!(
+                            "file '{}' failed integrity check: expected {} bytes ({}), actual {} bytes ({})",
+                            entry.name,
+                            entry.size_bytes,
+                            entry.sha256,
+                            bytes.len(),
+                            actual_sha
+                        ),
+                    ));
+                } else {
+                    files_verified += 1;
+                }
+            }
+            Err(err) => {
+                ok = false;
+                findings.push(AuditFinding::new(
+                    AuditSeverity::Error,
+                    "BUNDLE_FILE_MISSING",
+                    format!("file '{}' unreadable: {err}", entry.name),
+                ));
+            }
+        }
+    }
+
+    Ok(BundleVerifyReport {
+        ok,
+        slot_id: manifest.slot_id,
+        files_verified,
+        findings,
+    })
+}
+
+fn copy_and_hash(src: &Path, out_dir: &Path, dest_name: &str) -> Result<BundleFileEntry, AuditError> {
+    let bytes = std::fs::read(src).map_err(|e| {
+        AuditError::Io(format!(
+            "failed to read '{}' for bundle export: {e}",
+            src.display()
+        ))
+    })?;
+    let sha = sha256_hex(&bytes);
+    pal::fs::atomic_write(&out_dir.join(dest_name), &bytes)?;
+    Ok(BundleFileEntry {
+        name: dest_name.to_string(),
+        sha256: sha,
+        size_bytes: bytes.len(),
+    })
+}
+
+fn is_safe_bundle_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name != "."
+        && name != ".."
+        && !name.contains("..")
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Pure-Std JSON Codec for BundleManifest
+// ---------------------------------------------------------------------------
+
+fn serialize_bundle_manifest(m: &BundleManifest) -> String {
+    let mut out = String::with_capacity(512);
+    out.push_str("{\"schema\":");
+    write_json_str(&m.schema, &mut out);
+    out.push_str(",\"slot_id\":");
+    write_json_str(&m.slot_id, &mut out);
+    out.push_str(",\"created_at_unix_ms\":");
+    out.push_str(&m.created_at_unix_ms.to_string());
+    out.push_str(",\"target\":");
+    write_json_str(&m.target, &mut out);
+    out.push_str(",\"files\":[");
+    for (i, f) in m.files.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"name\":");
+        write_json_str(&f.name, &mut out);
+        out.push_str(",\"sha256\":");
+        write_json_str(&f.sha256, &mut out);
+        out.push_str(",\"size_bytes\":");
+        out.push_str(&f.size_bytes.to_string());
+        out.push('}');
+    }
+    out.push_str("]}\n");
+    out
+}
+
+fn parse_bundle_manifest(input: &str) -> Result<BundleManifest, AuditError> {
+    let val = parse_json(input).map_err(AuditError::BundleInvalid)?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| AuditError::BundleInvalid("manifest must be a JSON object".to_string()))?;
+
+    let schema = req_str(obj, "schema")?.to_string();
+    let slot_id = req_str(obj, "slot_id")?.to_string();
+    let created_at_unix_ms = req_u64(obj, "created_at_unix_ms")?;
+    let target = req_str(obj, "target")?.to_string();
+    let arr = obj
+        .get("files")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| AuditError::BundleInvalid("manifest missing 'files' array".to_string()))?;
+
+    let mut files = Vec::with_capacity(arr.len());
+    for item in arr {
+        let fobj = item
+            .as_object()
+            .ok_or_else(|| AuditError::BundleInvalid("file entry must be object".to_string()))?;
+        let name = req_str(fobj, "name")?.to_string();
+        let sha256 = req_str(fobj, "sha256")?.to_string();
+        if !is_valid_sha256_hex(&sha256) {
+            return Err(AuditError::BundleInvalid(format!(
+                "invalid sha256 for '{name}': '{sha256}'"
+            )));
+        }
+        let size_bytes = usize::try_from(req_u64(fobj, "size_bytes")?)
+            .map_err(|_| AuditError::BundleInvalid("size_bytes overflow".to_string()))?;
+        files.push(BundleFileEntry {
+            name,
+            sha256,
+            size_bytes,
+        });
+    }
+
+    Ok(BundleManifest {
+        schema,
+        slot_id,
+        created_at_unix_ms,
+        target,
+        files,
+    })
+}
+
+fn write_json_str(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+#[derive(Debug, Clone)]
+enum JsonValue {
+    Null,
+    Bool,
+    UInt(u64),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(BTreeMap<String, JsonValue>),
+}
+
+impl JsonValue {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            JsonValue::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            JsonValue::UInt(u) => Some(*u),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            JsonValue::Array(a) => Some(a.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
+        match self {
+            JsonValue::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+}
+
+fn req_str<'a>(obj: &'a BTreeMap<String, JsonValue>, key: &str) -> Result<&'a str, AuditError> {
+    obj.get(key)
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| AuditError::BundleInvalid(format!("missing string field '{key}'")))
+}
+
+fn req_u64(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<u64, AuditError> {
+    obj.get(key)
+        .and_then(JsonValue::as_u64)
+        .ok_or_else(|| AuditError::BundleInvalid(format!("missing u64 field '{key}'")))
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+fn parse_json(input: &str) -> Result<JsonValue, String> {
+    let mut p = JsonParser {
+        bytes: input.as_bytes(),
+        pos: 0,
+    };
+    let v = p.parse_value(0)?;
+    p.skip_ws();
+    if p.pos != p.bytes.len() {
+        return Err("trailing bytes".to_string());
+    }
+    Ok(v)
+}
+
+impl<'a> JsonParser<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if depth > 32 {
+            return Err("max depth".to_string());
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(depth + 1),
+            Some(b'[') => self.parse_array(depth + 1),
+            Some(b'"') => self.parse_string().map(JsonValue::String),
+            Some(b't') if self.bytes[self.pos..].starts_with(b"true") => {
+                self.pos += 4;
+                Ok(JsonValue::Bool)
+            }
+            Some(b'f') if self.bytes[self.pos..].starts_with(b"false") => {
+                self.pos += 5;
+                Ok(JsonValue::Bool)
+            }
+            Some(b'n') if self.bytes[self.pos..].starts_with(b"null") => {
+                self.pos += 4;
+                Ok(JsonValue::Null)
+            }
+            Some(b'0'..=b'9') => self.parse_u64(),
+            _ => Err(format!("unexpected token at offset {}", self.pos)),
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, String> {
+        self.pos += 1;
+        self.skip_ws();
+        let mut map = BTreeMap::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonValue::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err("expected string key".to_string());
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err("expected ':'".to_string());
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            map.insert(key, val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Object(map));
+                }
+                _ => return Err("expected ',' or '}'".to_string()),
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
+        self.pos += 1;
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonValue::Array(items));
+        }
+        loop {
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Array(items));
+                }
+                _ => return Err("expected ',' or ']'".to_string()),
+            }
+        }
+    }
+
+    fn parse_u64(&mut self) -> Result<JsonValue, String> {
+        let start = self.pos;
+        while let Some(b'0'..=b'9') = self.peek() {
+            self.pos += 1;
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "bad utf8")?;
+        s.parse::<u64>()
+            .map(JsonValue::UInt)
+            .map_err(|e| format!("bad u64 '{s}': {e}"))
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let esc = self.peek().ok_or_else(|| "eof in escape".to_string())?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\x08'),
+                        b'f' => out.push('\x0c'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            if self.pos + 4 > self.bytes.len() {
+                                return Err("truncated \\u".to_string());
+                            }
+                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                                .map_err(|_| "bad utf8")?;
+                            self.pos += 4;
+                            let cp = u32::from_str_radix(hex, 16).map_err(|_| "bad hex")?;
+                            if let Some(ch) = char::from_u32(cp) {
+                                out.push(ch);
+                            }
+                        }
+                        _ => return Err("unknown escape".to_string()),
+                    }
+                }
+                c if c < 0x20 => return Err("unescaped control".to_string()),
+                _ => {
+                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                        .map_err(|_| "invalid utf8")?;
+                    let ch = rest.chars().next().ok_or("eof")?;
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+        Err("unterminated string".to_string())
+    }
+}

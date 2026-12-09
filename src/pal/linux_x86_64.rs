@@ -1,0 +1,950 @@
+//! `linux-x86_64` (`sysv-x86_64`) Platform Abstraction Layer backend.
+//!
+//! Key invariants (per `docs/PLATFORM_ABSTRACTION.md`):
+//! - Page size: **4 KiB** (`0x1000`).
+//! - Fixed guest mappings: `mmap(..., MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE)`
+//!   with exact-address verification (`CODE_BASE = 0x100000`).
+//! - Relocatable `W^X`: `[guard | RW usable pages | guard]` -> `mprotect(RX)`.
+//! - `pal_abi`: System V AMD64 C-ABI trampoline (`rdi, rsi, rdx, rcx, r8` -> `rax`),
+//!   explicitly clearing `DF` (`cld`) upon return.
+//! - `pal_trap`: `SA_SIGINFO | SA_ONSTACK` on a 128 KiB per-thread `sigaltstack` +
+//!   glibc `__sigsetjmp`/`siglongjmp` + per-thread watchdog via `pthread_kill(..., SIGUSR2)`.
+//! - `pal_fs`: `fsync(fd)` on data file and parent directory.
+
+use std::cell::UnsafeCell;
+use std::ffi::{c_char, c_void, CString};
+use std::mem::MaybeUninit;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::ptr;
+use std::sync::atomic::{compiler_fence, AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Once};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use super::posix_common::{
+    encode_isolated_ok_header, encode_isolated_setup_err_header, encode_isolated_trap_header,
+    isolated_parent_wait, raw_write_all, ISO_FLAG_FDS_CLOSED, ISO_FLAG_RLIMITS_APPLIED,
+    ISO_FLAG_SANDBOX_APPLIED,
+};
+use super::{
+    CodeRegion, HostCtx, IsolatedCallConfig, IsolatedCallOutcome, PalError, PalTargetInfo,
+    SlotEntryFn, TrapInfo, TrapKind, REGION_FLAG_FIXED, REGION_FLAG_GUARDED,
+};
+
+pub const PAGE_SIZE: usize = 4 * 1024; // 0x1000 (4 KiB)
+pub const MIN_FIXED_ADDR: usize = 0x10000; // 64 KiB (standard mmap_min_addr floor)
+pub const DEFAULT_CODE_BASE: usize = 0x10_0000; // 1 MiB (per docs/PLATFORM_ABSTRACTION.md)
+
+pub const TARGET_INFO: PalTargetInfo = PalTargetInfo {
+    pal_id: "linux-x86_64",
+    mukoz_routine_target: "x86_64/raw/sysv-x86_64/none",
+    mukoz_process_target: "x86_64/elf/sysv-x86_64/linux",
+    abi: "sysv-x86_64",
+    page_size: PAGE_SIZE,
+    min_fixed_addr: MIN_FIXED_ADDR,
+    default_code_base: DEFAULT_CODE_BASE,
+};
+
+// Constants matching Linux x86-64 / glibc ABI.
+pub const EINTR: i32 = 4;
+pub const EAGAIN: i32 = 11;
+pub const F_GETFL: i32 = 3;
+pub const F_SETFL: i32 = 4;
+pub const O_NONBLOCK: i32 = 0x800;
+pub type NfdsT = u64;
+
+const F_SETFD: i32 = 2;
+const FD_CLOEXEC: i32 = 1;
+const O_RDONLY: i32 = 0;
+const O_DIRECTORY: i32 = 0x1_0000;
+const O_CLOEXEC: i32 = 0x8_0000;
+
+const RLIMIT_CPU: i32 = 0;
+const RLIMIT_FSIZE: i32 = 1;
+const RLIMIT_CORE: i32 = 4;
+const RLIMIT_NOFILE: i32 = 7;
+
+const PR_SET_SECCOMP: i32 = 22;
+const PR_SET_NO_NEW_PRIVS: i32 = 38;
+const SECCOMP_MODE_STRICT: usize = 1;
+const SC_OPEN_MAX: i32 = 4;
+
+const PROT_NONE: i32 = 0x0;
+const PROT_READ: i32 = 0x1;
+const PROT_WRITE: i32 = 0x2;
+const PROT_EXEC: i32 = 0x4;
+
+const MAP_PRIVATE: i32 = 0x02;
+const MAP_ANONYMOUS: i32 = 0x20;
+const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
+
+const SIGILL: i32 = 4;
+const SIGTRAP: i32 = 5;
+const SIGBUS: i32 = 7;
+const SIGFPE: i32 = 8;
+const SIGSEGV: i32 = 11;
+const SIGUSR2: i32 = 12;
+const SIGALRM: i32 = 14;
+const SIGSYS: i32 = 31;
+
+const SA_SIGINFO: i32 = 0x0000_0004;
+const SA_ONSTACK: i32 = 0x0800_0000;
+const SS_DISABLE: i32 = 0x0002;
+const SIG_DFL: usize = 0;
+const ALT_STACK_SIZE: usize = 128 * 1024;
+
+// Linux x86-64 glibc struct offsets:
+//   siginfo_t._sifields._sigfault.si_addr = 16
+//   ucontext_t.uc_mcontext.gregs[REG_RIP (16)] = 40 + 16 * 8 = 168
+const SIGINFO_SI_ADDR_OFFSET: usize = 16;
+const UCONTEXT_REG_RIP_OFFSET: usize = 40 + 16 * 8;
+
+type PthreadT = usize;
+type PthreadKey = u32;
+type SigSet = [u64; 16]; // 128 bytes in glibc
+
+// glibc x86-64 sigjmp_buf: __jmpbuf ([i64; 8]) + __mask_was_saved (i32 + pad) + __saved_mask (128B) = 200B
+type SigJmpBuf = [u64; 25];
+
+// glibc userspace `struct sigaction` on Linux x86-64 (152 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SigAction {
+    sa_sigaction: usize,
+    sa_mask: SigSet,
+    sa_flags: i32,
+    _pad: i32,
+    sa_restorer: usize,
+}
+
+// Linux `stack_t` on x86-64 (24 bytes): note ss_flags precedes ss_size!
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StackT {
+    ss_sp: *mut c_void,
+    ss_flags: i32,
+    _pad: i32,
+    ss_size: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RLimit {
+    rlim_cur: u64,
+    rlim_max: u64,
+}
+
+extern "C" {
+    fn __errno_location() -> *mut i32;
+    fn mmap(
+        addr: *mut c_void,
+        len: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> *mut c_void;
+    fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+    fn munmap(addr: *mut c_void, len: usize) -> i32;
+
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn fsync(fd: i32) -> i32;
+    fn open(path: *const c_char, oflag: i32, ...) -> i32;
+    fn close(fd: i32) -> i32;
+    fn pipe(fds: *mut i32) -> i32;
+    fn fork() -> i32;
+    fn sysconf(name: i32) -> isize;
+    fn setrlimit(resource: i32, rlp: *const RLimit) -> i32;
+    fn clearenv() -> i32;
+    fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+
+    fn sigaction(sig: i32, act: *const SigAction, oact: *mut SigAction) -> i32;
+    fn sigaltstack(ss: *const StackT, oss: *mut StackT) -> i32;
+    fn __sigsetjmp(env: *mut SigJmpBuf, savemask: i32) -> i32;
+    fn siglongjmp(env: *mut SigJmpBuf, val: i32) -> !;
+
+    fn pthread_self() -> PthreadT;
+    fn pthread_kill(thread: PthreadT, sig: i32) -> i32;
+    fn pthread_key_create(
+        key: *mut PthreadKey,
+        destructor: Option<unsafe extern "C" fn(*mut c_void)>,
+    ) -> i32;
+    fn pthread_setspecific(key: PthreadKey, value: *const c_void) -> i32;
+    fn pthread_getspecific(key: PthreadKey) -> *mut c_void;
+}
+
+#[inline]
+pub fn last_errno() -> i32 {
+    unsafe { *__errno_location() }
+}
+
+fn round_up_page(size: usize) -> Result<usize, PalError> {
+    let min_size = size.max(1);
+    let rem = min_size % PAGE_SIZE;
+    if rem == 0 {
+        Ok(min_size)
+    } else {
+        min_size
+            .checked_add(PAGE_SIZE - rem)
+            .ok_or(PalError::InvalidArgument("size overflow"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// pal_mem
+// ---------------------------------------------------------------------------
+
+pub fn mem_alloc_rw(hint_addr: usize, size: usize) -> Result<CodeRegion, PalError> {
+    let usable_size = round_up_page(size)?;
+
+    if hint_addr != 0 {
+        if hint_addr < MIN_FIXED_ADDR {
+            return Err(PalError::AddressBelowMin {
+                addr: hint_addr,
+                min: MIN_FIXED_ADDR,
+            });
+        }
+        if !hint_addr.is_multiple_of(PAGE_SIZE) {
+            return Err(PalError::InvalidArgument(
+                "hint_addr must be aligned to 4 KiB page size on linux-x86_64",
+            ));
+        }
+
+        let ptr = unsafe {
+            mmap(
+                hint_addr as *mut c_void,
+                usable_size,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        if ptr == usize::MAX as *mut c_void {
+            return Err(PalError::FixedPlacementFailed {
+                addr: hint_addr,
+                code: last_errno(),
+            });
+        }
+        // Defense-in-depth on kernels < 4.17 that ignore MAP_FIXED_NOREPLACE.
+        if ptr as usize != hint_addr {
+            unsafe {
+                let _ = munmap(ptr, usable_size);
+            }
+            return Err(PalError::FixedPlacementFailed {
+                addr: hint_addr,
+                code: 17, // EEXIST
+            });
+        }
+
+        return Ok(CodeRegion::from_raw(
+            ptr as *mut u8,
+            usable_size,
+            ptr as *mut u8,
+            usable_size,
+            REGION_FLAG_FIXED,
+        ));
+    }
+
+    // Relocatable: allocate [4 KiB guard | RW usable pages | 4 KiB guard].
+    let total = usable_size
+        .checked_add(2 * PAGE_SIZE)
+        .ok_or(PalError::InvalidArgument("guarded allocation size overflow"))?;
+    let raw = unsafe {
+        mmap(
+            ptr::null_mut(),
+            total,
+            PROT_NONE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if raw == usize::MAX as *mut c_void {
+        return Err(PalError::OsError {
+            op: "mmap(PROT_NONE)",
+            errno: last_errno(),
+        });
+    }
+
+    let base = unsafe { (raw as *mut u8).add(PAGE_SIZE) };
+    let rc = unsafe { mprotect(base as *mut c_void, usable_size, PROT_READ | PROT_WRITE) };
+    if rc != 0 {
+        let errno = last_errno();
+        unsafe {
+            let _ = munmap(raw, total);
+        }
+        return Err(PalError::OsError {
+            op: "mprotect(RW)",
+            errno,
+        });
+    }
+
+    Ok(CodeRegion::from_raw(
+        base,
+        usable_size,
+        raw as *mut u8,
+        total,
+        REGION_FLAG_GUARDED,
+    ))
+}
+
+pub fn mem_write(region: &mut CodeRegion, offset: usize, bytes: &[u8]) -> Result<(), PalError> {
+    if !region.is_writable() || region.is_executable() {
+        return Err(PalError::NotWritable);
+    }
+    let end = offset
+        .checked_add(bytes.len())
+        .ok_or(PalError::OutOfBounds {
+            offset,
+            len: bytes.len(),
+            capacity: region.size(),
+        })?;
+    if end > region.size() {
+        return Err(PalError::OutOfBounds {
+            offset,
+            len: bytes.len(),
+            capacity: region.size(),
+        });
+    }
+    if bytes.is_empty() {
+        return Ok(());
+    }
+
+    unsafe {
+        let dst = region.base_mut().add(offset);
+        ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+    }
+    Ok(())
+}
+
+pub fn mem_seal_rx(region: &mut CodeRegion) -> Result<(), PalError> {
+    if !region.is_writable() || region.is_executable() {
+        return Err(PalError::NotWritable);
+    }
+    let base = region.base_mut();
+    if base.is_null() {
+        return Err(PalError::InvalidArgument("cannot seal freed region"));
+    }
+
+    let rc = unsafe { mprotect(base as *mut c_void, region.size(), PROT_READ | PROT_EXEC) };
+    if rc != 0 {
+        return Err(PalError::OsError {
+            op: "mprotect(RX)",
+            errno: last_errno(),
+        });
+    }
+
+    region.mark_sealed();
+    Ok(())
+}
+
+pub fn mem_free(region: &mut CodeRegion) -> Result<(), PalError> {
+    let (alloc_base, alloc_size, _flags) = region.take_alloc();
+    if alloc_base.is_null() || alloc_size == 0 {
+        return Ok(());
+    }
+
+    let rc = unsafe { munmap(alloc_base as *mut c_void, alloc_size) };
+    if rc != 0 {
+        return Err(PalError::OsError {
+            op: "munmap",
+            errno: last_errno(),
+        });
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// pal_abi
+// ---------------------------------------------------------------------------
+
+/// `sysv-x86_64` C-ABI trampoline (`rdi, rsi, rdx, rcx, r8` -> `rax`).
+/// Clears x86 `DF` (direction flag) on return per `docs/PLATFORM_ABSTRACTION.md`.
+#[inline(never)]
+pub unsafe fn abi_call_trampoline(
+    entry: SlotEntryFn,
+    ctx: *mut HostCtx,
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    compiler_fence(Ordering::SeqCst);
+    let ret = entry(ctx, in_ptr, in_len, out_ptr, out_cap);
+    core::arch::asm!("cld", options(nomem, nostack));
+    compiler_fence(Ordering::SeqCst);
+    ret
+}
+
+// ---------------------------------------------------------------------------
+// pal_trap
+// ---------------------------------------------------------------------------
+
+static TRAP_INIT: Once = Once::new();
+static TRAP_TLS_KEY: AtomicU32 = AtomicU32::new(0);
+
+#[repr(C)]
+struct TrapFrame {
+    jmp_buf: SigJmpBuf,
+    active: AtomicBool,
+    trap_kind: AtomicU32,
+    fault_addr: AtomicUsize,
+    fault_pc: AtomicUsize,
+    prev: *mut TrapFrame,
+}
+
+struct AltStackGuard {
+    buf: *mut u8,
+    len: usize,
+}
+
+impl AltStackGuard {
+    fn install() -> Self {
+        let mut v = vec![0u8; ALT_STACK_SIZE].into_boxed_slice();
+        let ptr = v.as_mut_ptr();
+        let len = v.len();
+        std::mem::forget(v);
+
+        let ss = StackT {
+            ss_sp: ptr as *mut c_void,
+            ss_flags: 0,
+            _pad: 0,
+            ss_size: len,
+        };
+        let rc = unsafe { sigaltstack(&ss, ptr::null_mut()) };
+        debug_assert_eq!(rc, 0, "sigaltstack install failed");
+        Self { buf: ptr, len }
+    }
+}
+
+impl Drop for AltStackGuard {
+    fn drop(&mut self) {
+        let ss = StackT {
+            ss_sp: ptr::null_mut(),
+            ss_flags: SS_DISABLE,
+            _pad: 0,
+            ss_size: 0,
+        };
+        unsafe {
+            let _ = sigaltstack(&ss, ptr::null_mut());
+            let slice = ptr::slice_from_raw_parts_mut(self.buf, self.len);
+            drop(Box::from_raw(slice));
+        }
+    }
+}
+
+thread_local! {
+    static THREAD_ALT_STACK: AltStackGuard = AltStackGuard::install();
+}
+
+pub(crate) fn signal_to_trap_kind(sig: i32) -> TrapKind {
+    match sig {
+        SIGSEGV => TrapKind::Segv,
+        SIGBUS => TrapKind::Bus,
+        SIGILL | SIGSYS => TrapKind::Ill,
+        SIGFPE => TrapKind::Fpe,
+        SIGTRAP => TrapKind::Trap,
+        SIGUSR2 | SIGALRM => TrapKind::Timeout,
+        _ => TrapKind::None,
+    }
+}
+
+unsafe fn extract_fault_addr(sig: i32, info: *const c_void) -> usize {
+    if sig == SIGUSR2 || info.is_null() {
+        return 0;
+    }
+    let ptr = (info as *const u8).add(SIGINFO_SI_ADDR_OFFSET) as *const usize;
+    ptr::read_unaligned(ptr)
+}
+
+unsafe fn extract_fault_pc(ucontext: *const c_void) -> usize {
+    if ucontext.is_null() {
+        return 0;
+    }
+    let rip_ptr = (ucontext as *const u8).add(UCONTEXT_REG_RIP_OFFSET) as *const u64;
+    ptr::read_unaligned(rip_ptr) as usize
+}
+
+unsafe extern "C" fn trap_signal_handler(
+    sig: i32,
+    info: *const c_void,
+    ucontext: *const c_void,
+) {
+    let key: PthreadKey = TRAP_TLS_KEY.load(Ordering::Acquire);
+    let frame_ptr = pthread_getspecific(key) as *mut TrapFrame;
+
+    if !frame_ptr.is_null() {
+        let frame = &mut *frame_ptr;
+        if frame
+            .active
+            .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let kind = signal_to_trap_kind(sig);
+            let fault_addr = extract_fault_addr(sig, info);
+            let fault_pc = extract_fault_pc(ucontext);
+
+            frame.trap_kind.store(kind as u32, Ordering::SeqCst);
+            frame.fault_addr.store(fault_addr, Ordering::SeqCst);
+            frame.fault_pc.store(fault_pc, Ordering::SeqCst);
+
+            siglongjmp(&mut frame.jmp_buf as *mut SigJmpBuf, 1);
+        }
+    }
+
+    if sig == SIGUSR2 {
+        return;
+    }
+
+    let dfl = SigAction {
+        sa_sigaction: SIG_DFL,
+        sa_mask: [0u64; 16],
+        sa_flags: 0,
+        _pad: 0,
+        sa_restorer: 0,
+    };
+    let _ = sigaction(sig, &dfl, ptr::null_mut());
+}
+
+fn ensure_trap_runtime_initialized() {
+    TRAP_INIT.call_once(|| {
+        let mut key: PthreadKey = 0;
+        let kr = unsafe { pthread_key_create(&mut key, None) };
+        assert_eq!(kr, 0, "pthread_key_create failed");
+        TRAP_TLS_KEY.store(key, Ordering::Release);
+
+        let act = SigAction {
+            sa_sigaction: trap_signal_handler as *const () as usize,
+            sa_mask: [0u64; 16],
+            sa_flags: SA_SIGINFO | SA_ONSTACK,
+            _pad: 0,
+            sa_restorer: 0,
+        };
+        for sig in [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGUSR2] {
+            let rc = unsafe { sigaction(sig, &act, ptr::null_mut()) };
+            assert_eq!(rc, 0, "sigaction install failed for signal {sig}");
+        }
+    });
+
+    THREAD_ALT_STACK.with(|_| {});
+}
+
+#[inline(never)]
+unsafe fn invoke_trapped<F, T>(
+    frame: *mut TrapFrame,
+    timeout_ms: u64,
+    watchdog_state: &Arc<(Mutex<bool>, Condvar)>,
+    watchdog_handle: *mut Option<JoinHandle<()>>,
+    f_slot: *mut Option<F>,
+    out_slot: *mut MaybeUninit<T>,
+) where
+    F: FnOnce() -> T,
+{
+    if timeout_ms > 0 {
+        let target_tid = pthread_self();
+        let state = Arc::clone(watchdog_state);
+        let handle = thread::spawn(move || {
+            let (lock, cvar) = &*state;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut guard, _) = cvar
+                .wait_timeout_while(guard, Duration::from_millis(timeout_ms), |done| !*done)
+                .unwrap_or_else(|e| e.into_inner());
+            while !*guard {
+                drop(guard);
+                let _ = pthread_kill(target_tid, SIGUSR2);
+                let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (g2, _) = cvar
+                    .wait_timeout_while(g, Duration::from_millis(5), |done| !*done)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = g2;
+            }
+        });
+        ptr::write_volatile(watchdog_handle, Some(handle));
+    }
+
+    (*frame).active.store(true, Ordering::SeqCst);
+    compiler_fence(Ordering::SeqCst);
+
+    let f = (*f_slot).take().expect("trapped closure present");
+    let val = f();
+
+    compiler_fence(Ordering::SeqCst);
+    (*frame).active.store(false, Ordering::SeqCst);
+    (*out_slot).write(val);
+}
+
+#[inline(never)]
+pub fn trap_run<F, T>(timeout_ms: u64, f: F) -> Result<T, TrapInfo>
+where
+    F: FnOnce() -> T,
+{
+    ensure_trap_runtime_initialized();
+
+    let key: PthreadKey = TRAP_TLS_KEY.load(Ordering::Acquire);
+    let prev = unsafe { pthread_getspecific(key) as *mut TrapFrame };
+
+    let mut frame = Box::new(TrapFrame {
+        jmp_buf: [0u64; 25],
+        active: AtomicBool::new(false),
+        trap_kind: AtomicU32::new(TrapKind::None as u32),
+        fault_addr: AtomicUsize::new(0),
+        fault_pc: AtomicUsize::new(0),
+        prev,
+    });
+    let frame_ptr: *mut TrapFrame = &mut *frame;
+
+    let watchdog_state = Arc::new((Mutex::new(false), Condvar::new()));
+    let watchdog_handle = UnsafeCell::new(None::<JoinHandle<()>>);
+    let mut f_slot = Some(f);
+    let mut out_slot = MaybeUninit::<T>::uninit();
+
+    unsafe {
+        let rc = pthread_setspecific(key, frame_ptr as *const c_void);
+        assert_eq!(rc, 0, "pthread_setspecific failed");
+    }
+
+    compiler_fence(Ordering::SeqCst);
+    let jumped = unsafe { __sigsetjmp(&mut (*frame_ptr).jmp_buf as *mut SigJmpBuf, 1) };
+    compiler_fence(Ordering::SeqCst);
+
+    if jumped == 0 {
+        unsafe {
+            invoke_trapped(
+                frame_ptr,
+                timeout_ms,
+                &watchdog_state,
+                watchdog_handle.get(),
+                &mut f_slot,
+                &mut out_slot,
+            );
+        }
+    }
+
+    unsafe {
+        (*frame_ptr).active.store(false, Ordering::SeqCst);
+        let _ = pthread_setspecific(key, (*frame_ptr).prev as *const c_void);
+    }
+
+    {
+        let (lock, cvar) = &*watchdog_state;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        cvar.notify_all();
+    }
+    if let Some(handle) = unsafe { (*watchdog_handle.get()).take() } {
+        let _ = handle.join();
+    }
+
+    if jumped == 0 {
+        Ok(unsafe { out_slot.assume_init() })
+    } else {
+        let kind = TrapKind::from_u32(frame.trap_kind.load(Ordering::SeqCst));
+        let fault_addr = frame.fault_addr.load(Ordering::SeqCst);
+        let fault_pc = frame.fault_pc.load(Ordering::SeqCst);
+        Err(TrapInfo {
+            kind,
+            fault_addr,
+            fault_pc,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// pal_fs helpers
+// ---------------------------------------------------------------------------
+
+pub fn sync_fd(fd: i32) -> Result<(), PalError> {
+    let rc = unsafe { fsync(fd) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(PalError::OsError {
+            op: "fsync",
+            errno: last_errno(),
+        })
+    }
+}
+
+pub fn sync_parent_dir(path: &Path) -> Result<(), PalError> {
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let cpath = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| PalError::InvalidArgument("directory path contains NUL byte"))?;
+    let fd = unsafe { open(cpath.as_ptr(), O_RDONLY | O_DIRECTORY | O_CLOEXEC) };
+    if fd < 0 {
+        return Err(PalError::OsError {
+            op: "open(parent dir)",
+            errno: last_errno(),
+        });
+    }
+    let res = sync_fd(fd);
+    unsafe {
+        let _ = close(fd);
+    }
+    res
+}
+
+// ---------------------------------------------------------------------------
+// pal_trap::isolated_call — OS-isolated forked worker + SECCOMP_MODE_STRICT
+// ---------------------------------------------------------------------------
+
+static ISOLATED_CHILD_PIPE_FD: AtomicI32 = AtomicI32::new(-1);
+
+/// Raw Linux x86-64 `SYS_exit` (60) — required under `SECCOMP_MODE_STRICT` because
+/// glibc `_exit` invokes `exit_group` (231), which strict seccomp kills with SIGKILL.
+#[inline(always)]
+unsafe fn raw_sys_exit(code: usize) -> ! {
+    core::arch::asm!(
+        "syscall",
+        in("rax") 60usize,
+        in("rdi") code,
+        options(noreturn)
+    )
+}
+
+unsafe extern "C" fn isolated_child_trap_handler(
+    sig: i32,
+    info: *const c_void,
+    ucontext: *const c_void,
+) {
+    let fd = ISOLATED_CHILD_PIPE_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let kind = signal_to_trap_kind(sig);
+        let fault_addr = extract_fault_addr(sig, info);
+        let fault_pc = extract_fault_pc(ucontext);
+        let hdr = encode_isolated_trap_header(kind, fault_addr, fault_pc);
+        raw_write_all(fd, &hdr);
+    }
+    raw_sys_exit(0);
+}
+
+unsafe fn child_close_fds_except(keep_fd: i32) -> bool {
+    let max_fd = sysconf(SC_OPEN_MAX).clamp(64, 4096) as i32;
+    for fd in 0..max_fd {
+        if fd != keep_fd {
+            let _ = close(fd);
+        }
+    }
+    true
+}
+
+unsafe fn child_apply_rlimits(cpu_limit_secs: u64) -> bool {
+    let cpu = RLimit {
+        rlim_cur: cpu_limit_secs.max(1),
+        rlim_max: cpu_limit_secs.max(1),
+    };
+    let fsize = RLimit {
+        rlim_cur: 16 * 1024 * 1024,
+        rlim_max: 16 * 1024 * 1024,
+    };
+    let nofile = RLimit {
+        rlim_cur: 64,
+        rlim_max: 64,
+    };
+    let core = RLimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    setrlimit(RLIMIT_CPU, &cpu) == 0
+        && setrlimit(RLIMIT_FSIZE, &fsize) == 0
+        && setrlimit(RLIMIT_NOFILE, &nofile) == 0
+        && setrlimit(RLIMIT_CORE, &core) == 0
+}
+
+pub fn isolated_call(
+    code_bytes: &[u8],
+    input: &[u8],
+    out_cap: usize,
+    cfg: &IsolatedCallConfig,
+) -> Result<Result<IsolatedCallOutcome, TrapInfo>, PalError> {
+    if code_bytes.is_empty() {
+        return Err(PalError::InvalidArgument(
+            "isolated_call requires non-empty code_bytes",
+        ));
+    }
+
+    let effective_out_cap = out_cap.min(cfg.max_output_bytes);
+    let mut fds = [-1i32; 2];
+    if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(PalError::OsError {
+            op: "pipe(isolated_call)",
+            errno: last_errno(),
+        });
+    }
+    let pipe_rd = fds[0];
+    let pipe_wr = fds[1];
+
+    unsafe {
+        let _ = fcntl(pipe_rd, F_SETFD, FD_CLOEXEC);
+        let _ = fcntl(pipe_wr, F_SETFD, FD_CLOEXEC);
+    }
+
+    let pid = unsafe { fork() };
+    if pid < 0 {
+        let errno = last_errno();
+        unsafe {
+            let _ = close(pipe_rd);
+            let _ = close(pipe_wr);
+        }
+        return Err(PalError::OsError {
+            op: "fork(isolated_call)",
+            errno,
+        });
+    }
+
+    if pid == 0 {
+        unsafe {
+            let _ = close(pipe_rd);
+            let fds_closed = child_close_fds_except(pipe_wr);
+            let _ = clearenv();
+            let rlimits_applied = child_apply_rlimits(cfg.cpu_limit_secs);
+
+            // 1. Allocate guarded W^X code pages (4 KiB granularity) before seccomp.
+            let usable_code = match round_up_page(code_bytes.len()) {
+                Ok(sz) => sz,
+                Err(_) => {
+                    let hdr = encode_isolated_setup_err_header(1, 22);
+                    raw_write_all(pipe_wr, &hdr);
+                    raw_sys_exit(0);
+                }
+            };
+            let total_code = usable_code + 2 * PAGE_SIZE;
+            let raw_code = mmap(
+                ptr::null_mut(),
+                total_code,
+                PROT_NONE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            if raw_code == usize::MAX as *mut c_void {
+                let hdr = encode_isolated_setup_err_header(1, last_errno());
+                raw_write_all(pipe_wr, &hdr);
+                raw_sys_exit(0);
+            }
+            let code_base = (raw_code as *mut u8).add(PAGE_SIZE);
+            if mprotect(code_base as *mut c_void, usable_code, PROT_READ | PROT_WRITE) != 0 {
+                let hdr = encode_isolated_setup_err_header(1, last_errno());
+                raw_write_all(pipe_wr, &hdr);
+                raw_sys_exit(0);
+            }
+            ptr::copy_nonoverlapping(code_bytes.as_ptr(), code_base, code_bytes.len());
+            if mprotect(code_base as *mut c_void, usable_code, PROT_READ | PROT_EXEC) != 0 {
+                let hdr = encode_isolated_setup_err_header(2, last_errno());
+                raw_write_all(pipe_wr, &hdr);
+                raw_sys_exit(0);
+            }
+
+            // 2. Allocate output buffer via raw mmap before seccomp.
+            let out_ptr: *mut u8 = if effective_out_cap > 0 {
+                let out_pages = match round_up_page(effective_out_cap) {
+                    Ok(sz) => sz,
+                    Err(_) => {
+                        let hdr = encode_isolated_setup_err_header(1, 22);
+                        raw_write_all(pipe_wr, &hdr);
+                        raw_sys_exit(0);
+                    }
+                };
+                let p = mmap(
+                    ptr::null_mut(),
+                    out_pages,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    -1,
+                    0,
+                );
+                if p == usize::MAX as *mut c_void {
+                    let hdr = encode_isolated_setup_err_header(1, last_errno());
+                    raw_write_all(pipe_wr, &hdr);
+                    raw_sys_exit(0);
+                }
+                p as *mut u8
+            } else {
+                ptr::null_mut()
+            };
+
+            // 3. Install 128 KiB sigaltstack + SA_ONSTACK trap handlers before seccomp.
+            let alt_mem = mmap(
+                ptr::null_mut(),
+                ALT_STACK_SIZE,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            if alt_mem != usize::MAX as *mut c_void {
+                let ss = StackT {
+                    ss_sp: alt_mem,
+                    ss_flags: 0,
+                    _pad: 0,
+                    ss_size: ALT_STACK_SIZE,
+                };
+                let _ = sigaltstack(&ss, ptr::null_mut());
+            }
+            ISOLATED_CHILD_PIPE_FD.store(pipe_wr, Ordering::Release);
+            let act = SigAction {
+                sa_sigaction: isolated_child_trap_handler as *const () as usize,
+                sa_mask: [0u64; 16],
+                sa_flags: SA_SIGINFO | SA_ONSTACK,
+                _pad: 0,
+                sa_restorer: 0,
+            };
+            for sig in [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGALRM] {
+                let _ = sigaction(sig, &act, ptr::null_mut());
+            }
+
+            // 4. Enter SECCOMP_MODE_STRICT (read/write/SYS_exit/rt_sigreturn only).
+            let nnp_ok = prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0;
+            let sc_ok = nnp_ok && prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT, 0, 0, 0) == 0;
+            if !sc_ok && cfg.require_sandbox {
+                let hdr = encode_isolated_setup_err_header(3, last_errno());
+                raw_write_all(pipe_wr, &hdr);
+                raw_sys_exit(0);
+            }
+
+            // 5. Invoke sealed peripheral via sysv-x86_64 C-ABI trampoline (clears DF on return).
+            let entry: SlotEntryFn = std::mem::transmute::<*const u8, SlotEntryFn>(code_base);
+            let in_ptr = if input.is_empty() {
+                ptr::null()
+            } else {
+                input.as_ptr()
+            };
+            let status = abi_call_trampoline(
+                entry,
+                ptr::null_mut(),
+                in_ptr,
+                input.len(),
+                out_ptr,
+                effective_out_cap,
+            );
+
+            // 6. Write OK frame + output bytes over pipe and exit via raw SYS_exit(0).
+            let mut flags = 0u8;
+            if sc_ok {
+                flags |= ISO_FLAG_SANDBOX_APPLIED;
+            }
+            if fds_closed {
+                flags |= ISO_FLAG_FDS_CLOSED;
+            }
+            if rlimits_applied {
+                flags |= ISO_FLAG_RLIMITS_APPLIED;
+            }
+            let hdr = encode_isolated_ok_header(status, effective_out_cap as u32, flags);
+            raw_write_all(pipe_wr, &hdr);
+            if effective_out_cap > 0 && !out_ptr.is_null() {
+                let out_slice = std::slice::from_raw_parts(out_ptr, effective_out_cap);
+                raw_write_all(pipe_wr, out_slice);
+            }
+            raw_sys_exit(0);
+        }
+    }
+
+    unsafe {
+        let _ = close(pipe_wr);
+    }
+    isolated_parent_wait(pid, pipe_rd, effective_out_cap, cfg, "seccomp_strict")
+}

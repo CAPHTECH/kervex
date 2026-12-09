@@ -1,0 +1,427 @@
+//! Immutable Micro-Supervisor CLI for Kervex Twin Core (A/B Core Handoff).
+//!
+//! Deliberately minimal, zero-LLM-dependency binary owning ONLY Twin Core A/B state,
+//! preflight gating (`self-test` + optional `ssh-keygen -Y verify`), pre-exec TOCTOU
+//! SHA-256 verification, boot readiness watchdogs, atomic promotion, and deterministic
+//! rollback to the last-known-good Core slot.
+
+use std::env;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use kervex::twin::{
+    CoreAttestationSpec, CoreSlotRecord, PreflightPolicy, SuperviseOutcome, TwinCoreState,
+    TwinSupervisor, DEFAULT_BOOT_TIMEOUT_MS, DEFAULT_CORE_ATTESTATION_NAMESPACE,
+    DEFAULT_SELF_TEST_TIMEOUT_MS,
+};
+
+const USAGE: &str = "\
+kervex-supervisor — Immutable Micro-Supervisor for Kervex Twin Core (A/B)
+
+USAGE:
+  kervex-supervisor init --state-dir <dir> --core-bin <path> [--desc <text>]
+  kervex-supervisor status --state-dir <dir>
+  kervex-supervisor stage --state-dir <dir> --candidate <path> [--desc <text>]
+                          [--skip-self-test] [--self-test-timeout-ms <ms>]
+                          [--attest-sig <sig> --allowed-signers <file> --signer <id>
+                           [--attest-namespace <ns>]]
+  kervex-supervisor launch --state-dir <dir> [--boot-timeout-ms <ms>] [--] [core-args...]
+  kervex-supervisor rollback --state-dir <dir>
+  kervex-supervisor journal --state-dir <dir> [--limit <n>]
+  kervex-supervisor --help";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match run(&args) {
+        Ok(code) => ExitCode::from(code),
+        Err(err) => {
+            eprintln!("kervex-supervisor error: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run(args: &[String]) -> Result<u8, String> {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        eprintln!("{USAGE}");
+        return Ok(2);
+    };
+
+    match cmd {
+        "--help" | "-h" | "help" => {
+            println!("{USAGE}");
+            Ok(0)
+        }
+        "init" => cmd_init(&args[1..]),
+        "status" => cmd_status(&args[1..]),
+        "stage" => cmd_stage(&args[1..]),
+        "launch" => cmd_launch(&args[1..]),
+        "rollback" => cmd_rollback(&args[1..]),
+        "journal" => cmd_journal(&args[1..]),
+        other => Err(format!("unknown subcommand `{other}`\n\n{USAGE}")),
+    }
+}
+
+fn next_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("{flag} requires a value"))
+}
+
+fn parse_u64(raw: &str, flag: &str) -> Result<u64, String> {
+    raw.parse::<u64>()
+        .map_err(|_| format!("{flag} expects a non-negative integer, got `{raw}`"))
+}
+
+fn parse_usize(raw: &str, flag: &str) -> Result<usize, String> {
+    raw.parse::<usize>()
+        .map_err(|_| format!("{flag} expects a non-negative integer, got `{raw}`"))
+}
+
+fn cmd_init(args: &[String]) -> Result<u8, String> {
+    let mut state_dir: Option<PathBuf> = None;
+    let mut core_bin: Option<PathBuf> = None;
+    let mut desc = "initial core".to_string();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return Ok(0);
+            }
+            "--state-dir" => state_dir = Some(PathBuf::from(next_value(args, &mut i, "--state-dir")?)),
+            "--core-bin" => core_bin = Some(PathBuf::from(next_value(args, &mut i, "--core-bin")?)),
+            "--desc" => desc = next_value(args, &mut i, "--desc")?.to_string(),
+            other => return Err(format!("unknown option for init: `{other}`")),
+        }
+        i += 1;
+    }
+
+    let state_dir = state_dir.ok_or("init requires --state-dir <dir>")?;
+    let core_bin = core_bin.ok_or("init requires --core-bin <path>")?;
+
+    let sup = TwinSupervisor::init(&state_dir, &core_bin, &desc)
+        .map_err(|e| e.to_string())?;
+    let st = sup.status();
+    let rec = st
+        .active_record()
+        .ok_or("active slot record missing after init")?;
+
+    println!("Twin Core initialized:");
+    println!("  state_dir:  {}", sup.state_dir().display());
+    println!("  active:     slot {} (gen {})", st.active_slot, rec.generation);
+    println!("  binary:     {}", rec.binary_path.display());
+    println!("  sha256:     {}", rec.sha256);
+    println!("  desc:       {}", rec.description);
+    Ok(0)
+}
+
+fn cmd_status(args: &[String]) -> Result<u8, String> {
+    let mut state_dir: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return Ok(0);
+            }
+            "--state-dir" => state_dir = Some(PathBuf::from(next_value(args, &mut i, "--state-dir")?)),
+            other => return Err(format!("unknown option for status: `{other}`")),
+        }
+        i += 1;
+    }
+
+    let state_dir = state_dir.ok_or("status requires --state-dir <dir>")?;
+    let sup = TwinSupervisor::open(&state_dir).map_err(|e| e.to_string())?;
+    print_status(sup.state_dir(), sup.status());
+    Ok(0)
+}
+
+fn print_status(state_dir: &std::path::Path, st: &TwinCoreState) {
+    println!("Kervex Twin Core Status");
+    println!("  state_dir:        {}", state_dir.display());
+    println!("  active_slot:      {}", st.active_slot);
+    println!(
+        "  pending_slot:     {}",
+        st.pending_slot
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "none".to_string())
+    );
+    println!("  total_promotions: {}", st.total_promotions);
+    println!("  total_rollbacks:  {}", st.total_rollbacks);
+    println!("  last_event:       {}", st.last_event);
+    print_slot("slot_a", st.slot_a.as_ref());
+    print_slot("slot_b", st.slot_b.as_ref());
+}
+
+fn print_slot(label: &str, rec: Option<&CoreSlotRecord>) {
+    match rec {
+        Some(r) => {
+            println!("  {label}:");
+            println!("    generation:   {}", r.generation);
+            println!("    binary_path:  {}", r.binary_path.display());
+            println!("    sha256:       {}", r.sha256);
+            println!("    staged_ms:    {}", r.staged_at_unix_ms);
+            println!(
+                "    committed_ms: {}",
+                r.committed_at_unix_ms
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "uncommitted".to_string())
+            );
+            println!("    description:  {}", r.description);
+        }
+        None => println!("  {label}: empty"),
+    }
+}
+
+fn cmd_stage(args: &[String]) -> Result<u8, String> {
+    let mut state_dir: Option<PathBuf> = None;
+    let mut candidate: Option<PathBuf> = None;
+    let mut desc = "staged candidate".to_string();
+    let mut skip_self_test = false;
+    let mut self_test_timeout_ms = DEFAULT_SELF_TEST_TIMEOUT_MS;
+    let mut attest_sig: Option<PathBuf> = None;
+    let mut allowed_signers: Option<PathBuf> = None;
+    let mut signer: Option<String> = None;
+    let mut attest_namespace = DEFAULT_CORE_ATTESTATION_NAMESPACE.to_string();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return Ok(0);
+            }
+            "--state-dir" => state_dir = Some(PathBuf::from(next_value(args, &mut i, "--state-dir")?)),
+            "--candidate" => candidate = Some(PathBuf::from(next_value(args, &mut i, "--candidate")?)),
+            "--desc" => desc = next_value(args, &mut i, "--desc")?.to_string(),
+            "--skip-self-test" => skip_self_test = true,
+            "--self-test-timeout-ms" => {
+                let raw = next_value(args, &mut i, "--self-test-timeout-ms")?;
+                self_test_timeout_ms = parse_u64(raw, "--self-test-timeout-ms")?;
+            }
+            "--attest-sig" => {
+                attest_sig = Some(PathBuf::from(next_value(args, &mut i, "--attest-sig")?));
+            }
+            "--allowed-signers" => {
+                allowed_signers = Some(PathBuf::from(next_value(
+                    args,
+                    &mut i,
+                    "--allowed-signers",
+                )?));
+            }
+            "--signer" => signer = Some(next_value(args, &mut i, "--signer")?.to_string()),
+            "--attest-namespace" => {
+                attest_namespace = next_value(args, &mut i, "--attest-namespace")?.to_string();
+            }
+            other => return Err(format!("unknown option for stage: `{other}`")),
+        }
+        i += 1;
+    }
+
+    let state_dir = state_dir.ok_or("stage requires --state-dir <dir>")?;
+    let candidate = candidate.ok_or("stage requires --candidate <path>")?;
+
+    let attestation = match (attest_sig, allowed_signers, signer) {
+        (None, None, None) => None,
+        (Some(sig), Some(allowed), Some(id)) => {
+            Some(CoreAttestationSpec::new(sig, allowed, id).namespace(attest_namespace))
+        }
+        _ => {
+            return Err(
+                "attestation requires all three of --attest-sig, --allowed-signers, and --signer"
+                    .to_string(),
+            );
+        }
+    };
+
+    let mut policy = PreflightPolicy::default()
+        .run_self_test(!skip_self_test)
+        .self_test_timeout_ms(self_test_timeout_ms);
+    if let Some(att) = attestation {
+        policy = policy.attestation(att);
+    }
+
+    let mut sup = TwinSupervisor::open(&state_dir).map_err(|e| e.to_string())?;
+    let rec = sup
+        .stage_candidate(&candidate, &desc, &policy)
+        .map_err(|e| e.to_string())?;
+
+    println!("Twin Core candidate staged:");
+    println!("  pending:    slot {} (gen {})", rec.slot, rec.generation);
+    println!("  binary:     {}", rec.binary_path.display());
+    println!("  sha256:     {}", rec.sha256);
+    println!("  self_test:  {}", if skip_self_test { "skipped" } else { "passed" });
+    println!("  desc:       {}", rec.description);
+    Ok(0)
+}
+
+fn cmd_launch(args: &[String]) -> Result<u8, String> {
+    let mut state_dir: Option<PathBuf> = None;
+    let mut boot_timeout_ms = DEFAULT_BOOT_TIMEOUT_MS;
+    let mut core_args: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return Ok(0);
+            }
+            "--state-dir" => state_dir = Some(PathBuf::from(next_value(args, &mut i, "--state-dir")?)),
+            "--boot-timeout-ms" => {
+                let raw = next_value(args, &mut i, "--boot-timeout-ms")?;
+                boot_timeout_ms = parse_u64(raw, "--boot-timeout-ms")?;
+            }
+            "--" => {
+                core_args.extend_from_slice(&args[i + 1..]);
+                break;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown option for launch: `{other}` (use `--` before core flags)"
+                ));
+            }
+            _ => {
+                core_args.extend_from_slice(&args[i..]);
+                break;
+            }
+        }
+        i += 1;
+    }
+
+    let state_dir = state_dir.ok_or("launch requires --state-dir <dir>")?;
+    let mut sup = TwinSupervisor::open(&state_dir).map_err(|e| e.to_string())?;
+    let outcome = sup
+        .supervise_launch(&core_args, boot_timeout_ms)
+        .map_err(|e| e.to_string())?;
+
+    match outcome {
+        SuperviseOutcome::ActiveRan {
+            exit_code,
+            stdout,
+            stderr,
+            ..
+        } => {
+            forward_streams(&stdout, &stderr);
+            Ok(to_exit_u8(exit_code))
+        }
+        SuperviseOutcome::Promoted {
+            slot,
+            generation,
+            previous_slot,
+            exit_code,
+            stdout,
+            stderr,
+        } => {
+            forward_streams(&stdout, &stderr);
+            eprintln!(
+                "[kervex-supervisor] promoted slot {slot} (gen {generation}, previous slot {previous_slot})"
+            );
+            Ok(to_exit_u8(exit_code))
+        }
+        SuperviseOutcome::RolledBackToActive {
+            failed_slot,
+            active_slot,
+            active_generation,
+            failure_reason,
+            fallback_exit_code,
+            fallback_stdout,
+            fallback_stderr,
+        } => {
+            forward_streams(&fallback_stdout, &fallback_stderr);
+            eprintln!(
+                "[kervex-supervisor] rolled back failed candidate slot {failed_slot} ({failure_reason}); relaunched active slot {active_slot} (gen {active_generation})"
+            );
+            Ok(to_exit_u8(fallback_exit_code))
+        }
+    }
+}
+
+fn forward_streams(stdout: &str, stderr: &str) {
+    if !stdout.is_empty() {
+        let mut out = io::stdout().lock();
+        let _ = out.write_all(stdout.as_bytes());
+        let _ = out.flush();
+    }
+    if !stderr.is_empty() {
+        let mut err = io::stderr().lock();
+        let _ = err.write_all(stderr.as_bytes());
+        let _ = err.flush();
+    }
+}
+
+fn to_exit_u8(code: i32) -> u8 {
+    if (0..=255).contains(&code) {
+        code as u8
+    } else {
+        1
+    }
+}
+
+fn cmd_rollback(args: &[String]) -> Result<u8, String> {
+    let mut state_dir: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return Ok(0);
+            }
+            "--state-dir" => state_dir = Some(PathBuf::from(next_value(args, &mut i, "--state-dir")?)),
+            other => return Err(format!("unknown option for rollback: `{other}`")),
+        }
+        i += 1;
+    }
+
+    let state_dir = state_dir.ok_or("rollback requires --state-dir <dir>")?;
+    let mut sup = TwinSupervisor::open(&state_dir).map_err(|e| e.to_string())?;
+    let rec = sup.manual_rollback().map_err(|e| e.to_string())?;
+
+    println!("Twin Core rolled back:");
+    println!("  active:     slot {} (gen {})", rec.slot, rec.generation);
+    println!("  binary:     {}", rec.binary_path.display());
+    println!("  sha256:     {}", rec.sha256);
+    println!("  desc:       {}", rec.description);
+    Ok(0)
+}
+
+fn cmd_journal(args: &[String]) -> Result<u8, String> {
+    let mut state_dir: Option<PathBuf> = None;
+    let mut limit: Option<usize> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                return Ok(0);
+            }
+            "--state-dir" => state_dir = Some(PathBuf::from(next_value(args, &mut i, "--state-dir")?)),
+            "--limit" => {
+                let raw = next_value(args, &mut i, "--limit")?;
+                limit = Some(parse_usize(raw, "--limit")?);
+            }
+            other => return Err(format!("unknown option for journal: `{other}`")),
+        }
+        i += 1;
+    }
+
+    let state_dir = state_dir.ok_or("journal requires --state-dir <dir>")?;
+    let sup = TwinSupervisor::open(&state_dir).map_err(|e| e.to_string())?;
+    let events = sup.journal_events().map_err(|e| e.to_string())?;
+
+    let slice = match limit {
+        Some(n) if n < events.len() => &events[events.len() - n..],
+        _ => &events[..],
+    };
+    for line in slice {
+        println!("{line}");
+    }
+    Ok(0)
+}

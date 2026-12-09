@@ -1,0 +1,715 @@
+//! Trusted Core orchestrator for Kervex.
+//!
+//! Combines the immutable Trusted Computing Base components:
+//! - Host PAL target metadata (`PalTargetInfo`)
+//! - Crash-safe append-only `AuditJournal`
+//! - Atomic `SlotRegistry` with fault-contained dispatch and rollback
+//! - Fail-closed `VerificationGate` promotion (`verify_and_promote_slot`)
+//! - Pluggable `Box<dyn AgentBackend>` (defaulting to Codex App Server)
+
+use crate::agent::{
+    AgentBackend, AgentError, BackendDescriptor, BackendHealth, BackendRegistry, SynthesisRequest,
+    SynthesisResponse,
+};
+use crate::gate::{Admission, GateError, GateReport, GateRequest, VerificationGate};
+use crate::hostcall::HostcallContext;
+use crate::journal::{
+    is_valid_sha256_hex, normalize_sha256_hex, sha256_hex, AuditJournal, JournalError,
+    JournalEvent, JournalRecord,
+};
+use crate::pal::{
+    self, HostCtx, IsolatedCallConfig, IsolatedCallOutcome, IsolationStatus, PalTargetInfo,
+    SlotEntryFn,
+};
+use crate::regression::{append_suite_regression, RegressionError, RegressionValue};
+use crate::slot::{
+    DispatchError, GenerationId, SlotError, SlotGeneration, SlotRegistry, SlotStatus,
+};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const ZERO_SHA256: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Unified error type for Trusted Core orchestration operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreError {
+    Journal(JournalError),
+    Slot(SlotError),
+    Dispatch(DispatchError),
+    Agent(AgentError),
+    Gate(GateError),
+    Regression(RegressionError),
+    ToctouDigestMismatch { expected: String, actual: String },
+    Io(String),
+}
+
+impl fmt::Display for CoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CoreError::Journal(err) => write!(f, "journal error: {err}"),
+            CoreError::Slot(err) => write!(f, "slot error: {err}"),
+            CoreError::Dispatch(err) => write!(f, "dispatch error: {err}"),
+            CoreError::Agent(err) => write!(f, "agent error: {err}"),
+            CoreError::Gate(err) => write!(f, "verification gate error: {err}"),
+            CoreError::Regression(err) => write!(f, "regression capture error: {err}"),
+            CoreError::ToctouDigestMismatch { expected, actual } => write!(
+                f,
+                "TOCTOU artifact SHA-256 mismatch before W^X staging: expected={expected}, actual={actual}"
+            ),
+            CoreError::Io(msg) => write!(f, "I/O error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CoreError {}
+
+impl From<JournalError> for CoreError {
+    fn from(err: JournalError) -> Self {
+        CoreError::Journal(err)
+    }
+}
+
+impl From<SlotError> for CoreError {
+    fn from(err: SlotError) -> Self {
+        CoreError::Slot(err)
+    }
+}
+
+impl From<DispatchError> for CoreError {
+    fn from(err: DispatchError) -> Self {
+        CoreError::Dispatch(err)
+    }
+}
+
+impl From<AgentError> for CoreError {
+    fn from(err: AgentError) -> Self {
+        CoreError::Agent(err)
+    }
+}
+
+impl From<GateError> for CoreError {
+    fn from(err: GateError) -> Self {
+        CoreError::Gate(err)
+    }
+}
+
+impl From<RegressionError> for CoreError {
+    fn from(err: RegressionError) -> Self {
+        CoreError::Regression(err)
+    }
+}
+
+/// Outcome of a successful fail-closed [`TrustedCore::verify_and_promote_slot`] call.
+#[derive(Debug, Clone)]
+pub struct PromotionResult {
+    pub slot_id: String,
+    pub generation: Arc<SlotGeneration>,
+    pub status: SlotStatus,
+    pub report: GateReport,
+    pub verification_record: JournalRecord,
+}
+
+/// Minimal agent-immutable Trusted Core runtime.
+pub struct TrustedCore {
+    target: PalTargetInfo,
+    journal: Arc<AuditJournal>,
+    slots: SlotRegistry,
+    backend_registry: BackendRegistry,
+    agent: Box<dyn AgentBackend>,
+}
+
+impl TrustedCore {
+    /// Initialize a `TrustedCore` persisted under `state_dir` using the default
+    /// synthesis agent backend (**Codex App Server**).
+    pub fn new(state_dir: impl AsRef<Path>) -> Result<Self, CoreError> {
+        let backend_registry = BackendRegistry::new();
+        let agent = backend_registry.create_default();
+        Self::with_registry_and_backend(state_dir, backend_registry, agent)
+    }
+
+    /// Initialize a `TrustedCore` with an explicit [`AgentBackend`] implementation.
+    pub fn with_backend(
+        state_dir: impl AsRef<Path>,
+        agent: Box<dyn AgentBackend>,
+    ) -> Result<Self, CoreError> {
+        Self::with_registry_and_backend(state_dir, BackendRegistry::new(), agent)
+    }
+
+    /// Initialize a `TrustedCore` selecting a backend by name or alias
+    /// (`"codex"`, `"codex-app-server"`, `"claude"`, `"claude-code"`, `"agy"`).
+    pub fn with_backend_name(
+        state_dir: impl AsRef<Path>,
+        backend_name: &str,
+    ) -> Result<Self, CoreError> {
+        let backend_registry = BackendRegistry::new();
+        let agent = backend_registry.create_by_name(backend_name)?;
+        Self::with_registry_and_backend(state_dir, backend_registry, agent)
+    }
+
+    fn with_registry_and_backend(
+        state_dir: impl AsRef<Path>,
+        backend_registry: BackendRegistry,
+        agent: Box<dyn AgentBackend>,
+    ) -> Result<Self, CoreError> {
+        let target = pal::target_info();
+        let journal = Arc::new(AuditJournal::open(state_dir)?);
+        let slots = SlotRegistry::new(Arc::clone(&journal));
+        Ok(Self {
+            target,
+            journal,
+            slots,
+            backend_registry,
+            agent,
+        })
+    }
+
+    /// Host PAL target metadata (`macos-aarch64` or `linux-x86_64`).
+    pub fn target(&self) -> PalTargetInfo {
+        self.target
+    }
+
+    /// Crash-safe append-only Audit & Rollback Journal.
+    pub fn journal(&self) -> &Arc<AuditJournal> {
+        &self.journal
+    }
+
+    /// Peripheral Slot Registry & Generation Table.
+    pub fn slots(&self) -> &SlotRegistry {
+        &self.slots
+    }
+
+    /// Active synthesis agent backend.
+    pub fn agent(&self) -> &dyn AgentBackend {
+        self.agent.as_ref()
+    }
+
+    /// Replace the active synthesis agent backend.
+    pub fn set_agent(&mut self, agent: Box<dyn AgentBackend>) {
+        self.agent = agent;
+    }
+
+    /// Switch the active synthesis agent backend by registered name or alias.
+    pub fn select_agent_by_name(&mut self, name: &str) -> Result<(), CoreError> {
+        let next = self.backend_registry.create_by_name(name)?;
+        self.agent = next;
+        Ok(())
+    }
+
+    /// Access the backend registry (e.g. to register custom backends).
+    pub fn backend_registry(&self) -> &BackendRegistry {
+        &self.backend_registry
+    }
+
+    /// Mutable access to the backend registry for registering custom adapters.
+    pub fn backend_registry_mut(&mut self) -> &mut BackendRegistry {
+        &mut self.backend_registry
+    }
+
+    /// List descriptors and local availability probes for all registered backends.
+    pub fn list_backends(&self) -> Vec<BackendDescriptor> {
+        self.backend_registry.list()
+    }
+
+    /// Probe the currently selected synthesis agent backend.
+    pub fn probe_agent(&self) -> BackendHealth {
+        self.agent.probe()
+    }
+
+    /// Invoke the active synthesis agent backend for a Peripheral Slot proposal.
+    pub fn propose_synthesis(
+        &self,
+        req: &SynthesisRequest,
+    ) -> Result<SynthesisResponse, CoreError> {
+        self.agent.synthesize(req).map_err(CoreError::Agent)
+    }
+
+    /// Record a `mukoz` verification gate verdict in the Audit Journal.
+    pub fn record_verification(
+        &self,
+        slot_id: impl Into<String>,
+        artifact_sha256: impl Into<String>,
+        admission: impl Into<String>,
+        run_id: impl Into<String>,
+        notes: impl Into<String>,
+    ) -> Result<JournalRecord, CoreError> {
+        let rec = self.journal.append(JournalEvent::VerificationRecorded {
+            slot_id: slot_id.into(),
+            artifact_sha256: artifact_sha256.into(),
+            contract_digest: None,
+            binding_digest: None,
+            suite_digest: None,
+            target: Some(self.target.mukoz_routine_target.to_string()),
+            admission: admission.into(),
+            run_id: run_id.into(),
+            limitations: Vec::new(),
+            notes: notes.into(),
+        })?;
+        Ok(rec)
+    }
+
+    /// Fail-closed Phase 2 admission & promotion pipeline:
+    ///
+    /// 1. Runs `gate.verify_candidate(req)` (never `--fail-fast` for promotion), enforcing
+    ///    host PAL target parity (`self.target.mukoz_routine_target`).
+    /// 2. Records a `JournalEvent::VerificationRecorded` entry with full `scope` provenance
+    ///    on **every** outcome (`ACCEPT_WITHIN_SCOPE`, `REJECT`, `HOLD`, load error, digest
+    ///    mismatch, target mismatch, or attestation failure).
+    /// 3. On any non-`ACCEPT_WITHIN_SCOPE` or integrity failure, returns `Err` **before**
+    ///    touching `pal::mem` (leaving the active slot generation untouched).
+    /// 4. Re-reads candidate bytes from disk and re-verifies SHA-256 against
+    ///    `report.scope.artifact_digest` (TOCTOU guard) before staging into `W^X` memory
+    ///    and atomically swapping the active generation.
+    pub fn verify_and_promote_slot(
+        &self,
+        slot_id: &str,
+        gate: &VerificationGate,
+        req: &GateRequest,
+    ) -> Result<PromotionResult, CoreError> {
+        let mut effective_req = req.clone();
+        if effective_req.expected_target.is_none() {
+            effective_req.expected_target = Some(self.target.mukoz_routine_target.to_string());
+        }
+
+        let fallback_disk_sha = effective_req
+            .artifact
+            .as_deref()
+            .and_then(|p| std::fs::read(p).ok())
+            .map(|bytes| sha256_hex(&bytes));
+
+        let report = match gate.verify_candidate(&effective_req) {
+            Ok(report) => report,
+            Err(gate_err) => {
+                let _ = self.record_gate_outcome(
+                    slot_id,
+                    gate_err.report(),
+                    gate_err.error_code(),
+                    fallback_disk_sha.as_deref(),
+                    &gate_err.to_string(),
+                );
+                return Err(CoreError::Gate(gate_err));
+            }
+        };
+
+        // Defense-in-depth checks before touching executable memory.
+        if report.admission != Admission::AcceptWithinScope {
+            let err = GateError::AdmissionDenied {
+                admission: report.admission,
+                report: Box::new(report.clone()),
+            };
+            let _ = self.record_gate_outcome(
+                slot_id,
+                Some(&report),
+                err.error_code(),
+                fallback_disk_sha.as_deref(),
+                &err.to_string(),
+            );
+            return Err(CoreError::Gate(err));
+        }
+
+        if report.scope.target != self.target.mukoz_routine_target {
+            let err = GateError::TargetMismatch {
+                expected: self.target.mukoz_routine_target.to_string(),
+                actual: report.scope.target.clone(),
+                report: Box::new(report.clone()),
+            };
+            let _ = self.record_gate_outcome(
+                slot_id,
+                Some(&report),
+                err.error_code(),
+                fallback_disk_sha.as_deref(),
+                &err.to_string(),
+            );
+            return Err(CoreError::Gate(err));
+        }
+
+        // Resolve candidate path, re-read bytes, and re-verify SHA-256 (TOCTOU guard).
+        let artifact_path = resolve_candidate_path(&effective_req, &report.scope.artifact_path)?;
+        let bytes = std::fs::read(&artifact_path).map_err(|e| {
+            let msg = format!(
+                "failed to read verified artifact {} for staging: {e}",
+                artifact_path.display()
+            );
+            let _ = self.record_gate_outcome(
+                slot_id,
+                Some(&report),
+                "IO_ERROR",
+                fallback_disk_sha.as_deref(),
+                &msg,
+            );
+            CoreError::Io(msg)
+        })?;
+
+        let expected_sha = normalize_sha256_hex(&report.scope.artifact_digest).to_string();
+        let actual_sha = sha256_hex(&bytes);
+        if !is_valid_sha256_hex(&expected_sha) || actual_sha != expected_sha {
+            let note = format!(
+                "TOCTOU digest mismatch before W^X staging: expected={expected_sha}, actual={actual_sha}"
+            );
+            let _ = self.record_gate_outcome(
+                slot_id,
+                Some(&report),
+                "TOCTOU_DIGEST_MISMATCH",
+                Some(&actual_sha),
+                &note,
+            );
+            return Err(CoreError::ToctouDigestMismatch {
+                expected: expected_sha,
+                actual: actual_sha,
+            });
+        }
+
+        let notes = format!(
+            "verified by {} (cases {}/{}, release_authorized={})",
+            gate.driver().name(),
+            report.scope.cases_completed,
+            report.scope.cases_planned,
+            report.release_authorized
+        );
+        let verification_record = self.record_gate_outcome(
+            slot_id,
+            Some(&report),
+            report.admission.as_str(),
+            Some(&actual_sha),
+            &notes,
+        )?;
+
+        let desc = format!(
+            "mukoz verified run={} contract={}",
+            report.run_id, report.scope.contract_id
+        );
+        let generation = self.slots.stage_and_activate(slot_id, &bytes, desc)?;
+        let status = self.slots.slot_status(slot_id)?;
+
+        Ok(PromotionResult {
+            slot_id: slot_id.to_string(),
+            generation,
+            status,
+            report,
+            verification_record,
+        })
+    }
+
+    fn record_gate_outcome(
+        &self,
+        slot_id: &str,
+        report: Option<&GateReport>,
+        admission: &str,
+        fallback_sha: Option<&str>,
+        notes: &str,
+    ) -> Result<JournalRecord, CoreError> {
+        let (artifact_sha256, contract_digest, binding_digest, suite_digest, target, run_id, limitations) =
+            if let Some(rep) = report {
+                let norm_scope_sha = normalize_sha256_hex(&rep.scope.artifact_digest);
+                let sha = if is_valid_sha256_hex(norm_scope_sha) {
+                    norm_scope_sha.to_string()
+                } else if let Some(disk) = rep.disk_artifact_sha256.as_deref() {
+                    let norm_disk = normalize_sha256_hex(disk);
+                    if is_valid_sha256_hex(norm_disk) {
+                        norm_disk.to_string()
+                    } else {
+                        ZERO_SHA256.to_string()
+                    }
+                } else if let Some(fb) = fallback_sha.filter(|s| is_valid_sha256_hex(s)) {
+                    fb.to_string()
+                } else {
+                    ZERO_SHA256.to_string()
+                };
+
+                (
+                    sha,
+                    non_empty(&rep.scope.contract_digest),
+                    non_empty(&rep.scope.binding_digest),
+                    non_empty(&rep.scope.suite_digest),
+                    non_empty(&rep.scope.target),
+                    rep.run_id.clone(),
+                    rep.limitations.clone(),
+                )
+            } else {
+                let sha = fallback_sha
+                    .map(normalize_sha256_hex)
+                    .filter(|s| is_valid_sha256_hex(s))
+                    .unwrap_or(ZERO_SHA256)
+                    .to_string();
+                (
+                    sha,
+                    None,
+                    None,
+                    None,
+                    Some(self.target.mukoz_routine_target.to_string()),
+                    String::new(),
+                    Vec::new(),
+                )
+            };
+
+        let rec = self.journal.append(JournalEvent::VerificationRecorded {
+            slot_id: slot_id.to_string(),
+            artifact_sha256,
+            contract_digest,
+            binding_digest,
+            suite_digest,
+            target,
+            admission: admission.to_string(),
+            run_id,
+            limitations,
+            notes: notes.to_string(),
+        })?;
+        Ok(rec)
+    }
+
+    /// Register a Peripheral Slot with the default safe-mode baseline (`gen-0`).
+    pub fn register_slot(&self, slot_id: impl Into<String>) -> Result<SlotStatus, CoreError> {
+        self.slots.register_slot(slot_id).map_err(CoreError::Slot)
+    }
+
+    /// Register a Peripheral Slot with a custom safe-mode baseline (`gen-0`).
+    pub fn register_slot_with_baseline(
+        &self,
+        slot_id: impl Into<String>,
+        baseline_fn: SlotEntryFn,
+        baseline_description: impl Into<String>,
+    ) -> Result<SlotStatus, CoreError> {
+        self.slots
+            .register_slot_with_baseline(slot_id, baseline_fn, baseline_description)
+            .map_err(CoreError::Slot)
+    }
+
+    /// Stage and seal (`W^X`) a new immutable generation for `slot_id`.
+    pub fn stage_generation(
+        &self,
+        slot_id: &str,
+        code: &[u8],
+        description: impl Into<String>,
+    ) -> Result<Arc<SlotGeneration>, CoreError> {
+        self.slots
+            .stage(slot_id, code, description)
+            .map_err(CoreError::Slot)
+    }
+
+    /// Atomically activate a previously staged generation.
+    pub fn activate_generation(
+        &self,
+        slot_id: &str,
+        generation: GenerationId,
+    ) -> Result<SlotStatus, CoreError> {
+        self.slots
+            .activate(slot_id, generation)
+            .map_err(CoreError::Slot)
+    }
+
+    /// Stage, seal (`W^X`), and atomically activate a new generation.
+    pub fn stage_and_activate(
+        &self,
+        slot_id: &str,
+        code: &[u8],
+        description: impl Into<String>,
+    ) -> Result<Arc<SlotGeneration>, CoreError> {
+        self.slots
+            .stage_and_activate(slot_id, code, description)
+            .map_err(CoreError::Slot)
+    }
+
+    /// Manually roll back `slot_id` atomically to its last-known-good generation.
+    pub fn rollback_slot(
+        &self,
+        slot_id: &str,
+        reason: impl Into<String>,
+    ) -> Result<SlotStatus, CoreError> {
+        self.slots
+            .rollback(slot_id, reason)
+            .map_err(CoreError::Slot)
+    }
+
+    /// Execute the active generation of `slot_id` inside `pal_trap` + `pal_abi`.
+    /// On any hardware fault or timeout, atomically rolls back to last-known-good.
+    pub fn dispatch(
+        &self,
+        slot_id: &str,
+        ctx: &mut HostCtx,
+        input: &[u8],
+        out_buf: &mut [u8],
+        timeout_ms: u64,
+    ) -> Result<i64, DispatchError> {
+        self.slots.dispatch(slot_id, ctx, input, out_buf, timeout_ms)
+    }
+
+    /// Execute the active generation of `slot_id` inside an OS-isolated worker child
+    /// (`pal::trap::isolated_call`: Seatbelt deny-default on `macos-aarch64`,
+    /// `seccomp` strict mode on `linux-x86_64`, closed FDs, rlimits, and watchdog).
+    ///
+    /// On any hardware trap or watchdog timeout, atomically rolls back the slot to
+    /// its last-known-good generation and logs `SlotTrapFault` + `SlotRolledBack`
+    /// to the `AuditJournal`.
+    pub fn dispatch_isolated(
+        &self,
+        slot_id: &str,
+        input: &[u8],
+        out_cap: usize,
+        cfg: &IsolatedCallConfig,
+    ) -> Result<IsolatedCallOutcome, CoreError> {
+        let active_gen = self.slots.active_generation(slot_id)?;
+        let Some(code_bytes) = active_gen.raw_bytes() else {
+            // Safe-mode baseline (gen-0) is a Trusted Core function, not raw untrusted code.
+            let mut ctx = HostCtx::empty();
+            let mut buf = vec![0u8; out_cap.min(cfg.max_output_bytes)];
+            let status = self
+                .slots
+                .dispatch(slot_id, &mut ctx, input, &mut buf, cfg.timeout_ms)
+                .map_err(CoreError::Dispatch)?;
+            let out_len = if status > 0 {
+                (status as usize).min(buf.len())
+            } else {
+                0
+            };
+            buf.truncate(out_len);
+            return Ok(IsolatedCallOutcome {
+                status,
+                output: buf,
+                isolation: IsolationStatus {
+                    worker_process: false,
+                    sandbox_mechanism: "baseline-inproc",
+                    sandbox_applied: false,
+                    fds_closed: false,
+                    rlimits_applied: false,
+                },
+            });
+        };
+
+        let result = pal::trap::isolated_call(code_bytes, input, out_cap, cfg)
+            .map_err(|e| CoreError::Slot(SlotError::Pal(e)))?;
+
+        match result {
+            Ok(outcome) => Ok(outcome),
+            Err(trap_info) => {
+                let err = self
+                    .slots
+                    .rollback_on_external_trap(slot_id, active_gen.id, trap_info);
+                Err(CoreError::Dispatch(err))
+            }
+        }
+    }
+
+    /// Execute the active generation of `slot_id` with a bounded [`HostcallContext`]
+    /// wired into `HostCtx`, returning both the slot's return status and any captured
+    /// sanitized hostcall logs and metrics.
+    pub fn dispatch_with_hostcalls(
+        &self,
+        slot_id: &str,
+        input: &[u8],
+        out_buf: &mut [u8],
+        timeout_ms: u64,
+    ) -> Result<(i64, HostcallContext), CoreError> {
+        let status = self.slots.slot_status(slot_id)?;
+        let mut hc = HostcallContext::new(status.active_generation.as_u64());
+        let mut host_ctx = hc.as_host_ctx();
+        let ret = self
+            .slots
+            .dispatch(slot_id, &mut host_ctx, input, out_buf, timeout_ms)
+            .map_err(CoreError::Dispatch)?;
+        Ok((ret, hc))
+    }
+
+    /// Execute the active generation of `slot_id` with a bounded [`HostcallContext`],
+    /// and on any runtime trap/timeout rollback (`DispatchError::TrappedAndRolledBack`),
+    /// monotonically append `input` into `[generate.vars.<var_name>] values` in `suite_path`
+    /// via `pal::fs::atomic_write` before returning the structured rollback error.
+    pub fn dispatch_with_regression_capture(
+        &self,
+        slot_id: &str,
+        suite_path: &Path,
+        var_name: &str,
+        input: &[u8],
+        out_buf: &mut [u8],
+        timeout_ms: u64,
+    ) -> Result<(i64, HostcallContext), CoreError> {
+        match self.dispatch_with_hostcalls(slot_id, input, out_buf, timeout_ms) {
+            Ok(ok) => Ok(ok),
+            Err(CoreError::Dispatch(err @ DispatchError::TrappedAndRolledBack { .. })) => {
+                append_suite_regression(
+                    suite_path,
+                    var_name,
+                    &RegressionValue::Bytes(input.to_vec()),
+                )?;
+                Err(CoreError::Dispatch(err))
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Query current active/fallback status of `slot_id`.
+    pub fn slot_status(&self, slot_id: &str) -> Result<SlotStatus, CoreError> {
+        self.slots.slot_status(slot_id).map_err(CoreError::Slot)
+    }
+}
+
+fn non_empty(s: &str) -> Option<String> {
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn resolve_candidate_path(req: &GateRequest, scope_artifact_path: &str) -> Result<PathBuf, CoreError> {
+    if let Some(ref explicit) = req.artifact {
+        return Ok(explicit.clone());
+    }
+    if scope_artifact_path.is_empty() {
+        return Err(CoreError::Io(
+            "verification request and report scope both lack an artifact path".to_string(),
+        ));
+    }
+    let p = PathBuf::from(scope_artifact_path);
+    if p.is_absolute() || p.exists() {
+        return Ok(p);
+    }
+    if let Some(suite_dir) = req.suite.parent() {
+        let joined = suite_dir.join(&p);
+        if joined.exists() {
+            return Ok(joined);
+        }
+    }
+    Ok(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::BackendKind;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_state_dir(tag: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kervex-core-test-{}-{}-{}",
+            tag,
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn test_trusted_core_defaults_to_codex_app_server() {
+        let dir = temp_state_dir("default-agent");
+        let mut core = TrustedCore::new(&dir).expect("init core");
+        assert_eq!(core.agent().kind(), BackendKind::CodexAppServer);
+        assert_eq!(core.target().pal_id, pal::target_info().pal_id);
+
+        core.select_agent_by_name("claude")
+            .expect("switch to claude");
+        assert_eq!(core.agent().kind(), BackendKind::ClaudeCode);
+
+        core.select_agent_by_name("agy").expect("switch to agy");
+        assert_eq!(core.agent().kind(), BackendKind::Agy);
+
+        core.select_agent_by_name("codex")
+            .expect("switch back to codex");
+        assert_eq!(core.agent().kind(), BackendKind::CodexAppServer);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

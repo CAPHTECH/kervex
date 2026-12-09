@@ -1,0 +1,1584 @@
+//! Twin Core (Micro-Supervisor + A/B Core Handoff) state machine for Kervex.
+//!
+//! Provides an immutable, zero-dependency Layer 0.5 supervisor model managing
+//! two symmetric Core binary slots (`CoreSlot::A` and `CoreSlot::B`):
+//! - Staging always targets the standby slot (`active_slot.other()`) and NEVER
+//!   overwrites the currently active Core binary.
+//! - Preflight checks validate the staged standby binary (`<candidate> self-test`
+//!   and optional `ssh-keygen -Y verify -n kervex-core-attestation` signature)
+//!   before recording `pending_slot`.
+//! - Launch performs a TOCTOU SHA-256 check immediately before `exec`, enforces
+//!   a per-boot readiness handshake (`KERVEX_TWIN_READY_FILE` / `KERVEX_TWIN_TOKEN`)
+//!   under `boot_timeout_ms`, atomically commits `pending_slot -> active_slot` on
+//!   healthy execution, and automatically rolls back and relaunches the intact
+//!   `active_slot` on tamper, crash, bad token, or hang.
+
+use crate::journal::{is_valid_sha256_hex, now_unix_ms, sha256_hex};
+use crate::pal::fs::{append_sync, atomic_write};
+use crate::pal::proc::{proc_run, ProcSpec};
+use crate::pal::PalError;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub const ENV_TWIN_SLOT: &str = "KERVEX_TWIN_SLOT";
+pub const ENV_TWIN_GENERATION: &str = "KERVEX_TWIN_GENERATION";
+pub const ENV_TWIN_READY_FILE: &str = "KERVEX_TWIN_READY_FILE";
+pub const ENV_TWIN_TOKEN: &str = "KERVEX_TWIN_TOKEN";
+pub const ENV_TWIN_STATE: &str = "KERVEX_TWIN_STATE";
+
+pub const DEFAULT_CORE_ATTESTATION_NAMESPACE: &str = "kervex-core-attestation";
+pub const DEFAULT_SELF_TEST_TIMEOUT_MS: u64 = 15_000;
+pub const DEFAULT_BOOT_TIMEOUT_MS: u64 = 5_000;
+
+const STATE_FILENAME: &str = "twin_state.json";
+const JOURNAL_FILENAME: &str = "twin_journal.jsonl";
+const MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+
+static BOOT_NONCE: AtomicU64 = AtomicU64::new(1);
+
+// ---------------------------------------------------------------------------
+// Core Types & Error Taxonomy
+// ---------------------------------------------------------------------------
+
+/// Symmetric A/B Core binary slot managed by the Micro-Supervisor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CoreSlot {
+    A,
+    B,
+}
+
+impl CoreSlot {
+    pub const fn other(self) -> Self {
+        match self {
+            CoreSlot::A => CoreSlot::B,
+            CoreSlot::B => CoreSlot::A,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CoreSlot::A => "A",
+            CoreSlot::B => "B",
+        }
+    }
+
+    pub const fn binary_filename(self) -> &'static str {
+        match self {
+            CoreSlot::A => "core-a",
+            CoreSlot::B => "core-b",
+        }
+    }
+}
+
+impl fmt::Display for CoreSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CoreSlot {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "A" | "CORE-A" | "SLOT-A" => Ok(CoreSlot::A),
+            "B" | "CORE-B" | "SLOT-B" => Ok(CoreSlot::B),
+            other => Err(format!("invalid core slot '{other}' (expected 'A' or 'B')")),
+        }
+    }
+}
+
+/// Immutable provenance record for one A/B Core slot binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreSlotRecord {
+    pub slot: CoreSlot,
+    pub binary_path: PathBuf,
+    pub sha256: String,
+    pub generation: u64,
+    pub staged_at_unix_ms: u64,
+    pub committed_at_unix_ms: Option<u64>,
+    pub description: String,
+}
+
+/// Crash-safe persistent state manifest for Twin Core (`twin_state.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TwinCoreState {
+    pub active_slot: CoreSlot,
+    pub pending_slot: Option<CoreSlot>,
+    pub slot_a: Option<CoreSlotRecord>,
+    pub slot_b: Option<CoreSlotRecord>,
+    pub total_promotions: u64,
+    pub total_rollbacks: u64,
+    pub last_event: String,
+}
+
+impl TwinCoreState {
+    pub fn slot_record(&self, slot: CoreSlot) -> Option<&CoreSlotRecord> {
+        match slot {
+            CoreSlot::A => self.slot_a.as_ref(),
+            CoreSlot::B => self.slot_b.as_ref(),
+        }
+    }
+
+    pub fn active_record(&self) -> Option<&CoreSlotRecord> {
+        self.slot_record(self.active_slot)
+    }
+
+    pub fn standby_slot(&self) -> CoreSlot {
+        self.active_slot.other()
+    }
+
+    fn set_slot_record(&mut self, record: CoreSlotRecord) {
+        match record.slot {
+            CoreSlot::A => self.slot_a = Some(record),
+            CoreSlot::B => self.slot_b = Some(record),
+        }
+    }
+
+    fn next_generation(&self) -> u64 {
+        let max_a = self.slot_a.as_ref().map(|r| r.generation).unwrap_or(0);
+        let max_b = self.slot_b.as_ref().map(|r| r.generation).unwrap_or(0);
+        max_a.max(max_b).saturating_add(1)
+    }
+}
+
+/// Append-only audit events written to `twin_journal.jsonl`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TwinJournalEvent {
+    Initialized {
+        slot: CoreSlot,
+        generation: u64,
+        sha256: String,
+        description: String,
+    },
+    CandidateStaged {
+        slot: CoreSlot,
+        generation: u64,
+        sha256: String,
+        description: String,
+    },
+    PreflightPassed {
+        slot: CoreSlot,
+        generation: u64,
+        sha256: String,
+        checks: String,
+    },
+    PreflightFailed {
+        slot: CoreSlot,
+        generation: u64,
+        reason: String,
+    },
+    BootStarted {
+        slot: CoreSlot,
+        generation: u64,
+        is_pending: bool,
+    },
+    BootCommitted {
+        slot: CoreSlot,
+        generation: u64,
+        previous_slot: CoreSlot,
+        sha256: String,
+    },
+    BootRolledBack {
+        failed_slot: CoreSlot,
+        active_slot: CoreSlot,
+        active_generation: u64,
+        reason: String,
+    },
+    ManualRollback {
+        from_slot: CoreSlot,
+        to_slot: CoreSlot,
+        to_generation: u64,
+    },
+}
+
+impl TwinJournalEvent {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            TwinJournalEvent::Initialized { .. } => "Initialized",
+            TwinJournalEvent::CandidateStaged { .. } => "CandidateStaged",
+            TwinJournalEvent::PreflightPassed { .. } => "PreflightPassed",
+            TwinJournalEvent::PreflightFailed { .. } => "PreflightFailed",
+            TwinJournalEvent::BootStarted { .. } => "BootStarted",
+            TwinJournalEvent::BootCommitted { .. } => "BootCommitted",
+            TwinJournalEvent::BootRolledBack { .. } => "BootRolledBack",
+            TwinJournalEvent::ManualRollback { .. } => "ManualRollback",
+        }
+    }
+
+    fn to_json_line(&self, timestamp_ms: u64) -> String {
+        let mut out = String::with_capacity(256);
+        out.push_str("{\"timestamp_ms\":");
+        out.push_str(&timestamp_ms.to_string());
+        out.push_str(",\"kind\":");
+        write_json_str(self.kind(), &mut out);
+        match self {
+            TwinJournalEvent::Initialized {
+                slot,
+                generation,
+                sha256,
+                description,
+            }
+            | TwinJournalEvent::CandidateStaged {
+                slot,
+                generation,
+                sha256,
+                description,
+            } => {
+                out.push_str(",\"slot\":");
+                write_json_str(slot.as_str(), &mut out);
+                out.push_str(",\"generation\":");
+                out.push_str(&generation.to_string());
+                out.push_str(",\"sha256\":");
+                write_json_str(sha256, &mut out);
+                out.push_str(",\"description\":");
+                write_json_str(description, &mut out);
+            }
+            TwinJournalEvent::PreflightPassed {
+                slot,
+                generation,
+                sha256,
+                checks,
+            } => {
+                out.push_str(",\"slot\":");
+                write_json_str(slot.as_str(), &mut out);
+                out.push_str(",\"generation\":");
+                out.push_str(&generation.to_string());
+                out.push_str(",\"sha256\":");
+                write_json_str(sha256, &mut out);
+                out.push_str(",\"checks\":");
+                write_json_str(checks, &mut out);
+            }
+            TwinJournalEvent::PreflightFailed {
+                slot,
+                generation,
+                reason,
+            } => {
+                out.push_str(",\"slot\":");
+                write_json_str(slot.as_str(), &mut out);
+                out.push_str(",\"generation\":");
+                out.push_str(&generation.to_string());
+                out.push_str(",\"reason\":");
+                write_json_str(reason, &mut out);
+            }
+            TwinJournalEvent::BootStarted {
+                slot,
+                generation,
+                is_pending,
+            } => {
+                out.push_str(",\"slot\":");
+                write_json_str(slot.as_str(), &mut out);
+                out.push_str(",\"generation\":");
+                out.push_str(&generation.to_string());
+                out.push_str(",\"is_pending\":");
+                out.push_str(if *is_pending { "true" } else { "false" });
+            }
+            TwinJournalEvent::BootCommitted {
+                slot,
+                generation,
+                previous_slot,
+                sha256,
+            } => {
+                out.push_str(",\"slot\":");
+                write_json_str(slot.as_str(), &mut out);
+                out.push_str(",\"generation\":");
+                out.push_str(&generation.to_string());
+                out.push_str(",\"previous_slot\":");
+                write_json_str(previous_slot.as_str(), &mut out);
+                out.push_str(",\"sha256\":");
+                write_json_str(sha256, &mut out);
+            }
+            TwinJournalEvent::BootRolledBack {
+                failed_slot,
+                active_slot,
+                active_generation,
+                reason,
+            } => {
+                out.push_str(",\"failed_slot\":");
+                write_json_str(failed_slot.as_str(), &mut out);
+                out.push_str(",\"active_slot\":");
+                write_json_str(active_slot.as_str(), &mut out);
+                out.push_str(",\"active_generation\":");
+                out.push_str(&active_generation.to_string());
+                out.push_str(",\"reason\":");
+                write_json_str(reason, &mut out);
+            }
+            TwinJournalEvent::ManualRollback {
+                from_slot,
+                to_slot,
+                to_generation,
+            } => {
+                out.push_str(",\"from_slot\":");
+                write_json_str(from_slot.as_str(), &mut out);
+                out.push_str(",\"to_slot\":");
+                write_json_str(to_slot.as_str(), &mut out);
+                out.push_str(",\"to_generation\":");
+                out.push_str(&to_generation.to_string());
+            }
+        }
+        out.push('}');
+        out
+    }
+}
+
+/// Optional OpenSSH `ssh-keygen -Y verify` attestation specification for candidate Core binaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreAttestationSpec {
+    pub signature_path: PathBuf,
+    pub allowed_signers_path: PathBuf,
+    pub signer_identity: String,
+    pub namespace: String,
+}
+
+impl CoreAttestationSpec {
+    pub fn new(
+        signature_path: impl Into<PathBuf>,
+        allowed_signers_path: impl Into<PathBuf>,
+        signer_identity: impl Into<String>,
+    ) -> Self {
+        Self {
+            signature_path: signature_path.into(),
+            allowed_signers_path: allowed_signers_path.into(),
+            signer_identity: signer_identity.into(),
+            namespace: DEFAULT_CORE_ATTESTATION_NAMESPACE.to_string(),
+        }
+    }
+
+    pub fn namespace(mut self, ns: impl Into<String>) -> Self {
+        self.namespace = ns.into();
+        self
+    }
+}
+
+/// Preflight gate policy enforced during [`TwinSupervisor::stage_candidate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreflightPolicy {
+    pub run_self_test: bool,
+    pub self_test_timeout_ms: u64,
+    pub attestation: Option<CoreAttestationSpec>,
+    pub verify_sha256_before_launch: bool,
+}
+
+impl Default for PreflightPolicy {
+    fn default() -> Self {
+        Self {
+            run_self_test: true,
+            self_test_timeout_ms: DEFAULT_SELF_TEST_TIMEOUT_MS,
+            attestation: None,
+            verify_sha256_before_launch: true,
+        }
+    }
+}
+
+impl PreflightPolicy {
+    pub fn run_self_test(mut self, enable: bool) -> Self {
+        self.run_self_test = enable;
+        self
+    }
+
+    pub fn self_test_timeout_ms(mut self, ms: u64) -> Self {
+        self.self_test_timeout_ms = ms;
+        self
+    }
+
+    pub fn attestation(mut self, spec: CoreAttestationSpec) -> Self {
+        self.attestation = Some(spec);
+        self
+    }
+
+    pub fn verify_sha256_before_launch(mut self, enable: bool) -> Self {
+        self.verify_sha256_before_launch = enable;
+        self
+    }
+}
+
+/// Structured outcome returned by [`TwinSupervisor::supervise_launch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SuperviseOutcome {
+    ActiveRan {
+        slot: CoreSlot,
+        generation: u64,
+        exit_code: i32,
+        stdout: String,
+        stderr: String,
+    },
+    Promoted {
+        slot: CoreSlot,
+        generation: u64,
+        previous_slot: CoreSlot,
+        exit_code: i32,
+        stdout: String,
+        stderr: String,
+    },
+    RolledBackToActive {
+        failed_slot: CoreSlot,
+        active_slot: CoreSlot,
+        active_generation: u64,
+        failure_reason: String,
+        fallback_exit_code: i32,
+        fallback_stdout: String,
+        fallback_stderr: String,
+    },
+}
+
+/// Errors produced by [`TwinSupervisor`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TwinError {
+    NotInitialized(PathBuf),
+    AlreadyInitialized(PathBuf),
+    Io(String),
+    StateCorrupt(String),
+    PreflightFailed(String),
+    AttestationFailed(String),
+    DigestMismatch {
+        slot: CoreSlot,
+        expected: String,
+        actual: String,
+    },
+    NoStandbySlot,
+    FallbackFailed(String),
+    Pal(PalError),
+}
+
+impl fmt::Display for TwinError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TwinError::NotInitialized(dir) => {
+                write!(f, "twin core state not initialized in {}", dir.display())
+            }
+            TwinError::AlreadyInitialized(dir) => {
+                write!(
+                    f,
+                    "twin core state already initialized in {}",
+                    dir.display()
+                )
+            }
+            TwinError::Io(msg) => write!(f, "twin core I/O error: {msg}"),
+            TwinError::StateCorrupt(msg) => write!(f, "twin core state corrupt: {msg}"),
+            TwinError::PreflightFailed(msg) => write!(f, "candidate preflight failed: {msg}"),
+            TwinError::AttestationFailed(msg) => {
+                write!(f, "candidate attestation verification failed: {msg}")
+            }
+            TwinError::DigestMismatch {
+                slot,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "TOCTOU SHA-256 mismatch on Core Slot {slot}: expected={expected}, actual={actual}"
+            ),
+            TwinError::NoStandbySlot => {
+                write!(f, "no previously committed standby Core slot available for rollback")
+            }
+            TwinError::FallbackFailed(msg) => {
+                write!(f, "fallback launch of active Core slot failed: {msg}")
+            }
+            TwinError::Pal(err) => write!(f, "PAL error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for TwinError {}
+
+impl From<PalError> for TwinError {
+    fn from(err: PalError) -> Self {
+        TwinError::Pal(err)
+    }
+}
+
+impl From<std::io::Error> for TwinError {
+    fn from(err: std::io::Error) -> Self {
+        TwinError::Io(err.to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TwinSupervisor
+// ---------------------------------------------------------------------------
+
+/// Immutable Layer 0.5 Micro-Supervisor managing Core Slot A and Core Slot B.
+pub struct TwinSupervisor {
+    state_dir: PathBuf,
+    state: TwinCoreState,
+}
+
+impl TwinSupervisor {
+    /// Initialize a new Twin Core state directory by installing `initial_core_bin`
+    /// into Core Slot A (`generation = 1`, `active_slot = A`).
+    pub fn init(
+        state_dir: impl AsRef<Path>,
+        initial_core_bin: &Path,
+        description: impl Into<String>,
+    ) -> Result<Self, TwinError> {
+        let state_dir = state_dir.as_ref().to_path_buf();
+        let state_path = state_dir.join(STATE_FILENAME);
+        if state_path.exists() {
+            return Err(TwinError::AlreadyInitialized(state_dir));
+        }
+        if !initial_core_bin.is_file() {
+            return Err(TwinError::Io(format!(
+                "initial core binary not found: {}",
+                initial_core_bin.display()
+            )));
+        }
+
+        let slots_dir = state_dir.join("slots");
+        std::fs::create_dir_all(&slots_dir)?;
+
+        let dest = slots_dir.join(CoreSlot::A.binary_filename());
+        let sha256 = install_executable_binary(initial_core_bin, &dest)?;
+        let now = now_unix_ms();
+        let desc = description.into();
+
+        let record_a = CoreSlotRecord {
+            slot: CoreSlot::A,
+            binary_path: dest,
+            sha256: sha256.clone(),
+            generation: 1,
+            staged_at_unix_ms: now,
+            committed_at_unix_ms: Some(now),
+            description: desc.clone(),
+        };
+
+        let state = TwinCoreState {
+            active_slot: CoreSlot::A,
+            pending_slot: None,
+            slot_a: Some(record_a),
+            slot_b: None,
+            total_promotions: 0,
+            total_rollbacks: 0,
+            last_event: "Initialized Slot A (gen-1)".to_string(),
+        };
+
+        let sup = Self { state_dir, state };
+        sup.save_state()?;
+        sup.append_journal(&TwinJournalEvent::Initialized {
+            slot: CoreSlot::A,
+            generation: 1,
+            sha256,
+            description: desc,
+        })?;
+        Ok(sup)
+    }
+
+    /// Open and validate an existing Twin Core state directory.
+    pub fn open(state_dir: impl AsRef<Path>) -> Result<Self, TwinError> {
+        let state_dir = state_dir.as_ref().to_path_buf();
+        let state_path = state_dir.join(STATE_FILENAME);
+        if !state_path.exists() {
+            return Err(TwinError::NotInitialized(state_dir));
+        }
+        let content = std::fs::read_to_string(&state_path)?;
+        let state = parse_twin_state(&content)?;
+        if state.active_record().is_none() {
+            return Err(TwinError::StateCorrupt(format!(
+                "active_slot {} has no slot record",
+                state.active_slot
+            )));
+        }
+        Ok(Self { state_dir, state })
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    pub fn status(&self) -> &TwinCoreState {
+        &self.state
+    }
+
+    /// Return all persisted JSONL event lines from `twin_journal.jsonl`.
+    pub fn journal_events(&self) -> Result<Vec<String>, TwinError> {
+        let path = self.state_dir.join(JOURNAL_FILENAME);
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let content = std::fs::read_to_string(&path)?;
+        Ok(content
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// Stage a candidate Core binary into the standby slot (`active_slot.other()`),
+    /// running optional attestation and `<candidate> self-test` preflight checks
+    /// before recording `pending_slot = Some(standby)`.
+    ///
+    /// Never modifies or overwrites the currently active slot binary.
+    pub fn stage_candidate(
+        &mut self,
+        candidate_bin: &Path,
+        description: impl Into<String>,
+        preflight: &PreflightPolicy,
+    ) -> Result<CoreSlotRecord, TwinError> {
+        if !candidate_bin.is_file() {
+            return Err(TwinError::Io(format!(
+                "candidate binary not found: {}",
+                candidate_bin.display()
+            )));
+        }
+
+        let standby = self.state.standby_slot();
+        let generation = self.state.next_generation();
+        let slots_dir = self.state_dir.join("slots");
+        std::fs::create_dir_all(&slots_dir)?;
+
+        // Stage into a temp file first so we never clobber the previous standby
+        // binary if attestation or preflight fails!
+        let temp_staged = slots_dir.join(format!(
+            ".{}.staging.{}.{}",
+            standby.binary_filename(),
+            std::process::id(),
+            BOOT_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let sha256 = install_executable_binary(candidate_bin, &temp_staged)?;
+
+        let mut checks_passed = Vec::new();
+
+        // 1. Optional OpenSSH cryptographic attestation over candidate binary bytes.
+        if let Some(ref att) = preflight.attestation {
+            if let Err(err) = verify_core_attestation(&temp_staged, att) {
+                let _ = std::fs::remove_file(&temp_staged);
+                let _ = self.append_journal(&TwinJournalEvent::PreflightFailed {
+                    slot: standby,
+                    generation,
+                    reason: err.to_string(),
+                });
+                return Err(err);
+            }
+            checks_passed.push(format!("attestation({})", att.signer_identity));
+        }
+
+        // 2. Optional preflight `<candidate> self-test` execution.
+        if preflight.run_self_test {
+            let spec = ProcSpec::new(temp_staged.to_string_lossy().into_owned())
+                .arg("self-test")
+                .timeout_ms(preflight.self_test_timeout_ms)
+                .max_stdout_bytes(MAX_CAPTURE_BYTES)
+                .max_stderr_bytes(MAX_CAPTURE_BYTES);
+            match proc_run(&spec) {
+                Ok(res) if !res.timed_out && res.exit_code == Some(0) => {
+                    checks_passed.push("self-test".to_string());
+                }
+                Ok(res) => {
+                    let _ = std::fs::remove_file(&temp_staged);
+                    let detail = if res.timed_out {
+                        format!(
+                            "preflight self-test timed out after {} ms",
+                            preflight.self_test_timeout_ms
+                        )
+                    } else {
+                        let stderr = String::from_utf8_lossy(&res.stderr);
+                        format!(
+                            "preflight self-test failed (exit={:?}, signal={:?}): {}",
+                            res.exit_code,
+                            res.signal,
+                            stderr.trim()
+                        )
+                    };
+                    let _ = self.append_journal(&TwinJournalEvent::PreflightFailed {
+                        slot: standby,
+                        generation,
+                        reason: detail.clone(),
+                    });
+                    return Err(TwinError::PreflightFailed(detail));
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_file(&temp_staged);
+                    let detail = format!("failed to spawn preflight self-test: {err}");
+                    let _ = self.append_journal(&TwinJournalEvent::PreflightFailed {
+                        slot: standby,
+                        generation,
+                        reason: detail.clone(),
+                    });
+                    return Err(TwinError::PreflightFailed(detail));
+                }
+            }
+        }
+
+        // Atomically move preflight-verified binary into standby slot path.
+        let dest = slots_dir.join(standby.binary_filename());
+        std::fs::rename(&temp_staged, &dest)?;
+
+        let desc = description.into();
+        let record = CoreSlotRecord {
+            slot: standby,
+            binary_path: dest,
+            sha256: sha256.clone(),
+            generation,
+            staged_at_unix_ms: now_unix_ms(),
+            committed_at_unix_ms: None,
+            description: desc.clone(),
+        };
+
+        self.append_journal(&TwinJournalEvent::PreflightPassed {
+            slot: standby,
+            generation,
+            sha256: sha256.clone(),
+            checks: if checks_passed.is_empty() {
+                "none".to_string()
+            } else {
+                checks_passed.join(",")
+            },
+        })?;
+
+        self.state.set_slot_record(record.clone());
+        self.state.pending_slot = Some(standby);
+        self.state.last_event = format!("CandidateStaged Slot {standby} (gen-{generation})");
+        self.save_state()?;
+
+        self.append_journal(&TwinJournalEvent::CandidateStaged {
+            slot: standby,
+            generation,
+            sha256,
+            description: desc,
+        })?;
+
+        Ok(record)
+    }
+
+    /// Launch the pending Core candidate (if staged) or active Core slot under
+    /// TOCTOU SHA-256 verification and boot-readiness watchdog monitoring.
+    ///
+    /// - If a pending candidate passes TOCTOU SHA-256, writes the valid per-boot
+    ///   ready token within `boot_timeout_ms`, and exits cleanly (`0`), atomically
+    ///   commits `active_slot = pending_slot`.
+    /// - If a pending candidate is tampered, crashes, exits non-zero, writes a bad
+    ///   token, or hangs past `boot_timeout_ms`, immediately kills it, clears
+    ///   `pending_slot`, logs `BootRolledBack`, and relaunches the intact `active_slot`.
+    pub fn supervise_launch(
+        &mut self,
+        args: &[String],
+        boot_timeout_ms: u64,
+    ) -> Result<SuperviseOutcome, TwinError> {
+        if let Some(pending) = self.state.pending_slot {
+            let pending_rec = self
+                .state
+                .slot_record(pending)
+                .cloned()
+                .ok_or_else(|| {
+                    TwinError::StateCorrupt(format!("pending_slot {pending} missing record"))
+                })?;
+
+            // TOCTOU SHA-256 verification BEFORE exec!
+            if let Err(reason) = verify_slot_sha256(&pending_rec) {
+                return self.rollback_and_launch_active(pending, &reason, args, boot_timeout_ms);
+            }
+
+            self.append_journal(&TwinJournalEvent::BootStarted {
+                slot: pending,
+                generation: pending_rec.generation,
+                is_pending: true,
+            })?;
+
+            match self.run_monitored_child(&pending_rec, args, boot_timeout_ms) {
+                Ok(child_out) if child_out.exit_code == 0 => {
+                    let prev_active = self.state.active_slot;
+                    let mut committed = pending_rec.clone();
+                    committed.committed_at_unix_ms = Some(now_unix_ms());
+                    self.state.set_slot_record(committed);
+                    self.state.active_slot = pending;
+                    self.state.pending_slot = None;
+                    self.state.total_promotions = self.state.total_promotions.saturating_add(1);
+                    self.state.last_event = format!(
+                        "BootCommitted Slot {pending} (gen-{}) replacing Slot {prev_active}",
+                        pending_rec.generation
+                    );
+                    self.save_state()?;
+
+                    self.append_journal(&TwinJournalEvent::BootCommitted {
+                        slot: pending,
+                        generation: pending_rec.generation,
+                        previous_slot: prev_active,
+                        sha256: pending_rec.sha256,
+                    })?;
+
+                    Ok(SuperviseOutcome::Promoted {
+                        slot: pending,
+                        generation: pending_rec.generation,
+                        previous_slot: prev_active,
+                        exit_code: child_out.exit_code,
+                        stdout: child_out.stdout,
+                        stderr: child_out.stderr,
+                    })
+                }
+                Ok(child_out) => {
+                    let reason = format!(
+                        "pending Core Slot {pending} exited with non-zero status {} ({})",
+                        child_out.exit_code,
+                        child_out.stderr.trim()
+                    );
+                    self.rollback_and_launch_active(pending, &reason, args, boot_timeout_ms)
+                }
+                Err(reason) => {
+                    self.rollback_and_launch_active(pending, &reason, args, boot_timeout_ms)
+                }
+            }
+        } else {
+            let active = self.state.active_slot;
+            let active_rec = self
+                .state
+                .active_record()
+                .cloned()
+                .ok_or_else(|| {
+                    TwinError::StateCorrupt(format!("active_slot {active} missing record"))
+                })?;
+
+            // TOCTOU SHA-256 verification BEFORE exec!
+            verify_slot_sha256_strict(&active_rec)?;
+
+            self.append_journal(&TwinJournalEvent::BootStarted {
+                slot: active,
+                generation: active_rec.generation,
+                is_pending: false,
+            })?;
+
+            let child_out = self
+                .run_monitored_child(&active_rec, args, boot_timeout_ms)
+                .map_err(TwinError::FallbackFailed)?;
+
+            Ok(SuperviseOutcome::ActiveRan {
+                slot: active,
+                generation: active_rec.generation,
+                exit_code: child_out.exit_code,
+                stdout: child_out.stdout,
+                stderr: child_out.stderr,
+            })
+        }
+    }
+
+    /// Manually flip `active_slot` back to the previously committed standby slot
+    /// after verifying its on-disk SHA-256 digest.
+    pub fn manual_rollback(&mut self) -> Result<CoreSlotRecord, TwinError> {
+        let from_slot = self.state.active_slot;
+        let to_slot = from_slot.other();
+        let target_rec = self
+            .state
+            .slot_record(to_slot)
+            .cloned()
+            .filter(|r| r.committed_at_unix_ms.is_some())
+            .ok_or(TwinError::NoStandbySlot)?;
+
+        verify_slot_sha256_strict(&target_rec)?;
+
+        self.state.active_slot = to_slot;
+        self.state.pending_slot = None;
+        self.state.total_rollbacks = self.state.total_rollbacks.saturating_add(1);
+        self.state.last_event = format!(
+            "ManualRollback Slot {from_slot} -> Slot {to_slot} (gen-{})",
+            target_rec.generation
+        );
+        self.save_state()?;
+
+        self.append_journal(&TwinJournalEvent::ManualRollback {
+            from_slot,
+            to_slot,
+            to_generation: target_rec.generation,
+        })?;
+
+        Ok(target_rec)
+    }
+
+    fn rollback_and_launch_active(
+        &mut self,
+        failed_slot: CoreSlot,
+        reason: &str,
+        args: &[String],
+        boot_timeout_ms: u64,
+    ) -> Result<SuperviseOutcome, TwinError> {
+        let active_slot = self.state.active_slot;
+        let active_rec = self
+            .state
+            .active_record()
+            .cloned()
+            .ok_or_else(|| {
+                TwinError::StateCorrupt(format!("active_slot {active_slot} missing record"))
+            })?;
+
+        self.state.pending_slot = None;
+        self.state.total_rollbacks = self.state.total_rollbacks.saturating_add(1);
+        self.state.last_event = format!(
+            "BootRolledBack failed Slot {failed_slot} -> Slot {active_slot} (gen-{}): {reason}",
+            active_rec.generation
+        );
+        self.save_state()?;
+
+        self.append_journal(&TwinJournalEvent::BootRolledBack {
+            failed_slot,
+            active_slot,
+            active_generation: active_rec.generation,
+            reason: reason.to_string(),
+        })?;
+
+        // Verify active slot's SHA-256 before relaunching fallback!
+        verify_slot_sha256_strict(&active_rec)?;
+
+        self.append_journal(&TwinJournalEvent::BootStarted {
+            slot: active_slot,
+            generation: active_rec.generation,
+            is_pending: false,
+        })?;
+
+        let fallback = self
+            .run_monitored_child(&active_rec, args, boot_timeout_ms)
+            .map_err(|e| TwinError::FallbackFailed(format!("active Slot {active_slot}: {e}")))?;
+
+        Ok(SuperviseOutcome::RolledBackToActive {
+            failed_slot,
+            active_slot,
+            active_generation: active_rec.generation,
+            failure_reason: reason.to_string(),
+            fallback_exit_code: fallback.exit_code,
+            fallback_stdout: fallback.stdout,
+            fallback_stderr: fallback.stderr,
+        })
+    }
+
+    fn run_monitored_child(
+        &self,
+        record: &CoreSlotRecord,
+        args: &[String],
+        boot_timeout_ms: u64,
+    ) -> Result<MonitoredOutput, String> {
+        let nonce = BOOT_NONCE.fetch_add(1, Ordering::Relaxed);
+        let token = format!(
+            "kervex-ready-{}-{}-{}-{}",
+            record.slot.as_str(),
+            record.generation,
+            std::process::id(),
+            nonce
+        );
+        let ready_file = std::env::temp_dir().join(format!(
+            "kervex-twin-ready-{}-{}.tok",
+            std::process::id(),
+            nonce
+        ));
+        let _ = std::fs::remove_file(&ready_file);
+
+        let mut cmd = Command::new(&record.binary_path);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env(ENV_TWIN_SLOT, record.slot.as_str())
+            .env(ENV_TWIN_GENERATION, record.generation.to_string())
+            .env(ENV_TWIN_READY_FILE, &ready_file)
+            .env(ENV_TWIN_TOKEN, &token)
+            .env(ENV_TWIN_STATE, &self.state_dir);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn {}: {e}", record.binary_path.display()))?;
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_handle = thread::spawn(move || {
+            stdout_pipe
+                .map(|p| read_capped(p, MAX_CAPTURE_BYTES))
+                .unwrap_or_default()
+        });
+        let stderr_handle = thread::spawn(move || {
+            stderr_pipe
+                .map(|p| read_capped(p, MAX_CAPTURE_BYTES))
+                .unwrap_or_default()
+        });
+
+        let timeout_ms = boot_timeout_ms.max(1);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut ready_ok = false;
+        let mut exit_status = None;
+        let mut failure_reason: Option<String> = None;
+
+        // Phase 1: Wait for valid readiness token within `boot_timeout_ms` (or early exit).
+        loop {
+            if let Some(content) = read_ready_file(&ready_file) {
+                if content == token {
+                    ready_ok = true;
+                    break;
+                } else if !content.is_empty() {
+                    failure_reason = Some(format!(
+                        "invalid readiness token written by Slot {} (expected '{token}', got '{content}')",
+                        record.slot
+                    ));
+                    break;
+                }
+            }
+
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    // Re-check ready file once in case child wrote it right before exit.
+                    if let Some(content) = read_ready_file(&ready_file) {
+                        if content == token {
+                            ready_ok = true;
+                        } else if !content.is_empty() {
+                            failure_reason = Some(format!(
+                                "invalid readiness token written by Slot {}",
+                                record.slot
+                            ));
+                        }
+                    }
+                    exit_status = Some(status);
+                    break;
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        failure_reason = Some(format!(
+                            "boot readiness watchdog timed out after {timeout_ms} ms on Slot {}",
+                            record.slot
+                        ));
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => {
+                    failure_reason = Some(format!("wait error on Slot {}: {err}", record.slot));
+                    break;
+                }
+            }
+        }
+
+        if let Some(reason) = failure_reason {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(stdout_handle);
+            drop(stderr_handle);
+            let _ = std::fs::remove_file(&ready_file);
+            return Err(reason);
+        }
+
+        if !ready_ok {
+            let _ = std::fs::remove_file(&ready_file);
+            let code = exit_status.and_then(|s| s.code());
+            let stderr_bytes = stderr_handle.join().unwrap_or_default();
+            let _ = stdout_handle.join();
+            let stderr_str = String::from_utf8_lossy(&stderr_bytes);
+            return Err(format!(
+                "Core Slot {} exited (code={code:?}) without signaling boot readiness ({})",
+                record.slot,
+                stderr_str.trim()
+            ));
+        }
+
+        // Phase 2: Readiness verified; wait for process exit.
+        let final_status = match exit_status {
+            Some(st) => st,
+            None => child
+                .wait()
+                .map_err(|e| format!("failed waiting on Core Slot {}: {e}", record.slot))?,
+        };
+
+        let _ = std::fs::remove_file(&ready_file);
+        let stdout_bytes = stdout_handle.join().unwrap_or_default();
+        let stderr_bytes = stderr_handle.join().unwrap_or_default();
+
+        Ok(MonitoredOutput {
+            exit_code: final_status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        })
+    }
+
+    fn save_state(&self) -> Result<(), TwinError> {
+        let encoded = serialize_twin_state(&self.state);
+        atomic_write(&self.state_dir.join(STATE_FILENAME), encoded.as_bytes())?;
+        Ok(())
+    }
+
+    fn append_journal(&self, event: &TwinJournalEvent) -> Result<(), TwinError> {
+        let mut line = event.to_json_line(now_unix_ms());
+        line.push('\n');
+        append_sync(&self.state_dir.join(JOURNAL_FILENAME), line.as_bytes())?;
+        Ok(())
+    }
+}
+
+struct MonitoredOutput {
+    exit_code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn read_ready_file(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
+fn read_capped<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let rem = limit.saturating_sub(buf.len());
+                if rem > 0 {
+                    buf.extend_from_slice(&chunk[..n.min(rem)]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    buf
+}
+
+fn install_executable_binary(src: &Path, dest: &Path) -> Result<String, TwinError> {
+    let bytes = std::fs::read(src)?;
+    if bytes.is_empty() {
+        return Err(TwinError::Io(format!(
+            "refusing to install empty binary: {}",
+            src.display()
+        )));
+    }
+    let sha = sha256_hex(&bytes);
+    atomic_write(dest, &bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(dest, perms)?;
+    }
+    Ok(sha)
+}
+
+fn verify_slot_sha256_strict(record: &CoreSlotRecord) -> Result<(), TwinError> {
+    let bytes = std::fs::read(&record.binary_path).map_err(|e| {
+        TwinError::Io(format!(
+            "failed to read Core Slot {} binary {}: {e}",
+            record.slot,
+            record.binary_path.display()
+        ))
+    })?;
+    let actual = sha256_hex(&bytes);
+    if actual != record.sha256 {
+        return Err(TwinError::DigestMismatch {
+            slot: record.slot,
+            expected: record.sha256.clone(),
+            actual,
+        });
+    }
+    Ok(())
+}
+
+fn verify_slot_sha256(record: &CoreSlotRecord) -> Result<(), String> {
+    verify_slot_sha256_strict(record).map_err(|e| e.to_string())
+}
+
+fn verify_core_attestation(
+    candidate_bin: &Path,
+    spec: &CoreAttestationSpec,
+) -> Result<(), TwinError> {
+    if spec.signer_identity.trim().is_empty() {
+        return Err(TwinError::AttestationFailed(
+            "signer_identity must not be empty".to_string(),
+        ));
+    }
+    if spec.namespace.trim().is_empty() {
+        return Err(TwinError::AttestationFailed(
+            "attestation namespace must not be empty".to_string(),
+        ));
+    }
+    if !spec.signature_path.is_file() {
+        return Err(TwinError::AttestationFailed(format!(
+            "signature file not found: {}",
+            spec.signature_path.display()
+        )));
+    }
+    if !spec.allowed_signers_path.is_file() {
+        return Err(TwinError::AttestationFailed(format!(
+            "allowed_signers file not found: {}",
+            spec.allowed_signers_path.display()
+        )));
+    }
+
+    let binary_bytes = std::fs::read(candidate_bin)?;
+    let proc_spec = ProcSpec::new("ssh-keygen")
+        .args([
+            "-Y",
+            "verify",
+            "-f",
+            spec.allowed_signers_path.to_str().unwrap_or(""),
+            "-I",
+            spec.signer_identity.as_str(),
+            "-n",
+            spec.namespace.as_str(),
+            "-s",
+            spec.signature_path.to_str().unwrap_or(""),
+        ])
+        .stdin_data(binary_bytes)
+        .timeout_ms(10_000);
+
+    let res = proc_run(&proc_spec)
+        .map_err(|e| TwinError::AttestationFailed(format!("failed to execute ssh-keygen: {e}")))?;
+
+    if res.timed_out || res.exit_code != Some(0) {
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        return Err(TwinError::AttestationFailed(format!(
+            "ssh-keygen -Y verify failed (exit={:?}, timed_out={}): {} {}",
+            res.exit_code,
+            res.timed_out,
+            stdout.trim(),
+            stderr.trim()
+        )));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Pure-Std JSON Codec for TwinCoreState
+// ---------------------------------------------------------------------------
+
+fn serialize_twin_state(state: &TwinCoreState) -> String {
+    let mut out = String::with_capacity(512);
+    out.push_str("{\"active_slot\":");
+    write_json_str(state.active_slot.as_str(), &mut out);
+    out.push_str(",\"pending_slot\":");
+    match state.pending_slot {
+        Some(s) => write_json_str(s.as_str(), &mut out),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"slot_a\":");
+    write_opt_slot_record(state.slot_a.as_ref(), &mut out);
+    out.push_str(",\"slot_b\":");
+    write_opt_slot_record(state.slot_b.as_ref(), &mut out);
+    out.push_str(",\"total_promotions\":");
+    out.push_str(&state.total_promotions.to_string());
+    out.push_str(",\"total_rollbacks\":");
+    out.push_str(&state.total_rollbacks.to_string());
+    out.push_str(",\"last_event\":");
+    write_json_str(&state.last_event, &mut out);
+    out.push_str("}\n");
+    out
+}
+
+fn write_opt_slot_record(rec: Option<&CoreSlotRecord>, out: &mut String) {
+    let Some(r) = rec else {
+        out.push_str("null");
+        return;
+    };
+    out.push_str("{\"slot\":");
+    write_json_str(r.slot.as_str(), out);
+    out.push_str(",\"binary_path\":");
+    write_json_str(&r.binary_path.to_string_lossy(), out);
+    out.push_str(",\"sha256\":");
+    write_json_str(&r.sha256, out);
+    out.push_str(",\"generation\":");
+    out.push_str(&r.generation.to_string());
+    out.push_str(",\"staged_at_unix_ms\":");
+    out.push_str(&r.staged_at_unix_ms.to_string());
+    out.push_str(",\"committed_at_unix_ms\":");
+    match r.committed_at_unix_ms {
+        Some(ts) => out.push_str(&ts.to_string()),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"description\":");
+    write_json_str(&r.description, out);
+    out.push('}');
+}
+
+fn parse_twin_state(input: &str) -> Result<TwinCoreState, TwinError> {
+    let val = parse_json(input).map_err(TwinError::StateCorrupt)?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| TwinError::StateCorrupt("state root must be JSON object".to_string()))?;
+
+    let active_slot = req_str(obj, "active_slot")?
+        .parse::<CoreSlot>()
+        .map_err(TwinError::StateCorrupt)?;
+    let pending_slot = match obj.get("pending_slot") {
+        None | Some(JsonValue::Null) => None,
+        Some(JsonValue::String(s)) => Some(s.parse::<CoreSlot>().map_err(TwinError::StateCorrupt)?),
+        _ => {
+            return Err(TwinError::StateCorrupt(
+                "pending_slot must be string or null".to_string(),
+            ));
+        }
+    };
+    let slot_a = parse_opt_slot_record(obj.get("slot_a"), CoreSlot::A)?;
+    let slot_b = parse_opt_slot_record(obj.get("slot_b"), CoreSlot::B)?;
+    let total_promotions = req_u64(obj, "total_promotions")?;
+    let total_rollbacks = req_u64(obj, "total_rollbacks")?;
+    let last_event = req_str(obj, "last_event")?.to_string();
+
+    Ok(TwinCoreState {
+        active_slot,
+        pending_slot,
+        slot_a,
+        slot_b,
+        total_promotions,
+        total_rollbacks,
+        last_event,
+    })
+}
+
+fn parse_opt_slot_record(
+    val: Option<&JsonValue>,
+    expected_slot: CoreSlot,
+) -> Result<Option<CoreSlotRecord>, TwinError> {
+    match val {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(v) => {
+            let obj = v.as_object().ok_or_else(|| {
+                TwinError::StateCorrupt("slot record must be JSON object".to_string())
+            })?;
+            let slot = req_str(obj, "slot")?
+                .parse::<CoreSlot>()
+                .map_err(TwinError::StateCorrupt)?;
+            if slot != expected_slot {
+                return Err(TwinError::StateCorrupt(format!(
+                    "slot record mismatch: expected {expected_slot}, found {slot}"
+                )));
+            }
+            let sha256 = req_str(obj, "sha256")?.to_string();
+            if !is_valid_sha256_hex(&sha256) {
+                return Err(TwinError::StateCorrupt(format!(
+                    "invalid sha256 digest in slot {slot}: '{sha256}'"
+                )));
+            }
+            let committed_at_unix_ms = match obj.get("committed_at_unix_ms") {
+                None | Some(JsonValue::Null) => None,
+                Some(JsonValue::UInt(u)) => Some(*u),
+                _ => {
+                    return Err(TwinError::StateCorrupt(
+                        "committed_at_unix_ms must be u64 or null".to_string(),
+                    ));
+                }
+            };
+            Ok(Some(CoreSlotRecord {
+                slot,
+                binary_path: PathBuf::from(req_str(obj, "binary_path")?),
+                sha256,
+                generation: req_u64(obj, "generation")?,
+                staged_at_unix_ms: req_u64(obj, "staged_at_unix_ms")?,
+                committed_at_unix_ms,
+                description: req_str(obj, "description")?.to_string(),
+            }))
+        }
+    }
+}
+
+fn write_json_str(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+#[derive(Debug, Clone)]
+enum JsonValue {
+    Null,
+    Bool,
+    UInt(u64),
+    String(String),
+    Object(BTreeMap<String, JsonValue>),
+}
+
+impl JsonValue {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            JsonValue::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            JsonValue::UInt(u) => Some(*u),
+            _ => None,
+        }
+    }
+
+    fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
+        match self {
+            JsonValue::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+}
+
+fn req_str<'a>(obj: &'a BTreeMap<String, JsonValue>, key: &str) -> Result<&'a str, TwinError> {
+    obj.get(key)
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| TwinError::StateCorrupt(format!("missing or non-string field '{key}'")))
+}
+
+fn req_u64(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<u64, TwinError> {
+    obj.get(key)
+        .and_then(JsonValue::as_u64)
+        .ok_or_else(|| TwinError::StateCorrupt(format!("missing or non-u64 field '{key}'")))
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+fn parse_json(input: &str) -> Result<JsonValue, String> {
+    let mut p = JsonParser {
+        bytes: input.as_bytes(),
+        pos: 0,
+    };
+    let v = p.parse_value(0)?;
+    p.skip_ws();
+    if p.pos != p.bytes.len() {
+        return Err("trailing characters".to_string());
+    }
+    Ok(v)
+}
+
+impl<'a> JsonParser<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if depth > 32 {
+            return Err("max depth exceeded".to_string());
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(depth + 1),
+            Some(b'"') => self.parse_string().map(JsonValue::String),
+            Some(b't') if self.bytes[self.pos..].starts_with(b"true") => {
+                self.pos += 4;
+                Ok(JsonValue::Bool)
+            }
+            Some(b'f') if self.bytes[self.pos..].starts_with(b"false") => {
+                self.pos += 5;
+                Ok(JsonValue::Bool)
+            }
+            Some(b'n') if self.bytes[self.pos..].starts_with(b"null") => {
+                self.pos += 4;
+                Ok(JsonValue::Null)
+            }
+            Some(b'0'..=b'9') => self.parse_u64(),
+            _ => Err(format!("unexpected token at offset {}", self.pos)),
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, String> {
+        self.pos += 1; // '{'
+        self.skip_ws();
+        let mut map = BTreeMap::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonValue::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err("expected string key".to_string());
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err("expected ':'".to_string());
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            map.insert(key, val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Object(map));
+                }
+                _ => return Err("expected ',' or '}'".to_string()),
+            }
+        }
+    }
+
+    fn parse_u64(&mut self) -> Result<JsonValue, String> {
+        let start = self.pos;
+        while let Some(b'0'..=b'9') = self.peek() {
+            self.pos += 1;
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "bad utf8")?;
+        s.parse::<u64>()
+            .map(JsonValue::UInt)
+            .map_err(|e| format!("invalid u64 '{s}': {e}"))
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.pos += 1; // '"'
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            match b {
+                b'"' => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let esc = self.peek().ok_or_else(|| "eof in escape".to_string())?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\x08'),
+                        b'f' => out.push('\x0c'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            if self.pos + 4 > self.bytes.len() {
+                                return Err("truncated \\u".to_string());
+                            }
+                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                                .map_err(|_| "bad utf8")?;
+                            self.pos += 4;
+                            let cp = u32::from_str_radix(hex, 16).map_err(|_| "bad hex")?;
+                            if let Some(ch) = char::from_u32(cp) {
+                                out.push(ch);
+                            }
+                        }
+                        _ => return Err("unknown escape".to_string()),
+                    }
+                }
+                c if c < 0x20 => return Err("unescaped control".to_string()),
+                _ => {
+                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                        .map_err(|_| "invalid utf8")?;
+                    let ch = rest.chars().next().ok_or("eof")?;
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+        Err("unterminated string".to_string())
+    }
+}

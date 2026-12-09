@@ -1,0 +1,959 @@
+//! Shared POSIX implementations for `pal_proc` and `pal_fs`.
+//!
+//! Platform-specific constants (`O_NONBLOCK`, `EAGAIN`, `F_FULLFSYNC` vs `fsync`,
+//! `errno` accessors, and `sync_parent_dir`) are supplied by the active target module
+//! (`macos_aarch64` or `linux_x86_64`).
+
+use std::ffi::c_void;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::io::AsRawFd;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use super::{
+    sys, IsolatedCallConfig, IsolatedCallOutcome, IsolationStatus, PalError, ProcResult, ProcSpec,
+    TrapInfo, TrapKind,
+};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+const POLLIN: i16 = 0x0001;
+const POLLOUT: i16 = 0x0004;
+const POLLERR: i16 = 0x0008;
+const POLLHUP: i16 = 0x0010;
+const POLLNVAL: i16 = 0x0020;
+
+extern "C" {
+    fn poll(fds: *mut PollFd, nfds: sys::NfdsT, timeout: i32) -> i32;
+    fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
+    fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn close(fd: i32) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+}
+
+fn set_nonblocking(fd: i32) -> Result<(), PalError> {
+    let flags = unsafe { fcntl(fd, sys::F_GETFL) };
+    if flags < 0 {
+        return Err(PalError::OsError {
+            op: "fcntl(F_GETFL)",
+            errno: sys::last_errno(),
+        });
+    }
+    let rc = unsafe { fcntl(fd, sys::F_SETFL, flags | sys::O_NONBLOCK) };
+    if rc < 0 {
+        return Err(PalError::OsError {
+            op: "fcntl(F_SETFL, O_NONBLOCK)",
+            errno: sys::last_errno(),
+        });
+    }
+    Ok(())
+}
+
+fn build_command(spec: &ProcSpec, pipe_stdin: bool) -> Command {
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args);
+    cmd.env_clear();
+
+    for key in &spec.env_allowlist {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    for (k, v) in &spec.env_extra {
+        cmd.env(k, v);
+    }
+
+    if let Some(dir) = &spec.working_dir {
+        cmd.current_dir(dir);
+    }
+
+    cmd.stdin(if pipe_stdin {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd
+}
+
+fn map_spawn_error(err: io::Error) -> PalError {
+    if let Some(code) = err.raw_os_error() {
+        PalError::SpawnFailed {
+            op: "spawn",
+            errno: code,
+        }
+    } else {
+        PalError::Io(err.to_string())
+    }
+}
+
+fn remaining_ms(deadline: Option<Instant>) -> Option<i32> {
+    match deadline {
+        None => Some(-1),
+        Some(dl) => {
+            let now = Instant::now();
+            if now >= dl {
+                None
+            } else {
+                let rem = dl.duration_since(now).as_millis();
+                Some(rem.min(i32::MAX as u128) as i32)
+            }
+        }
+    }
+}
+
+fn drain_fd_bounded(
+    fd: i32,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+    truncated: &mut bool,
+) -> Result<bool, PalError> {
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = unsafe { read(fd, chunk.as_mut_ptr() as *mut c_void, chunk.len()) };
+        if n > 0 {
+            let n = n as usize;
+            if out.len() < max_bytes {
+                let take = n.min(max_bytes - out.len());
+                out.extend_from_slice(&chunk[..take]);
+                if take < n {
+                    *truncated = true;
+                }
+            } else {
+                *truncated = true;
+            }
+        } else if n == 0 {
+            return Ok(true); // EOF
+        } else {
+            let err = sys::last_errno();
+            if err == sys::EINTR {
+                continue;
+            }
+            if err == sys::EAGAIN {
+                return Ok(false); // Would block; keep polling
+            }
+            return Err(PalError::OsError {
+                op: "read",
+                errno: err,
+            });
+        }
+    }
+}
+
+pub fn proc_run(spec: &ProcSpec) -> Result<ProcResult, PalError> {
+    if spec.program.is_empty() {
+        return Err(PalError::InvalidArgument("empty program name"));
+    }
+
+    let has_stdin = spec.stdin_data.is_some();
+    let mut cmd = build_command(spec, has_stdin);
+    let mut child = cmd.spawn().map_err(map_spawn_error)?;
+
+    let mut stdin_handle = child.stdin.take();
+    let mut stdout_handle = child.stdout.take();
+    let mut stderr_handle = child.stderr.take();
+
+    if let Some(ref f) = stdin_handle {
+        set_nonblocking(f.as_raw_fd())?;
+    }
+    if let Some(ref f) = stdout_handle {
+        set_nonblocking(f.as_raw_fd())?;
+    }
+    if let Some(ref f) = stderr_handle {
+        set_nonblocking(f.as_raw_fd())?;
+    }
+
+    let stdin_bytes = spec.stdin_data.as_deref().unwrap_or(&[]);
+    let mut stdin_off = 0usize;
+    if stdin_bytes.is_empty() {
+        stdin_handle = None; // Close stdin immediately if nothing to write.
+    }
+
+    let deadline = if spec.timeout_ms > 0 {
+        Some(Instant::now() + Duration::from_millis(spec.timeout_ms))
+    } else {
+        None
+    };
+
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let mut stdout_truncated = false;
+    let mut stderr_truncated = false;
+    let mut timed_out = false;
+
+    while stdin_handle.is_some() || stdout_handle.is_some() || stderr_handle.is_some() {
+        let timeout = match remaining_ms(deadline) {
+            Some(ms) => ms,
+            None => {
+                timed_out = true;
+                break;
+            }
+        };
+
+        let mut fds = [
+            PollFd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            };
+            3
+        ];
+        let mut nfds = 0usize;
+        let mut stdin_idx = None;
+        let mut stdout_idx = None;
+        let mut stderr_idx = None;
+
+        if let Some(ref f) = stdin_handle {
+            stdin_idx = Some(nfds);
+            fds[nfds] = PollFd {
+                fd: f.as_raw_fd(),
+                events: POLLOUT,
+                revents: 0,
+            };
+            nfds += 1;
+        }
+        if let Some(ref f) = stdout_handle {
+            stdout_idx = Some(nfds);
+            fds[nfds] = PollFd {
+                fd: f.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            };
+            nfds += 1;
+        }
+        if let Some(ref f) = stderr_handle {
+            stderr_idx = Some(nfds);
+            fds[nfds] = PollFd {
+                fd: f.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            };
+            nfds += 1;
+        }
+
+        let rc = unsafe { poll(fds.as_mut_ptr(), nfds as sys::NfdsT, timeout) };
+        if rc < 0 {
+            let err = sys::last_errno();
+            if err == sys::EINTR {
+                continue;
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(PalError::OsError {
+                op: "poll",
+                errno: err,
+            });
+        }
+        if rc == 0 {
+            timed_out = true;
+            break;
+        }
+
+        if let Some(idx) = stdin_idx {
+            let rev = fds[idx].revents;
+            if (rev & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                stdin_handle = None;
+            } else if (rev & POLLOUT) != 0 {
+                if let Some(ref f) = stdin_handle {
+                    let rem = &stdin_bytes[stdin_off..];
+                    let n = unsafe { write(f.as_raw_fd(), rem.as_ptr() as *const c_void, rem.len()) };
+                    if n > 0 {
+                        stdin_off += n as usize;
+                        if stdin_off >= stdin_bytes.len() {
+                            stdin_handle = None;
+                        }
+                    } else if n < 0 {
+                        let err = sys::last_errno();
+                        if err != sys::EINTR && err != sys::EAGAIN {
+                            // EPIPE or closed reader: stop writing.
+                            stdin_handle = None;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(idx) = stdout_idx {
+            let rev = fds[idx].revents;
+            if (rev & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                if let Some(ref f) = stdout_handle {
+                    if drain_fd_bounded(
+                        f.as_raw_fd(),
+                        &mut stdout_buf,
+                        spec.max_stdout_bytes,
+                        &mut stdout_truncated,
+                    )? {
+                        stdout_handle = None;
+                    }
+                }
+            }
+        }
+
+        if let Some(idx) = stderr_idx {
+            let rev = fds[idx].revents;
+            if (rev & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                if let Some(ref f) = stderr_handle {
+                    if drain_fd_bounded(
+                        f.as_raw_fd(),
+                        &mut stderr_buf,
+                        spec.max_stderr_bytes,
+                        &mut stderr_truncated,
+                    )? {
+                        stderr_handle = None;
+                    }
+                }
+            }
+        }
+    }
+
+    drop(stdin_handle);
+    drop(stdout_handle);
+    drop(stderr_handle);
+
+    let status = if timed_out {
+        let _ = child.kill();
+        child.wait().map_err(|e| PalError::Io(e.to_string()))?
+    } else {
+        loop {
+            match child.try_wait().map_err(|e| PalError::Io(e.to_string()))? {
+                Some(st) => break st,
+                None => {
+                    if let Some(dl) = deadline {
+                        if Instant::now() >= dl {
+                            timed_out = true;
+                            let _ = child.kill();
+                            break child.wait().map_err(|e| PalError::Io(e.to_string()))?;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    };
+
+    Ok(ProcResult {
+        exit_code: status.code(),
+        signal: status.signal(),
+        timed_out,
+        stdout: stdout_buf,
+        stderr: stderr_buf,
+        stdout_truncated,
+        stderr_truncated,
+    })
+}
+
+/// Interactive/streaming stdio child process handle with clean allowlisted environment
+/// and `poll(2)`-enforced line read timeouts (designed for protocols such as
+/// `codex app-server` newline-delimited JSON-RPC over stdio).
+pub struct PalChild {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
+    stdout_buf: Vec<u8>,
+    stdout_eof: bool,
+}
+
+impl PalChild {
+    /// Spawn a child process with piped `stdin`, `stdout`, and `stderr`, clearing
+    /// ambient environment variables except `spec.env_allowlist` + `spec.env_extra`.
+    pub fn spawn(spec: &ProcSpec) -> Result<Self, PalError> {
+        if spec.program.is_empty() {
+            return Err(PalError::InvalidArgument("empty program name"));
+        }
+        let mut cmd = build_command(spec, true);
+        let mut child = cmd.spawn().map_err(map_spawn_error)?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        if let Some(ref f) = stdout {
+            set_nonblocking(f.as_raw_fd())?;
+        }
+        if let Some(ref f) = stderr {
+            set_nonblocking(f.as_raw_fd())?;
+        }
+
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+            stderr,
+            stdout_buf: Vec::new(),
+            stdout_eof: false,
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn write_all_stdin(&mut self, data: &[u8]) -> Result<(), PalError> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or(PalError::InvalidArgument("child stdin already closed"))?;
+        stdin
+            .write_all(data)
+            .and_then(|_| stdin.flush())
+            .map_err(|e| PalError::Io(e.to_string()))
+    }
+
+    /// Write a single newline-delimited frame to child `stdin` and flush immediately.
+    pub fn write_line(&mut self, line: &str) -> Result<(), PalError> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or(PalError::InvalidArgument("child stdin already closed"))?;
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| {
+                if !line.ends_with('\n') {
+                    stdin.write_all(b"\n")?;
+                }
+                stdin.flush()
+            })
+            .map_err(|e| PalError::Io(e.to_string()))
+    }
+
+    pub fn close_stdin(&mut self) {
+        self.stdin = None;
+    }
+
+    /// Read one newline-delimited UTF-8 line from child `stdout` with a deadline (`timeout_ms`;
+    /// `0` waits indefinitely) and a hard byte cap (`max_bytes`).
+    ///
+    /// Trailing `\r\n` or `\n` is stripped. Returns `Ok(None)` on clean EOF.
+    pub fn read_line_timeout(
+        &mut self,
+        timeout_ms: u64,
+        max_bytes: usize,
+    ) -> Result<Option<String>, PalError> {
+        let cap = max_bytes.max(1);
+        let deadline = if timeout_ms > 0 {
+            Some(Instant::now() + Duration::from_millis(timeout_ms))
+        } else {
+            None
+        };
+
+        loop {
+            if let Some(pos) = self.stdout_buf.iter().position(|&b| b == b'\n') {
+                let mut line_bytes: Vec<u8> = self.stdout_buf.drain(..=pos).collect();
+                line_bytes.pop(); // remove '\n'
+                if line_bytes.last() == Some(&b'\r') {
+                    line_bytes.pop();
+                }
+                let s = String::from_utf8(line_bytes)
+                    .map_err(|e| PalError::Io(format!("non-UTF-8 child stdout line: {e}")))?;
+                return Ok(Some(s));
+            }
+
+            if self.stdout_eof {
+                if self.stdout_buf.is_empty() {
+                    return Ok(None);
+                }
+                let mut rem = std::mem::take(&mut self.stdout_buf);
+                if rem.last() == Some(&b'\r') {
+                    rem.pop();
+                }
+                let s = String::from_utf8(rem)
+                    .map_err(|e| PalError::Io(format!("non-UTF-8 child stdout tail: {e}")))?;
+                return Ok(Some(s));
+            }
+
+            if self.stdout_buf.len() >= cap {
+                return Err(PalError::OutOfBounds {
+                    offset: self.stdout_buf.len(),
+                    len: 1,
+                    capacity: cap,
+                });
+            }
+
+            let fd = match self.stdout.as_ref() {
+                Some(f) => f.as_raw_fd(),
+                None => {
+                    self.stdout_eof = true;
+                    continue;
+                }
+            };
+
+            let timeout = match remaining_ms(deadline) {
+                Some(ms) => ms,
+                None => return Err(PalError::Timeout),
+            };
+
+            let mut pfd = PollFd {
+                fd,
+                events: POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { poll(&mut pfd, 1 as sys::NfdsT, timeout) };
+            if rc < 0 {
+                let err = sys::last_errno();
+                if err == sys::EINTR {
+                    continue;
+                }
+                return Err(PalError::OsError {
+                    op: "poll(child stdout)",
+                    errno: err,
+                });
+            }
+            if rc == 0 {
+                return Err(PalError::Timeout);
+            }
+
+            let mut chunk = [0u8; 4096];
+            loop {
+                let room = cap.saturating_sub(self.stdout_buf.len());
+                if room == 0 {
+                    break;
+                }
+                let to_read = chunk.len().min(room);
+                let n = unsafe { read(fd, chunk.as_mut_ptr() as *mut c_void, to_read) };
+                if n > 0 {
+                    self.stdout_buf.extend_from_slice(&chunk[..n as usize]);
+                    if self.stdout_buf.contains(&b'\n') {
+                        break;
+                    }
+                } else if n == 0 {
+                    self.stdout_eof = true;
+                    break;
+                } else {
+                    let err = sys::last_errno();
+                    if err == sys::EINTR {
+                        continue;
+                    }
+                    if err == sys::EAGAIN {
+                        break;
+                    }
+                    return Err(PalError::OsError {
+                        op: "read(child stdout)",
+                        errno: err,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Non-blocking bounded drain of any currently buffered bytes from child `stderr`.
+    pub fn drain_stderr_nonblocking(&mut self, max_bytes: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut truncated = false;
+        if let Some(ref f) = self.stderr {
+            let _ = drain_fd_bounded(f.as_raw_fd(), &mut out, max_bytes, &mut truncated);
+        }
+        out
+    }
+
+    pub fn try_wait(&mut self) -> Result<Option<i32>, PalError> {
+        match self
+            .child
+            .try_wait()
+            .map_err(|e| PalError::Io(e.to_string()))?
+        {
+            Some(status) => Ok(Some(
+                status
+                    .code()
+                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)),
+            )),
+            None => Ok(None),
+        }
+    }
+
+    pub fn wait_timeout(&mut self, timeout_ms: u64) -> Result<Option<i32>, PalError> {
+        let deadline = if timeout_ms > 0 {
+            Some(Instant::now() + Duration::from_millis(timeout_ms))
+        } else {
+            None
+        };
+        loop {
+            if let Some(code) = self.try_wait()? {
+                return Ok(Some(code));
+            }
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl {
+                    return Ok(None);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub fn kill(&mut self) -> Result<(), PalError> {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        Ok(())
+    }
+}
+
+impl Drop for PalChild {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// pal_fs — Crash-safe atomic persistence
+// ---------------------------------------------------------------------------
+
+fn parent_dir(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+pub fn atomic_write(target_path: &Path, data: &[u8]) -> Result<(), PalError> {
+    let dir = parent_dir(target_path);
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+
+    let pid = std::process::id();
+    let mut tmp_path = None;
+    let mut tmp_file: Option<File> = None;
+
+    for _ in 0..64 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".kervex-tmp-{pid}-{seq}-{file_name}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp_path = Some(candidate);
+                tmp_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(PalError::Io(e.to_string())),
+        }
+    }
+
+    let tmp_path = tmp_path.ok_or_else(|| PalError::Io("failed to allocate unique temp file".into()))?;
+    let mut tmp_file = tmp_file.expect("temp file opened");
+
+    let write_res = (|| -> Result<(), PalError> {
+        tmp_file
+            .write_all(data)
+            .map_err(|e| PalError::Io(e.to_string()))?;
+        sys::sync_fd(tmp_file.as_raw_fd())?;
+        Ok(())
+    })();
+
+    drop(tmp_file);
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, target_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(PalError::Io(err.to_string()));
+    }
+
+    sys::sync_parent_dir(target_path)?;
+    Ok(())
+}
+
+pub fn append_sync(journal_path: &Path, data: &[u8]) -> Result<(), PalError> {
+    let existed = journal_path.exists();
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(journal_path)
+        .map_err(|e| PalError::Io(e.to_string()))?;
+
+    file.write_all(data)
+        .map_err(|e| PalError::Io(e.to_string()))?;
+    sys::sync_fd(file.as_raw_fd())?;
+    drop(file);
+
+    if !existed {
+        sys::sync_parent_dir(journal_path)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// pal_trap::isolated_call shared wire framing & parent watchdog
+// ---------------------------------------------------------------------------
+
+pub(crate) const ISOLATED_TAG_OK: u8 = 1;
+pub(crate) const ISOLATED_TAG_TRAP: u8 = 2;
+pub(crate) const ISOLATED_TAG_SETUP_ERR: u8 = 3;
+pub(crate) const ISOLATED_HEADER_LEN: usize = 24;
+
+pub(crate) const ISO_FLAG_SANDBOX_APPLIED: u8 = 1 << 0;
+pub(crate) const ISO_FLAG_FDS_CLOSED: u8 = 1 << 1;
+pub(crate) const ISO_FLAG_RLIMITS_APPLIED: u8 = 1 << 2;
+
+const SIGKILL_POSIX: i32 = 9;
+const WNOHANG_POSIX: i32 = 1;
+
+/// Async-signal-safe raw write loop for child worker -> parent pipe.
+pub(crate) unsafe fn raw_write_all(fd: i32, buf: &[u8]) {
+    let mut off = 0usize;
+    while off < buf.len() {
+        let n = write(
+            fd,
+            buf.as_ptr().add(off) as *const c_void,
+            buf.len() - off,
+        );
+        if n > 0 {
+            off += n as usize;
+        } else if n < 0 && sys::last_errno() == sys::EINTR {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+pub(crate) fn encode_isolated_ok_header(
+    status: i64,
+    out_len: u32,
+    flags: u8,
+) -> [u8; ISOLATED_HEADER_LEN] {
+    let mut hdr = [0u8; ISOLATED_HEADER_LEN];
+    hdr[0] = ISOLATED_TAG_OK;
+    hdr[1] = flags;
+    hdr[4..8].copy_from_slice(&out_len.to_le_bytes());
+    hdr[8..16].copy_from_slice(&status.to_le_bytes());
+    hdr
+}
+
+pub(crate) fn encode_isolated_trap_header(
+    kind: TrapKind,
+    fault_addr: usize,
+    fault_pc: usize,
+) -> [u8; ISOLATED_HEADER_LEN] {
+    let mut hdr = [0u8; ISOLATED_HEADER_LEN];
+    hdr[0] = ISOLATED_TAG_TRAP;
+    hdr[4..8].copy_from_slice(&(kind as u32).to_le_bytes());
+    hdr[8..16].copy_from_slice(&(fault_addr as u64).to_le_bytes());
+    hdr[16..24].copy_from_slice(&(fault_pc as u64).to_le_bytes());
+    hdr
+}
+
+pub(crate) fn encode_isolated_setup_err_header(
+    step: u8,
+    errno: i32,
+) -> [u8; ISOLATED_HEADER_LEN] {
+    let mut hdr = [0u8; ISOLATED_HEADER_LEN];
+    hdr[0] = ISOLATED_TAG_SETUP_ERR;
+    hdr[1] = step;
+    hdr[4..8].copy_from_slice(&errno.to_le_bytes());
+    hdr
+}
+
+/// Parent-side watchdog & result decoder for `pal::trap::isolated_call`.
+pub(crate) fn isolated_parent_wait(
+    child_pid: i32,
+    pipe_rd: i32,
+    effective_out_cap: usize,
+    cfg: &IsolatedCallConfig,
+    sandbox_mechanism: &'static str,
+) -> Result<Result<IsolatedCallOutcome, TrapInfo>, PalError> {
+    if let Err(e) = set_nonblocking(pipe_rd) {
+        unsafe {
+            let _ = close(pipe_rd);
+            let _ = kill(child_pid, SIGKILL_POSIX);
+            let mut st = 0;
+            let _ = waitpid(child_pid, &mut st, 0);
+        }
+        return Err(e);
+    }
+
+    let max_frame = ISOLATED_HEADER_LEN.saturating_add(effective_out_cap);
+    let mut buf = Vec::with_capacity(ISOLATED_HEADER_LEN.min(max_frame));
+    let deadline = if cfg.timeout_ms > 0 {
+        Some(Instant::now() + Duration::from_millis(cfg.timeout_ms))
+    } else {
+        None
+    };
+
+    let mut timed_out = false;
+    let mut eof = false;
+    let mut truncated = false;
+
+    while !eof {
+        let timeout = match remaining_ms(deadline) {
+            Some(ms) => ms,
+            None => {
+                timed_out = true;
+                break;
+            }
+        };
+
+        let mut pfd = PollFd {
+            fd: pipe_rd,
+            events: POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { poll(&mut pfd, 1 as sys::NfdsT, timeout) };
+        if rc < 0 {
+            let err = sys::last_errno();
+            if err == sys::EINTR {
+                continue;
+            }
+            unsafe {
+                let _ = close(pipe_rd);
+                let _ = kill(child_pid, SIGKILL_POSIX);
+                let mut st = 0;
+                let _ = waitpid(child_pid, &mut st, 0);
+            }
+            return Err(PalError::OsError {
+                op: "poll(isolated_call)",
+                errno: err,
+            });
+        }
+        if rc == 0 {
+            timed_out = true;
+            break;
+        }
+
+        if (pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0
+            && drain_fd_bounded(pipe_rd, &mut buf, max_frame, &mut truncated)?
+        {
+            eof = true;
+        }
+    }
+
+    unsafe {
+        let _ = close(pipe_rd);
+    }
+
+    let mut wstatus: i32 = 0;
+    if timed_out {
+        unsafe {
+            let _ = kill(child_pid, SIGKILL_POSIX);
+            let _ = waitpid(child_pid, &mut wstatus, 0);
+        }
+        return Ok(Err(TrapInfo {
+            kind: TrapKind::Timeout,
+            fault_addr: 0,
+            fault_pc: 0,
+        }));
+    }
+
+    // Reap child cleanly (with brief fallback kill if it lingered past pipe EOF).
+    let reap_deadline = Instant::now() + Duration::from_millis(200);
+    loop {
+        let r = unsafe { waitpid(child_pid, &mut wstatus, WNOHANG_POSIX) };
+        if r == child_pid {
+            break;
+        }
+        if r < 0 {
+            if sys::last_errno() == sys::EINTR {
+                continue;
+            }
+            break;
+        }
+        if Instant::now() >= reap_deadline {
+            unsafe {
+                let _ = kill(child_pid, SIGKILL_POSIX);
+                let _ = waitpid(child_pid, &mut wstatus, 0);
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    if buf.len() < ISOLATED_HEADER_LEN {
+        // Child was killed by kernel before writing a frame (e.g., Linux SECCOMP_MODE_STRICT
+        // SIGKILL on forbidden syscall, or hardware signal before handler completed).
+        let term_sig = wstatus & 0x7f;
+        let kind = if term_sig != 0 && term_sig != 0x7f {
+            sys::signal_to_trap_kind(term_sig)
+        } else {
+            TrapKind::Trap
+        };
+        let mapped_kind = if kind == TrapKind::None {
+            TrapKind::Trap
+        } else {
+            kind
+        };
+        return Ok(Err(TrapInfo {
+            kind: mapped_kind,
+            fault_addr: 0,
+            fault_pc: 0,
+        }));
+    }
+
+    let tag = buf[0];
+    match tag {
+        ISOLATED_TAG_OK => {
+            let flags = buf[1];
+            let out_len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+            let status = i64::from_le_bytes([
+                buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+            ]);
+            let avail = buf.len() - ISOLATED_HEADER_LEN;
+            let take = out_len.min(avail).min(effective_out_cap);
+            let output = buf[ISOLATED_HEADER_LEN..ISOLATED_HEADER_LEN + take].to_vec();
+
+            Ok(Ok(IsolatedCallOutcome {
+                status,
+                output,
+                isolation: IsolationStatus {
+                    worker_process: true,
+                    sandbox_mechanism,
+                    sandbox_applied: (flags & ISO_FLAG_SANDBOX_APPLIED) != 0,
+                    fds_closed: (flags & ISO_FLAG_FDS_CLOSED) != 0,
+                    rlimits_applied: (flags & ISO_FLAG_RLIMITS_APPLIED) != 0,
+                },
+            }))
+        }
+        ISOLATED_TAG_TRAP => {
+            let kind = TrapKind::from_u32(u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]));
+            let fault_addr = u64::from_le_bytes([
+                buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+            ]) as usize;
+            let fault_pc = u64::from_le_bytes([
+                buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23],
+            ]) as usize;
+            Ok(Err(TrapInfo {
+                kind,
+                fault_addr,
+                fault_pc,
+            }))
+        }
+        ISOLATED_TAG_SETUP_ERR => {
+            let step = buf[1];
+            let errno = i32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+            let op = match step {
+                1 => "isolated_mmap_code",
+                2 => "isolated_mprotect_rx",
+                3 => "isolated_sandbox_init",
+                4 => "isolated_rlimit",
+                _ => "isolated_setup",
+            };
+            Err(PalError::OsError { op, errno })
+        }
+        _ => Err(PalError::Io(format!(
+            "isolated worker returned unknown wire tag {tag}"
+        ))),
+    }
+}

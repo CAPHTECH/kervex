@@ -1,0 +1,1091 @@
+//! Thin Platform Abstraction Layer (PAL) for Kervex.
+//!
+//! Exposes only the five minimal OS/ISA primitives specified in `docs/PLATFORM_ABSTRACTION.md`:
+//! - `mem`  (`pal_mem`):  `W^X` executable code regions, guard pages, fixed guest placement, I-cache sync.
+//! - `abi`  (`pal_abi`):  Fixed C-ABI trampoline (`apple-arm64` / `sysv-x86_64`).
+//! - `trap` (`pal_trap`): Synchronous hardware fault (`SIGSEGV`/`SIGBUS`/`SIGILL`/`SIGFPE`/`SIGTRAP`)
+//!   and watchdog `Timeout` containment using `SA_SIGINFO | SA_ONSTACK` + `sigsetjmp`/`siglongjmp`.
+//! - `proc` (`pal_proc`): Clean allowlisted-env subprocess runner (`proc_run`) and streaming stdio child (`PalChild`).
+//! - `fs`   (`pal_fs`):   Crash-safe atomic write (`atomic_write`) and durable append (`append_sync`).
+
+use std::ffi::c_void;
+use std::fmt;
+use std::path::Path;
+use std::ptr;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod macos_aarch64;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use macos_aarch64 as sys;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod linux_x86_64;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use linux_x86_64 as sys;
+
+#[cfg(not(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+)))]
+compile_error!("Kervex PAL currently supports only macos-aarch64 and linux-x86_64");
+
+mod posix_common;
+
+pub use posix_common::PalChild;
+
+#[allow(dead_code)]
+pub(crate) const REGION_FLAG_GUARDED: i32 = 1 << 0;
+#[allow(dead_code)]
+pub(crate) const REGION_FLAG_FIXED: i32 = 1 << 1;
+#[allow(dead_code)]
+pub(crate) const REGION_FLAG_MACH_VM: i32 = 1 << 2;
+#[allow(dead_code)]
+pub(crate) const REGION_FLAG_MAP_JIT: i32 = 1 << 3;
+
+/// Host PAL target metadata aligned with `mukoz` `<isa>/<format>/<abi>/<os>` tuples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PalTargetInfo {
+    pub pal_id: &'static str,
+    pub mukoz_routine_target: &'static str,
+    pub mukoz_process_target: &'static str,
+    pub abi: &'static str,
+    pub page_size: usize,
+    pub min_fixed_addr: usize,
+    pub default_code_base: usize,
+}
+
+/// Errors returned by PAL primitives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PalError {
+    InvalidArgument(&'static str),
+    OutOfBounds {
+        offset: usize,
+        len: usize,
+        capacity: usize,
+    },
+    NotWritable,
+    NotExecutable,
+    AddressBelowMin {
+        addr: usize,
+        min: usize,
+    },
+    FixedPlacementFailed {
+        addr: usize,
+        code: i32,
+    },
+    OsError {
+        op: &'static str,
+        errno: i32,
+    },
+    MachError {
+        op: &'static str,
+        kern_return: i32,
+    },
+    SpawnFailed {
+        op: &'static str,
+        errno: i32,
+    },
+    Timeout,
+    Io(String),
+}
+
+impl fmt::Display for PalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PalError::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
+            PalError::OutOfBounds {
+                offset,
+                len,
+                capacity,
+            } => write!(
+                f,
+                "out of bounds: offset={offset}, len={len}, capacity={capacity}"
+            ),
+            PalError::NotWritable => write!(f, "code region is not writable (W^X violation)"),
+            PalError::NotExecutable => write!(f, "code region is not sealed executable"),
+            PalError::AddressBelowMin { addr, min } => {
+                write!(f, "fixed address {addr:#x} is below target minimum {min:#x}")
+            }
+            PalError::FixedPlacementFailed { addr, code } => {
+                write!(f, "fixed placement at {addr:#x} failed (code={code})")
+            }
+            PalError::OsError { op, errno } => write!(f, "OS error in {op} (errno={errno})"),
+            PalError::MachError { op, kern_return } => {
+                write!(f, "Mach VM error in {op} (kern_return={kern_return})")
+            }
+            PalError::SpawnFailed { op, errno } => {
+                write!(f, "subprocess {op} failed (errno={errno})")
+            }
+            PalError::Timeout => write!(f, "operation timed out"),
+            PalError::Io(msg) => write!(f, "I/O error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for PalError {}
+
+/// Return target metadata for the active PAL backend.
+pub fn target_info() -> PalTargetInfo {
+    sys::TARGET_INFO
+}
+
+/// Return the OS page granularity enforced by this PAL target
+/// (`16384` on `macos-aarch64`, `4096` on `linux-x86_64`).
+pub fn page_size() -> usize {
+    sys::PAGE_SIZE
+}
+
+// ---------------------------------------------------------------------------
+// 1. pal_mem — Executable Memory & W^X
+// ---------------------------------------------------------------------------
+
+/// Page-aligned `W^X` executable code region managed by `pal_mem`.
+///
+/// Lifecycle:
+/// 1. `CodeRegion::alloc_rw(hint_addr, size)` -> writable, non-executable.
+/// 2. `region.write(offset, bytes)` -> copies verified bytes into RW staging memory.
+/// 3. `region.seal_rx()` -> transitions to RX (non-writable) + I-cache invalidation.
+/// 4. `region.entry_fn()` -> obtains C-ABI entry function pointer for `abi_call`.
+/// 5. `region.free()` (or `Drop`) -> releases OS mapping and guard pages.
+#[derive(Debug)]
+pub struct CodeRegion {
+    base: *mut u8,
+    size: usize,
+    alloc_base: *mut u8,
+    alloc_size: usize,
+    writable: bool,
+    executable: bool,
+    platform_flags: i32,
+}
+
+// Soundness: mutation (`write`, `seal_rx`, `free`) requires `&mut self`, while
+// shared `&self` access only reads immutable metadata or invokes sealed RX code.
+unsafe impl Send for CodeRegion {}
+unsafe impl Sync for CodeRegion {}
+
+impl CodeRegion {
+    pub(crate) fn from_raw(
+        base: *mut u8,
+        size: usize,
+        alloc_base: *mut u8,
+        alloc_size: usize,
+        platform_flags: i32,
+    ) -> Self {
+        Self {
+            base,
+            size,
+            alloc_base,
+            alloc_size,
+            writable: true,
+            executable: false,
+            platform_flags,
+        }
+    }
+
+    pub(crate) fn base_mut(&mut self) -> *mut u8 {
+        self.base
+    }
+
+    pub(crate) fn mark_sealed(&mut self) {
+        self.writable = false;
+        self.executable = true;
+    }
+
+    pub(crate) fn take_alloc(&mut self) -> (*mut u8, usize, i32) {
+        let out = (self.alloc_base, self.alloc_size, self.platform_flags);
+        self.base = ptr::null_mut();
+        self.size = 0;
+        self.alloc_base = ptr::null_mut();
+        self.alloc_size = 0;
+        self.writable = false;
+        self.executable = false;
+        self.platform_flags = 0;
+        out
+    }
+
+    /// Allocate a page-aligned RW staging region.
+    /// When `hint_addr != 0`, requires exact fixed placement without overwriting existing mappings.
+    pub fn alloc_rw(hint_addr: usize, size: usize) -> Result<Self, PalError> {
+        sys::mem_alloc_rw(hint_addr, size)
+    }
+
+    /// Copy verified code bytes into the region while in RW staging mode.
+    pub fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), PalError> {
+        sys::mem_write(self, offset, bytes)
+    }
+
+    /// Transition the region to Read+Execute (non-writable) and invalidate I-cache on AArch64.
+    pub fn seal_rx(&mut self) -> Result<(), PalError> {
+        sys::mem_seal_rx(self)
+    }
+
+    /// Release the underlying OS mapping (idempotent; also invoked automatically on `Drop`).
+    pub fn free(&mut self) -> Result<(), PalError> {
+        sys::mem_free(self)
+    }
+
+    pub fn base(&self) -> *const u8 {
+        self.base as *const u8
+    }
+
+    pub fn base_addr(&self) -> usize {
+        self.base as usize
+    }
+
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    pub fn is_writable(&self) -> bool {
+        self.writable
+    }
+
+    pub fn is_executable(&self) -> bool {
+        self.executable
+    }
+
+    pub fn has_guard_pages(&self) -> bool {
+        (self.platform_flags & REGION_FLAG_GUARDED) != 0
+    }
+
+    pub fn platform_flags(&self) -> i32 {
+        self.platform_flags
+    }
+
+    /// Obtain the C-ABI entry function pointer at offset 0 of a sealed executable region.
+    pub fn entry_fn(&self) -> Result<SlotEntryFn, PalError> {
+        self.entry_fn_at(0)
+    }
+
+    /// Obtain a C-ABI entry function pointer at `offset` inside a sealed executable region.
+    pub fn entry_fn_at(&self, offset: usize) -> Result<SlotEntryFn, PalError> {
+        if !self.executable || self.writable || self.base.is_null() {
+            return Err(PalError::NotExecutable);
+        }
+        if offset >= self.size {
+            return Err(PalError::OutOfBounds {
+                offset,
+                len: 1,
+                capacity: self.size,
+            });
+        }
+        let ptr = unsafe { (self.base as *const u8).add(offset) };
+        Ok(unsafe { std::mem::transmute::<*const u8, SlotEntryFn>(ptr) })
+    }
+}
+
+impl Drop for CodeRegion {
+    fn drop(&mut self) {
+        let _ = self.free();
+    }
+}
+
+pub mod mem {
+    //! `pal_mem` free functions matching `docs/PLATFORM_ABSTRACTION.md`.
+
+    use super::{sys, CodeRegion, PalError};
+
+    pub fn page_size() -> usize {
+        sys::PAGE_SIZE
+    }
+
+    pub fn alloc_rw(hint_addr: usize, size: usize) -> Result<CodeRegion, PalError> {
+        CodeRegion::alloc_rw(hint_addr, size)
+    }
+
+    pub fn write(region: &mut CodeRegion, offset: usize, bytes: &[u8]) -> Result<(), PalError> {
+        region.write(offset, bytes)
+    }
+
+    pub fn seal_rx(region: &mut CodeRegion) -> Result<(), PalError> {
+        region.seal_rx()
+    }
+
+    pub fn free(region: &mut CodeRegion) -> Result<(), PalError> {
+        region.free()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. pal_abi — ABI Trampoline & Calling Convention
+// ---------------------------------------------------------------------------
+
+/// Opaque C-ABI Core hostcall & state context passed as the first argument to every slot.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct HostCtx {
+    pub user_data: *mut c_void,
+    pub hostcall_table: *const c_void,
+    pub flags: u64,
+}
+
+impl HostCtx {
+    pub const fn empty() -> Self {
+        Self {
+            user_data: ptr::null_mut(),
+            hostcall_table: ptr::null(),
+            flags: 0,
+        }
+    }
+}
+
+impl Default for HostCtx {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+/// Uniform C-ABI entry signature for every verified Kervex peripheral slot.
+pub type SlotEntryFn = unsafe extern "C" fn(
+    ctx: *mut HostCtx,
+    in_ptr: *const u8,
+    in_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i64;
+
+pub mod abi {
+    //! `pal_abi` C-ABI trampoline functions.
+
+    use super::{sys, CodeRegion, HostCtx, PalError, SlotEntryFn};
+
+    /// Invoke a peripheral entry point through the platform C-ABI trampoline.
+    ///
+    /// # Safety
+    /// `entry` must point to valid sealed machine code conforming to `SlotEntryFn`,
+    /// and `in_ptr`/`out_ptr` must be valid for `in_len`/`out_cap` bytes respectively.
+    /// Callers should wrap untrusted invocations in `pal::trap::trap_run`.
+    pub unsafe fn abi_call(
+        entry: SlotEntryFn,
+        ctx: *mut HostCtx,
+        in_ptr: *const u8,
+        in_len: usize,
+        out_ptr: *mut u8,
+        out_cap: usize,
+    ) -> Result<i64, PalError> {
+        if in_len > 0 && in_ptr.is_null() {
+            return Err(PalError::InvalidArgument("null in_ptr with non-zero in_len"));
+        }
+        if out_cap > 0 && out_ptr.is_null() {
+            return Err(PalError::InvalidArgument(
+                "null out_ptr with non-zero out_cap",
+            ));
+        }
+        Ok(sys::abi_call_trampoline(
+            entry, ctx, in_ptr, in_len, out_ptr, out_cap,
+        ))
+    }
+
+    /// Safe-buffer convenience wrapper invoking offset 0 of a sealed `CodeRegion`.
+    ///
+    /// # Safety
+    /// The code in `region` must follow the `SlotEntryFn` calling convention.
+    /// Wrap calls in `pal::trap::trap_run` for fault & timeout containment.
+    pub unsafe fn call_region(
+        region: &CodeRegion,
+        ctx: *mut HostCtx,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<i64, PalError> {
+        let entry = region.entry_fn()?;
+        abi_call(
+            entry,
+            ctx,
+            input.as_ptr(),
+            input.len(),
+            output.as_mut_ptr(),
+            output.len(),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. pal_trap — Fault Containment & Execution Timeout
+// ---------------------------------------------------------------------------
+
+/// Classification of a synchronous hardware trap or watchdog timeout caught by `pal_trap`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrapKind {
+    None = 0,
+    Segv = 1,
+    Bus = 2,
+    Ill = 3,
+    Fpe = 4,
+    Trap = 5,
+    Timeout = 6,
+}
+
+impl TrapKind {
+    pub(crate) fn from_u32(v: u32) -> Self {
+        match v {
+            1 => TrapKind::Segv,
+            2 => TrapKind::Bus,
+            3 => TrapKind::Ill,
+            4 => TrapKind::Fpe,
+            5 => TrapKind::Trap,
+            6 => TrapKind::Timeout,
+            _ => TrapKind::None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TrapKind::None => "NONE",
+            TrapKind::Segv => "SIGSEGV",
+            TrapKind::Bus => "SIGBUS",
+            TrapKind::Ill => "SIGILL",
+            TrapKind::Fpe => "SIGFPE",
+            TrapKind::Trap => "SIGTRAP",
+            TrapKind::Timeout => "TIMEOUT",
+        }
+    }
+}
+
+impl fmt::Display for TrapKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Fault diagnostics captured when `trap_run` catches a signal or timeout.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrapInfo {
+    pub kind: TrapKind,
+    pub fault_addr: usize,
+    pub fault_pc: usize,
+}
+
+impl TrapInfo {
+    pub const fn none() -> Self {
+        Self {
+            kind: TrapKind::None,
+            fault_addr: 0,
+            fault_pc: 0,
+        }
+    }
+}
+
+impl fmt::Display for TrapInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "trap={} fault_addr={:#x} fault_pc={:#x}",
+            self.kind, self.fault_addr, self.fault_pc
+        )
+    }
+}
+
+/// Configuration for OS-isolated worker execution via [`trap::isolated_call`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsolatedCallConfig {
+    /// Parent wall-clock watchdog timeout in milliseconds (`0` disables timeout).
+    pub timeout_ms: u64,
+    /// Hard `RLIMIT_CPU` budget in seconds applied inside the worker child.
+    pub cpu_limit_secs: u64,
+    /// Maximum output buffer bytes transferred back from the worker child.
+    pub max_output_bytes: usize,
+    /// Fail closed (`Err(PalError)`) if the OS sandbox (`sandbox_init` / `SECCOMP_MODE_STRICT`)
+    /// cannot be applied (for example when already nested inside an outer Seatbelt sandbox).
+    pub require_sandbox: bool,
+}
+
+impl Default for IsolatedCallConfig {
+    fn default() -> Self {
+        Self {
+            timeout_ms: 1_000,
+            cpu_limit_secs: 2,
+            max_output_bytes: 65_536,
+            require_sandbox: false,
+        }
+    }
+}
+
+/// Isolation controls actually applied inside the worker child for [`trap::isolated_call`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IsolationStatus {
+    pub worker_process: bool,
+    pub sandbox_mechanism: &'static str,
+    pub sandbox_applied: bool,
+    pub fds_closed: bool,
+    pub rlimits_applied: bool,
+}
+
+/// Successful return outcome from [`trap::isolated_call`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsolatedCallOutcome {
+    pub status: i64,
+    pub output: Vec<u8>,
+    pub isolation: IsolationStatus,
+}
+
+pub mod trap {
+    //! `pal_trap` synchronous fault & watchdog timeout containment, plus OS-isolated
+    //! worker-process execution (`isolated_call`).
+
+    pub use super::{IsolatedCallConfig, IsolatedCallOutcome, IsolationStatus};
+    use super::{sys, PalError, TrapInfo};
+
+    /// Execute `f` under synchronous hardware trap (`SIGSEGV`/`SIGBUS`/`SIGILL`/`SIGFPE`/`SIGTRAP`)
+    /// and optional watchdog timeout (`timeout_ms > 0`) containment.
+    ///
+    /// On trap or timeout, recovers cleanly via `siglongjmp` without terminating the
+    /// Trusted Core and returns `Err(TrapInfo)`.
+    pub fn trap_run<F, T>(timeout_ms: u64, f: F) -> Result<T, TrapInfo>
+    where
+        F: FnOnce() -> T,
+    {
+        sys::trap_run(timeout_ms, f)
+    }
+
+    /// Execute raw peripheral machine code inside an OS-isolated forked worker child
+    /// (closed FDs, scrubbed env, rlimits, `SA_ONSTACK` trap handler, and Seatbelt
+    /// deny-default on `macos-aarch64` or `SECCOMP_MODE_STRICT` on `linux-x86_64`).
+    ///
+    /// - `Ok(Ok(outcome))`: peripheral returned cleanly with `status`, `output`, and `isolation`.
+    /// - `Ok(Err(trap))`: peripheral faulted (`SIGILL`/`SIGSEGV`/`SIGBUS`/`SIGFPE`/`SIGTRAP`)
+    ///   or exceeded `cfg.timeout_ms` (`TrapKind::Timeout`) and was contained without affecting
+    ///   the Trusted Core process.
+    /// - `Err(pal_err)`: worker setup failed (or `cfg.require_sandbox` was requested and the
+    ///   OS sandbox could not be entered).
+    pub fn isolated_call(
+        code_bytes: &[u8],
+        input: &[u8],
+        out_cap: usize,
+        cfg: &IsolatedCallConfig,
+    ) -> Result<Result<IsolatedCallOutcome, TrapInfo>, PalError> {
+        sys::isolated_call(code_bytes, input, out_cap, cfg)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. pal_proc — Clean Subprocess & Streaming Child Execution
+// ---------------------------------------------------------------------------
+
+/// Specification for spawning a subprocess with a clean allowlisted environment,
+/// bounded stdout/stderr capture, and deadline enforcement.
+#[derive(Debug, Clone)]
+pub struct ProcSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub working_dir: Option<std::path::PathBuf>,
+    /// Ambient environment variable names permitted to pass through (default: `PATH`, `MUKOZ_EMU`).
+    pub env_allowlist: Vec<String>,
+    /// Explicit environment key-value pairs injected by the caller.
+    pub env_extra: Vec<(String, String)>,
+    /// Optional bytes written to child stdin (used by `proc_run`).
+    pub stdin_data: Option<Vec<u8>>,
+    /// Deadline in milliseconds (`0` disables timeout).
+    pub timeout_ms: u64,
+    pub max_stdout_bytes: usize,
+    pub max_stderr_bytes: usize,
+}
+
+impl ProcSpec {
+    pub fn new(program: impl Into<String>) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            working_dir: None,
+            env_allowlist: vec!["PATH".to_string(), "MUKOZ_EMU".to_string()],
+            env_extra: Vec::new(),
+            stdin_data: None,
+            timeout_ms: 30_000,
+            max_stdout_bytes: 16 * 1024 * 1024,
+            max_stderr_bytes: 4 * 1024 * 1024,
+        }
+    }
+
+    pub fn arg(mut self, arg: impl Into<String>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn working_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.working_dir = Some(dir.into());
+        self
+    }
+
+    pub fn env_allowlist<I, S>(mut self, keys: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.env_allowlist = keys.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn env(mut self, key: impl Into<String>, val: impl Into<String>) -> Self {
+        self.env_extra.push((key.into(), val.into()));
+        self
+    }
+
+    pub fn stdin_data(mut self, data: impl Into<Vec<u8>>) -> Self {
+        self.stdin_data = Some(data.into());
+        self
+    }
+
+    pub fn timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = timeout_ms;
+        self
+    }
+
+    pub fn max_stdout_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_stdout_bytes = max_bytes;
+        self
+    }
+
+    pub fn max_stderr_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_stderr_bytes = max_bytes;
+        self
+    }
+}
+
+/// Captured outcome of a completed `proc_run` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcResult {
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub timed_out: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+}
+
+pub mod proc {
+    //! `pal_proc` clean subprocess execution and interactive stdio child handles.
+
+    pub use super::posix_common::PalChild;
+    pub use super::{ProcResult, ProcSpec};
+    use super::{posix_common, PalError};
+
+    /// Run a subprocess to completion with allowlisted env, bounded output capture,
+    /// and deadline enforcement.
+    pub fn proc_run(spec: &ProcSpec) -> Result<ProcResult, PalError> {
+        posix_common::proc_run(spec)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. pal_fs — Crash-Safe Atomic Persistence
+// ---------------------------------------------------------------------------
+
+pub mod fs {
+    //! `pal_fs` crash-safe atomic write and durable journal append.
+
+    use super::{posix_common, PalError};
+    use std::path::Path;
+
+    /// Atomically replace `target_path` with `data` using a sibling temp file,
+    /// durable flush (`F_FULLFSYNC` with fallback on macOS, `fsync` on Linux),
+    /// atomic `rename`, and parent directory sync.
+    pub fn atomic_write(target_path: &Path, data: &[u8]) -> Result<(), PalError> {
+        posix_common::atomic_write(target_path, data)
+    }
+
+    /// Append `data` to `journal_path` and flush to durable storage.
+    pub fn append_sync(journal_path: &Path, data: &[u8]) -> Result<(), PalError> {
+        posix_common::append_sync(journal_path, data)
+    }
+}
+
+/// Top-level convenience re-export of `pal_fs::atomic_write`.
+pub fn atomic_write(target_path: &Path, data: &[u8]) -> Result<(), PalError> {
+    fs::atomic_write(target_path, data)
+}
+
+/// Top-level convenience re-export of `pal_fs::append_sync`.
+pub fn append_sync(journal_path: &Path, data: &[u8]) -> Result<(), PalError> {
+    fs::append_sync(journal_path, data)
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_test_dir(tag: &str) -> std::path::PathBuf {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kervex-pal-test-{}-{}-{}",
+            tag,
+            std::process::id(),
+            seq
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    /// Machine code for host ISA that writes `in_len` bytes copied from `in_ptr` to `out_ptr`
+    /// (up to `out_cap`) with each byte XOR 0x20, or returns `in_len as i64`:
+    /// Here: minimal routine returning `in_len + 7` (`x2 + 7` on aarch64, `rdx + 7` on x86-64).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn code_return_in_len_plus_7() -> &'static [u8] {
+        // add x0, x2, #7   -> 0x91001c40
+        // ret              -> 0xd65f03c0
+        &[0x40, 0x1c, 0x00, 0x91, 0xc0, 0x03, 0x5f, 0xd6]
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn code_return_in_len_plus_7() -> &'static [u8] {
+        // lea rax, [rdx + 7] -> 48 8d 42 07
+        // ret                -> c3
+        &[0x48, 0x8d, 0x42, 0x07, 0xc3]
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn code_illegal_insn() -> &'static [u8] {
+        // udf #0 -> 0x0000_0000
+        &[0x00, 0x00, 0x00, 0x00]
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn code_illegal_insn() -> &'static [u8] {
+        // ud2 -> 0x0f, 0x0b
+        &[0x0f, 0x0b]
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn code_null_deref() -> &'static [u8] {
+        // mov x9, #0      -> 0xd2800009
+        // ldr x0, [x9]    -> 0xf9400120
+        // ret             -> 0xd65f03c0
+        &[
+            0x09, 0x00, 0x80, 0xd2, 0x20, 0x01, 0x40, 0xf9, 0xc0, 0x03, 0x5f, 0xd6,
+        ]
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn code_null_deref() -> &'static [u8] {
+        // xor rax, rax    -> 48 31 c0
+        // mov rax, [rax]  -> 48 8b 00
+        // ret             -> c3
+        &[0x48, 0x31, 0xc0, 0x48, 0x8b, 0x00, 0xc3]
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn code_infinite_loop() -> &'static [u8] {
+        // b . -> 0x1400_0000
+        &[0x00, 0x00, 0x00, 0x14]
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn code_infinite_loop() -> &'static [u8] {
+        // jmp . -> eb fe
+        &[0xeb, 0xfe]
+    }
+
+    #[test]
+    fn test_pal_target_and_page_size() {
+        let info = target_info();
+        assert_eq!(info.page_size, page_size());
+        assert_eq!(mem::page_size(), page_size());
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            assert_eq!(info.pal_id, "macos-aarch64");
+            assert_eq!(info.abi, "apple-arm64");
+            assert_eq!(info.page_size, 16 * 1024);
+            assert_eq!(info.min_fixed_addr, 0x80_0000_0000);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            assert_eq!(info.pal_id, "linux-x86_64");
+            assert_eq!(info.abi, "sysv-x86_64");
+            assert_eq!(info.page_size, 4 * 1024);
+            assert_eq!(info.default_code_base, 0x10_0000);
+        }
+    }
+
+    #[test]
+    fn test_pal_mem_wx_lifecycle_and_guards() {
+        let mut region = mem::alloc_rw(0, 64).expect("alloc_rw");
+        assert_eq!(region.size(), page_size());
+        assert!(region.is_writable());
+        assert!(!region.is_executable());
+        assert!(region.entry_fn().is_err());
+
+        // Write valid code
+        mem::write(&mut region, 0, code_return_in_len_plus_7()).expect("write");
+        // Out-of-bounds write rejected
+        assert!(matches!(
+            mem::write(&mut region, page_size(), &[0u8; 4]),
+            Err(PalError::OutOfBounds { .. })
+        ));
+
+        // Seal RX
+        mem::seal_rx(&mut region).expect("seal_rx");
+        assert!(!region.is_writable());
+        assert!(region.is_executable());
+
+        // Writing after seal violates W^X and must fail
+        assert_eq!(mem::write(&mut region, 0, &[0u8; 4]), Err(PalError::NotWritable));
+
+        // Guard page fault test (only when guarded relocatable mapping)
+        if region.has_guard_pages() {
+            let guard_ptr = unsafe { region.base().add(region.size()) };
+            let res = trap::trap_run(0, || unsafe { std::ptr::read_volatile(guard_ptr) });
+            let trap_info = res.expect_err("reading trailing guard page must fault");
+            assert!(
+                matches!(trap_info.kind, TrapKind::Segv | TrapKind::Bus),
+                "expected SEGV or BUS on guard page, got {:?}",
+                trap_info
+            );
+        }
+
+        // Execute sealed code via pal_abi
+        let mut ctx = HostCtx::empty();
+        let input = b"hello";
+        let mut out = [0u8; 16];
+        let ret = unsafe { abi::call_region(&region, &mut ctx, input, &mut out) }.expect("call");
+        assert_eq!(ret, (input.len() as i64) + 7);
+
+        // Explicit free + idempotent double free
+        mem::free(&mut region).expect("free");
+        mem::free(&mut region).expect("double free is safe no-op");
+    }
+
+    #[test]
+    fn test_pal_mem_fixed_address_placement() {
+        let info = target_info();
+        // Below minimum address must be rejected cleanly
+        let low_err = mem::alloc_rw(info.page_size, info.page_size).unwrap_err();
+        assert!(matches!(low_err, PalError::AddressBelowMin { .. }));
+
+        // Fixed placement at high guest address (use a distinct high slot to avoid colliding)
+        let fixed_addr = info.default_code_base + 16 * info.page_size;
+        let mut r1 = mem::alloc_rw(fixed_addr, info.page_size).expect("fixed alloc");
+        assert_eq!(r1.base_addr(), fixed_addr);
+        mem::write(&mut r1, 0, code_return_in_len_plus_7()).expect("write fixed");
+        mem::seal_rx(&mut r1).expect("seal fixed");
+
+        // Second fixed placement at same address must fail without overwriting r1!
+        let dup_err = mem::alloc_rw(fixed_addr, info.page_size).unwrap_err();
+        assert!(matches!(dup_err, PalError::FixedPlacementFailed { .. }));
+
+        // Verify r1 still executes intact
+        let mut ctx = HostCtx::empty();
+        let mut out = [0u8; 8];
+        let ret = unsafe { abi::call_region(&r1, &mut ctx, b"abc", &mut out) }.expect("call r1");
+        assert_eq!(ret, 10);
+
+        mem::free(&mut r1).expect("free fixed");
+    }
+
+    #[test]
+    fn test_pal_trap_ill_segv_and_timeout() {
+        // 1. SIGILL
+        let mut ill_region = mem::alloc_rw(0, 64).expect("alloc ill");
+        ill_region.write(0, code_illegal_insn()).expect("write ill");
+        ill_region.seal_rx().expect("seal ill");
+
+        for _ in 0..3 {
+            let mut ctx = HostCtx::empty();
+            let mut out = [0u8; 8];
+            let err = trap::trap_run(500, || unsafe {
+                abi::call_region(&ill_region, &mut ctx, b"", &mut out)
+            })
+            .expect_err("SIGILL must be trapped");
+            assert_eq!(err.kind, TrapKind::Ill);
+            assert_ne!(err.fault_pc, 0);
+        }
+
+        // 2. SIGSEGV / SIGBUS
+        let mut segv_region = mem::alloc_rw(0, 64).expect("alloc segv");
+        segv_region.write(0, code_null_deref()).expect("write segv");
+        segv_region.seal_rx().expect("seal segv");
+
+        for _ in 0..3 {
+            let mut ctx = HostCtx::empty();
+            let mut out = [0u8; 8];
+            let err = trap::trap_run(500, || unsafe {
+                abi::call_region(&segv_region, &mut ctx, b"", &mut out)
+            })
+            .expect_err("null deref must be trapped");
+            assert!(
+                matches!(err.kind, TrapKind::Segv | TrapKind::Bus),
+                "expected Segv or Bus, got {:?}",
+                err
+            );
+            assert_eq!(err.fault_addr, 0);
+            assert_ne!(err.fault_pc, 0);
+        }
+
+        // 3. Timeout on infinite loop
+        let mut loop_region = mem::alloc_rw(0, 64).expect("alloc loop");
+        loop_region
+            .write(0, code_infinite_loop())
+            .expect("write loop");
+        loop_region.seal_rx().expect("seal loop");
+
+        let mut ctx = HostCtx::empty();
+        let mut out = [0u8; 8];
+        let err = trap::trap_run(60, || unsafe {
+            abi::call_region(&loop_region, &mut ctx, b"", &mut out)
+        })
+        .expect_err("infinite loop must time out");
+        assert_eq!(err.kind, TrapKind::Timeout);
+
+        // 4. Concurrent multi-threaded trap containment
+        let ill_shared = std::sync::Arc::new(ill_region);
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let r = std::sync::Arc::clone(&ill_shared);
+                std::thread::spawn(move || {
+                    let mut c = HostCtx::empty();
+                    let mut b = [0u8; 4];
+                    let e = trap::trap_run(200, || unsafe {
+                        abi::call_region(&r, &mut c, b"", &mut b)
+                    })
+                    .expect_err("thread SIGILL trapped");
+                    assert_eq!(e.kind, TrapKind::Ill);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("worker thread joined cleanly");
+        }
+    }
+
+    #[test]
+    fn test_pal_proc_env_isolation_bounds_and_timeout() {
+        // Ambient secret should NOT leak to child when not allowlisted.
+        std::env::set_var("KERVEX_TEST_SECRET_ENV", "supersecret");
+
+        let spec = ProcSpec::new("/bin/sh")
+            .args(["-c", "printf 'SECRET=%s|EXTRA=%s' \"$KERVEX_TEST_SECRET_ENV\" \"$KERVEX_EXTRA\""])
+            .env("KERVEX_EXTRA", "ok")
+            .timeout_ms(5_000);
+        let res = proc::proc_run(&spec).expect("proc_run env");
+        assert_eq!(res.exit_code, Some(0));
+        assert!(!res.timed_out);
+        assert_eq!(String::from_utf8_lossy(&res.stdout), "SECRET=|EXTRA=ok");
+
+        // Output truncation bound test
+        let cap_spec = ProcSpec::new("/bin/sh")
+            .args(["-c", "printf '0123456789abcdef'"])
+            .max_stdout_bytes(8)
+            .timeout_ms(5_000);
+        let cap_res = proc::proc_run(&cap_spec).expect("proc_run cap");
+        assert_eq!(cap_res.exit_code, Some(0));
+        assert_eq!(cap_res.stdout, b"01234567");
+        assert!(cap_res.stdout_truncated);
+
+        // Timeout test
+        let slow_spec = ProcSpec::new("/bin/sh")
+            .args(["-c", "sleep 5"])
+            .timeout_ms(80);
+        let slow_res = proc::proc_run(&slow_spec).expect("proc_run timeout");
+        assert!(slow_res.timed_out);
+    }
+
+    #[test]
+    fn test_pal_child_interactive_stdio() {
+        let spec = ProcSpec::new("/bin/sh")
+            .args([
+                "-c",
+                "while IFS= read -r line; do printf 'echo:%s\\n' \"$line\"; done",
+            ]);
+        let mut child = PalChild::spawn(&spec).expect("spawn PalChild");
+        child.write_line("hello-jsonrpc").expect("write line 1");
+        let l1 = child
+            .read_line_timeout(2_000, 4096)
+            .expect("read line 1")
+            .expect("some line 1");
+        assert_eq!(l1, "echo:hello-jsonrpc");
+
+        child.write_line("second-frame").expect("write line 2");
+        let l2 = child
+            .read_line_timeout(2_000, 4096)
+            .expect("read line 2")
+            .expect("some line 2");
+        assert_eq!(l2, "echo:second-frame");
+
+        child.close_stdin();
+        let eof = child.read_line_timeout(2_000, 4096).expect("read eof");
+        assert_eq!(eof, None);
+        let code = child.wait_timeout(2_000).expect("wait child");
+        assert_eq!(code, Some(0));
+    }
+
+    #[test]
+    fn test_pal_fs_atomic_write_and_append_sync() {
+        let dir = temp_test_dir("fs");
+        let manifest = dir.join("manifest.json");
+        fs::atomic_write(&manifest, b"{\"gen\":1}\n").expect("atomic_write 1");
+        assert_eq!(std::fs::read(&manifest).unwrap(), b"{\"gen\":1}\n");
+
+        fs::atomic_write(&manifest, b"{\"gen\":2}\n").expect("atomic_write 2");
+        assert_eq!(std::fs::read(&manifest).unwrap(), b"{\"gen\":2}\n");
+
+        let journal = dir.join("audit.jsonl");
+        fs::append_sync(&journal, b"{\"event\":\"staged\"}\n").expect("append 1");
+        fs::append_sync(&journal, b"{\"event\":\"activated\"}\n").expect("append 2");
+        assert_eq!(
+            std::fs::read(&journal).unwrap(),
+            b"{\"event\":\"staged\"}\n{\"event\":\"activated\"}\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pal_trap_isolated_call_ok_and_fault_containment() {
+        let cfg = IsolatedCallConfig::default();
+
+        // 1. Valid native routine inside isolated worker process
+        let outcome = trap::isolated_call(code_return_in_len_plus_7(), b"kervex", 16, &cfg)
+            .expect("isolated_call setup ok")
+            .expect("valid routine should succeed");
+        assert_eq!(outcome.status, 13); // 6 + 7
+        assert_eq!(outcome.output.len(), 16);
+        assert!(outcome.isolation.worker_process);
+        assert!(outcome.isolation.fds_closed);
+        assert!(outcome.isolation.rlimits_applied);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        assert_eq!(outcome.isolation.sandbox_mechanism, "seatbelt_deny_default");
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert_eq!(outcome.isolation.sandbox_mechanism, "seccomp_strict");
+
+        // 2. SIGILL contained cleanly in worker child
+        let ill = trap::isolated_call(code_illegal_insn(), b"", 8, &cfg)
+            .expect("isolated_call setup ok")
+            .expect_err("SIGILL must be contained");
+        assert_eq!(ill.kind, TrapKind::Ill);
+        assert_ne!(ill.fault_pc, 0);
+
+        // 3. SIGSEGV / SIGBUS contained cleanly in worker child
+        let segv = trap::isolated_call(code_null_deref(), b"", 8, &cfg)
+            .expect("isolated_call setup ok")
+            .expect_err("null deref must be contained");
+        assert!(matches!(segv.kind, TrapKind::Segv | TrapKind::Bus));
+        assert_eq!(segv.fault_addr, 0);
+        assert_ne!(segv.fault_pc, 0);
+
+        // 4. Infinite loop killed by parent watchdog -> TrapKind::Timeout
+        let short_cfg = IsolatedCallConfig {
+            timeout_ms: 80,
+            ..IsolatedCallConfig::default()
+        };
+        let to = trap::isolated_call(code_infinite_loop(), b"", 8, &short_cfg)
+            .expect("isolated_call setup ok")
+            .expect_err("infinite loop must time out");
+        assert_eq!(to.kind, TrapKind::Timeout);
+    }
+}

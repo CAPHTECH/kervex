@@ -1,0 +1,28 @@
+//! Kervex — Verified extensible kernel for a self-rewriting AI agent.
+//!
+//! Layers:
+//! - `pal`: Thin Platform Abstraction Layer (`macos-aarch64`, `linux-x86_64`).
+//! - `twin`: Immutable Micro-Supervisor + Twin Core (A/B) handoff & watchdog.
+//! - `hostcall`: Controlled, bounded C-ABI Hostcall Table for verified peripherals.
+//! - `journal`: Crash-safe append-only Audit & Rollback Journal.
+//! - `audit`: Reproducible Audit Journal, Twin Core, attestation & bundle verifier.
+//! - `slot`: Slot Registry, Generation Table, atomic swap & rollback.
+//! - `gate`: Fail-closed `mukoz` Verification Gate (CLI default + excluded `kervex-mukoz-api`).
+//! - `regression`: Monotonic `suite.toml` runtime-fault regression capture.
+//! - `rewrite`: Raw-binary autonomous self-rewriting loop (Option B, no assembler).
+//! - `loop_host`: Persistent interactive Agent Loop Host (`kervex run` REPL + auto-heal).
+//! - `core`: Trusted Core orchestrator.
+//! - `agent`: Pluggable multi-backend AI synthesis agent adapters.
+
+pub mod agent;
+pub mod audit;
+pub mod core;
+pub mod gate;
+pub mod hostcall;
+pub mod journal;
+pub mod loop_host;
+pub mod pal;
+pub mod regression;
+pub mod rewrite;
+pub mod slot;
+pub mod twin;
