@@ -10,7 +10,7 @@
 //!   `/quit`) and natural-language instruction routing through the active
 //!   `AgentBackend`.
 //! - Auto-healing dispatch: when a natural-language `Dispatch` targets an
-//!   unpromoted `gen-0` slot (or traps and rolls back with regression capture),
+//!   unpromoted `gen-0` slot (or traps at runtime with regression capture),
 //!   automatically triggers `SelfRewritingLoop` under `mukoz` (`ACCEPT_WITHIN_SCOPE`),
 //!   promotes into `W^X` memory, and retries the dispatch.
 
@@ -1185,6 +1185,9 @@ impl AgentLoopHost {
                 return LoopTurnReport::err("call", format!("Slot status error: {err}"));
             }
         };
+        if !status.dispatchable {
+            return LoopTurnReport::err("call", format!("Slot '{slot_id}' is disabled (no eligible generation)."));
+        }
 
         // Auto-heal when a natural-language Dispatch targets an unpromoted safe-mode gen-0 slot.
         let mut promoted_gen: Option<u64> = None;
@@ -1256,9 +1259,12 @@ impl AgentLoopHost {
                 report.promoted_generation = promoted_gen;
                 report
             }
-            Err(CoreError::Dispatch(
-                trap_err @ DispatchError::TrappedAndRolledBack { .. },
-            )) => {
+            Err(CoreError::Dispatch(trap_err)) if trap_err.is_runtime_fault() => {
+                let trap_label = if matches!(trap_err, DispatchError::TrappedAndRolledBack { .. }) {
+                    "TRAPPED & ROLLED BACK"
+                } else {
+                    "TRAPPED"
+                };
                 if let Some(s) = self.catalog.get_mut(slot_id) {
                     s.stats.dispatches += 1;
                     s.stats.faults += 1;
@@ -1277,7 +1283,7 @@ impl AgentLoopHost {
                                 return LoopTurnReport::err(
                                     "call_trapped",
                                     format!(
-                                        "{heal_note}[TRAPPED & ROLLED BACK] {trap_err} (failed to capture regression: {reg_err})"
+                                        "{heal_note}[{trap_label}] {trap_err} (failed to capture regression: {reg_err})"
                                     ),
                                 );
                             }
@@ -1287,14 +1293,16 @@ impl AgentLoopHost {
                             return LoopTurnReport::err(
                                 "call_trapped",
                                 format!(
-                                    "{heal_note}[TRAPPED & ROLLED BACK] {trap_err} (failed to materialize writable slot: {cow_err})"
+                                    "{heal_note}[{trap_label}] {trap_err} (failed to materialize writable slot: {cow_err})"
                                 ),
                             );
                         }
                     }
                 }
 
-                if allow_auto_heal && promoted_gen.is_none() {
+                if allow_auto_heal && promoted_gen.is_none()
+                    && matches!(trap_err, DispatchError::TrappedAndRolledBack { .. })
+                {
                     let objective = format!(
                         "Slot '{slot_id}' trapped at runtime ({trap_err}). \
                          The triggering input was appended to suite.toml. \
@@ -1335,7 +1343,7 @@ impl AgentLoopHost {
                 LoopTurnReport::err(
                     "call_trapped",
                     format!(
-                        "{heal_note}[TRAPPED & ROLLED BACK] {trap_err} (regression input recorded in {})",
+                        "{heal_note}[{trap_label}] {trap_err} (regression input recorded in {})",
                         recorded_suite_path.display()
                     ),
                 )
@@ -1949,6 +1957,7 @@ impl AgentLoopHost {
                 } else {
                     let status = self.core.slot_status(&slot.slot_id).ok();
                     let gen_label = match status {
+                        Some(ref s) if !s.dispatchable => "disabled (no eligible generation)".to_string(),
                         Some(ref s) if s.active_generation == GenerationId::BASELINE => {
                             "gen-0 (safe-mode baseline, unpromoted)".to_string()
                         }
@@ -1978,7 +1987,7 @@ impl AgentLoopHost {
         out.push_str(
             "\nMulti-Module-First Strategy: for linked (`type=linked`) slots, prefer targeted single-module rewrites (`\"module\":\"<name>\"`) that reuse existing verified modules through `[imports]` rather than rewriting the whole pipeline.\n\
              \nRespond with a single KERVEX_ACTION JSON object choosing one action:\n\
-             - Dispatch a slot (auto_heal=true promotes gen-0 automatically if needed; linked slots take decimal/0x u64 input):\n\
+             - Dispatch a slot (auto_heal=true can promote a dispatchable gen-0 baseline; linked slots take decimal/0x u64 input):\n\
                KERVEX_ACTION: {\"action\":\"dispatch\",\"slot_id\":\"<id>\",\"input\":\"<utf8>\",\"auto_heal\":true}\n\
                (or use \"input_hex\":\"<hex>\" for binary input)\n\
              - Rewrite a slot or targeted module of a linked slot (and optionally dispatch verify_input afterward):\n\
@@ -2074,11 +2083,12 @@ impl AgentLoopHost {
             }
             let status = self.core.slot_status(&slot.slot_id).ok();
             let (active, fallback, sha) = match status {
-                Some(s) => (
+                Some(s) if s.dispatchable => (
                     s.active_generation.to_string(),
-                    s.fallback_generation.to_string(),
+                    if s.fallback_available { s.fallback_generation.to_string() } else { "none".to_string() },
                     s.active_sha256[..12.min(s.active_sha256.len())].to_string(),
                 ),
+                Some(_) => ("disabled".to_string(), "none".to_string(), "-".to_string()),
                 None => ("none".to_string(), "none".to_string(), "-".to_string()),
             };
             out.push_str(&format!(
