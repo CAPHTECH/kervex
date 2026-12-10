@@ -2359,3 +2359,69 @@ fn bounded_ready_read_never_accepts_a_truncated_valid_prefix() {
     );
     assert_eq!(sup.status().total_promotions, 0);
 }
+
+#[test]
+fn supervised_boot_snapshot_can_write_into_home_slots() {
+    use kervex::audit::{export_slot_bundle, BundleExportRequest};
+    use kervex::journal::AuditJournal;
+
+    let tmp = TempDirGuard::new("boot-writes-home-slots");
+    let core = PathBuf::from(env!("CARGO_BIN_EXE_kervex"));
+    let home = tmp.path().join("custom_home");
+    let slots = home.join("slots");
+    let twin = home.join("twin");
+    std::fs::create_dir_all(&slots).unwrap();
+
+    let journal = tmp.path().join("journal");
+    AuditJournal::open(&journal).unwrap();
+    let suite = tmp.path().join("suite.toml");
+    let artifact = tmp.path().join("artifact.bin");
+    let bundle = tmp.path().join("bundle");
+    std::fs::write(&suite, "schema = \"mukoz.suite/1\"\n").unwrap();
+    std::fs::write(&artifact, b"fixture bytes").unwrap();
+    export_slot_bundle(&BundleExportRequest {
+        slot_id: "slot.fixture".into(),
+        suite_path: suite,
+        artifact_path: artifact,
+        journal_dir: journal,
+        out_dir: bundle.clone(),
+    })
+    .unwrap();
+
+    let mut sup = TwinSupervisor::init(&twin, &core, "initial").unwrap();
+    let args = [
+        "import-bundle".to_string(),
+        "--home".to_string(),
+        home.display().to_string(),
+        "--bundle".to_string(),
+        bundle.display().to_string(),
+        "--name".to_string(),
+        "imported_under_supervisor".to_string(),
+    ];
+    let outcome = sup
+        .supervise_launch(&args, 5_000)
+        .expect("supervised import-bundle into <home>/slots must succeed");
+
+    match outcome {
+        SuperviseOutcome::ActiveRan {
+            exit_code,
+            stdout,
+            stderr,
+            ..
+        } => {
+            assert_eq!(exit_code, 0, "stdout={stdout}\nstderr={stderr}");
+        }
+        other => panic!("unexpected supervise outcome: {other:?}"),
+    }
+    assert!(slots.join("imported_under_supervisor").is_dir());
+    assert!(slots.join("imported_under_supervisor/artifact.bin").is_file());
+    let suite_name = if cfg!(target_arch = "aarch64") {
+        "suite.aarch64.toml"
+    } else {
+        "suite.x86_64.toml"
+    };
+    assert!(slots
+        .join("imported_under_supervisor")
+        .join(suite_name)
+        .is_file());
+}

@@ -299,11 +299,22 @@ fn validate_seed_writes(
     Ok(())
 }
 
+fn is_twin_boot_dir(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|s| s.strip_prefix(".boot-"))
+        .is_some_and(|hex| {
+            hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
 fn supervised_home(exe: &Path) -> Option<PathBuf> {
     let exe = exe.canonicalize().ok()?;
-    let slots = exe.parent()?;
-    let state = slots.parent()?;
-    if slots.file_name()? != "slots"
+    let bin_dir = exe.parent()?;
+    let state = bin_dir.parent()?;
+    let dir_name = bin_dir.file_name()?;
+    let is_slot_dir = dir_name == "slots";
+    let is_boot_core = is_twin_boot_dir(dir_name) && exe.file_name()? == "core";
+    if (!is_slot_dir && !is_boot_core)
         || state.file_name()? != "twin"
         || is_twin_state_dir(state).ok() != Some(true)
     {
@@ -852,6 +863,60 @@ mod tests {
             "packaged seed"
         );
         assert_eq!(std::fs::read_dir(&seed).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn supervised_boot_snapshot_recognizes_home_slots_as_writable_not_seed() {
+        let root = env::temp_dir().join(format!("kervex-boot-snapshot-home-{}", std::process::id()));
+        let home = root.join("home");
+        let user = home.join("slots");
+        let twin = home.join("twin");
+        let boot_dir = twin.join(format!(".boot-{}", "a".repeat(64)));
+        let manifest = root.join("distributed");
+        for dir in [&user, &boot_dir, &manifest.join("slots")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(twin.join("twin_state.json"), "{}").unwrap();
+        let boot_exe = boot_dir.join("core");
+        std::fs::write(&boot_exe, "fixture boot executable").unwrap();
+
+        assert_eq!(
+            supervised_home(&boot_exe),
+            Some(home.canonicalize().unwrap())
+        );
+        assert_eq!(
+            discover_seed_slots(
+                None,
+                &user,
+                &user,
+                Some(&home),
+                Some(&boot_exe),
+                Some(&manifest)
+            )
+            .unwrap(),
+            Some(manifest.join("slots"))
+        );
+        assert_eq!(
+            discover_seed_slots(None, &user, &user, Some(&home), Some(&boot_exe), None).unwrap(),
+            None
+        );
+
+        for (dir_name, file_name) in [
+            (".boot-short", "core"),
+            ("other", "core"),
+            (&format!(".boot-{}", "b".repeat(64)), "not-core"),
+        ] {
+            let bad_dir = twin.join(dir_name);
+            std::fs::create_dir_all(&bad_dir).unwrap();
+            let bad_exe = bad_dir.join(file_name);
+            std::fs::write(&bad_exe, "fixture").unwrap();
+            assert_eq!(supervised_home(&bad_exe), None, "{bad_exe:?}");
+            assert!(
+                discover_seed_slots(None, &user, &user, None, Some(&bad_exe), None).is_err(),
+                "{bad_exe:?} must not treat home/slots as supervised"
+            );
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }
