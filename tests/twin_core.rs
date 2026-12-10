@@ -1546,7 +1546,7 @@ fn healthy_finite_command_outlives_only_the_boot_budget() {
     let driver = write_exec_script(
         tmp.path(),
         "mukoz.sh",
-        "#!/bin/sh\nsleep 0.7\nprintf '%s\\n' '{\"ok\":true,\"data\":{\"passed\":true}}'\n",
+        "#!/bin/sh\nsleep 0.7\nprintf '%s\\n' '{\"api_version\":\"mukoz/1\",\"ok\":true,\"data\":{\"passed\":true}}'\n",
     );
     let mut sup = TwinSupervisor::init(
         tmp.path().join("state"),
