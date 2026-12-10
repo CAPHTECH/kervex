@@ -15,7 +15,7 @@
 
 use kervex::core::TrustedCore;
 use kervex::journal::{sha256_hex, AuditJournal, JournalEvent};
-use kervex::pal::{HostCtx, TrapKind};
+use kervex::pal::{HostCtx, PalError, TrapInfo, TrapKind};
 use kervex::slot::{DispatchError, GenerationId};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -214,6 +214,18 @@ fn test_1_stage_seal_wx_and_dispatch_gen1() {
     let region = gen1.code_region().expect("native code region");
     assert!(!region.is_writable(), "W^X: sealed region must not be writable");
     assert!(region.is_executable(), "W^X: sealed region must be executable");
+    // The hardware, not only the Rust flags, must reject writes to sealed code.
+    let code_ptr = region.base() as *mut u8;
+    let write = unsafe { kervex::pal::trap::trap_run(0, || {
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("strb wzr, [{addr}]", addr = in(reg) code_ptr, options(nostack));
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("mov byte ptr [{addr}], 0", addr = in(reg) code_ptr, options(nostack));
+    }) };
+    assert!(
+        matches!(write, Err(PalError::Trap(TrapInfo { kind: TrapKind::Segv | TrapKind::Bus, .. }))),
+        "W^X: a store to a sealed region must fault: {write:?}"
+    );
 
     // Activate Gen 1
     let status = core
