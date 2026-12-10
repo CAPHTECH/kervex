@@ -9,10 +9,10 @@
 //!   slash commands (`/help`, `/slots`, `/use`, `/call`, `/rewrite`, `/journal`,
 //!   `/quit`) and natural-language instruction routing through the active
 //!   `AgentBackend`.
-//! - Auto-healing dispatch: when a natural-language `Dispatch` targets an
-//!   unpromoted `gen-0` slot (or traps at runtime with regression capture),
-//!   automatically triggers `SelfRewritingLoop` under `mukoz` (`ACCEPT_WITHIN_SCOPE`),
-//!   promotes into `W^X` memory, and retries the dispatch.
+//! - Auto-healing dispatch can promote a dispatchable `gen-0` baseline before
+//!   a natural-language call. After a runtime fault, it attempts repair and
+//!   retries only after an actual rollback and successful regression capture.
+//!   Both repairs use `SelfRewritingLoop` and the `mukoz` verification gate.
 
 use crate::agent::proc_util::decode_hex as decode_hex_bytes;
 use crate::agent::SynthesisRequest;
@@ -1211,12 +1211,16 @@ impl AgentLoopHost {
                     );
                 }
                 Err(msg) => {
+                    let current = match self.core.slot_status(slot_id) {
+                        Ok(status) if status.dispatchable => {
+                            format!("current active generation: {}", status.active_generation)
+                        }
+                        Ok(_) => "slot is disabled (no eligible generation)".to_string(),
+                        Err(err) => format!("current slot status unavailable: {err}"),
+                    };
                     return LoopTurnReport::err(
                         "auto_heal_failed",
-                        format!(
-                            "[auto-heal] Failed to promote '{slot_id}' (active generation remains {}): {msg}",
-                            status.active_generation
-                        ),
+                        format!("[auto-heal] Promotion reported an error for '{slot_id}' ({current}): {msg}"),
                     );
                 }
             }
@@ -1973,7 +1977,7 @@ impl AgentLoopHost {
                         Some(ref s) if s.active_generation == GenerationId::BASELINE => {
                             "gen-0 (safe-mode baseline, unpromoted)".to_string()
                         }
-                        Some(ref s) => format!("{} (verified)", s.active_generation),
+                        Some(ref s) => s.active_generation.to_string(),
                         None => "unregistered".to_string(),
                     };
                     out.push_str(&format!(

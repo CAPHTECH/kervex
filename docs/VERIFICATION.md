@@ -45,21 +45,21 @@ boundary = "routine"
 modifies = ["dst"]
 
 [inputs]
-src = { type = "bytes", max_len = 256 }
+src = { type = "bytes", max_len = 64 }
 
 [state]
-dst = { type = "bytes", max_len = 256 }
+dst = { type = "bytes", max_len = 64 }
 
 [results]
 written = "bv64"
 
-[[requires]]
-id = "same_len"
-expr = "len(before.dst) == len(input.src)"
+[[ensures]]
+id = "written_or_error"
+expr = "result.written == ite(ule(len(input.src), len(before.dst)), len(input.src), bv64(0xffffffffffffffff))"
 
 [[ensures]]
-id = "copied"
-expr = "after.dst == input.src and result.written == len(input.src)"
+id = "dst_copied_or_untouched"
+expr = "ite(ule(len(input.src), len(before.dst)), slice(after.dst, bv64(0), len(input.src)) == input.src and slice(after.dst, len(input.src), len(before.dst) - len(input.src)) == slice(before.dst, len(input.src), len(before.dst) - len(input.src)), after.dst == before.dst)"
 
 [effects]
 allow = []
@@ -126,17 +126,14 @@ binding = "bindings/macos-aarch64/binding.toml"
 executors = ["emulated"]
 
 [artifact]
-path = "bindings/macos-aarch64/candidate.bin"
+path = "bindings/macos-aarch64/copy_bounded.bin"
 max_bytes = 256
 sfi_profile = "aarch64-leaf-v1"
-# Optional static slot surgery (ADR-33):
-# base = "bindings/macos-aarch64/prebuilt_host.bin"
-# slot = { offset = 0x40, len = 64 }
 
 [generate]
 seed = "20261209"
 boundary = "product"
-random_cases = 2048
+random_cases = 256
 placement = "varied"
 
 [limits]
@@ -260,7 +257,7 @@ Three cross-platform reference slots verified against `mukoz check --gate` on bo
 ```
 
 1. **Automatic Counterexample Regressions (`.mukoz/regressions/`):** Every `REJECT` counterexample is persisted automatically by `mukoz` under `.mukoz/regressions/<contract_digest>/<target>/<case_digest>.json`. Subsequent checks run these `reg-*` cases **first**. (The default cap is 1,024 stored regressions per contract/target; exceeding it fails closed with `REGRESSION_LIMIT_EXCEEDED` until pruned explicitly by an operator via `mukoz regressions prune`.)
-2. **Confirmation Without `--fail-fast`:** `--fail-fast` accelerates agent iteration, but Kervex's Trusted Core requires a full confirmation check without `--fail-fast` before promoting any slot generation.
+2. **Confirmation Without `--fail-fast`:** `--fail-fast` accelerates agent iteration, but Kervex requires a full confirmation check without `--fail-fast` before promotion through the synthesis loop.
 3. **Runtime fault feedback:** A fault or watchdog timeout disqualifies the invoked registered generation. If it is still active, the Core selects an eligible older generation or disables the slot; if superseded, it preserves the newer selection. The regression-aware Core API and single-artifact REPL dispatch record the triggering input under `[generate.vars.<name>] values` unless already present, and report write failures. A duplicate in a Seed suite does not create a user-layer override. Bare dispatch does not modify the suite. Linked calls report traps but do not use registered-slot rollback or suite capture.
 
 Linked candidates use `run_module`, not the single-artifact `run`; module optimization is rejected. Agent-returned artifact paths must be relative to the invocation's working directory, without parent components or symlinks, and must resolve to regular files within the candidate size limit.

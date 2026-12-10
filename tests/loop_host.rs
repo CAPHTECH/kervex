@@ -491,6 +491,26 @@ fn host_with_faulting_baseline() -> (AgentLoopHost, TempDirGuard, Arc<Mutex<Vec<
 }
 
 #[test]
+fn offline_failed_auto_heal_reports_current_slot_status() {
+    let dir = TempDirGuard::new("auto-heal-status");
+    let slots = Path::new(env!("CARGO_MANIFEST_DIR")).join("slots");
+    let agent = ScriptedAgent::new(vec![mock_resp(None,
+        r#"KERVEX_ACTION: {"action":"dispatch","slot_id":"slot.copy_bounded","input":"bytes","auto_heal":true}"#,
+        None,
+    )]); // The planner responds, but the rewrite has no response.
+    let core = TrustedCore::with_backend(dir.path().join("state"), Box::new(agent)).unwrap();
+    let gate = VerificationGate::from_driver(MockShaDriver::accepting(vec![]));
+    let cfg = LoopHostConfig::new(slots, dir.path().join("store"), dir.path().join("work"));
+    let mut host = AgentLoopHost::new(core, gate, cfg).unwrap();
+    let report = host.handle_line("Copy bytes");
+    assert!(!report.ok);
+    assert_eq!(report.action_taken, "auto_heal_failed");
+    let status = host.core().slot_status("slot.copy_bounded").unwrap();
+    assert!(status.dispatchable);
+    assert!(report.output.contains(&format!("current active generation: {}", status.active_generation)), "{}", report.output);
+}
+
+#[test]
 fn offline_auto_heal_retry_fault_is_counted_and_reported() {
     let dir = TempDirGuard::new("retry-fault");
     let slots = dir.path().join("slots");
@@ -503,10 +523,11 @@ fn offline_auto_heal_retry_fault_is_counted_and_reported() {
     #[cfg(target_arch = "x86_64")]
     let fault_code = [0x0f, 0x0b]; // UD2
 
-    let agent = ScriptedAgent::new(vec![
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let agent = ScriptedAgent::with_recorder(vec![
         mock_resp(None, r#"KERVEX_ACTION: {"action":"dispatch","slot_id":"slot.copy_bounded","input":"retry","auto_heal":true}"#, None),
         mock_resp(None, "deliberate fault probe", Some(fault_code.to_vec())),
-    ]);
+    ], Arc::clone(&requests));
     let core = TrustedCore::with_backend(dir.path().join("state"), Box::new(agent)).unwrap();
     core.register_slot("slot.copy_bounded").unwrap();
     core.stage_and_activate("slot.copy_bounded", &fault_code, "initial fault probe").unwrap();
@@ -521,6 +542,8 @@ fn offline_auto_heal_retry_fault_is_counted_and_reported() {
     assert_eq!(stats.faults, 2, "{}", report.output);
     assert_eq!(stats.dispatches, 2);
     assert!(report.output.contains("gen-1 trapped") && report.output.contains("gen-2 trapped"), "{}", report.output);
+    let prompt = requests.lock().unwrap()[0].render_prompt();
+    assert!(prompt.contains("| active=gen-1 |"), "{prompt}");
 }
 
 #[test]
