@@ -296,6 +296,24 @@ MUKOZ_BIN="$PWD/../mukoz/target/release/mukoz" \
 
 ---
 
+## FAQ
+
+### Why generate raw machine code directly instead of using a compiler or assembler?
+
+Because Kervex wants **zero gap between what is verified and what the CPU executes**, while keeping compilers and assemblers completely out of the runtime Trusted Computing Base (TCB):
+
+1. **Zero Source-to-Binary Gap:** `mukoz` verifies raw machine-code bytes directly against contracts, memory bounds, and SFI rules. Once `mukoz` returns `ACCEPT_WITHIN_SCOPE` for a SHA-256 digest, Kervex maps those exact verified bytes into `W^X` memory with zero intermediate compiler/linker step that could introduce divergence.
+2. **No Runtime Compiler Toolchain Needed for Peripherals:** Prebuilt Kervex installations can synthesize, verify, hot-swap, and execute native peripheral capabilities without `clang`, `as`, or `rustc` installed on the machine.
+3. **Direct Control Over Strict Binary Invariants:** Enforcing leaf-only AArch64 `sfi` subsets (no `BL`/`BLR`, no writes to `x18`/`x30`), fixed-offset in-place slot surgery (`[artifact] base` + `slot`), and fixed-address `mukoz.link/1` import tables directly at the machine-code boundary avoids fragile compiler codegen workarounds.
+4. **Testing the LLM → Machine Code → Formal Verifier Loop:** Kervex explores whether frontier models paired with a fail-closed binary contract verifier (`mukoz`) and counterexample feedback can synthesize small native routines directly—and intentionally keeps peripheral slots small, pure-compute, and composable (`mukoz.link/1`) rather than writing large host applications in raw machine code.
+
+### Does Kervex require `rustc` at runtime?
+
+- **No** for normal execution (`kervex`, `/call`, `run-linked`) or peripheral self-rewriting (`/rewrite`, `kervex rewrite`)—peripherals use raw machine code and `mukoz` only.
+- **Yes** only if you invoke Rust Core evolution (`/evolve-core`, `kervex evolve-core`) or `kervex upgrade` (which compiles/verifies modified Rust core sources in an isolated scratch directory with `cargo` before staging into Twin Core).
+
+---
+
 ## Project Status
 
 Kervex has completed **all roadmap phases (Phase 0 through Phase 4 + Twin Core)**:
