@@ -1175,7 +1175,6 @@ fn rewrite_only_attempts_do_not_pin_seed_slots() {
 
 #[test]
 fn explicit_seed_cli_keeps_default_user_overlay_and_import_destination() {
-    use kervex::audit::{export_slot_bundle, BundleExportRequest};
     let tmp = TempDirGuard::new("cli-layer-isolation");
     let seed = tmp.path().join("seed");
     copy_dir_all(
@@ -1185,17 +1184,7 @@ fn explicit_seed_cli_keeps_default_user_overlay_and_import_destination() {
     let home = tmp.path().join("home");
     let suite = suite_filename_for_host();
     let seed_suite = seed.join("copy_bounded").join(suite);
-    let metadata = kervex::gate::parse_suite_metadata(&seed_suite).unwrap();
-    let bundle = tmp.path().join("bundle");
-    TrustedCore::new(tmp.path().join("journal")).unwrap();
-    export_slot_bundle(&BundleExportRequest {
-        slot_id: "slot.copy_bounded".to_string(),
-        suite_path: seed_suite.clone(),
-        artifact_path: metadata.artifact_path.unwrap(),
-        journal_dir: tmp.path().join("journal"),
-        out_dir: bundle.clone(),
-    })
-    .unwrap();
+    let bundle = export_reference_bundle(tmp.path(), &seed.join("copy_bounded"));
     let before = std::fs::read(&seed_suite).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_kervex"))
         .args(["import-bundle", "--bundle"])
@@ -1501,6 +1490,24 @@ fn review_rejects_source_without_real_package_metadata() {
     }
 }
 
+fn export_reference_bundle(root: &Path, slot: &Path) -> PathBuf {
+    use kervex::audit::{export_slot_bundle, BundleExportRequest};
+    let suite = slot.join(suite_filename_for_host());
+    let metadata = kervex::gate::parse_suite_metadata(&suite).unwrap();
+    let journal_dir = root.join("export-journal");
+    TrustedCore::new(&journal_dir).unwrap();
+    let out_dir = root.join("bundle");
+    export_slot_bundle(&BundleExportRequest {
+        slot_id: "slot.copy_bounded".to_string(),
+        suite_path: suite,
+        artifact_path: metadata.artifact_path.unwrap(),
+        journal_dir,
+        out_dir: out_dir.clone(),
+    })
+    .unwrap();
+    out_dir
+}
+
 fn tree_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     fn visit(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
         if !dir.exists() {
@@ -1609,10 +1616,11 @@ fn review_cli_and_repl_import_reject_nested_and_parent_layers_without_seed_mutat
         &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots/copy_bounded"),
         &seed.join("copy_bounded"),
     );
+    let bundle = export_reference_bundle(tmp.path(), &seed.join("copy_bounded"));
     let before = tree_bytes(&seed);
     for user in [seed.join("private"), tmp.path().to_path_buf()] {
         let req = BundleImportRequest {
-            bundle_dir: tmp.path().join("missing-bundle"),
+            bundle_dir: bundle.clone(),
             slots_dir: user.clone(),
             slot_dir_name: Some("seed".to_string()),
             overwrite: true,
@@ -1637,6 +1645,7 @@ fn review_cli_and_repl_import_reject_nested_and_parent_layers_without_seed_mutat
             .arg("--user-slots-dir")
             .arg(&user)
             .arg("--overwrite")
+            .args(["--name", "seed"])
             .output()
             .unwrap();
         assert!(!output.status.success());
