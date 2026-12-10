@@ -409,6 +409,10 @@ fn test_seed_suite_monotonic_merge_and_contract_change_protection() {
 
     // Upstream adds a new test case ("aabb") to Seed's suite without touching contract.toml.
     append_suite_regression_raw(&seed_suite, "src", "aabb").expect("append seed regression");
+    // An upstream suite may spell the same value twice. Preview and apply
+    // must both count a single append.
+    let upstream = std::fs::read_to_string(&seed_suite).unwrap();
+    std::fs::write(&seed_suite, upstream.replace("\"aabb\"", "\"aabb\", \"AABB\"")).unwrap();
 
     // Dry-run inspection detects the pending merge without modifying user_suite yet.
     let preview =
@@ -2877,7 +2881,6 @@ fn review_successful_rewrites_and_gen_zero_heal_do_not_pin_seed() {
 }
 
 #[test]
-#[ignore = "F4 DEFERRED: requires consolidation-track shared append/equality decision before CoW"]
 fn review_duplicate_trap_requires_no_materialization() {
     let tmp = TempDirGuard::new("duplicate-trap");
     let seed = tmp.path().join("seed");

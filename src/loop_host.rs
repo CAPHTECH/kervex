@@ -25,7 +25,7 @@ use crate::gate::{parse_suite_metadata, GateRequest, SuiteMetadata, Verification
 use crate::journal::{hex_encode, sha256_hex, JournalEvent};
 use crate::linked::{default_import_table_addr, parse_link_manifest, LinkedAssembly, LinkedError};
 use crate::overlay::{materialize_slot_cow, SlotOrigin};
-use crate::regression::{capture_trap_regression, RegressionError};
+use crate::regression::{capture_trap_regression, edit_suite_regression, RegressionError};
 use crate::rewrite::{
     sanitize_untrusted_text, RewriteConfig, RewriteOutcome, SelfRewritingLoop,
 };
@@ -1329,20 +1329,36 @@ impl AgentLoopHost {
         } else {
             "TRAPPED"
         };
-        if let Some(slot) = self.catalog.get_mut(slot_id) {
-            slot.stats.dispatches += 1;
-            slot.stats.faults += 1;
-            slot.stats.last_error = Some(err.to_string());
-        }
-        let capture = capture_trap_regression(input, |_| {
-            let writable = self.ensure_writable_slot(slot_id).map_err(RegressionError::Io)?;
-            Ok((writable.suite_path, writable.regression_var))
-        });
+        let capture = self.capture_slot_fault(slot_id, input, err);
         let note = match &capture {
+            Ok(result) if !result.appended => format!("regression input already present in {}", result.suite_path.display()),
             Ok(result) => format!("regression input recorded in {}", result.suite_path.display()),
             Err(err) => format!("failed to capture regression: {err}"),
         };
         (format!("[{trap_label}] {err} ({note})"), capture.is_ok())
+    }
+
+    fn capture_slot_fault(
+        &mut self, slot_id: &str, input: &[u8], err: &DispatchError,
+    ) -> Result<crate::regression::RegressionAppendOutcome, RegressionError> {
+        let slot = self.catalog.get_mut(slot_id)
+            .ok_or_else(|| RegressionError::Io(format!("slot '{slot_id}' not found")))?;
+        slot.stats.dispatches += 1;
+        slot.stats.faults += 1;
+        slot.stats.last_error = Some(err.to_string());
+        let suite = slot.suite_path.clone();
+        let var = slot.regression_var.clone();
+        let seed = slot.origin == SlotOrigin::Seed;
+        capture_trap_regression(&suite, &var, input, |value| {
+            if seed {
+                let mut preview = crate::gate::read_regular_text(&suite)?;
+                if !edit_suite_regression(&mut preview, &suite, &var, value)?.0 {
+                    return Ok(None);
+                }
+            }
+            let writable = self.ensure_writable_slot(slot_id).map_err(RegressionError::Io)?;
+            Ok(Some(writable.suite_path))
+        })
     }
 
     /// Re-scan `config.slots_dir` (and optional `config.user_slots_dir`) and

@@ -8,8 +8,8 @@ use crate::gate::json::{parse_json, JsonValue};
 use crate::gate::parse_suite_metadata;
 use crate::journal::{now_unix_ms, sha256_hex};
 use crate::pal::fs::atomic_write;
-use crate::regression::{append_suite_regression_raw, extract_suite_var_values, regression_values_equal};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::regression::{append_suite_regression_raw, edit_suite_regression, extract_suite_var_values};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -515,19 +515,21 @@ fn compute_missing_regressions(
 ) -> Result<Vec<String>, String> {
     let seed_text = crate::gate::read_regular_text(seed_suite_path)
         .map_err(|e| format!("failed to read '{}': {e}", seed_suite_path.display()))?;
-    let user_text = crate::gate::read_regular_text(user_suite_path)
+    let mut user_text = crate::gate::read_regular_text(user_suite_path)
         .map_err(|e| format!("failed to read '{}': {e}", user_suite_path.display()))?;
-    let user_vars = extract_suite_var_values(&user_text).map_err(|e| format!("{}: {e}", user_suite_path.display()))?;
-    let mut existing: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (var, vals) in user_vars {
-        existing.entry(var).or_default().extend(vals);
-    }
 
+    let seed_vars = extract_suite_var_values(&seed_text)
+        .map_err(|e| format!("{}: {e}", seed_suite_path.display()))?;
+    if seed_vars.iter().all(|(_, values)| values.is_empty()) {
+        extract_suite_var_values(&user_text)
+            .map_err(|e| format!("{}: {e}", user_suite_path.display()))?;
+    }
     let mut pending = Vec::new();
-    for (var, vals) in extract_suite_var_values(&seed_text).map_err(|e| format!("{}: {e}", seed_suite_path.display()))? {
-        let seen = existing.get(&var);
+    for (var, vals) in seed_vars {
         for val in vals {
-            if !seen.is_some_and(|set| set.iter().any(|old| regression_values_equal(old, &val))) {
+            let (appended, _) = edit_suite_regression(&mut user_text, user_suite_path, &var, &val)
+                .map_err(|e| format!("failed to preview regression '{var}={val}': {e}"))?;
+            if appended {
                 pending.push(format!("{var}={val}"));
             }
         }
