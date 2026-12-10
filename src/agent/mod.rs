@@ -459,6 +459,7 @@ impl BackendRegistry {
 /// Shared zero-dependency process helpers for agent backends.
 pub(crate) mod proc_util {
     use super::{AgentError, BackendHealth};
+    #[cfg(test)]
     use std::env;
     use std::io::{self, Read, Write};
     use std::os::unix::process::CommandExt;
