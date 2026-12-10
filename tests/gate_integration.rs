@@ -285,8 +285,7 @@ fn offline_accept_promotes_executes_and_logs_full_provenance() {
     // Live W^X native dispatch works
     let mut ctx = HostCtx::empty();
     let mut out = [0u8; 32];
-    let n = core
-        .dispatch("slot.mock", &mut ctx, b"verified!", &mut out, 500)
+    let n = unsafe { core.dispatch("slot.mock", &mut ctx, b"verified!", &mut out, 500) }
         .expect("dispatch promoted gen");
     assert_eq!(n, 9);
     assert_eq!(&out[..9], b"verified!");
@@ -769,8 +768,7 @@ fn live_mukoz_copy_bounded_e2e_promote_deny_and_diagnose() {
 
     let mut ctx = HostCtx::empty();
     let mut out = [0xAAu8; 16];
-    let ret = core
-        .dispatch("slot.copy_bounded", &mut ctx, b"Kervex!", &mut out, 500)
+    let ret = unsafe { core.dispatch("slot.copy_bounded", &mut ctx, b"Kervex!", &mut out, 500) }
         .expect("live dispatch copy_bounded");
     assert_eq!(ret, 7);
     assert_eq!(&out[..7], b"Kervex!");
@@ -778,8 +776,7 @@ fn live_mukoz_copy_bounded_e2e_promote_deny_and_diagnose() {
 
     // Overflow case: in_len > out_cap returns -1 and leaves out_buf untouched
     let mut small = [0x55u8; 3];
-    let ret_err = core
-        .dispatch("slot.copy_bounded", &mut ctx, b"too-long", &mut small, 500)
+    let ret_err = unsafe { core.dispatch("slot.copy_bounded", &mut ctx, b"too-long", &mut small, 500) }
         .expect("live dispatch copy_bounded overflow");
     assert_eq!(ret_err, -1);
     assert_eq!(&small, &[0x55u8; 3]);
@@ -853,8 +850,7 @@ fn live_mukoz_copy_bounded_e2e_promote_deny_and_diagnose() {
             .active_generation,
         GenerationId::new(1)
     );
-    let ret2 = core
-        .dispatch("slot.copy_bounded", &mut ctx, b"ok", &mut out, 500)
+    let ret2 = unsafe { core.dispatch("slot.copy_bounded", &mut ctx, b"ok", &mut out, 500) }
         .expect("gen-1 still healthy after denied candidates");
     assert_eq!(ret2, 2);
     assert_eq!(&out[..2], b"ok");
@@ -899,8 +895,7 @@ fn live_mukoz_slot_surgery_e2e_promote_and_slot_mismatch() {
     let mut ctx = HostCtx::empty();
     let input = b"ABCD";
     let mut out = [0xCCu8; 8];
-    let ret = core
-        .dispatch("slot.xor_transform", &mut ctx, input, &mut out, 500)
+    let ret = unsafe { core.dispatch("slot.xor_transform", &mut ctx, input, &mut out, 500) }
         .expect("live dispatch slot_surgery good_slot");
     assert_eq!(ret, 4);
     let expected: Vec<u8> = input.iter().map(|b| b ^ 0x0f).collect();

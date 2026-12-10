@@ -221,6 +221,7 @@ extern "C" {
     pub(crate) fn sigaddset(set: *mut SigSet, sig: i32) -> i32;
     pub(crate) fn sigdelset(set: *mut SigSet, sig: i32) -> i32;
     pub(crate) fn sigismember(set: *const SigSet, sig: i32) -> i32;
+    pub(crate) fn sigpending(set: *mut SigSet) -> i32;
     pub(crate) fn kervex_trap_boundary(env: *mut SigJmpBuf, invoke: unsafe extern "C" fn(*mut c_void), context: *mut c_void) -> i32;
 
     pub(crate) fn pthread_self() -> PthreadT;

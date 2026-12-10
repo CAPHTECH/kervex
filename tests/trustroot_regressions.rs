@@ -97,19 +97,38 @@ fn failed_baseline_is_journaled_and_never_selected_again() {
     assert_eq!(f.core.journal().len(), before + 1, "baseline fault needs audit evidence");
     assert!(f.core.activate_generation("test", GenerationId(0)).is_err());
     let mut ctx = HostCtx::empty();
-    assert!(f.core.dispatch("test", &mut ctx, &[], &mut [], 100).is_err(), "failed baseline must not execute");
+    assert!(unsafe { f.core.dispatch("test", &mut ctx, &[], &mut [], 100) }.is_err(), "failed baseline must not execute");
     f.core.activate_generation("test", GenerationId(1)).unwrap();
     assert!(!f.core.slot_status("test").unwrap().fallback_available);
     assert!(f.core.rollback_slot("test", "failed baseline unavailable").is_err());
     let _ = f.core.slots().rollback_on_external_trap("test", GenerationId(1), trap());
     assert!(f.core.slots().active_generation("test").is_err(), "no eligible rollback target remains");
-    assert!(f.core.dispatch("test", &mut ctx, &[], &mut [], 100).is_err());
+    assert!(unsafe { f.core.dispatch("test", &mut ctx, &[], &mut [], 100) }.is_err());
+    let report = kervex::audit::audit_journal(&f.dir, None).unwrap();
+    assert!(report.ok, "clean disabled transition must audit: {:?}", report.findings);
+    let journal = f.core.journal();
+    let mut manifest = journal.load_manifest().unwrap().unwrap();
+    assert!(!manifest.slots[0].dispatchable);
+    let incomplete = manifest.to_json_string().replace(",\"dispatchable\":false", "");
+    assert!(kervex::journal::SlotManifestSnapshot::from_json_str(&incomplete).is_err());
+    manifest.slots[0].dispatchable = true;
+    journal.save_manifest(&manifest).unwrap();
+    assert!(!kervex::audit::audit_journal(&f.dir, None).unwrap().ok, "audit must reject a false enabled status");
+
+    f.core.activate_generation("test", GenerationId(2)).unwrap();
+    let mut manifest = journal.load_manifest().unwrap().unwrap();
+    assert!(manifest.slots[0].dispatchable);
+    assert_eq!(manifest.slots[0].active_generation, 2);
+    assert!(kervex::audit::audit_journal(&f.dir, None).unwrap().ok);
+    manifest.slots[0].active_sha256 = "0".repeat(64);
+    journal.save_manifest(&manifest).unwrap();
+    assert!(!kervex::audit::audit_journal(&f.dir, None).unwrap().ok, "enabled digest mismatch must still fail");
 }
 
 #[test]
 fn isolated_baseline_rejects_required_sandbox_before_execution() {
     let f = Fixture::new();
-    f.core.register_slot_with_baseline("counted", counted_baseline, "counter").unwrap();
+    unsafe { f.core.register_slot_with_baseline("counted", counted_baseline, "counter") }.unwrap();
     let before = BASELINE_CALLS.load(Ordering::SeqCst);
     let config = kervex::pal::IsolatedCallConfig { require_sandbox: true, ..Default::default() };
     assert!(f.core.dispatch_isolated("counted", &[], 0, &config).is_err());
@@ -126,10 +145,10 @@ unsafe extern "C" fn faulting_baseline(_: *mut HostCtx, _: *const u8, _: usize, 
 #[test]
 fn real_custom_baseline_fault_disables_and_captures_regression() {
     let f = Fixture::new();
-    f.core.register_slot_with_baseline("bad", faulting_baseline, "faulting custom baseline").unwrap();
+    unsafe { f.core.register_slot_with_baseline("bad", faulting_baseline, "faulting custom baseline") }.unwrap();
     let suite = f.dir.join("suite.toml");
     std::fs::write(&suite, "schema = \"mukoz.suite/1\"\n").unwrap();
-    let error = f.core.dispatch_with_regression_capture("bad", &suite, "input", b"bad", &mut [], 100).unwrap_err();
+    let error = unsafe { f.core.dispatch_with_regression_capture("bad", &suite, "input", b"bad", &mut [], 100) }.unwrap_err();
     assert!(matches!(error, kervex::core::CoreError::Dispatch(kervex::slot::DispatchError::TrappedNoFallback { .. })));
     assert!(!f.core.slot_status("bad").unwrap().dispatchable);
     assert!(f.core.slots().active_generation("bad").is_err());
@@ -158,7 +177,7 @@ fn append_failure_does_not_publish_explicit_transitions_but_faults_recover() {
     std::fs::remove_dir(path).unwrap();
     std::fs::rename(backup, path).unwrap();
     let mut ctx = HostCtx::empty();
-    assert_eq!(f.core.dispatch("test", &mut ctx, &[], &mut [], 100).unwrap(), 0);
+    assert_eq!(unsafe { f.core.dispatch("test", &mut ctx, &[], &mut [], 100) }.unwrap(), 0);
 }
 
 #[test]
@@ -210,7 +229,7 @@ fn native_invalid_log_buffer_is_rejected_without_core_fault_or_rollback() {
     f.core.stage_and_activate("test", &code, "invalid log pointer").unwrap();
     let before = f.core.journal().len();
     let state = f.state();
-    let (result, context) = f.core.dispatch_with_hostcalls("test", &[], &mut [], 100).unwrap();
+    let (result, context) = unsafe { f.core.dispatch_with_hostcalls("test", &[], &mut [], 100) }.unwrap();
     assert_eq!(result, -3);
     assert!(context.logs().is_empty());
     assert_eq!(f.state(), state);
@@ -250,7 +269,7 @@ fn concurrent_hostcall_generation_matches_executed_code() {
             }
         });
         for _ in 0..100 {
-            let (ret, hc) = f.core.dispatch_with_hostcalls("test", &[], &mut [], 500).unwrap();
+            let (ret, hc) = unsafe { f.core.dispatch_with_hostcalls("test", &[], &mut [], 500) }.unwrap();
             assert_eq!(ret as u64 & 15, hc.generation_id(), "metadata must match immutable code tag");
             assert_eq!(ret as u64 >> 4, hc.generation_id(), "native get_generation must match");
         }

@@ -548,7 +548,16 @@ impl LinkedAssembly {
 
     /// Invoke a `bv64 -> bv64` entry symbol (`unsafe extern "C" fn(u64) -> u64`) under
     /// `pal::trap::trap_run` hardware fault & timeout containment.
-    pub fn call_u64_1(
+    ///
+    /// # Safety
+    /// The symbol and any imported code must implement the specified scalar ABI
+    /// and obey the memory and non-unwinding requirements of [`pal::trap::trap_run`].
+    /// A sealed mapping alone does not establish the symbol's signature or behavior.
+    /// ```compile_fail,E0133
+    /// # use kervex::linked::LinkedAssembly;
+    /// fn invoke(assembly: &LinkedAssembly) { let _ = assembly.call_u64_1("main.run", 1, 100); }
+    /// ```
+    pub unsafe fn call_u64_1(
         &self,
         entry_symbol: &str,
         arg0: u64,
@@ -570,7 +579,8 @@ impl LinkedAssembly {
     /// `pal::trap::trap_run` hardware fault & timeout containment.
     ///
     /// # Safety
-    /// The target entry symbol must conform to the [`SlotEntryFn`] C-ABI contract.
+    /// The entry and imports must conform to the [`SlotEntryFn`] C ABI and guest
+    /// memory/non-unwinding contract; `ctx` must provide only compatible callbacks.
     pub unsafe fn call_slot_entry(
         &self,
         entry_symbol: &str,
@@ -876,7 +886,7 @@ mod tests {
         let bytes = vec![0; pal::page_size() + 1];
         assert!(assembly.hot_swap_module("transform", &bytes).is_err());
         assert!(matches!(assembly.entry_addr("main.run"), Err(LinkedError::Pal(PalError::NotExecutable))));
-        assert!(matches!(assembly.call_u64_1("main.run", 1, 100), Err(LinkedError::Pal(PalError::NotExecutable))));
+        assert!(matches!(unsafe { assembly.call_u64_1("main.run", 1, 100) }, Err(LinkedError::Pal(PalError::NotExecutable))));
         assert!(matches!(unsafe { assembly.call_slot_entry("main.run", std::ptr::null_mut(), &[], &mut [], 100) }, Err(LinkedError::Pal(PalError::NotExecutable))));
         assert!(assembly.hot_swap_module("transform", &native_transform_x2()).is_err(), "unusable assembly cannot be revived");
     }
@@ -926,8 +936,7 @@ mod tests {
         let xform_sha_v1 = assembly.module_sha256("transform").unwrap().to_string();
 
         // 1. Native two-module execution through read-only import table: 2 * 20 + 1 = 41
-        let r1 = assembly
-            .call_u64_1("main.run", 20, 500)
+        let r1 = unsafe { assembly.call_u64_1("main.run", 20, 500) }
             .expect("call main.run v1");
         assert_eq!(r1, 41);
 
@@ -941,8 +950,7 @@ mod tests {
         assert!(!assembly.import_table.is_writable());
 
         // Now `main.run(20)` computes 3 * 20 + 1 = 61!
-        let r2 = assembly
-            .call_u64_1("main.run", 20, 500)
+        let r2 = unsafe { assembly.call_u64_1("main.run", 20, 500) }
             .expect("call main.run v2");
         assert_eq!(r2, 61);
 
@@ -950,8 +958,7 @@ mod tests {
         assembly
             .hot_swap_module("transform", &native_transform_ill())
             .expect("hot_swap_module fault");
-        let trap_err = assembly
-            .call_u64_1("main.run", 20, 500)
+        let trap_err = unsafe { assembly.call_u64_1("main.run", 20, 500) }
             .expect_err("faulting callee must be trapped");
         assert!(matches!(
             trap_err,
@@ -965,7 +972,7 @@ mod tests {
         assembly
             .hot_swap_module("transform", &native_transform_x3())
             .expect("hot_swap_module recover");
-        assert_eq!(assembly.call_u64_1("main.run", 10, 500).unwrap(), 31);
+        assert_eq!(unsafe { assembly.call_u64_1("main.run", 10, 500) }.unwrap(), 31);
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

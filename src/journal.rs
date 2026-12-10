@@ -530,6 +530,7 @@ impl JournalRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotManifestEntry {
     pub slot_id: String,
+    pub dispatchable: bool,
     pub active_generation: u64,
     pub fallback_generation: u64,
     pub active_sha256: String,
@@ -558,6 +559,8 @@ impl SlotManifestSnapshot {
             }
             out.push_str("{\"slot_id\":");
             write_json_str(&slot.slot_id, &mut out);
+            out.push_str(",\"dispatchable\":");
+            out.push_str(if slot.dispatchable { "true" } else { "false" });
             out.push_str(",\"active_generation\":");
             out.push_str(&slot.active_generation.to_string());
             out.push_str(",\"fallback_generation\":");
@@ -609,6 +612,15 @@ impl SlotManifestSnapshot {
             }
             slots.push(SlotManifestEntry {
                 slot_id: req_str(entry, "slot_id", line)?.to_string(),
+                dispatchable: match entry.get("dispatchable") {
+                    Some(JsonValue::Bool(value)) => *value,
+                    _ => {
+                        return Err(JournalError::InvalidFormat {
+                            line,
+                            detail: "slot manifest requires boolean 'dispatchable'".into(),
+                        });
+                    }
+                },
                 active_generation: req_u64(entry, "active_generation", line)?,
                 fallback_generation: req_u64(entry, "fallback_generation", line)?,
                 active_sha256,
@@ -1305,6 +1317,7 @@ mod tests {
             updated_at_ms: now_unix_ms(),
             target: pal::target_info().pal_id.to_string(),
             slots: vec![SlotManifestEntry {
+                dispatchable: true,
                 slot_id: "slot.demo".to_string(),
                 active_generation: 1,
                 fallback_generation: 0,

@@ -9,9 +9,10 @@
 //!   state across concurrent or sequential dispatches.
 //! - `dispatch(...)` executes the active generation inside `pal::trap::trap_run`
 //!   + `pal::abi::abi_call`. A hardware trap or watchdog timeout records the fault
-//!   and changes state only if that snapshot is still active: select an eligible
-//!   older generation, or disable execution if none remains. Only a real eligible
-//!   rollback appends SlotRolledBack; stale reports return a superseded outcome.
+//!     and changes the active generation only if that snapshot is still active:
+//!     select an eligible older generation, or disable execution if none remains.
+//!     Only a real rollback appends `SlotRolledBack`; stale reports return a
+//!     superseded outcome and prune ineligible fallback targets.
 
 use crate::journal::{
     now_unix_ms, sha256_hex, AuditJournal, JournalError, JournalEvent, SlotManifestEntry,
@@ -25,8 +26,8 @@ use std::sync::{Arc, Mutex, RwLock};
 
 #[cfg(test)]
 thread_local! {
-    pub(crate) static BEFORE_STAGE_APPEND: pal::TestHook = pal::TestHook::default();
     pub(crate) static AFTER_SNAPSHOT: pal::TestHook = pal::TestHook::default();
+    pub(crate) static AFTER_FAULT_PUBLICATION: pal::TestHook = pal::TestHook::default();
 }
 
 /// Monotonic generation identifier within a Peripheral Slot (`0` = safe-mode baseline).
@@ -385,17 +386,23 @@ impl SlotRegistry {
 
     /// Register a new Peripheral Slot with the default safe-mode no-op baseline (`gen-0`).
     pub fn register_slot(&self, slot_id: impl Into<String>) -> Result<SlotStatus, SlotError> {
-        self.register_slot_with_baseline(
+        // SAFETY: the built-in baseline ignores all arguments and returns 0.
+        unsafe { self.register_slot_with_baseline(
             slot_id,
             default_baseline_entry,
             "safe-mode default baseline",
-        )
+        ) }
     }
 
     /// Register a new Peripheral Slot with a custom safe-mode baseline fallback (`gen-0`).
     /// If that function faults it is recorded as bad like any other generation;
     /// absent another eligible generation the slot becomes non-dispatchable.
-    pub fn register_slot_with_baseline(
+    ///
+    /// # Safety
+    /// `baseline_fn` must meet [`SlotEntryFn`]'s ABI and the non-unwinding,
+    /// abandonable guest contract of [`pal::trap::trap_run`] for every dispatch,
+    /// including in-process execution via the isolated trusted-baseline path.
+    pub unsafe fn register_slot_with_baseline(
         &self,
         slot_id: impl Into<String>,
         baseline_fn: SlotEntryFn,
@@ -471,8 +478,6 @@ impl SlotRegistry {
             });
             // Do not expose an index that another thread could activate before
             // its staging provenance is durable (or after append failure).
-            #[cfg(test)]
-            BEFORE_STAGE_APPEND.with(|hook| hook.run());
             self.journal.append(JournalEvent::SlotStaged {
                 slot_id: slot_id.to_string(),
                 generation: gen.id.as_u64(),
@@ -595,7 +600,12 @@ impl SlotRegistry {
     /// snapshotted generation is still active. Stale reports return
     /// `TrappedSuperseded`; no eligible fallback disables execution and returns
     /// `TrappedNoFallback`. A failed baseline is never dispatched again.
-    pub fn dispatch(
+    ///
+    /// # Safety
+    /// The selected image and any callbacks in `ctx` must satisfy the native
+    /// memory and non-unwinding trap contract for this invocation. Sealing code
+    /// or obtaining a gate verdict alone does not prove that contract.
+    pub unsafe fn dispatch(
         &self,
         slot_id: &str,
         ctx: &mut HostCtx,
@@ -613,12 +623,12 @@ impl SlotRegistry {
     }
 
     /// Execute exactly the retained snapshot used to construct invocation metadata.
-    pub(crate) fn dispatch_snapshot(
+    pub(crate) unsafe fn dispatch_snapshot(
         &self,
         slot_id: &str,
         active_gen: Arc<SlotGeneration>,
         ctx: &mut HostCtx,
-        io: (&[u8], &mut [u8]),
+        io: (&[u8], *mut [u8]),
         timeout_ms: u64,
     ) -> Result<i64, DispatchError> {
         let (input, out_buf) = io;
@@ -632,7 +642,7 @@ impl SlotRegistry {
         let ctx_ptr: *mut HostCtx = ctx;
         let in_ptr = input.as_ptr();
         let in_len = input.len();
-        let out_ptr = out_buf.as_mut_ptr();
+        let out_ptr = out_buf.cast::<u8>();
         let out_cap = out_buf.len();
 
         // Guest execution must not own Rust resources across longjmp. Hostcall
@@ -728,6 +738,8 @@ impl SlotRegistry {
             // potentially slow/failing disk I/O. The lock still serializes events.
             slot.state
                 .store(pack_state(next_active, next_fallback), Ordering::Release);
+            #[cfg(test)]
+            AFTER_FAULT_PUBLICATION.with(|hook| hook.run());
             record_error(
                 self.journal.append(JournalEvent::SlotTrapFault {
                     slot_id: slot_id.to_string(),
@@ -817,6 +829,7 @@ impl SlotRegistry {
                 .into_iter()
                 .map(|s| SlotManifestEntry {
                     slot_id: s.slot_id,
+                    dispatchable: s.dispatchable,
                     active_generation: s.active_generation.as_u64(),
                     fallback_generation: s.fallback_generation.as_u64(),
                     active_sha256: s.active_sha256,

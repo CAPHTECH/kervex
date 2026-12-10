@@ -147,15 +147,22 @@ impl Drop for TimeoutMask {
     }
 }
 
+fn timeout_pending() -> bool {
+    let mut pending = unsafe { std::mem::zeroed() };
+    if unsafe { sys::sigpending(&mut pending) } != 0 {
+        std::process::abort();
+    }
+    unsafe { sys::sigismember(&pending, sys::SIGUSR2) == 1 }
+}
+
 fn drain_timeout() {
     let set = timeout_set();
-    // No sender remains, SIGUSR2 coalesces, and recovery is disarmed. POSIX
-    // requires pending newly-unblocked signals to be delivered before returning
-    // from pthread_sigmask. Let our inactive handler consume it, then reblock.
-    // Do not pair a pending observation with blocking sigwait: it can hang if
-    // that observation no longer corresponds to a consumable thread signal.
-    for operation in [sys::SIG_UNBLOCK, sys::SIG_BLOCK] {
-        require_mask(operation, &set);
+    // No sender remains and the frame is inactive. POSIX only promises at
+    // least one pending unblocked signal per unmask, not necessarily SIGUSR2.
+    // Check this signal again while blocked; never wait for a future delivery.
+    while timeout_pending() {
+        require_mask(sys::SIG_UNBLOCK, &set);
+        require_mask(sys::SIG_BLOCK, &set);
     }
 }
 
@@ -1348,10 +1355,16 @@ mod isolation_tests {
     fn queued_timeout_is_drained_and_sender_stopped() {
         if !probe_child("pal::posix_common::isolation_tests::queued_timeout_is_drained_and_sender_stopped", |_| None) { return; }
         extern "C" { fn raise(signal: i32) -> i32; }
-        BEFORE_DRAIN.with(|hook| hook.set(|| { unsafe { raise(sys::SIGUSR2); } }));
-        assert_eq!(unsafe { trap_run(5, || 7) }, Ok(7));
+        BEFORE_DRAIN.with(|hook| hook.set(|| {
+            assert_eq!(unsafe { raise(sys::SIGUSR2) }, 0);
+            assert!(timeout_pending(), "probe must actually queue SIGUSR2");
+        }));
+        let caller_mask = block_timeout().unwrap();
+        assert_eq!(unsafe { trap_run(1_000, || 7) }, Ok(7));
         assert_eq!(WATCHDOG_EXITS.load(Ordering::SeqCst), 1, "sender must actually terminate before return");
         assert!(sys::current_trap_frame().is_null());
+        assert!(!timeout_pending(), "teardown must consume reserved signal before the next call can drain it");
+        drop(caller_mask);
         assert_eq!(unsafe { trap_run(100, || 9) }, Ok(9), "pending old signal must not hit a new frame");
         assert_eq!(WATCHDOG_EXITS.load(Ordering::SeqCst), 2);
     }
@@ -1366,10 +1379,33 @@ mod isolation_tests {
         assert!(!inner_ran.load(Ordering::SeqCst));
         assert_eq!(WATCHDOG_EXITS.load(Ordering::SeqCst), 1, "nested call must not create a sender");
         let mask = block_timeout().unwrap();
-        assert_eq!(unsafe { trap_run(1, || 3) }, Ok(3));
-        let observed = block_timeout().unwrap();
-        assert_eq!(unsafe { sys::sigismember(&observed.0, sys::SIGUSR2) }, 1, "caller mask must be restored");
-        drop(observed);
+        #[cfg(target_os = "macos")]
+        const UNRELATED: i32 = 30; // SIGUSR1
+        #[cfg(target_os = "linux")]
+        const UNRELATED: i32 = 10;
+        let mut set = timeout_set();
+        unsafe { sys::sigaddset(&mut set, UNRELATED) };
+        require_mask(sys::SIG_BLOCK, &set);
+        for fault in [false, true] {
+            let result = unsafe { trap_run(0, || {
+                if fault {
+                    #[cfg(target_arch = "aarch64")]
+                    core::arch::asm!("udf #0", options(noreturn));
+                    #[cfg(target_arch = "x86_64")]
+                    core::arch::asm!("ud2", options(noreturn));
+                }
+                3
+            }) };
+            if fault {
+                assert!(matches!(result, Err(PalError::Trap(TrapInfo { kind: TrapKind::Ill, .. }))));
+            } else {
+                assert_eq!(result, Ok(3));
+            }
+            let observed = block_timeout().unwrap();
+            for signal in [sys::SIGUSR2, UNRELATED] {
+                assert_eq!(unsafe { sys::sigismember(&observed.0, signal) }, 1, "caller mask must be restored");
+            }
+        }
         drop(mask);
         for signal in sys::FAULT_SIGNALS {
             let restore = block_timeout().unwrap();
@@ -1379,7 +1415,7 @@ mod isolation_tests {
             assert!(matches!(unsafe { trap_run(1, || ()) }, Err(PalError::InvalidArgument(_))));
             drop(restore);
         }
-        assert_eq!(WATCHDOG_EXITS.load(Ordering::SeqCst), 2, "blocked fault rejection must not create senders");
+        assert_eq!(WATCHDOG_EXITS.load(Ordering::SeqCst), 1, "blocked fault rejection must not create senders");
         assert_eq!(unsafe { trap_run(100, || 7) }, Ok(7));
     }
 }

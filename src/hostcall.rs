@@ -22,7 +22,9 @@
 //! Default callbacks resolve `user_data` only against the live invocation that
 //! `TrustedCore::dispatch_with_hostcalls` registered. Log reads are limited to
 //! that invocation's Rust-owned input/output slices; arbitrary guest pointers
-//! return -3, invalid/unregistered contexts return -1 (generation query: 0).
+//! return -3, mismatched/unregistered contexts return -1 (generation query: 0).
+//! Context identity matches the current registration's address; it is not a
+//! token that distinguishes two invocations reusing that address.
 //! These checks do not make native code that can overwrite Core memory a sandbox.
 
 use std::ffi::c_void;
@@ -34,7 +36,7 @@ use crate::pal::HostCtx;
 
 struct Invocation {
     context: *mut HostcallContext,
-    readable: [(usize, usize); 2],
+    readable: [*const [u8]; 2],
     busy: Cell<bool>,
 }
 
@@ -52,12 +54,15 @@ pub(crate) fn with_invocation<T>(
     context: &mut HostcallContext,
     input: &[u8],
     output: &mut [u8],
-    f: impl FnOnce(&mut HostCtx, &mut [u8]) -> T,
+    f: impl FnOnce(&mut HostCtx, *mut [u8]) -> T,
 ) -> T {
     let mut raw = context.as_host_ctx();
+    // Share the exact raw output borrow with the guest. Do not reborrow the
+    // output as &mut [u8] after registration or keep an &[u8] across guest writes.
+    let output = std::ptr::slice_from_raw_parts_mut(output.as_mut_ptr(), output.len());
     let invocation = Invocation {
         context,
-        readable: [(input.as_ptr() as usize, input.len()), (output.as_ptr() as usize, output.len())],
+        readable: [input, output],
         busy: Cell::new(false),
     };
     let _guard = InvocationGuard(CURRENT.with(|current| current.replace(&invocation)));
@@ -65,12 +70,14 @@ pub(crate) fn with_invocation<T>(
 }
 
 impl Invocation {
-    fn permits(&self, ptr: *const u8, len: usize) -> bool {
-        if len == 0 { return true; }
-        let start = ptr as usize;
-        let Some(end) = start.checked_add(len) else { return false; };
-        self.readable.iter().any(|&(base, size)| {
-            base.checked_add(size).is_some_and(|limit| start >= base && end <= limit)
+    fn resolve(&self, address: usize, len: usize) -> Option<*const [u8]> {
+        self.readable.iter().find_map(|&region| {
+            let base = region.cast::<u8>();
+            let offset = address.checked_sub(base.addr())?;
+            if offset.checked_add(len)? > region.len() {
+                return None;
+            }
+            Some(std::ptr::slice_from_raw_parts(base.wrapping_add(offset), len))
         })
     }
 }
@@ -261,11 +268,13 @@ extern "C" fn hostcall_log_bytes(
             return -2;
         }
         let copy_len = len.min(ctx.max_log_bytes);
-        if !invocation.permits(ptr, copy_len) { return -3; }
         let slice = if copy_len == 0 {
             &[][..]
         } else {
-            unsafe { std::slice::from_raw_parts(ptr, copy_len) }
+            let Some(view) = invocation.resolve(ptr.addr(), copy_len) else { return -3; };
+            // SAFETY: the scoped registration owns the live, initialized borrows;
+            // resolve derives provenance from a registered base, not guest input.
+            unsafe { &*view }
         };
         let message = sanitize_untrusted_bytes(slice, ctx.max_log_bytes);
         ctx.logs.push(HostcallLogEntry { level, message });
@@ -491,6 +500,33 @@ mod tests {
         });
         assert!(context.logs().is_empty());
         assert!(context.metrics().is_empty());
+    }
+
+    #[test]
+    fn log_resolves_address_only_arguments_from_registered_borrows() {
+        let mut context = HostcallContext::new(1);
+        let input = *b"input";
+        let mut output = *b"-----";
+        with_invocation(&mut context, &input, &mut output, |raw, out| {
+            let out = out.cast::<u8>();
+            // This is the exact witness pointer supplied to native dispatch.
+            unsafe { out.add(2).write(b'X') };
+            for (base, expected) in [(input.as_ptr(), b'n'), (out.cast_const(), b'-')] {
+                let address = base.addr() + 1;
+                let incoming = ptr::without_provenance::<u8>(address);
+                let view = CURRENT.with(|current| {
+                    unsafe { &*current.get() }.resolve(incoming.addr(), 1).unwrap()
+                });
+                // Interpret the derived view rather than dereferencing incoming.
+                assert_eq!(unsafe { &*view }, &[expected]);
+                assert_eq!((DEFAULT_HOSTCALL_TABLE.log_bytes)(raw.user_data, 0, incoming, 1), 1);
+            }
+            let incoming = ptr::without_provenance::<u8>(out.addr() + 2);
+            assert_eq!((DEFAULT_HOSTCALL_TABLE.log_bytes)(raw.user_data, 0, incoming, 1), 1);
+            assert_eq!((DEFAULT_HOSTCALL_TABLE.log_bytes)(raw.user_data, 0, out.wrapping_add(4), 2), -3);
+        });
+        assert_eq!(context.logs().iter().map(|entry| entry.message.as_str()).collect::<Vec<_>>(), ["n", "-", "X"]);
+        assert_eq!(output, *b"--X--");
     }
 
     #[test]

@@ -679,7 +679,8 @@ fn run_promote(
             let mut ctx = HostCtx::empty();
             let input = b"kervex";
             let mut out = [0u8; 64];
-            match core.dispatch(slot_id, &mut ctx, input, &mut out, 500) {
+            // Native CLI execution trusts the selected artifact's ABI and memory contract.
+            match unsafe { core.dispatch(slot_id, &mut ctx, input, &mut out, 500) } {
                 Ok(ret) => {
                     let preview_len = if ret > 0 {
                         (ret as usize).min(out.len())
@@ -2181,7 +2182,8 @@ fn cmd_run_linked(args: &[String]) -> ExitCode {
         }
     };
 
-    match assembly.call_u64_1(&entry, arg_u64, timeout_ms) {
+    // The operator-selected entry and imports must meet the scalar native ABI.
+    match unsafe { assembly.call_u64_1(&entry, arg_u64, timeout_ms) } {
         Ok(result) => {
             println!("Link Manifest:  {}", link_path.display());
             println!("Import Table:   {:#x}", assembly.import_table_addr());
@@ -3041,8 +3043,7 @@ fn run_self_test(state_dir: &Path, pal_id: &str) -> Result<(), String> {
     let gen1 = core
         .stage_and_activate(slot_id, &code_gen1_copy(), "selftest gen1 copy")
         .map_err(|e| e.to_string())?;
-    let n1 = core
-        .dispatch(slot_id, &mut ctx, input, &mut out, 500)
+    let n1 = unsafe { core.dispatch(slot_id, &mut ctx, input, &mut out, 500) }
         .map_err(|e| e.to_string())?;
     if n1 != input.len() as i64 || &out[..input.len()] != input {
         return Err(format!(
@@ -3062,8 +3063,7 @@ fn run_self_test(state_dir: &Path, pal_id: &str) -> Result<(), String> {
     let gen2 = core
         .stage_and_activate(slot_id, &code_gen2_inc(), "selftest gen2 inc")
         .map_err(|e| e.to_string())?;
-    let n2 = core
-        .dispatch(slot_id, &mut ctx, input, &mut out, 500)
+    let n2 = unsafe { core.dispatch(slot_id, &mut ctx, input, &mut out, 500) }
         .map_err(|e| e.to_string())?;
     let expected_gen2: Vec<u8> = input.iter().map(|b| b.wrapping_add(1)).collect();
     if n2 != input.len() as i64 || &out[..input.len()] != expected_gen2.as_slice() {
@@ -3080,7 +3080,7 @@ fn run_self_test(state_dir: &Path, pal_id: &str) -> Result<(), String> {
     let gen3 = core
         .stage_and_activate(slot_id, &code_gen3_sigill(), "selftest gen3 sigill")
         .map_err(|e| e.to_string())?;
-    match core.dispatch(slot_id, &mut ctx, input, &mut out, 500) {
+    match unsafe { core.dispatch(slot_id, &mut ctx, input, &mut out, 500) } {
         Err(DispatchError::TrappedAndRolledBack {
             trapped_generation,
             rolled_back_to,
@@ -3109,8 +3109,7 @@ fn run_self_test(state_dir: &Path, pal_id: &str) -> Result<(), String> {
 
     // 4. Subsequent dispatch succeeds with Gen 2
     out.fill(0);
-    let n_after = core
-        .dispatch(slot_id, &mut ctx, input, &mut out, 500)
+    let n_after = unsafe { core.dispatch(slot_id, &mut ctx, input, &mut out, 500) }
         .map_err(|e| e.to_string())?;
     if n_after != input.len() as i64 || &out[..input.len()] != expected_gen2.as_slice() {
         return Err(format!("post-rollback dispatch mismatch: ret={n_after}"));

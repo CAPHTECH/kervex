@@ -271,6 +271,8 @@ impl CodeRegion {
     }
 
     /// Obtain a C-ABI entry function pointer at `offset` inside a sealed executable region.
+    /// Sealing does not establish the entry's calling convention or memory contract;
+    /// invocation of the returned pointer is unsafe.
     pub fn entry_fn_at(&self, offset: usize) -> Result<SlotEntryFn, PalError> {
         if !self.executable || self.writable || self.base.is_null() {
             return Err(PalError::NotExecutable);
@@ -1037,8 +1039,13 @@ mod tests {
 
         // Guard page fault test (only when guarded relocatable mapping)
         if region.has_guard_pages() {
-            let guard_ptr = unsafe { region.base().add(region.size()) };
-            let res = unsafe { trap::trap_run(0, || std::ptr::read_volatile(guard_ptr)) };
+            let guard_ptr = region.base().wrapping_add(region.size());
+            let res = unsafe { trap::trap_run(0, || {
+                #[cfg(target_arch = "aarch64")]
+                core::arch::asm!("ldrb wzr, [{addr}]", addr = in(reg) guard_ptr, options(nostack));
+                #[cfg(target_arch = "x86_64")]
+                core::arch::asm!("mov al, byte ptr [{addr}]", addr = in(reg) guard_ptr, out("al") _, options(nostack));
+            }) };
             let trap_info = trapped(res);
             assert!(
                 matches!(trap_info.kind, TrapKind::Segv | TrapKind::Bus),
@@ -1360,7 +1367,12 @@ mod tests {
 
         // Hardware write to RO page must fault cleanly under pal_trap
         let ro_ptr = data.base() as *mut u8;
-        let trap = trapped(unsafe { trap::trap_run(0, || std::ptr::write_volatile(ro_ptr, 0x99)) });
+        let trap = trapped(unsafe { trap::trap_run(0, || {
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!("strb wzr, [{addr}]", addr = in(reg) ro_ptr, options(nostack));
+            #[cfg(target_arch = "x86_64")]
+            core::arch::asm!("mov byte ptr [{addr}], 0", addr = in(reg) ro_ptr, options(nostack));
+        }) });
         assert!(matches!(trap.kind, TrapKind::Segv | TrapKind::Bus));
 
         // Controlled unseal -> rewrite -> reseal works cleanly

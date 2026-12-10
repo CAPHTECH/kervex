@@ -1266,21 +1266,22 @@ impl AgentLoopHost {
         // (Copy-on-Write materializing Seed slots into user_slots_dir before writing).
         let mut out_buf = vec![0u8; self.config.dispatch_out_cap];
         let dispatch_res = if self.config.user_slots_dir.is_some() {
-            self.core.dispatch_with_hostcalls(
+            // In-process REPL execution trusts admitted code to meet the native contract.
+            unsafe { self.core.dispatch_with_hostcalls(
                 slot_id,
                 input_bytes,
                 &mut out_buf,
                 self.config.dispatch_timeout_ms,
-            )
+            ) }
         } else {
-            self.core.dispatch_with_regression_capture(
+            unsafe { self.core.dispatch_with_regression_capture(
                 slot_id,
                 &slot_info.suite_path,
                 &slot_info.regression_var,
                 input_bytes,
                 &mut out_buf,
                 self.config.dispatch_timeout_ms,
-            )
+            ) }
         };
 
         match dispatch_res {
@@ -1353,12 +1354,12 @@ impl AgentLoopHost {
                     );
                     if let Ok((gen_id, iters)) = self.run_rewrite_for_slot(slot_id, &objective) {
                         let mut retry_out = vec![0u8; self.config.dispatch_out_cap];
-                        if let Ok((ret, hc)) = self.core.dispatch_with_hostcalls(
+                        if let Ok((ret, hc)) = unsafe { self.core.dispatch_with_hostcalls(
                             slot_id,
                             input_bytes,
                             &mut retry_out,
                             self.config.dispatch_timeout_ms,
-                        ) {
+                        ) } {
                             if let Some(s) = self.catalog.get_mut(slot_id) {
                                 s.stats.dispatches += 1;
                                 s.stats.last_error = None;
@@ -1673,7 +1674,8 @@ impl AgentLoopHost {
             }
         };
 
-        match assembly.call_u64_1(&entry_symbol, arg_u64, timeout_ms) {
+        // The linked catalog must supply a trusted scalar-ABI entry and imports.
+        match unsafe { assembly.call_u64_1(&entry_symbol, arg_u64, timeout_ms) } {
             Ok(result) => {
                 if let Some(s) = self.catalog.get_mut(&slot_info.slot_id) {
                     s.stats.dispatches += 1;
@@ -1731,12 +1733,12 @@ impl AgentLoopHost {
 
                 if let Some(input_bytes) = verify_input {
                     let mut out_buf = vec![0u8; self.config.dispatch_out_cap];
-                    match self.core.dispatch_with_hostcalls(
+                    match unsafe { self.core.dispatch_with_hostcalls(
                         slot_id,
                         input_bytes,
                         &mut out_buf,
                         self.config.dispatch_timeout_ms,
-                    ) {
+                    ) } {
                         Ok((ret, hc)) => {
                             if let Some(s) = self.catalog.get_mut(slot_id) {
                                 s.stats.dispatches += 1;
