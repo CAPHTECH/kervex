@@ -191,12 +191,20 @@ fn mock_resp(session: Option<&str>, text: &str, bytes: Option<Vec<u8>>) -> Synth
     }
 }
 
+/// Reports what mukoz reports for the requested module set (composite digest over the
+/// manifest's modules with `--module` overrides; plain digest for a standalone suite),
+/// accepting unless the candidate for `accepted_module` differs from `accepted_sha`.
 struct MockLinkedModuleDriver {
     accepted_module: String,
     accepted_sha: String,
-    main_sha: String,
-    main_bytes: usize,
+    /// Every check, in order.
+    checks: Arc<Mutex<Vec<CheckSeen>>>,
+    /// Swap the candidate file during the full standalone monitor check (TOCTOU probe).
+    tamper_monitor: bool,
 }
+
+/// A check's suite and its `--module` override names.
+type CheckSeen = (PathBuf, Vec<String>);
 
 impl MukozDriver for MockLinkedModuleDriver {
     fn name(&self) -> &str {
@@ -212,20 +220,41 @@ impl MukozDriver for MockLinkedModuleDriver {
     }
 
     fn check(&self, req: &DriverCheckRequest) -> Result<DriverCheckOutput, GateError> {
-        let (mod_name, mod_path) = req
+        self.checks.lock().unwrap().push((
+            req.suite.clone(),
+            req.modules.iter().map(|(name, _)| name.clone()).collect(),
+        ));
+        let candidate = req
             .modules
             .iter()
             .find(|(n, _)| n == &self.accepted_module)
-            .expect("module override must be passed to mukoz check");
-        let bytes = std::fs::read(mod_path).expect("read module override");
-        let sha = sha256_hex(&bytes);
-        let composite_sha = sha256_hex(format!("composite:{}:{sha}", self.main_sha).as_bytes());
+            .map(|(_, path)| path)
+            .or(req.artifact.as_ref());
+        let accepted = candidate.is_none_or(|path| {
+            sha256_hex(&std::fs::read(path).expect("read candidate")) == self.accepted_sha
+        });
+        let (artifact_path, digest, artifact_bytes, modules) =
+            match common::linked_scope(&req.suite, &req.modules) {
+                Some(scope) if req.artifact.is_none() => (
+                    scope.artifact_path,
+                    scope.composite,
+                    scope.artifact_bytes,
+                    scope.modules_json,
+                ),
+                _ => {
+                    let path = req.artifact.clone().expect("standalone check needs --artifact");
+                    if self.tamper_monitor && !req.fail_fast {
+                        std::fs::write(&path, b"tampered after the linked check").unwrap();
+                    }
+                    let bytes = std::fs::read(&path).expect("read artifact");
+                    (path, sha256_hex(&bytes), bytes.len(), String::new())
+                }
+            };
         let target = pal::target_info().mukoz_routine_target;
         let cd = sha256_hex(b"linked-contract");
         let bd = sha256_hex(b"linked-binding");
         let sd = sha256_hex(b"linked-suite");
 
-        let accepted = sha == self.accepted_sha;
         let (exit_code, admission, reasons, findings, failed) = if accepted {
             (0, "ACCEPT_WITHIN_SCOPE", "[]", "[]", 0)
         } else {
@@ -254,11 +283,8 @@ impl MukozDriver for MockLinkedModuleDriver {
                   \"suite_digest\":\"{sd}\",\
                   \"evaluator\":\"emulated\",\
                   \"target\":\"{target}\",\
-                  \"artifact\":{{\"path\":\"{}\",\"digest\":\"{composite_sha}\",\"bytes\":{}}},\
-                  \"modules\":[\
-                    {{\"name\":\"main\",\"base\":\"0x8000100000\",\"bytes\":{},\"digest\":\"{}\"}},\
-                    {{\"name\":\"{mod_name}\",\"base\":\"0x8000200000\",\"bytes\":{},\"digest\":\"{sha}\"}}\
-                  ],\
+                  \"artifact\":{{\"path\":\"{}\",\"digest\":\"{digest}\",\"bytes\":{artifact_bytes}}},\
+                  \"modules\":[{modules}],\
                   \"cases_planned\":64,\
                   \"cases_completed\":64,\
                   \"cases_failed\":{failed},\
@@ -267,11 +293,7 @@ impl MukozDriver for MockLinkedModuleDriver {
               }},\
               \"findings\":{findings}\
             }}",
-            mod_path.display(),
-            bytes.len(),
-            self.main_bytes,
-            self.main_sha,
-            bytes.len(),
+            artifact_path.display(),
         );
         Ok(DriverCheckOutput {
             exit_code: Some(exit_code),
@@ -431,14 +453,17 @@ fn test_3_natural_language_targeted_module_rewrite_hot_swaps_live_to_64() {
 
     let core =
         TrustedCore::with_backend(tmp.path().join("state"), Box::new(agent)).expect("init core");
+    let checks = Arc::new(Mutex::new(Vec::new()));
     let gate = VerificationGate::from_driver(MockLinkedModuleDriver {
         accepted_module: "transform".to_string(),
         accepted_sha: triple_sha.clone(),
-        main_sha: main_sha.clone(),
-        main_bytes: main_bytes.len(),
+        checks: Arc::clone(&checks),
+        tamper_monitor: false,
     });
+    // `--optimize` is a no-op for module rewrites rather than a failure.
     let cfg = LoopHostConfig::new(&slots_dir, tmp.path().join("store"), tmp.path().join("work"))
-        .max_iterations(2);
+        .max_iterations(2)
+        .enable_optimize(true);
     let mut host = AgentLoopHost::new(core, gate, cfg).expect("init host");
 
     // Baseline call before rewrite: 2 * 21 + 1 = 43
@@ -456,6 +481,19 @@ fn test_3_natural_language_targeted_module_rewrite_hot_swaps_live_to_64() {
     assert!(report.output.contains("module 'transform'"));
     assert!(report.output.contains(triple_prefix));
     assert!(report.output.contains("-> 64"));
+
+    // The candidate was verified together with the live `main` (pinned via `--module`)
+    // and against the transform's monitored leaf suite.
+    let checks = checks.lock().unwrap().clone();
+    let linked_suite = host.catalog().get("pipeline.double_inc").unwrap().suite_path.clone();
+    let monitor = slots_dir.join(format!("linked_pipeline/transform/suite.{}.toml", host_isa()));
+    assert!(
+        checks.iter().any(|(suite, mods)| *suite == linked_suite
+            && mods.contains(&"transform".to_string())
+            && mods.contains(&"main".to_string())),
+        "{checks:?}"
+    );
+    assert!(checks.iter().any(|(suite, _)| *suite == monitor), "{checks:?}");
 
     // Verify `main` module stayed untouched while `transform` updated in `/slots`
     let slots_out = host.handle_line("/slots").output;
@@ -497,6 +535,35 @@ fn test_3_natural_language_targeted_module_rewrite_hot_swaps_live_to_64() {
         .contains("Multi-Module Composition (mukoz.link/1)"));
 }
 
+#[test]
+fn module_rewrite_monitor_verdict_must_cover_the_returned_bytes() {
+    let _fixed_layout_guard = LINKED_FIXED_LAYOUT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDirGuard::new("monitor-toctou");
+    let slots_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");
+    let triple = triple_transform_bytes();
+    let agent = ScriptedAgent::with_recorder(
+        vec![mock_resp(Some("rw"), &format!("KERVEX_ARTIFACT_HEX: {}", hex_encode(&triple)), None)],
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let core = TrustedCore::with_backend(tmp.path().join("state"), Box::new(agent)).expect("core");
+    let gate = VerificationGate::from_driver(MockLinkedModuleDriver {
+        accepted_module: "transform".to_string(),
+        accepted_sha: sha256_hex(&triple),
+        checks: Arc::new(Mutex::new(Vec::new())),
+        tamper_monitor: true,
+    });
+    let cfg = LoopHostConfig::new(&slots_dir, tmp.path().join("store"), tmp.path().join("work"))
+        .max_iterations(1);
+    let mut host = AgentLoopHost::new(core, gate, cfg).expect("host");
+
+    let report = host.handle_line("/rewrite pipeline.double_inc --module transform triple");
+    assert!(!report.ok, "{}", report.output);
+    assert!(report.output.contains("monitor artifact"), "{}", report.output);
+    assert_eq!(host.handle_line("/call pipeline.double_inc 21").dispatch_status, Some(43));
+}
+
 // ---------------------------------------------------------------------------
 // Test 4: Live `mukoz` E2E — Blame Repair -> Hot-Swap -> Native Execution (43)
 // ---------------------------------------------------------------------------
@@ -506,12 +573,7 @@ fn test_4_live_mukoz_blame_repair_and_live_hotswap_native_exec() {
     let _fixed_layout_guard = LINKED_FIXED_LAYOUT_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let Some(mukoz_bin) = find_live_mukoz_bin() else {
-        eprintln!(
-            "[skip] live mukoz binary not accessible in this environment; skipping live multimodule_first E2E test"
-        );
-        return;
-    };
+    let mukoz_bin = find_live_mukoz_bin().expect("live mukoz binary required; set MUKOZ_BIN");
 
     let tmp = TempDirGuard::new("t4-live-mmf");
     let slots_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");

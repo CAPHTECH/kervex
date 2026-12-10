@@ -224,7 +224,8 @@ impl MukozDriver for MockShaDriver {
     }
 
     fn check(&self, req: &DriverCheckRequest) -> Result<DriverCheckOutput, GateError> {
-        let art = req.artifact.as_ref().expect("artifact path");
+        // A bare linked-suite check names no artifact: hash the suite, which is never accepted.
+        let art = req.artifact.as_ref().unwrap_or(&req.suite);
         let bytes = std::fs::read(art).unwrap();
         let sha = sha256_hex(&bytes);
         let target = pal::target_info().mukoz_routine_target;
@@ -593,6 +594,48 @@ fn offline_natural_language_rewrite_and_verify_dispatch() {
     assert_eq!(report.dispatch_status, Some(5));
     assert_eq!(report.dispatch_output.as_deref(), Some(b"hello".as_slice()));
     assert!(report.output.contains("hello"));
+}
+
+#[test]
+fn offline_planner_and_extend_proposer_run_in_scratch_dirs_under_work_dir() {
+    let dir = TempDirGuard::new("agent-scratch");
+    let slots_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");
+    let work_dir = dir.path().join("work");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let agent = ScriptedAgent::with_recorder(Vec::new(), Arc::clone(&seen));
+    let core =
+        TrustedCore::with_backend(dir.path().join("state"), Box::new(agent)).expect("init core");
+    let gate = VerificationGate::from_driver(MockShaDriver::accepting(Vec::new()));
+    let cfg = LoopHostConfig::new(&slots_dir, dir.path().join("store"), &work_dir);
+    let mut host = AgentLoopHost::new(core, gate, cfg).expect("init host");
+
+    assert!(!host.handle_line("please copy hello").ok);
+    assert!(!host.handle_line("/extend slot.copy_bounded add a checksum").ok);
+    let seen = seen.lock().unwrap();
+    assert!(seen.len() >= 2, "planner and proposer must both reach the agent");
+    for req in seen.iter() {
+        let wd = req.working_dir.as_deref().expect("agent turn needs a working_dir");
+        assert!(wd.starts_with(&work_dir) && wd.is_dir(), "{}", wd.display());
+    }
+}
+
+#[test]
+fn offline_rejected_linked_slot_never_executes() {
+    let dir = TempDirGuard::new("linked-reject");
+    let slots_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");
+    let core = TrustedCore::with_backend(dir.path().join("state"), Box::new(ScriptedAgent::new(Vec::new())))
+        .expect("init core");
+    let gate = VerificationGate::from_driver(MockShaDriver::accepting(Vec::new()));
+    let cfg = LoopHostConfig::new(&slots_dir, dir.path().join("store"), dir.path().join("work"));
+    let mut host = AgentLoopHost::new(core, gate, cfg).expect("init host");
+
+    let call = host.handle_line("/call pipeline.double_inc 21");
+    assert!(!call.ok, "{}", call.output);
+    assert_eq!(call.dispatch_status, None);
+    assert!(call.output.contains("verification denied"), "{}", call.output);
+    let slots = host.handle_line("/slots").output;
+    let line = slots.lines().find(|l| l.contains("- pipeline.double_inc ")).expect("listed");
+    assert!(!line.contains("linked(loaded)"), "{line}");
 }
 
 #[test]
@@ -1227,12 +1270,7 @@ fn offline_repl_recovers_from_invalid_data_read_error() {
 
 #[test]
 fn live_mukoz_loop_host_natural_language_auto_heal_slot_surgery() {
-    let Some(mukoz_bin) = find_live_mukoz_bin() else {
-        eprintln!(
-            "[skip] live mukoz binary not accessible in this environment; skipping live loop_host E2E test"
-        );
-        return;
-    };
+    let mukoz_bin = find_live_mukoz_bin().expect("live mukoz binary required; set MUKOZ_BIN");
 
     let tmp = TempDirGuard::new("live-loop-surgery");
     let temp_slots = tmp.path().join("slots");

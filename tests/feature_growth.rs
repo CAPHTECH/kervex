@@ -11,7 +11,7 @@ use kervex::gate::{
     parse_suite_metadata, CliMukozDriver, DriverCheckOutput, DriverCheckRequest, GateError,
     GateRequest, MukozDriver, VerificationGate,
 };
-use kervex::journal::sha256_hex;
+use kervex::journal::{sha256_hex, JournalEvent};
 use kervex::linked::{parse_link_manifest, LinkedAssembly};
 use kervex::loop_host::{
     decode_line_editor_output, encode_line_editor_input, parse_loop_action,
@@ -132,9 +132,15 @@ impl MukozDriver for MockShaDriver {
             .or(link_art)
             .unwrap_or_else(|| req.suite.clone());
         let bytes = std::fs::read(&art_path).unwrap_or_default();
-        let path_str = art_path.display().to_string();
-        let sha = sha256_hex(&bytes);
-        let len = bytes.len();
+        let (path_str, sha, len, modules) = match common::linked_scope(&req.suite, &req.modules) {
+            Some(scope) if req.artifact.is_none() => (
+                scope.artifact_path.display().to_string(),
+                scope.composite,
+                scope.artifact_bytes,
+                scope.modules_json,
+            ),
+            _ => (art_path.display().to_string(), sha256_hex(&bytes), bytes.len(), String::new()),
+        };
         let target = if req.suite.to_string_lossy().contains("x86_64") {
             "x86_64/raw/sysv-x86_64/none"
         } else if req.suite.to_string_lossy().contains("aarch64") {
@@ -162,6 +168,7 @@ impl MukozDriver for MockShaDriver {
                   \"evaluator\":\"emulated\",\
                   \"target\":\"{target}\",\
                   \"artifact\":{{\"path\":\"{path_str}\",\"digest\":\"{sha}\",\"bytes\":{len}}},\
+                  \"modules\":[{modules}],\
                   \"cases_planned\":64,\
                   \"cases_completed\":64,\
                   \"cases_failed\":0,\
@@ -846,6 +853,20 @@ fn offline_extend_retries_malformed_proposal_and_records_failure_trace() {
     .expect("init host A");
     let rep_a = host_a.handle_line("/extend slot.copy_bounded add retry_prop");
     assert!(rep_a.ok, "retry should recover proposal failure: {rep_a:?}");
+    let verified_runs: Vec<String> = host_a
+        .core()
+        .journal()
+        .records()
+        .iter()
+        .filter_map(|r| match &r.event {
+            JournalEvent::VerificationRecorded { slot_id, run_id, .. } if slot_id == "slot.copy_bounded" => {
+                Some(run_id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    // Promotion's own record plus the extension's, both carrying the gate's run_id.
+    assert_eq!(verified_runs, ["mock-feature-growth"; 2], "journal the real run_id once activated");
     let reqs_a = seen_a.lock().unwrap();
     assert_eq!(reqs_a.len(), 4);
     assert_eq!(reqs_a[1].session_id.as_deref(), Some("sess_retry_1"));
@@ -882,6 +903,12 @@ fn offline_extend_retries_malformed_proposal_and_records_failure_trace() {
     .expect("init host B");
     let rep_b = host_b.handle_line("/extend tty.line_editor --module cursor add Ctrl-K");
     assert!(!rep_b.ok);
+    assert!(!host_b
+        .core()
+        .journal()
+        .records()
+        .iter()
+        .any(|r| matches!(r.event, JournalEvent::VerificationRecorded { .. })));
     assert_eq!(seen_b.lock().unwrap().len(), 3, "must attempt exactly 3 times");
     assert!(rep_b.output.contains("last_failure.log"), "{}", rep_b.output);
     let trace_body = std::fs::read_to_string(work_fail.join("last_failure.log"))
