@@ -303,6 +303,7 @@ impl CoreUpgrader {
         let store = LedgerStore::open_or_create(&cfg.ledger_dir)?;
         let active_entries = store.active_entries()?;
         let fast_path = active_entries.is_empty();
+        let source_version = cfg.new_source_dir.as_deref().map(read_package_version).transpose()?;
         let input = if fast_path {
             if cfg.dry_run {
                 None
@@ -328,12 +329,6 @@ impl CoreUpgrader {
                     active_entries.len(), cfg.ledger_dir.display()
                 )));
             };
-            if !new_source.join("Cargo.toml").is_file() {
-                return Err(UpgradeError::InvalidConfig(format!(
-                    "new_source_dir does not contain Cargo.toml: {}",
-                    new_source.display()
-                )));
-            }
             Some(new_source)
         };
         let mut sup = if cfg.dry_run {
@@ -342,6 +337,10 @@ impl CoreUpgrader {
             Some(TwinSupervisor::open(&cfg.twin_state_dir)?)
         };
         ready(fast_path)?;
+        let source_fingerprint = cfg.new_source_dir.as_deref()
+            .filter(|_| !fast_path || !cfg.dry_run)
+            .map(compute_source_fingerprint)
+            .transpose()?;
 
         let slot_syncs = match (cfg.seed_slots_dir.as_deref(), cfg.user_slots_dir.as_deref()) {
             (Some(seed), Some(user)) if seed != user => {
@@ -352,11 +351,7 @@ impl CoreUpgrader {
         };
 
         if fast_path {
-            let new_version = cfg
-                .new_source_dir
-                .as_deref()
-                .map(read_package_version)
-                .unwrap_or_else(|| "binary".to_string());
+            let new_version = source_version.unwrap_or_else(|| "binary".to_string());
 
             let Some(new_bin) = input else {
                 return Ok(UpgradeOutcome {
@@ -379,11 +374,8 @@ impl CoreUpgrader {
                     &cfg.preflight,
                 )?;
 
-            if let Some(ref src) = cfg.new_source_dir {
-                if src.join("Cargo.toml").is_file() {
-                    let fp = compute_source_fingerprint(src)?;
-                    store.update_base_metadata(&new_version, &fp)?;
-                }
+            if let Some(ref fp) = source_fingerprint {
+                store.update_base_metadata(&new_version, fp)?;
             }
 
             return Ok(UpgradeOutcome {
@@ -400,8 +392,8 @@ impl CoreUpgrader {
         // Rebase path: active Core evolutions must be replayed on the new upstream source tree.
         let new_source = input.expect("rebase input was validated");
 
-        let new_version = read_package_version(new_source);
-        let new_fp = compute_source_fingerprint(new_source)?;
+        let new_version = source_version.expect("rebase source version was validated");
+        let new_fp = source_fingerprint.expect("rebase source was fingerprinted");
 
         std::fs::create_dir_all(&cfg.work_dir)?;
         let seq = UPGRADE_SEQ.fetch_add(1, Ordering::Relaxed);

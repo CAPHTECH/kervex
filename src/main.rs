@@ -203,6 +203,14 @@ fn next_arg<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a s
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
+fn next_backend(args: &[String], idx: &mut usize) -> Result<String, String> {
+    let backend = next_arg(args, idx, "--backend")?;
+    if backend.trim().is_empty() {
+        return Err("--backend must not be blank".into());
+    }
+    Ok(backend.to_owned())
+}
+
 fn build_attestation(
     sig: Option<PathBuf>,
     allowed: Option<PathBuf>,
@@ -470,7 +478,7 @@ fn cmd_gate_check(args: &[String]) -> ExitCode {
         eprintln!("Error: attestation options cannot be used with diagnostic-only --fail-fast");
         return ExitCode::from(2);
     }
-    let mut req = GateRequest::new(suite_path, store);
+    let mut req = GateRequest::new(suite_path, store).fail_fast(fail_fast);
     if let Some(art) = artifact {
         req = req.artifact(art);
     }
@@ -783,8 +791,8 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--backend" => match next_arg(args, &mut i, "--backend") {
-                Ok(v) => backend = v.to_string(),
+            "--backend" => match next_backend(args, &mut i) {
+                Ok(v) => backend = v,
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
@@ -1394,8 +1402,8 @@ fn cmd_run(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--backend" => match next_arg(args, &mut i, "--backend") {
-                Ok(v) => backend_opt = Some(v.to_string()),
+            "--backend" => match next_backend(args, &mut i) {
+                Ok(v) => backend_opt = Some(v),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
@@ -2363,8 +2371,8 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--backend" => match next_arg(args, &mut i, "--backend") {
-                Ok(v) => backend_name = v.to_string(),
+            "--backend" => match next_backend(args, &mut i) {
+                Ok(v) => backend_name = v,
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
@@ -2554,8 +2562,8 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--backend" => match next_arg(args, &mut i, "--backend") {
-                Ok(v) => backend_opt = Some(v.to_string()),
+            "--backend" => match next_backend(args, &mut i) {
+                Ok(v) => backend_opt = Some(v),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
@@ -2594,7 +2602,7 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
             },
             "-h" | "--help" => {
                 println!(
-                    "USAGE: kervex upgrade [--home <dir>] [--ledger <dir>] [--new-source <dir>] [--seed-slots <dir>] [--user-slots <dir>] [--no-ai] [--dry-run]\nApplying only: [--twin-state <dir>]. Applying binary path: --new-bin <path>.\nSource rebase: [--work-dir <dir>]. Applying source rebase: [--debug-build] [--skip-clippy] [--no-tests].\nAI-enabled applying source rebase: [--backend auto|codex|claude|agy] [--max-iters N] [--evolve-timeout-ms <ms>]."
+                    "USAGE: kervex upgrade [--home <dir>] [--ledger <dir>] [--new-source <dir>] [--seed-slots <dir>] [--user-slots <dir>] [--no-ai] [--dry-run]\nApplying only: [--twin-state <dir>]. Applying binary path: --new-bin <path>; --new-source is optional metadata.\nSource rebase: --new-source <dir> [--work-dir <dir>]. Applying source rebase: [--debug-build] [--skip-clippy] [--no-tests].\nAI-enabled applying source rebase: [--backend auto|codex|claude|agy] [--max-iters N] [--evolve-timeout-ms <ms>]."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -2621,7 +2629,6 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
     let work_dir = work_opt.unwrap_or_else(|| paths.work_dir.join("upgrade"));
     let seed_slots = resolve_seed_slots_dir(seed_slots_opt.as_deref());
     let user_slots = user_slots_opt.unwrap_or_else(|| paths.user_slots_dir.clone());
-    let new_source = new_source_opt.or_else(|| detect_source_dir(None));
 
     let mut cfg = UpgradeConfig::new(twin_dir, ledger_dir, work_dir)
         .allow_ai_rebase(!no_ai)
@@ -2635,7 +2642,7 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
     if let Some(bin) = new_bin_opt {
         cfg = cfg.new_bin(bin);
     }
-    if let Some(src) = new_source {
+    if let Some(src) = new_source_opt {
         cfg = cfg.new_source_dir(src);
     }
     if let Some(seed) = seed_slots {

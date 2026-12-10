@@ -194,6 +194,8 @@ Inside a supervised Core process, `kervex twin-status` prints the active Twin Co
 
 The Core rejects inapplicable explicit options before it signals readiness. For example, `audit` replay settings require `--counterexample`, and `--counterexample` requires `--replay-store`. Import `--store`/`--mukoz` require explicit `--verify`; they do not enable verification on their own. `run-linked` requires every override name to identify a declared module and rejects duplicate overrides. The supervisor likewise rejects handoff/restart budgets for disabled modes and stage settings for disabled or incomplete preflight groups.
 
+`gate-check --fail-fast` sends `--fail-fast` to the verifier and reports a diagnostic verdict, not an admission decision. Evolution and upgrade obtain a supplied source root's declared package version from offline Cargo metadata before signaling readiness. They reject unreadable or invalid manifests and do not substitute the running Core's version. An upgrade with no supplied source uses no source metadata on the binary path; a source rebase requires `--new-source`.
+
 ---
 
 ## Core Self-Evolution Loop (`/evolve-core` & `kervex evolve-core`)

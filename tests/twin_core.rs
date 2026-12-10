@@ -1818,6 +1818,100 @@ fn unused_verification_options_and_unknown_modules_are_not_admitted() {
 }
 
 #[test]
+fn upgrade_consumes_explicit_source_metadata_in_apply_and_preview() {
+    let tmp = TempDirGuard::new("upgrade-source-admission");
+    let state = tmp.path().join("state");
+    let ledger = tmp.path().join("ledger");
+    let ready = tmp.path().join("ready");
+    let preflight = tmp.path().join("preflight-ran");
+    let core = write_exec_script(tmp.path(), "candidate.sh", &format!("#!/bin/sh\ntouch '{}'\n", preflight.display()));
+    TwinSupervisor::init(&state, &core, "initial").unwrap();
+    let manifest = state.join("twin_state.json");
+    let before = std::fs::read(&manifest).unwrap();
+    let seed_slots = tmp.path().join("seed");
+    let user_slots = tmp.path().join("user");
+    std::fs::create_dir(&seed_slots).unwrap();
+    std::fs::create_dir(&user_slots).unwrap();
+    let source = tmp.path().join("source");
+    std::fs::create_dir_all(source.join("src")).unwrap();
+    std::fs::write(source.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let cargo = source.join("Cargo.toml");
+    let invoke = |preview: bool, explicit: Option<&Path>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kervex"));
+        cmd.current_dir(tmp.path())
+            .arg("upgrade").arg("--no-ai").arg("--ledger").arg(&ledger)
+            .arg("--seed-slots").arg(&seed_slots).arg("--user-slots").arg(&user_slots)
+            .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test");
+        if preview { cmd.arg("--dry-run"); }
+        else { cmd.arg("--twin-state").arg(&state).arg("--new-bin").arg(&core); }
+        if let Some(explicit) = explicit { cmd.arg("--new-source").arg(explicit); }
+        cmd.output().unwrap()
+    };
+    let mut failures = Vec::new();
+    for (explicit, contents) in [
+        (&tmp.path().join("missing-source"), ""),
+        (&source, "[package]\nname = \"fixture\"\n[workspace]\n"),
+        (&source, "[package]\nname = \"fixture\"\nversion = \"not-semver\"\n[workspace]\n"),
+    ] {
+        std::fs::write(&cargo, contents).unwrap();
+        for preview in [false, true] {
+            let out = invoke(preview, Some(explicit));
+            let diagnostic = String::from_utf8_lossy(&out.stderr);
+            if out.status.success() || !diagnostic.contains("Cargo.toml") || ready.exists()
+                || preflight.exists() || ledger.exists() || std::fs::read(&manifest).unwrap() != before
+                || std::fs::read_dir(&user_slots).unwrap().next().is_some()
+            {
+                failures.push((explicit.display().to_string(), preview, out.status.code(), ready.exists(), preflight.exists(), diagnostic.into_owned()));
+            }
+            if ready.exists() { std::fs::remove_file(&ready).unwrap(); }
+            if preflight.exists() { std::fs::remove_file(&preflight).unwrap(); }
+            if ledger.exists() { std::fs::remove_dir_all(&ledger).unwrap(); }
+            std::fs::write(&manifest, &before).unwrap();
+        }
+    }
+    std::fs::write(&cargo, "[package]\nname = \"fixture\"\nversion = \"8.9.1\" # project version\n[workspace]\n").unwrap();
+    for (preview, explicit, expected) in [(true, None, "binary"), (false, None, "binary"), (true, Some(source.as_path()), "8.9.1"), (false, Some(source.as_path()), "8.9.1")] {
+        let out = invoke(preview, explicit);
+        let text = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() || !ready.exists() || !text.contains(&format!("Target Version: {expected}\n")) {
+            failures.push((format!("positive: {expected}"), preview, out.status.code(), ready.exists(), preflight.exists(), text.into_owned()));
+        }
+        if ready.exists() { std::fs::remove_file(&ready).unwrap(); }
+    }
+    assert!(failures.is_empty(), "upgrade substituted or discarded source input: {failures:?}");
+    assert!(preflight.exists());
+    assert_eq!(TwinSupervisor::open(&state).unwrap().status().pending_slot, Some(CoreSlot::B));
+    assert_eq!(kervex::ledger::LedgerStore::open_or_create(&ledger).unwrap().load_ledger().unwrap().base_kervex_version, "8.9.1");
+}
+
+#[test]
+fn gate_check_sends_fail_fast_only_in_diagnostic_mode() {
+    let tmp = TempDirGuard::new("gate-check-argv");
+    let argv = tmp.path().join("argv");
+    let suite = tmp.path().join("suite.toml");
+    let policy = tmp.path().join("policy.toml");
+    let fixture = write_exec_script(tmp.path(), "verifier.sh", &format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s\\n' '{{\"api_version\":\"mukoz/1\",\"command\":\"check\",\"ok\":true,\"data\":{{\"run_id\":\"test-run\",\"assessment\":{{\"admission\":\"REJECT\",\"scope\":{{}}}}}}}}'\nexit 11\n",
+        argv.display()
+    ));
+    std::fs::write(&suite, "schema = \"mukoz.suite/1\"\n").unwrap();
+    std::fs::write(&policy, "# argv fixture\n").unwrap();
+    for fast in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kervex"));
+        cmd.arg("gate-check").arg("--suite").arg(&suite).arg("--policy").arg(&policy)
+            .arg("--mukoz").arg(&fixture).arg("--store").arg(tmp.path().join("store"));
+        if fast { cmd.arg("--fail-fast"); }
+        let out = cmd.output().unwrap();
+        let recorded = std::fs::read_to_string(&argv).unwrap();
+        assert_eq!(recorded.lines().filter(|&arg| arg == "--fail-fast").count(), usize::from(fast), "{recorded}");
+        assert!(recorded.contains(&format!("--policy\n{}\n", policy.display())));
+        assert_eq!(out.status.code(), Some(11), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("test-run"), "{:?}", out);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).contains("[DIAGNOSTIC --fail-fast]"), fast);
+    }
+}
+
+#[test]
 fn upgrade_rejects_options_unused_by_the_resolved_mode() {
     let tmp = TempDirGuard::new("upgrade-option-mode");
     let ready = tmp.path().join("ready");
@@ -1920,6 +2014,7 @@ fn invalid_arguments_in_other_cli_families_do_not_signal() {
         ),
         (&["doctor", "--slots-dir"], "missing value"),
         (&["run", "--max-iters", "0"], "--max-iters"),
+        (&["run", "--backend", " ", "--ephemeral", "--once", "/slots"], "--backend must not be blank"),
         (&["export-bundle", "--out", "unused"], "are all required"),
         (&["verify-bundle"], "--bundle"),
         (

@@ -667,13 +667,6 @@ impl CoreEvolver {
                 "max_iterations must be >= 1".to_string(),
             ));
         }
-        if !cfg.source_dir.join("Cargo.toml").is_file() {
-            return Err(EvolveError::InvalidConfig(format!(
-                "source_dir does not contain Cargo.toml: {}",
-                cfg.source_dir.display()
-            )));
-        }
-
         // Fail fast if Twin Core state is not initialized.
         let _ = TwinSupervisor::open(&cfg.twin_state_dir)?;
         let prior_entries = cfg.ledger_dir.as_ref()
@@ -690,6 +683,7 @@ impl CoreEvolver {
             read_focus_file(&cfg.source_dir, &rel)?;
             Ok::<_, EvolveError>(rel)
         }).collect::<Result<Vec<_>, _>>()?;
+        let base_version = read_package_version(&cfg.source_dir)?;
         ready();
 
         // Snapshot source_dir into an isolated scratch directory (NEVER mutates source_dir).
@@ -919,7 +913,6 @@ impl CoreEvolver {
 
             let ledger_entry_id = if let Some(ref ledger_dir) = cfg.ledger_dir {
                 let store = LedgerStore::open_or_create(ledger_dir)?;
-                let base_version = read_package_version(&cfg.source_dir);
                 let base_fp = compute_source_fingerprint(&cfg.source_dir)?;
                 let focus_strs: Vec<String> = cfg
                     .focus_files
@@ -978,31 +971,49 @@ pub(crate) fn detect_default_developer_dir() -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn read_package_version(source_dir: &Path) -> String {
-    let cargo_toml = source_dir.join("Cargo.toml");
-    let Ok(raw) = std::fs::read_to_string(cargo_toml) else {
-        return env!("CARGO_PKG_VERSION").to_string();
-    };
-    let mut in_pkg = false;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_pkg = trimmed == "[package]";
-            continue;
+pub(crate) fn read_package_version(source_dir: &Path) -> Result<String, EvolveError> {
+    use crate::gate::json::{parse_json, JsonValue};
+
+    let path = source_dir.join("Cargo.toml");
+    let invalid = |message: &str| EvolveError::InvalidConfig(format!("{}: {message}", path.display()));
+    let mut raw = String::new();
+    open_regular(&path, false, false)
+        .and_then(|mut file| file.read_to_string(&mut raw))
+        .map_err(|e| invalid(&e.to_string()))?;
+    // Cargo can supply 0.0.0 for an omitted version. Provenance requires a declaration.
+    let mut package = false;
+    let declared = raw.lines().any(|line| {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if let Some(section) = line.strip_prefix('[').and_then(|line| line.strip_suffix(']')) {
+            package = section.trim() == "package";
         }
-        if in_pkg {
-            if let Some(rest) = trimmed.strip_prefix("version") {
-                let rest = rest.trim_start();
-                if let Some(val_part) = rest.strip_prefix('=') {
-                    let v = val_part.trim().trim_matches('"');
-                    if !v.is_empty() {
-                        return v.to_string();
-                    }
-                }
-            }
-        }
+        package && line.split_once('=').is_some_and(|(key, _)| key.trim() == "version")
+    });
+    if !declared {
+        return Err(invalid("an explicit [package] version is required"));
     }
-    env!("CARGO_PKG_VERSION").to_string()
+
+    let canonical = path.canonicalize().map_err(|e| invalid(&e.to_string()))?;
+    let manifest = canonical.to_str().ok_or_else(|| invalid("manifest path is not UTF-8"))?;
+    let spec = ProcSpec::new("cargo")
+        .args(["metadata", "--offline", "--no-deps", "--format-version=1", "--manifest-path", manifest])
+        .env_allowlist(["PATH", "HOME", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"])
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .timeout_ms(DEFAULT_EVOLVE_CARGO_TIMEOUT_MS);
+    let result = proc_run(&spec).map_err(|e| invalid(&e.to_string()))?;
+    if result.timed_out || result.exit_code != Some(0) {
+        let detail = sanitize_untrusted_text(&String::from_utf8_lossy(&result.stderr), MAX_FEEDBACK_CHARS);
+        return Err(invalid(&format!("cargo metadata failed (exit={:?}, timeout={}): {detail}", result.exit_code, result.timed_out)));
+    }
+    let json = parse_json(std::str::from_utf8(&result.stdout).map_err(|e| invalid(&e.to_string()))?)
+        .map_err(|e| invalid(&e))?;
+    json.get("packages")
+        .and_then(JsonValue::as_array)
+        .and_then(|packages| packages.iter().find(|pkg| pkg.get("manifest_path").and_then(JsonValue::as_str) == Some(manifest)))
+        .and_then(|pkg| pkg.get("version"))
+        .and_then(JsonValue::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| invalid("Cargo did not report a package version for this manifest"))
 }
 
 pub(crate) fn snapshot_source_tree(source_dir: &Path, scratch_dir: &Path) -> Result<(), EvolveError> {
