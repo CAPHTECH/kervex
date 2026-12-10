@@ -97,6 +97,26 @@ Kervex is an open research experiment investigating the **Verified Self-Growing 
 
 ## Quick Start
 
+### Prerequisites: Install `mukoz`
+
+Peripheral verification, `/rewrite`, `/extend`, and `--auto-load` require **[CAPHTECH/mukoz](https://github.com/CAPHTECH/mukoz)** (`mukoz` + its sibling emulator worker `mukoz-emu-icicle`). Building `mukoz` requires the Rust toolchain pinned in its `rust-toolchain.toml`, a C compiler (for Capstone), and network access on first build:
+
+```sh
+# 1. Clone and build mukoz beside kervex (or elsewhere)
+git clone https://github.com/CAPHTECH/mukoz.git ../mukoz
+(cd ../mukoz && cargo build --release)
+
+# 2. Option A: Install BOTH binaries into ~/bin (or any directory on $PATH)
+mkdir -p ~/bin
+cp ../mukoz/target/release/mukoz ../mukoz/target/release/mukoz-emu-icicle ~/bin/
+
+# Option B: Keep them in ../mukoz/target/release and point Kervex to `mukoz` via env/flag:
+# export MUKOZ_BIN="$PWD/../mukoz/target/release/mukoz"
+# (or pass `--mukoz ../mukoz/target/release/mukoz` when launching kervex)
+```
+
+> **Note:** Keep `mukoz` and `mukoz-emu-icicle` side by side in the same directory so `emulated` verification does not fail closed with `EMULATOR_UNAVAILABLE`. At least one AI backend CLI (`codex`, `claude`, or `agy`) is also needed for `/rewrite`, `/extend`, `/evolve-core`, or natural-language instructions.
+
 ### Zero-Config Launch (3 Commands)
 
 ```sh
@@ -107,7 +127,8 @@ cargo install --path .
 kervex doctor
 
 # 3. Start Kervex (auto-initializes Twin Core supervision + persistent home)
-kervex
+#    Add `--auto-load` to verify and activate dogfooded peripheral slots at startup
+kervex --auto-load
 ```
 
 Running from a local source checkout without installing globally:
