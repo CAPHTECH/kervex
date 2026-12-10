@@ -114,7 +114,7 @@ pub fn default_import_table_addr() -> usize {
 ///
 /// Resolves relative `modules[].path` and `monitors[...]` paths against `path.parent()`.
 pub fn parse_link_manifest(path: &Path) -> Result<LinkManifest, LinkedError> {
-    let text = std::fs::read_to_string(path).map_err(|e| {
+    let text = crate::gate::read_regular_text(path).map_err(|e| {
         LinkedError::Io(format!("failed to read link manifest {}: {e}", path.display()))
     })?;
     let base_dir = path.parent().filter(|p| !p.as_os_str().is_empty());

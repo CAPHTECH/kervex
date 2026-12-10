@@ -17,9 +17,9 @@
 use crate::agent::{AgentBackend, AgentError, SynthesisRequest, SynthesisResponse};
 use crate::core::{CoreError, PromotionResult, TrustedCore};
 use crate::gate::{
-    module_digest, parse_suite_metadata, sha256_matches, Admission, AttestationRequirement,
-    CounterexampleDiagnostic, GateError, GateReport, GateRequest, OptimizeReport, SuiteMetadata,
-    VerificationGate,
+    module_digest, parse_suite_metadata, read_regular_file, regular_metadata, sha256_matches,
+    Admission, AttestationRequirement, CounterexampleDiagnostic, GateError, GateReport,
+    GateRequest, OptimizeReport, SuiteMetadata, VerificationGate, NONBLOCK,
 };
 use crate::journal::sha256_hex;
 use crate::linked::{
@@ -449,10 +449,10 @@ fn read_confined_artifact(root: &File, path: &Path) -> io::Result<Vec<u8>> {
     use std::path::Component;
 
     #[cfg(target_os = "macos")]
-    const FLAGS: (c_int, c_int, c_int, c_int) = (0x100, 0x1000000, 0x100000, 0x4);
+    const FLAGS: (c_int, c_int, c_int) = (0x100, 0x1000000, 0x100000);
     #[cfg(target_os = "linux")]
-    const FLAGS: (c_int, c_int, c_int, c_int) = (0x20000, 0x80000, 0x10000, 0x800);
-    let (no_follow, cloexec, directory, nonblock) = FLAGS;
+    const FLAGS: (c_int, c_int, c_int) = (0x20000, 0x80000, 0x10000);
+    let (no_follow, cloexec, directory) = FLAGS;
     unsafe extern "C" {
         fn openat(dirfd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
     }
@@ -471,7 +471,7 @@ fn read_confined_artifact(root: &File, path: &Path) -> io::Result<Vec<u8>> {
         };
         let name = CString::new(name.as_bytes())?;
         let leaf = components.peek().is_none();
-        let flags = no_follow | cloexec | if leaf { nonblock } else { directory };
+        let flags = no_follow | cloexec | if leaf { NONBLOCK } else { directory };
         // SAFETY: name is one NUL-terminated path component; the directory fd is live.
         // No O_CREAT flag is set, so openat needs no variadic mode argument.
         let fd = unsafe {
@@ -487,8 +487,7 @@ fn read_confined_artifact(root: &File, path: &Path) -> io::Result<Vec<u8>> {
         // SAFETY: openat returned a fresh owned file descriptor.
         let file = unsafe { File::from_raw_fd(fd) };
         if leaf {
-            let metadata = file.metadata()?;
-            if !metadata.is_file() || metadata.len() > MAX_RAW_ARTIFACT_BYTES as u64 {
+            if regular_metadata(&file)?.len() > MAX_RAW_ARTIFACT_BYTES as u64 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "expected a regular file within the artifact size limit",
@@ -1056,7 +1055,7 @@ impl SelfRewritingLoop {
                             .unwrap_or(false)
                     {
                         promote_path = opt_path;
-                        let bytes = std::fs::read(&promote_path)
+                        let bytes = read_regular_file(&promote_path)
                             .map_err(|e| RewriteError::Io(e.to_string()))?;
                         promote_len = bytes.len();
                         promote_sha = sha256_hex(&bytes);
@@ -1373,7 +1372,7 @@ impl SelfRewritingLoop {
                 Ok(report) => {
                     // Re-read candidate bytes from disk (TOCTOU guard) and confirm
                     // `report.scope.modules` reports the exact SHA-256 for `module_name`.
-                    let disk_bytes = std::fs::read(&candidate_path).map_err(|e| {
+                    let disk_bytes = read_regular_file(&candidate_path).map_err(|e| {
                         RewriteError::Io(format!(
                             "failed to re-read verified module candidate {}: {e}",
                             candidate_path.display()
@@ -1556,7 +1555,7 @@ pub fn build_option_b_prompt(
             out.push_str(&format!(
                 "- Editable byte window: offset={offset} (0x{offset:x}), len={len}, range=[{offset}, {end}) (0x{offset:x}..0x{end:x}).\n"
             ));
-            if let Ok(base_bytes) = std::fs::read(base_path) {
+            if let Ok(base_bytes) = read_regular_file(base_path) {
                 out.push_str(&format!(
                     "- Exact required binary length: {} bytes (MUST match base.bin byte-for-byte outside [{offset}, {end})).\n",
                     base_bytes.len()
@@ -1660,6 +1659,7 @@ pub fn build_option_b_prompt(
 struct RewriteSpecs {
     metadata: SuiteMetadata,
     suite: PathBuf,
+    module: Option<String>,
     policy: Option<PathBuf>,
     attestation: Option<AttestationRequirement>,
     contract: Option<PathBuf>,
@@ -1676,12 +1676,32 @@ enum SpecKind {
     Binary,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CandidateOverride<'a> {
+    Artifact,
+    Module(&'a str),
+}
+
+impl<'a> CandidateOverride<'a> {
+    fn from_module_name(name: Option<&'a str>) -> Self {
+        name.map_or(Self::Artifact, |name| Self::Module(name.trim()))
+    }
+
+    fn apply(self, req: GateRequest, path: &Path) -> GateRequest {
+        match self {
+            Self::Artifact => req.artifact(path),
+            Self::Module(name) => req.module(name, path),
+        }
+    }
+}
+
 impl SpecKind {
     /// Only layouts with classifiable reference positions may cross the synthesis boundary.
     fn references(
         self,
         path: &Path,
         bytes: &[u8],
+        candidate: Option<CandidateOverride<'_>>,
     ) -> Result<Vec<(SpecKind, PathBuf)>, RewriteError> {
         use SpecKind::*;
         if self == Binary {
@@ -1694,18 +1714,36 @@ impl SpecKind {
             ))
         };
         let text = std::str::from_utf8(bytes).map_err(|_| invalid("expected UTF-8 TOML"))?;
-        let mut seen = BTreeSet::new();
         let mut refs = Vec::new();
+        let mut modules = BTreeMap::<usize, (Option<String>, Option<PathBuf>)>::new();
+        let string = |value| crate::regression::decode_toml_string(value).map_err(invalid);
+        let file_ref = |value| {
+            let reference = string(value)?;
+            if reference.is_empty() {
+                return Err(invalid("empty file reference"));
+            }
+            Ok(path.parent().unwrap_or(Path::new("")).join(reference))
+        };
         for entry in crate::regression::toml_assignments(text).map_err(invalid)? {
             let parts = entry.path.iter().map(String::as_str).collect::<Vec<_>>();
-            let kind = match (self, parts.as_slice(), entry.array_table) {
+            if let (Link, ["modules", field @ ("name" | "path")], Some(element)) =
+                (self, parts.as_slice(), entry.array_element)
+            {
+                let module = modules.entry(element).or_default();
+                if *field == "name" {
+                    module.0 = Some(string(entry.value)?);
+                } else {
+                    module.1 = Some(file_ref(entry.value)?);
+                }
+                continue;
+            }
+            let kind = match (self, parts.as_slice(), entry.array_element.is_some()) {
                 (Suite, ["contract"], false) => Some(Contract),
                 (Suite, ["binding"], false) => Some(Binding),
                 (Suite, ["policy"], false) => Some(Policy),
                 (Suite, ["artifact", "path" | "base"], false) => Some(Binary),
                 (Binding, ["link"], false) => Some(Link),
                 (Link, ["monitors", _], false) => Some(Suite),
-                (Link, ["modules", "path"], true) => Some(Binary),
                 (Suite, ["id" | "executors"], false)
                 | (Suite, ["artifact", "max_bytes" | "sfi_profile" | "slot"], false)
                 | (Suite, ["artifact", "slot", "offset" | "len"], false)
@@ -1719,8 +1757,8 @@ impl SpecKind {
                 )
                 | (Link, ["import_table_addr"], false)
                 | (Link, ["imports", _], false)
-                | (Link, ["modules", "name" | "base" | "exports"], true)
-                | (Link, ["modules", "exports", _], _)
+                | (Link, ["modules", "base" | "exports"], true)
+                | (Link, ["modules", "exports", _], true)
                 | (
                     Contract,
                     ["id" | "boundary" | "modifies" | "inputs" | "state" | "results" | "requires"
@@ -1755,16 +1793,27 @@ impl SpecKind {
                 }
                 _ => return Err(invalid(&format!("unclassified key {}", parts.join(".")))),
             };
-            if !entry.array_table && !seen.insert(entry.path.clone()) {
-                return Err(invalid("duplicate key"));
-            }
             if let Some(kind) = kind {
-                let reference =
-                    crate::regression::decode_toml_string(entry.value).map_err(invalid)?;
-                if reference.is_empty() {
-                    return Err(invalid("empty file reference"));
+                let reference = file_ref(entry.value)?;
+                if !(self == Suite
+                    && parts == ["artifact", "path"]
+                    && candidate == Some(CandidateOverride::Artifact))
+                {
+                    refs.push((kind, reference));
                 }
-                refs.push((kind, path.parent().unwrap_or(Path::new("")).join(reference)));
+            }
+        }
+        let mut names = BTreeSet::new();
+        for (name, path) in modules.into_values() {
+            let (Some(name), Some(path)) = (name, path) else {
+                return Err(invalid("module is missing name or path"));
+            };
+            let overridden = candidate == Some(CandidateOverride::Module(&name));
+            if name.is_empty() || !names.insert(name) {
+                return Err(invalid("empty or duplicate module name"));
+            }
+            if !overridden {
+                refs.push((Binary, path));
             }
         }
         Ok(refs)
@@ -1784,6 +1833,7 @@ impl RewriteSpecs {
                 .clone()
                 .or_else(|| metadata.binding.clone()),
             suite: cfg.suite_path.clone(),
+            module: cfg.module_name.clone(),
             policy: cfg.policy_path.clone(),
             attestation: cfg.attestation.clone(),
             metadata,
@@ -1795,15 +1845,18 @@ impl RewriteSpecs {
         backend: &dyn AgentBackend,
         mut request: SynthesisRequest,
     ) -> Result<SynthesisResponse, RewriteError> {
-        let mut pending = vec![(SpecKind::Suite, self.suite.clone())];
+        let candidate = CandidateOverride::from_module_name(self.module.as_deref());
+        let mut pending = vec![(SpecKind::Suite, self.suite.clone(), Some(candidate))];
+        // Context hints alone do not add verifier dependencies. The actual
+        // suite traversal below classifies those files when they are used.
         pending.extend(
             [
-                (SpecKind::Contract, &self.contract),
-                (SpecKind::Binding, &self.binding),
+                (SpecKind::Binary, &self.contract),
+                (SpecKind::Binary, &self.binding),
                 (SpecKind::Policy, &self.policy),
             ]
             .into_iter()
-            .filter_map(|(kind, path)| path.clone().map(|path| (kind, path))),
+            .filter_map(|(kind, path)| path.clone().map(|path| (kind, path, None))),
         );
         if let Some(attestation) = &self.attestation {
             pending.extend(
@@ -1814,24 +1867,21 @@ impl RewriteSpecs {
                 ]
                 .into_iter()
                 .cloned()
-                .map(|path| (SpecKind::Binary, path)),
+                .map(|path| (SpecKind::Binary, path, None)),
             );
         }
         let mut snapshot = BTreeMap::new();
         let mut seen = BTreeSet::new();
-        while let Some((kind, path)) = pending.pop() {
+        while let Some((kind, path, candidate)) = pending.pop() {
             let io_err =
                 |e| RewriteError::Io(format!("failed to read spec {}: {e}", path.display()));
             let resolved = std::fs::canonicalize(&path).map_err(io_err)?;
-            if !resolved.is_file() {
-                return Err(RewriteError::InvalidConfig(format!(
-                    "not a regular specification input: {}",
-                    path.display()
-                )));
-            }
             if let std::collections::btree_map::Entry::Vacant(entry) = snapshot.entry(path.clone())
             {
-                entry.insert((resolved.clone(), std::fs::read(&resolved).map_err(io_err)?));
+                entry.insert((
+                    resolved.clone(),
+                    read_regular_file(&resolved).map_err(io_err)?,
+                ));
             }
             let parent = path
                 .parent()
@@ -1846,8 +1896,18 @@ impl RewriteSpecs {
                     path.display()
                 )));
             }
-            if seen.insert((kind, resolved, parent)) {
-                pending.extend(kind.references(&path, &snapshot[&path].1)?);
+            if seen.insert((kind, resolved, parent, candidate)) {
+                pending.extend(
+                    kind.references(&path, &snapshot[&path].1, candidate)?
+                        .into_iter()
+                        .map(|(child, path)| {
+                            // Monitor suites are loaded from their own specifications,
+                            // not from the top-level CLI candidate override.
+                            let candidate = candidate
+                                .filter(|_| matches!(child, SpecKind::Binding | SpecKind::Link));
+                            (child, path, candidate)
+                        }),
+                );
             }
         }
         let context = |path: &Path| {
@@ -1861,7 +1921,7 @@ impl RewriteSpecs {
         let response = backend.synthesize(&request);
         for (path, (resolved, bytes)) in snapshot {
             if !std::fs::canonicalize(&path).is_ok_and(|current| current == resolved)
-                || !std::fs::read(&resolved).is_ok_and(|actual| actual == bytes)
+                || !read_regular_file(&resolved).is_ok_and(|actual| actual == bytes)
             {
                 return Err(RewriteError::Io(format!(
                     "verification input {} changed during synthesis",
@@ -1917,11 +1977,7 @@ fn build_gate_request(
         .timeout_ms(timeout_ms)
         .expected_target(target_tuple);
 
-    if let Some(ref mod_name) = cfg.module_name {
-        req = req.module(mod_name.trim(), artifact_path);
-    } else {
-        req = req.artifact(artifact_path);
-    }
+    req = CandidateOverride::from_module_name(cfg.module_name.as_deref()).apply(req, artifact_path);
     if let Some(ref policy_path) = cfg.policy_path {
         req = req.policy(policy_path.clone());
     }

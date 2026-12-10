@@ -114,7 +114,7 @@ pub fn verify_attestation(
     check_file_exists(&req.allowed_signers_path, "allowed_signers file")?;
     check_file_exists(&req.signed_check_json_path, "signed check JSON file")?;
 
-    let signed_bytes = std::fs::read(&req.signed_check_json_path).map_err(|e| {
+    let signed_bytes = super::read_regular_file(&req.signed_check_json_path).map_err(|e| {
         GateError::AttestationFailed(format!(
             "failed to read signed check JSON {}: {e}",
             req.signed_check_json_path.display()

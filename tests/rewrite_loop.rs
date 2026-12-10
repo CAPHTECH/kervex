@@ -602,30 +602,42 @@ fn rewrite_refuses_unclassified_spec_layout_before_synthesis() {
     }
 }
 
-#[test]
-fn rewrite_rejects_agent_fifo_without_blocking_in_both_modes() {
+fn watchdog_child(test: &str) -> bool {
     use kervex::pal::proc::{proc_run, ProcSpec};
     const CHILD: &str = "KERVEX_REWRITE_FIFO_CHILD";
-    if std::env::var_os(CHILD).is_none() {
+    if std::env::var(CHILD).as_deref() != Ok(test) {
         let exe = std::env::current_exe().unwrap();
         let output = proc_run(
             &ProcSpec::new(exe.to_string_lossy())
-                .args([
-                    "--exact",
-                    "rewrite_rejects_agent_fifo_without_blocking_in_both_modes",
-                ])
+                .args(["--exact", test])
                 .env_allowlist(["PATH", "TMPDIR"])
-                .env(CHILD, "1")
+                .env(CHILD, test)
                 .timeout_ms(5_000),
         )
         .unwrap();
-        assert!(!output.timed_out, "opening an agent FIFO blocked");
+        assert!(!output.timed_out, "{test}: opening an agent FIFO blocked");
         assert_eq!(
             output.exit_code,
             Some(0),
             "{}",
             String::from_utf8_lossy(&output.stdout)
         );
+        return false;
+    }
+    true
+}
+
+fn make_fifo(path: &Path) {
+    assert!(std::process::Command::new("/usr/bin/mkfifo")
+        .arg(path)
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[test]
+fn rewrite_rejects_agent_fifo_without_blocking_in_both_modes() {
+    if !watchdog_child("rewrite_rejects_agent_fifo_without_blocking_in_both_modes") {
         return;
     }
     for module in [false, true] {
@@ -633,11 +645,7 @@ fn rewrite_rejects_agent_fifo_without_blocking_in_both_modes() {
         let cfg = test_rewrite_config(tmp.path(), module);
         std::fs::write(&cfg.suite_path, "# suite\n").unwrap();
         std::fs::create_dir(&cfg.work_dir).unwrap();
-        assert!(std::process::Command::new("/usr/bin/mkfifo")
-            .arg(cfg.work_dir.join("candidate.bin"))
-            .status()
-            .unwrap()
-            .success());
+        make_fifo(&cfg.work_dir.join("candidate.bin"));
         let mut response = make_response(None, "file", "", None);
         response.artifact_path = Some("candidate.bin".into());
         let agent = ScriptedAgent::new(vec![response]);
@@ -655,6 +663,272 @@ fn rewrite_rejects_agent_fifo_without_blocking_in_both_modes() {
             GenerationId::BASELINE
         );
     }
+}
+
+#[test]
+fn rewrite_rejects_protected_file_replaced_with_fifo_without_blocking() {
+    if !watchdog_child("rewrite_rejects_protected_file_replaced_with_fifo_without_blocking") {
+        return;
+    }
+    for module in [false, true] {
+        for fail in [false, true] {
+            for name in ["contract.toml", "link.toml"] {
+                let tmp = TempDirGuard::new("spec-fifo");
+                let cfg = test_rewrite_config(tmp.path(), module);
+                write_linked_rewrite_fixture(tmp.path(), "", true);
+                let protected = tmp.path().join(name);
+                let mut agent = ScriptedAgent::new(if fail {
+                    vec![]
+                } else {
+                    vec![fixture_response()]
+                });
+                agent.action = Some(Box::new(move |_, _| {
+                    std::fs::remove_file(&protected).unwrap();
+                    make_fifo(&protected);
+                }));
+                let core = test_rewrite_core(tmp.path());
+                let driver = MockRewriteDriver::new(MockGateMode::AlwaysReject);
+                let checks = driver.check_calls.clone();
+                let gate = VerificationGate::from_driver(driver);
+                let err = run_test_rewrite(module, &core, &agent, &gate, &cfg).unwrap_err();
+                assert!(
+                    err.to_string().contains("changed during synthesis")
+                        && err.to_string().contains(name),
+                    "{err}"
+                );
+                assert_eq!(agent.requests().len(), 1);
+                assert_eq!(checks.load(Ordering::Relaxed), 0);
+                assert_eq!(
+                    core.slot_status("slot.test").unwrap().active_generation,
+                    GenerationId::BASELINE
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rewrite_refuses_preexisting_nonregular_spec_without_blocking() {
+    if !watchdog_child("rewrite_refuses_preexisting_nonregular_spec_without_blocking") {
+        return;
+    }
+    for module in [false, true] {
+        for name in ["suite.toml", "binding.toml", "link.toml", "base.bin"] {
+            let tmp = TempDirGuard::new("preexisting-spec-fifo");
+            let cfg = test_rewrite_config(tmp.path(), module);
+            write_linked_rewrite_fixture(tmp.path(), "", true);
+            std::fs::write(&cfg.suite_path, "binding = 'binding.toml'\n[artifact]\nbase = 'base.bin'\nslot = { offset = 0, len = 1 }\n").unwrap();
+            if name != "base.bin" {
+                std::fs::write(tmp.path().join("base.bin"), [0]).unwrap();
+                std::fs::remove_file(tmp.path().join(name)).unwrap();
+            }
+            make_fifo(&tmp.path().join(name));
+            let core = test_rewrite_core(tmp.path());
+            let agent = ScriptedAgent::new(vec![fixture_response()]);
+            let driver = MockRewriteDriver::new(MockGateMode::AlwaysReject);
+            let checks = driver.check_calls.clone();
+            let gate = VerificationGate::from_driver(driver);
+            let err = run_test_rewrite(module, &core, &agent, &gate, &cfg).unwrap_err();
+            assert!(
+                err.to_string().contains(name) && err.to_string().contains("regular file"),
+                "{err}"
+            );
+            assert!(agent.requests().is_empty());
+            assert_eq!(checks.load(Ordering::Relaxed), 0);
+        }
+    }
+}
+
+fn write_linked_rewrite_fixture(dir: &Path, manifest_body: &str, worker_exists: bool) {
+    for (name, text) in [
+        (
+            "suite.toml",
+            "contract = 'contract.toml'\nbinding = 'binding.toml'\n",
+        ),
+        ("contract.toml", "# contract\n"),
+        (
+            "binding.toml",
+            "link = 'link.toml'\n[entry]\nkind = 'symbol'\nsymbol = 'main.run'\n",
+        ),
+    ] {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    std::fs::write(
+        dir.join("link.toml"),
+        format!("schema = 'mukoz.link/1'\n{manifest_body}"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("main.bin"), b"main fixture").unwrap();
+    if worker_exists {
+        std::fs::write(dir.join("worker.bin"), b"worker fixture").unwrap();
+    }
+}
+
+const TWO_EXPORT_TABLES: &str = "[[modules]]\nname = 'main'\npath = 'main.bin'\n[modules.exports]\nrun = 0\n[[modules]]\nname = 'worker'\npath = 'worker.bin'\n[modules.exports]\nrun = 0\n";
+
+#[test]
+fn rewrite_scopes_duplicate_keys_to_the_link_module_element() {
+    for (body, duplicate) in [
+        (TWO_EXPORT_TABLES.to_owned(), false),
+        (format!("{TWO_EXPORT_TABLES}run = 0\n"), true),
+        (
+            TWO_EXPORT_TABLES.replace(
+                "path = 'worker.bin'",
+                "path = 'worker.bin'\npath = 'worker.bin'",
+            ),
+            true,
+        ),
+    ] {
+        let tmp = TempDirGuard::new("module-toml-scope");
+        write_linked_rewrite_fixture(tmp.path(), &body, true);
+        let cfg = test_rewrite_config(tmp.path(), true).max_iterations(1);
+        let core = test_rewrite_core(tmp.path());
+        let agent = ScriptedAgent::new(vec![fixture_response()]);
+        let driver =
+            MockRewriteDriver::new(MockGateMode::AcceptOnlySha(sha256_hex(&native_copy_code())));
+        let checks = driver.check_calls.clone();
+        let gate = VerificationGate::from_driver(driver);
+        let outcome = run_test_rewrite(true, &core, &agent, &gate, &cfg);
+        if duplicate {
+            assert!(
+                matches!(outcome, Err(RewriteError::InvalidConfig(message)) if message.contains("duplicate key"))
+            );
+            assert_eq!(agent.requests().len(), 0);
+            assert_eq!(checks.load(Ordering::Relaxed), 0);
+        } else {
+            assert_eq!(outcome.unwrap(), native_copy_code());
+            assert_eq!(agent.requests().len(), 1);
+            assert_eq!(checks.load(Ordering::Relaxed), 2);
+        }
+    }
+}
+
+#[test]
+fn rewrite_uses_generated_candidate_without_a_default_artifact() {
+    for relative in [false, true] {
+        let tmp = TempDirGuard::new("missing-default");
+        let cfg = test_rewrite_config(tmp.path(), false).max_iterations(1);
+        std::fs::write(&cfg.suite_path, "[artifact]\npath = 'missing.bin'\n").unwrap();
+        let mut response = fixture_response();
+        if relative {
+            response.artifact_bytes = None;
+            response.artifact_path = Some("generated.bin".into());
+        }
+        let mut agent = ScriptedAgent::new(vec![response]);
+        if relative {
+            agent.action = Some(Box::new(|_, req| {
+                std::fs::write(
+                    req.working_dir.as_ref().unwrap().join("generated.bin"),
+                    native_copy_code(),
+                )
+                .unwrap()
+            }));
+        }
+        let core = test_rewrite_core(tmp.path());
+        let driver =
+            MockRewriteDriver::new(MockGateMode::AcceptOnlySha(sha256_hex(&native_copy_code())));
+        let checks = driver.check_calls.clone();
+        let gate = VerificationGate::from_driver(driver);
+        assert_eq!(
+            run_test_rewrite(false, &core, &agent, &gate, &cfg).unwrap(),
+            native_copy_code()
+        );
+        assert_eq!(agent.requests().len(), 1);
+        assert_eq!(checks.load(Ordering::Relaxed), 2);
+        assert!(!tmp.path().join("missing.bin").exists());
+    }
+}
+
+#[test]
+fn module_rewrite_requires_unreplaced_siblings_but_not_target_default() {
+    for missing_sibling in [false, true] {
+        let tmp = TempDirGuard::new("missing-module-default");
+        let body = TWO_EXPORT_TABLES.replace("[modules.exports]\nrun = 0", "exports = { run = 0 }");
+        write_linked_rewrite_fixture(tmp.path(), &body, false);
+        if missing_sibling {
+            std::fs::remove_file(tmp.path().join("main.bin")).unwrap();
+        }
+        let cfg = test_rewrite_config(tmp.path(), true).max_iterations(1);
+        let core = test_rewrite_core(tmp.path());
+        let agent = ScriptedAgent::new(vec![fixture_response()]);
+        let driver =
+            MockRewriteDriver::new(MockGateMode::AcceptOnlySha(sha256_hex(&native_copy_code())));
+        let checks = driver.check_calls.clone();
+        let gate = VerificationGate::from_driver(driver);
+        let outcome = run_test_rewrite(true, &core, &agent, &gate, &cfg);
+        if missing_sibling {
+            assert!(
+                matches!(outcome, Err(RewriteError::Io(message)) if message.contains("main.bin"))
+            );
+            assert!(agent.requests().is_empty());
+            assert_eq!(checks.load(Ordering::Relaxed), 0);
+        } else {
+            assert_eq!(outcome.unwrap(), native_copy_code());
+            assert_eq!(agent.requests().len(), 1);
+            assert_eq!(checks.load(Ordering::Relaxed), 2);
+        }
+        assert!(!tmp.path().join("worker.bin").exists());
+    }
+}
+
+#[test]
+fn rewrite_overrides_do_not_exempt_monitor_artifacts_or_static_bases() {
+    for module in [false, true] {
+        let tmp = TempDirGuard::new("consumed-default");
+        let body = "[monitors]\n'worker.run' = 'monitor.toml'\n";
+        write_linked_rewrite_fixture(tmp.path(), body, false);
+        std::fs::write(
+            tmp.path().join("monitor.toml"),
+            "[artifact]\npath = 'monitor.bin'\n",
+        )
+        .unwrap();
+        let cfg = test_rewrite_config(tmp.path(), module).max_iterations(1);
+        let core = test_rewrite_core(tmp.path());
+        let agent = ScriptedAgent::new(vec![fixture_response()]);
+        let driver = MockRewriteDriver::new(MockGateMode::AlwaysReject);
+        let checks = driver.check_calls.clone();
+        let gate = VerificationGate::from_driver(driver);
+        let err = run_test_rewrite(module, &core, &agent, &gate, &cfg).unwrap_err();
+        assert!(matches!(err, RewriteError::Io(message) if message.contains("monitor.bin")));
+        assert!(agent.requests().is_empty());
+
+        std::fs::write(tmp.path().join("monitor.bin"), b"monitor fixture").unwrap();
+        let mut suite = std::fs::read_to_string(&cfg.suite_path).unwrap();
+        suite.push_str("[artifact]\nbase = 'base.bin'\n");
+        std::fs::write(&cfg.suite_path, suite).unwrap();
+        let err = run_test_rewrite(module, &core, &agent, &gate, &cfg).unwrap_err();
+        assert!(matches!(err, RewriteError::Io(message) if message.contains("base.bin")));
+        assert!(agent.requests().is_empty());
+        assert_eq!(checks.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn module_rewrite_refuses_a_second_turn_spec_mutation() {
+    let tmp = TempDirGuard::new("module-second-turn");
+    write_linked_rewrite_fixture(tmp.path(), "", true);
+    let cfg = test_rewrite_config(tmp.path(), true);
+    let core = test_rewrite_core(tmp.path());
+    let mut agent = ScriptedAgent::new(vec![fixture_response(), fixture_response()]);
+    agent.edit = Some((2, tmp.path().join("contract.toml")));
+    let driver = MockRewriteDriver::new(MockGateMode::FirstDenial {
+        hold: false,
+        drift: None,
+    });
+    let checks = driver.check_calls.clone();
+    let gate = VerificationGate::from_driver(driver);
+    let err = run_test_rewrite(true, &core, &agent, &gate, &cfg).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("contract.toml changed during synthesis"),
+        "{err}"
+    );
+    assert_eq!(agent.requests().len(), 2);
+    assert_eq!(checks.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        core.slot_status("slot.test").unwrap().active_generation,
+        GenerationId::BASELINE
+    );
 }
 
 #[test]

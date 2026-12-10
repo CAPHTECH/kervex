@@ -5,7 +5,7 @@
 
 use crate::journal::hex_encode;
 use crate::pal::{self, PalError};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
@@ -274,13 +274,15 @@ type Scan<T> = Result<T, &'static str>;
 /// this never treats text inside a value as a table header or a key.
 pub(crate) struct TomlAssignment<'a> {
     pub path: Vec<String>,
-    pub array_table: bool,
+    pub array_element: Option<usize>,
     pub value: &'a str,
 }
 
 pub(crate) fn toml_assignments(text: &str) -> Scan<Vec<TomlAssignment<'_>>> {
     let mut scan = Scanner { text, pos: 0 };
-    let (mut table, mut array_table) = (Vec::new(), false);
+    let (mut table, mut array_element) = (Vec::new(), None);
+    let mut active_arrays: BTreeMap<Vec<String>, usize> = BTreeMap::new();
+    let mut keys = BTreeSet::new();
     let mut entries = Vec::new();
     loop {
         scan.trivia();
@@ -288,22 +290,31 @@ pub(crate) fn toml_assignments(text: &str) -> Scan<Vec<TomlAssignment<'_>>> {
             return Ok(entries);
         }
         if scan.eat(b'[') {
-            array_table = scan.eat(b'[');
+            let array_table = scan.eat(b'[');
             table = scan.key()?;
             scan.require(b']')?;
             if array_table {
                 scan.require(b']')?;
+                // A new element cannot inherit descendants of the previous element.
+                active_arrays.retain(|path, _| !path.starts_with(&table));
+                active_arrays.insert(table.clone(), scan.pos);
             }
+            array_element = (1..=table.len())
+                .rev()
+                .find_map(|len| active_arrays.get(&table[..len]).copied());
         } else {
             let mut path = table.clone();
             path.extend(scan.key()?);
+            if !keys.insert((array_element, path.clone())) {
+                return Err("duplicate key");
+            }
             scan.require(b'=')?;
             scan.horizontal();
             let start = scan.pos;
             scan.skip_value()?;
             entries.push(TomlAssignment {
                 path,
-                array_table,
+                array_element,
                 value: text[start..scan.pos].trim_end(),
             });
         }

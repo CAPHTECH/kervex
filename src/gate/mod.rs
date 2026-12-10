@@ -372,7 +372,7 @@ pub struct SuiteMetadata {
 /// Resolves relative `contract`, `binding`, `artifact_path`, and `base` paths against
 /// `suite_path.parent()`.
 pub fn parse_suite_metadata(suite_path: &Path) -> Result<SuiteMetadata, GateError> {
-    let text = std::fs::read_to_string(suite_path).map_err(|e| {
+    let text = read_regular_text(suite_path).map_err(|e| {
         GateError::Io(format!(
             "failed to read suite file {}: {e}",
             suite_path.display()
@@ -396,7 +396,7 @@ pub fn parse_suite_metadata(suite_path: &Path) -> Result<SuiteMetadata, GateErro
     let assignments = toml_assignments(&text)
         .map_err(|e| GateError::Protocol(format!("{}: {e}", suite_path.display())))?;
     for (line_idx, assignment) in assignments.into_iter().enumerate() {
-        if assignment.array_table {
+        if assignment.array_element.is_some() {
             continue;
         }
         let (key, parent) = assignment.path.split_last().expect("assignment key");
@@ -569,7 +569,7 @@ pub fn parse_suite_metadata(suite_path: &Path) -> Result<SuiteMetadata, GateErro
 fn parse_binding_link_and_entry(
     binding_path: &Path,
 ) -> Result<(Option<PathBuf>, Option<String>), GateError> {
-    let text = std::fs::read_to_string(binding_path).map_err(|e| {
+    let text = read_regular_text(binding_path).map_err(|e| {
         GateError::Io(format!(
             "failed to read binding file {}: {e}",
             binding_path.display()
@@ -584,7 +584,7 @@ fn parse_binding_link_and_entry(
     let assignments = toml_assignments(&text)
         .map_err(|e| GateError::Protocol(format!("{}: {e}", binding_path.display())))?;
     for (line_idx, assignment) in assignments.into_iter().enumerate() {
-        if assignment.array_table {
+        if assignment.array_element.is_some() {
             continue;
         }
         let (key, parent) = assignment.path.split_last().expect("assignment key");
@@ -1288,22 +1288,7 @@ struct ArtifactFile {
 
 impl ArtifactFile {
     fn open(path: &Path) -> io::Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "macos")]
-        const NONBLOCK: i32 = 0x4;
-        #[cfg(target_os = "linux")]
-        const NONBLOCK: i32 = 0x800;
-        let file = File::options()
-            .read(true)
-            .custom_flags(NONBLOCK)
-            .open(path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected regular file",
-            ));
-        }
+        let (file, meta) = open_regular_file(path)?;
         Ok(Self {
             file,
             path: path.to_owned(),
@@ -1318,6 +1303,44 @@ impl ArtifactFile {
             .map_err(|e| artifact_error(&self.path, e))?;
         Ok(sha256_hex(&bytes))
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) const NONBLOCK: i32 = 0x4;
+#[cfg(target_os = "linux")]
+pub(crate) const NONBLOCK: i32 = 0x800;
+
+pub(crate) fn regular_metadata(file: &File) -> io::Result<std::fs::Metadata> {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected regular file",
+        ));
+    }
+    Ok(meta)
+}
+
+fn open_regular_file(path: &Path) -> io::Result<(File, std::fs::Metadata)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = File::options()
+        .read(true)
+        .custom_flags(NONBLOCK)
+        .open(path)?;
+    let meta = regular_metadata(&file)?;
+    Ok((file, meta))
+}
+
+pub(crate) fn read_regular_file(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open_regular_file(path)?.0.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub(crate) fn read_regular_text(path: &Path) -> io::Result<String> {
+    let mut text = String::new();
+    open_regular_file(path)?.0.read_to_string(&mut text)?;
+    Ok(text)
 }
 
 fn artifact_error(path: &Path, err: io::Error) -> GateError {
@@ -2696,6 +2719,15 @@ slot = { offset = 0x40, len = 0x10 }
                 .verify_candidate(&relative_req.clone().module("transform", &xform_bin))
                 .is_err(),
             "ambiguous duplicate override identity"
+        );
+        let duplicate_name = dir.join("duplicate_transform.bin");
+        std::fs::copy(&xform_bin, &duplicate_name).unwrap();
+        assert!(
+            matches!(
+                gate_reporting(&xform_bin).verify_candidate(&req_ok.clone().module("transform", &duplicate_name)),
+                Err(GateError::Protocol(detail)) if detail.contains("ambiguous linked module override")
+            ),
+            "one module name cannot select two distinct files with identical bytes"
         );
         let alias = dir.join("alias.bin");
         std::fs::hard_link(&xform_bin, &alias).unwrap();
