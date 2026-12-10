@@ -87,6 +87,7 @@ const SIGBUS: i32 = 7;
 const SIGFPE: i32 = 8;
 const SIGSEGV: i32 = 11;
 pub(crate) const SIGUSR2: i32 = 12;
+pub(crate) const FAULT_SIGNALS: [i32; 5] = [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP];
 const SIGALRM: i32 = 14;
 const SIGSYS: i32 = 31;
 
@@ -104,7 +105,10 @@ const UCONTEXT_REG_RIP_OFFSET: usize = 40 + 16 * 8;
 
 type PthreadT = usize;
 type PthreadKey = u32;
-type SigSet = [u64; 16]; // 128 bytes in glibc
+pub(crate) type SigSet = [u64; 16]; // 128 bytes in glibc
+pub(crate) const SIG_BLOCK: i32 = 0;
+pub(crate) const SIG_UNBLOCK: i32 = 1;
+pub(crate) const SIG_SETMASK: i32 = 2;
 
 // glibc x86-64 sigjmp_buf: __jmpbuf ([i64; 8]) + __mask_was_saved (i32 + pad) + __saved_mask (128B) = 200B
 type SigJmpBuf = [u64; 25];
@@ -182,9 +186,13 @@ extern "C" {
 
     fn sigaction(sig: i32, act: *const SigAction, oact: *mut SigAction) -> i32;
     fn sigaltstack(ss: *const StackT, oss: *mut StackT) -> i32;
-    #[link_name = "__sigsetjmp"]
-    pub(crate) fn sigsetjmp(env: *mut SigJmpBuf, savemask: i32) -> i32;
     pub(crate) fn siglongjmp(env: *mut SigJmpBuf, val: i32) -> !;
+    pub(crate) fn pthread_sigmask(how: i32, set: *const SigSet, old: *mut SigSet) -> i32;
+    pub(crate) fn sigemptyset(set: *mut SigSet) -> i32;
+    pub(crate) fn sigaddset(set: *mut SigSet, sig: i32) -> i32;
+    pub(crate) fn sigdelset(set: *mut SigSet, sig: i32) -> i32;
+    pub(crate) fn sigismember(set: *const SigSet, sig: i32) -> i32;
+    pub(crate) fn kervex_trap_boundary(env: *mut SigJmpBuf, invoke: unsafe extern "C" fn(*mut c_void), context: *mut c_void) -> i32;
 
     pub(crate) fn pthread_self() -> PthreadT;
     pub(crate) fn pthread_kill(thread: PthreadT, sig: i32) -> i32;
@@ -195,6 +203,16 @@ extern "C" {
     fn pthread_setspecific(key: PthreadKey, value: *const c_void) -> i32;
     fn pthread_getspecific(key: PthreadKey) -> *mut c_void;
 }
+
+core::arch::global_asm!(
+    ".text", ".p2align 4", ".globl kervex_trap_boundary",
+    ".type kervex_trap_boundary,@function", "kervex_trap_boundary:",
+    "push rbp", "push rbx", "push r12", "mov rbx, rsi", "mov r12, rdx",
+    "xor esi, esi", "call __sigsetjmp", "test eax, eax", "jnz 2f",
+    "mov rdi, r12", "call rbx", "xor eax, eax",
+    "2:", "pop r12", "pop rbx", "pop rbp", "ret",
+    ".size kervex_trap_boundary, .-kervex_trap_boundary",
+);
 
 #[inline]
 pub fn last_errno() -> i32 {
@@ -640,10 +658,12 @@ unsafe extern "C" fn trap_signal_handler(
     ucontext: *const c_void,
 ) {
     let key: PthreadKey = TRAP_TLS_KEY.load(Ordering::Acquire);
+    // Target embedding assumption, not a POSIX guarantee: initialized libpthread
+    // TLS lookup must be usable in a signal handler. See F8 residual in PAL docs.
     let frame_ptr = pthread_getspecific(key) as *mut TrapFrame;
 
     if !frame_ptr.is_null() {
-        let frame = &mut *frame_ptr;
+        let frame = &*frame_ptr;
         if frame
             .active
             .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
@@ -657,13 +677,15 @@ unsafe extern "C" fn trap_signal_handler(
             frame.fault_addr.store(fault_addr, Ordering::SeqCst);
             frame.fault_pc.store(fault_pc, Ordering::SeqCst);
 
-            siglongjmp(&mut frame.jmp_buf as *mut SigJmpBuf, 1);
+            siglongjmp(frame.jmp_buf.get(), 1);
         }
     }
 
     if sig == SIGUSR2 {
         return;
     }
+    #[cfg(test)]
+    super::posix_common::exit_on_host_fault_probe();
 
     let dfl = SigAction {
         sa_sigaction: SIG_DFL,
@@ -689,7 +711,7 @@ pub(crate) fn ensure_trap_runtime_initialized() {
             _pad: 0,
             sa_restorer: 0,
         };
-        for sig in [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGUSR2] {
+        for sig in FAULT_SIGNALS.into_iter().chain([SIGUSR2]) {
             let rc = unsafe { sigaction(sig, &act, ptr::null_mut()) };
             assert_eq!(rc, 0, "sigaction install failed for signal {sig}");
         }
@@ -803,19 +825,7 @@ unsafe fn child_apply_rlimits(cpu_limit_secs: u64) -> bool {
         && setrlimit(RLIMIT_CORE, &core) == 0
 }
 
-pub fn isolated_call(
-    code_bytes: &[u8],
-    input: &[u8],
-    out_cap: usize,
-    cfg: &IsolatedCallConfig,
-) -> Result<Result<IsolatedCallOutcome, TrapInfo>, PalError> {
-    if code_bytes.is_empty() {
-        return Err(PalError::InvalidArgument(
-            "isolated_call requires non-empty code_bytes",
-        ));
-    }
-
-    let effective_out_cap = out_cap.min(cfg.max_output_bytes);
+fn isolated_pipe() -> Result<(i32, i32), PalError> {
     let mut fds = [-1i32; 2];
     if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
         return Err(PalError::OsError {
@@ -823,8 +833,17 @@ pub fn isolated_call(
             errno: last_errno(),
         });
     }
-    let pipe_rd = fds[0];
-    let pipe_wr = fds[1];
+    Ok((fds[0], fds[1]))
+}
+
+pub fn isolated_call(
+    code_bytes: &[u8], input: &[u8], out_cap: usize, cfg: &IsolatedCallConfig,
+) -> Result<Result<IsolatedCallOutcome, TrapInfo>, PalError> {
+    if code_bytes.is_empty() {
+        return Err(PalError::InvalidArgument("isolated_call requires non-empty code_bytes"));
+    }
+    let effective_out_cap = out_cap.min(cfg.max_output_bytes);
+    let (pipe_rd, pipe_wr) = isolated_pipe()?;
 
     let pid = unsafe { fork() };
     if pid < 0 {
@@ -843,6 +862,8 @@ pub fn isolated_call(
         unsafe {
             let _ = close(pipe_rd);
             let fds_closed = child_close_fds_except(pipe_wr);
+            // clearenv is not POSIX async-signal-safe; libc environment locks may
+            // be inherited locked after multithreaded fork (bounded by parent).
             let _ = clearenv();
             let rlimits_applied = child_apply_rlimits(cfg.cpu_limit_secs);
 
@@ -1038,15 +1059,27 @@ mod isolation_tests {
     use super::*;
     use std::io::Read;
     use std::os::fd::FromRawFd;
-    extern "C" { fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32; }
+    extern "C" {
+        fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+        fn getrlimit(resource: i32, limit: *mut RLimit) -> i32;
+    }
 
     #[test]
     fn linux_close_range_preserves_pipe_and_closes_high_fd() {
-        let mut fds = [-1; 2];
-        assert_eq!(unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) }, 0);
+        let (read, write) = isolated_pipe().unwrap(); // actual production constructor
+        let fds = [read, write];
         for fd in fds { assert_eq!(unsafe { fcntl(fd, 1) } & 1, 1, "pipe2 must set CLOEXEC atomically"); }
-        let high = unsafe { fcntl(fds[1], 1030, 8192) }; // F_DUPFD_CLOEXEC
-        assert!(high >= 8192);
+        let mut limit = RLimit { rlim_cur: 0, rlim_max: 0 };
+        assert_eq!(unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) }, 0);
+        let minimum = limit.rlim_cur.saturating_sub(1).min(8192) as i32;
+        if minimum < 4096 {
+            unsafe { close(read); close(write); }
+            assert!(!unsafe { close_fd_range(10, 9) });
+            eprintln!("high-FD runtime probe unavailable at RLIMIT_NOFILE={}", limit.rlim_cur);
+            return;
+        }
+        let high = unsafe { fcntl(fds[1], 1030, minimum) }; // F_DUPFD_CLOEXEC
+        assert!(high >= minimum);
         let pid = unsafe { fork() };
         assert!(pid >= 0);
         if pid == 0 {

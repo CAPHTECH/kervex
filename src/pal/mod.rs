@@ -33,6 +33,16 @@ mod posix_common;
 
 pub use posix_common::PalChild;
 pub(crate) use posix_common::hostcall as run_hostcall;
+#[cfg(test)]
+pub(crate) use posix_common::TestHook;
+#[cfg(test)]
+pub(crate) use posix_common::probe_child;
+#[cfg(test)]
+pub(crate) use posix_common::FAIL_APPEND_SYNC;
+#[cfg(test)]
+pub(crate) use posix_common::BEFORE_APPEND_SYNC;
+#[cfg(test)]
+pub(crate) use posix_common::{probe_child_exit, HOST_FAULT_EXIT};
 
 #[allow(dead_code)]
 pub(crate) const REGION_FLAG_GUARDED: i32 = 1 << 0;
@@ -58,6 +68,7 @@ pub struct PalTargetInfo {
 /// Errors returned by PAL primitives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PalError {
+    Trap(TrapInfo),
     InvalidArgument(&'static str),
     OutOfBounds {
         offset: usize,
@@ -93,6 +104,7 @@ pub enum PalError {
 impl fmt::Display for PalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            PalError::Trap(info) => write!(f, "guest trap: {info}"),
             PalError::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
             PalError::OutOfBounds {
                 offset,
@@ -435,6 +447,10 @@ impl Default for HostCtx {
 }
 
 /// Uniform C-ABI entry signature for every verified Kervex peripheral slot.
+/// Recovery additionally requires non-unwinding native execution: entries must
+/// not invoke Rust panic machinery or allocating/locking Rust callbacks while
+/// armed. Only the supplied suspended/validated hostcall path provides that
+/// host-Rust transition; arbitrary custom Rust tables are not automatically safe.
 pub type SlotEntryFn = unsafe extern "C" fn(
     ctx: *mut HostCtx,
     in_ptr: *const u8,
@@ -638,15 +654,24 @@ pub mod trap {
     /// Execute `f` under synchronous hardware trap (`SIGSEGV`/`SIGBUS`/`SIGILL`/`SIGFPE`/`SIGTRAP`)
     /// and optional watchdog timeout (`timeout_ms > 0`) containment.
     ///
-    /// On trap or timeout, recovers cleanly via `siglongjmp` without terminating the
-    /// guest's caller and returns `Err(TrapInfo)`. Rust panic unwinding disarms the
-    /// frame, stops its watchdog, and restores enclosing TLS before freeing it.
+    /// Returns `PalError::Trap` for a recovered guest fault. Nested recovery
+    /// is rejected before resource-owning setup. SIGUSR2 is temporarily
+    /// unblocked only for the guest, then pending sends are drained and the exact
+    /// caller mask is restored.
+    /// Entry with any supported synchronous fault signal blocked is rejected.
     ///
-    /// Longjmp skips guest-side Rust destructors: the protected body must not own
-    /// allocations/locks requiring cleanup. This is not a general Rust exception
-    /// boundary or memory sandbox. A signal between `f` returning and the separate
-    /// disarm instruction can still discard a successful result as Timeout.
-    pub fn trap_run<F, T>(timeout_ms: u64, f: F) -> Result<T, TrapInfo>
+    /// # Safety
+    /// This is a native guest boundary, NOT a safe arbitrary-Rust closure API.
+    /// `f` must not panic/unwind (including hooks/destructors), own resources that
+    /// longjmp could abandon, or change signal masks/handlers. Guest callbacks
+    /// must suspend recovery before host Rust. SIGUSR2 is reserved to Kervex.
+    /// A signal between return and disarm can still discard success (R10a).
+    /// Native assembly owns setjmp's landing point; target TLS signal-safety
+    /// remains an embedding precondition, not a portable POSIX guarantee.
+    /// ```compile_fail
+    /// let _: Result<(), _> = kervex::pal::trap::trap_run(100, || panic!("Rust unwind is unsupported"));
+    /// ```
+    pub unsafe fn trap_run<F, T>(timeout_ms: u64, f: F) -> Result<T, PalError>
     where
         F: FnOnce() -> T,
     {
@@ -887,6 +912,13 @@ mod tests {
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
+    fn trapped<T: fmt::Debug>(result: Result<T, PalError>) -> TrapInfo {
+        match result {
+            Err(PalError::Trap(info)) => info,
+            other => panic!("expected a guest trap, got {other:?}"),
+        }
+    }
+
     fn temp_test_dir(tag: &str) -> std::path::PathBuf {
         let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -1006,8 +1038,8 @@ mod tests {
         // Guard page fault test (only when guarded relocatable mapping)
         if region.has_guard_pages() {
             let guard_ptr = unsafe { region.base().add(region.size()) };
-            let res = trap::trap_run(0, || unsafe { std::ptr::read_volatile(guard_ptr) });
-            let trap_info = res.expect_err("reading trailing guard page must fault");
+            let res = unsafe { trap::trap_run(0, || std::ptr::read_volatile(guard_ptr)) };
+            let trap_info = trapped(res);
             assert!(
                 matches!(trap_info.kind, TrapKind::Segv | TrapKind::Bus),
                 "expected SEGV or BUS on guard page, got {:?}",
@@ -1064,10 +1096,9 @@ mod tests {
         for _ in 0..3 {
             let mut ctx = HostCtx::empty();
             let mut out = [0u8; 8];
-            let err = trap::trap_run(500, || unsafe {
+            let err = trapped(unsafe { trap::trap_run(500, || {
                 abi::call_region(&ill_region, &mut ctx, b"", &mut out)
-            })
-            .expect_err("SIGILL must be trapped");
+            }) });
             assert_eq!(err.kind, TrapKind::Ill);
             assert_ne!(err.fault_pc, 0);
         }
@@ -1080,10 +1111,9 @@ mod tests {
         for _ in 0..3 {
             let mut ctx = HostCtx::empty();
             let mut out = [0u8; 8];
-            let err = trap::trap_run(500, || unsafe {
+            let err = trapped(unsafe { trap::trap_run(500, || {
                 abi::call_region(&segv_region, &mut ctx, b"", &mut out)
-            })
-            .expect_err("null deref must be trapped");
+            }) });
             assert!(
                 matches!(err.kind, TrapKind::Segv | TrapKind::Bus),
                 "expected Segv or Bus, got {:?}",
@@ -1102,10 +1132,9 @@ mod tests {
 
         let mut ctx = HostCtx::empty();
         let mut out = [0u8; 8];
-        let err = trap::trap_run(60, || unsafe {
+        let err = trapped(unsafe { trap::trap_run(60, || {
             abi::call_region(&loop_region, &mut ctx, b"", &mut out)
-        })
-        .expect_err("infinite loop must time out");
+        }) });
         assert_eq!(err.kind, TrapKind::Timeout);
 
         // 4. Concurrent multi-threaded trap containment
@@ -1116,10 +1145,9 @@ mod tests {
                 std::thread::spawn(move || {
                     let mut c = HostCtx::empty();
                     let mut b = [0u8; 4];
-                    let e = trap::trap_run(200, || unsafe {
+                    let e = trapped(unsafe { trap::trap_run(200, || {
                         abi::call_region(&r, &mut c, b"", &mut b)
-                    })
-                    .expect_err("thread SIGILL trapped");
+                    }) });
                     assert_eq!(e.kind, TrapKind::Ill);
                 })
             })
@@ -1127,27 +1155,6 @@ mod tests {
         for h in handles {
             h.join().expect("worker thread joined cleanly");
         }
-    }
-
-    #[test]
-    fn trap_panic_restores_tls_and_stops_watchdog() {
-        // Inspect the pointer, never dereference the pre-fix dangling frame.
-        let panic = std::panic::catch_unwind(|| trap::trap_run(10_000, || panic!("probe")));
-        assert!(panic.is_err());
-        assert!(sys::current_trap_frame().is_null(), "panic must restore TLS");
-        assert_eq!(trap::trap_run(100, || 7), Ok(7));
-    }
-
-    #[test]
-    fn nested_trap_panic_restores_outer_frame() {
-        assert_eq!(trap::trap_run(0, || {
-            let outer = sys::current_trap_frame();
-            let panic = std::panic::catch_unwind(|| trap::trap_run(100, || panic!("inner")));
-            assert!(panic.is_err());
-            assert_eq!(sys::current_trap_frame(), outer);
-            9
-        }), Ok(9));
-        assert!(sys::current_trap_frame().is_null());
     }
 
     #[test]
@@ -1353,8 +1360,7 @@ mod tests {
 
         // Hardware write to RO page must fault cleanly under pal_trap
         let ro_ptr = data.base() as *mut u8;
-        let trap = trap::trap_run(0, || unsafe { std::ptr::write_volatile(ro_ptr, 0x99) })
-            .expect_err("writing sealed RO DataRegion must fault");
+        let trap = trapped(unsafe { trap::trap_run(0, || std::ptr::write_volatile(ro_ptr, 0x99)) });
         assert!(matches!(trap.kind, TrapKind::Segv | TrapKind::Bus));
 
         // Controlled unseal -> rewrite -> reseal works cleanly

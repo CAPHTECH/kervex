@@ -94,7 +94,7 @@ impl std::error::Error for LinkedError {}
 
 impl From<PalError> for LinkedError {
     fn from(err: PalError) -> Self {
-        LinkedError::Pal(err)
+        match err { PalError::Trap(info) => Self::Trapped(info), other => Self::Pal(other) }
     }
 }
 
@@ -557,13 +557,13 @@ impl LinkedAssembly {
         let addr = self.entry_addr(entry_symbol)?;
         let entry: unsafe extern "C" fn(u64) -> u64 =
             unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(u64) -> u64>(addr) };
-        pal::trap::trap_run(timeout_ms, || unsafe {
+        unsafe { pal::trap::trap_run(timeout_ms, || {
             let ret = entry(arg0);
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             core::arch::asm!("cld", options(nomem, nostack));
             ret
-        })
-        .map_err(LinkedError::Trapped)
+        }) }
+        .map_err(LinkedError::from)
     }
 
     /// Invoke a `SlotEntryFn`-shaped entry symbol through `pal::abi::abi_call` under
@@ -589,7 +589,7 @@ impl LinkedAssembly {
         let trapped = pal::trap::trap_run(timeout_ms, || {
             pal::abi::abi_call(entry, ctx, in_ptr, in_len, out_ptr, out_cap)
         })
-        .map_err(LinkedError::Trapped)?;
+        .map_err(LinkedError::from)?;
         trapped.map_err(LinkedError::Pal)
     }
 

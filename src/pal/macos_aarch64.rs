@@ -95,6 +95,7 @@ const SIGBUS: i32 = 10;
 const SIGSEGV: i32 = 11;
 const SIGALRM: i32 = 14;
 pub(crate) const SIGUSR2: i32 = 31;
+pub(crate) const FAULT_SIGNALS: [i32; 5] = [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP];
 
 const SA_ONSTACK: i32 = 0x0001;
 const SA_SIGINFO: i32 = 0x0040;
@@ -114,7 +115,10 @@ const MCONTEXT_SS_PC_OFFSET: usize = 16 + 256;
 type MachPort = u32;
 type PthreadT = usize;
 type PthreadKey = usize;
-type SigSet = u32;
+pub(crate) type SigSet = u32;
+pub(crate) const SIG_BLOCK: i32 = 1;
+pub(crate) const SIG_UNBLOCK: i32 = 2;
+pub(crate) const SIG_SETMASK: i32 = 3;
 
 // sizeof(sigjmp_buf) == 196 on macOS arm64; 200 bytes (8-byte aligned) safely holds it.
 type SigJmpBuf = [u64; 25];
@@ -211,8 +215,13 @@ extern "C" {
 
     fn sigaction(sig: i32, act: *const SigAction, oact: *mut SigAction) -> i32;
     fn sigaltstack(ss: *const StackT, oss: *mut StackT) -> i32;
-    pub(crate) fn sigsetjmp(env: *mut SigJmpBuf, savemask: i32) -> i32;
     pub(crate) fn siglongjmp(env: *mut SigJmpBuf, val: i32) -> !;
+    pub(crate) fn pthread_sigmask(how: i32, set: *const SigSet, old: *mut SigSet) -> i32;
+    pub(crate) fn sigemptyset(set: *mut SigSet) -> i32;
+    pub(crate) fn sigaddset(set: *mut SigSet, sig: i32) -> i32;
+    pub(crate) fn sigdelset(set: *mut SigSet, sig: i32) -> i32;
+    pub(crate) fn sigismember(set: *const SigSet, sig: i32) -> i32;
+    pub(crate) fn kervex_trap_boundary(env: *mut SigJmpBuf, invoke: unsafe extern "C" fn(*mut c_void), context: *mut c_void) -> i32;
 
     pub(crate) fn pthread_self() -> PthreadT;
     pub(crate) fn pthread_kill(thread: PthreadT, sig: i32) -> i32;
@@ -223,6 +232,17 @@ extern "C" {
     fn pthread_setspecific(key: PthreadKey, value: *const c_void) -> i32;
     fn pthread_getspecific(key: PthreadKey) -> *mut c_void;
 }
+
+// Only this native frame returns twice. Rust resource owners stay above it;
+// callback frames may be abandoned only under trap_run's non-unwinding contract.
+core::arch::global_asm!(
+    ".text", ".p2align 2", ".globl _kervex_trap_boundary",
+    "_kervex_trap_boundary:",
+    "stp x29, x30, [sp, #-32]!", "stp x19, x20, [sp, #16]",
+    "mov x29, sp", "mov x19, x1", "mov x20, x2", "mov w1, #0",
+    "bl _sigsetjmp", "cbnz w0, 2f", "mov x0, x20", "blr x19", "mov w0, #0",
+    "2:", "ldp x19, x20, [sp, #16]", "ldp x29, x30, [sp], #32", "ret",
+);
 
 #[inline]
 pub fn last_errno() -> i32 {
@@ -750,10 +770,12 @@ unsafe extern "C" fn trap_signal_handler(
     ucontext: *const c_void,
 ) {
     let key = TRAP_TLS_KEY.load(Ordering::Acquire) as PthreadKey;
+    // Target embedding assumption, not a POSIX guarantee: initialized libpthread
+    // TLS lookup must be usable in a signal handler. See F8 residual in PAL docs.
     let frame_ptr = pthread_getspecific(key) as *mut TrapFrame;
 
     if !frame_ptr.is_null() {
-        let frame = &mut *frame_ptr;
+        let frame = &*frame_ptr;
         if frame
             .active
             .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
@@ -767,7 +789,7 @@ unsafe extern "C" fn trap_signal_handler(
             frame.fault_addr.store(fault_addr, Ordering::SeqCst);
             frame.fault_pc.store(fault_pc, Ordering::SeqCst);
 
-            siglongjmp(&mut frame.jmp_buf as *mut SigJmpBuf, 1);
+            siglongjmp(frame.jmp_buf.get(), 1);
         }
     }
 
@@ -775,6 +797,8 @@ unsafe extern "C" fn trap_signal_handler(
     if sig == SIGUSR2 {
         return;
     }
+    #[cfg(test)]
+    super::posix_common::exit_on_host_fault_probe();
 
     // Genuine fault outside trap_run: restore default action and let the OS terminate cleanly.
     let dfl = SigAction {
@@ -797,7 +821,7 @@ pub(crate) fn ensure_trap_runtime_initialized() {
             sa_mask: 0,
             sa_flags: SA_SIGINFO | SA_ONSTACK,
         };
-        for sig in [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGUSR2] {
+        for sig in FAULT_SIGNALS.into_iter().chain([SIGUSR2]) {
             let rc = unsafe { sigaction(sig, &act, ptr::null_mut()) };
             assert_eq!(rc, 0, "sigaction install failed for signal {sig}");
         }

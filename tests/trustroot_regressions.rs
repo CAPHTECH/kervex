@@ -6,6 +6,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
+static BASELINE_CALLS: AtomicU64 = AtomicU64::new(0);
+
+unsafe extern "C" fn counted_baseline(_: *mut HostCtx, _: *const u8, _: usize, _: *mut u8, _: usize) -> i64 {
+    BASELINE_CALLS.fetch_add(1, Ordering::SeqCst);
+    0
+}
 
 struct Fixture {
     dir: PathBuf,
@@ -71,7 +77,8 @@ fn activating_baseline_cannot_create_forward_rollback() {
 fn stale_external_trap_does_not_journal_rollback_or_remain_a_fallback() {
     let f = Fixture::new();
     let before = f.core.journal().records().len();
-    f.core.slots().rollback_on_external_trap("test", GenerationId(1), trap());
+    let error = f.core.slots().rollback_on_external_trap("test", GenerationId(1), trap());
+    assert!(!error.to_string().contains("rolled back"), "stale report is not a switch: {error}");
     assert_eq!(f.state(), (2, 0));
     let records = f.core.journal().records();
     assert!(matches!(records[before].event, JournalEvent::SlotTrapFault { generation: 1, .. }));
@@ -79,6 +86,55 @@ fn stale_external_trap_does_not_journal_rollback_or_remain_a_fallback() {
     assert!(f.core.activate_generation("test", GenerationId(1)).is_err());
     f.core.slots().rollback_on_external_trap("test", GenerationId(2), trap());
     assert_eq!(f.state(), (0, 0));
+}
+
+#[test]
+fn failed_baseline_is_journaled_and_never_selected_again() {
+    let f = Fixture::new();
+    f.core.activate_generation("test", GenerationId(0)).unwrap();
+    let before = f.core.journal().len();
+    let _ = f.core.slots().rollback_on_external_trap("test", GenerationId(0), trap());
+    assert_eq!(f.core.journal().len(), before + 1, "baseline fault needs audit evidence");
+    assert!(f.core.activate_generation("test", GenerationId(0)).is_err());
+    let mut ctx = HostCtx::empty();
+    assert!(f.core.dispatch("test", &mut ctx, &[], &mut [], 100).is_err(), "failed baseline must not execute");
+    f.core.activate_generation("test", GenerationId(1)).unwrap();
+    assert!(!f.core.slot_status("test").unwrap().fallback_available);
+    assert!(f.core.rollback_slot("test", "failed baseline unavailable").is_err());
+    let _ = f.core.slots().rollback_on_external_trap("test", GenerationId(1), trap());
+    assert!(f.core.slots().active_generation("test").is_err(), "no eligible rollback target remains");
+    assert!(f.core.dispatch("test", &mut ctx, &[], &mut [], 100).is_err());
+}
+
+#[test]
+fn isolated_baseline_rejects_required_sandbox_before_execution() {
+    let f = Fixture::new();
+    f.core.register_slot_with_baseline("counted", counted_baseline, "counter").unwrap();
+    let before = BASELINE_CALLS.load(Ordering::SeqCst);
+    let config = kervex::pal::IsolatedCallConfig { require_sandbox: true, ..Default::default() };
+    assert!(f.core.dispatch_isolated("counted", &[], 0, &config).is_err());
+    assert_eq!(BASELINE_CALLS.load(Ordering::SeqCst), before, "policy rejection must precede baseline side effects");
+}
+
+unsafe extern "C" fn faulting_baseline(_: *mut HostCtx, _: *const u8, _: usize, _: *mut u8, _: usize) -> i64 {
+    #[cfg(target_arch = "aarch64")]
+    core::arch::asm!("udf #0", options(noreturn));
+    #[cfg(target_arch = "x86_64")]
+    core::arch::asm!("ud2", options(noreturn));
+}
+
+#[test]
+fn real_custom_baseline_fault_disables_and_captures_regression() {
+    let f = Fixture::new();
+    f.core.register_slot_with_baseline("bad", faulting_baseline, "faulting custom baseline").unwrap();
+    let suite = f.dir.join("suite.toml");
+    std::fs::write(&suite, "schema = \"mukoz.suite/1\"\n").unwrap();
+    let error = f.core.dispatch_with_regression_capture("bad", &suite, "input", b"bad", &mut [], 100).unwrap_err();
+    assert!(matches!(error, kervex::core::CoreError::Dispatch(kervex::slot::DispatchError::TrappedNoFallback { .. })));
+    assert!(!f.core.slot_status("bad").unwrap().dispatchable);
+    assert!(f.core.slots().active_generation("bad").is_err());
+    assert!(std::fs::read_to_string(suite).unwrap().contains("626164"));
+    assert!(f.core.journal().records_for_slot("bad").iter().any(|r| matches!(r.event, JournalEvent::SlotTrapFault { generation: 0, .. })));
 }
 
 #[test]
@@ -140,6 +196,25 @@ fn isolated_hostcall_attempt_is_explicit_error_without_rollback() {
         assert_eq!(f.state(), state);
         assert_eq!(f.core.journal().len(), count);
     }
+}
+
+#[test]
+fn native_invalid_log_buffer_is_rejected_without_core_fault_or_rollback() {
+    let f = Fixture::new();
+    let mut code = hostcall_code(0);
+    #[cfg(target_arch = "aarch64")]
+    code.splice(16..16, [0x52800001u32, 0xd2800022, 0xd2800083].into_iter().flat_map(u32::to_le_bytes));
+    #[cfg(target_arch = "x86_64")]
+    code.splice(15..15, [0x31, 0xf6, 0xba, 1, 0, 0, 0, 0xb9, 4, 0, 0, 0]);
+    // Arguments to log_bytes: live registered ctx, level=0, ptr=1, len=4.
+    f.core.stage_and_activate("test", &code, "invalid log pointer").unwrap();
+    let before = f.core.journal().len();
+    let state = f.state();
+    let (result, context) = f.core.dispatch_with_hostcalls("test", &[], &mut [], 100).unwrap();
+    assert_eq!(result, -3);
+    assert!(context.logs().is_empty());
+    assert_eq!(f.state(), state);
+    assert_eq!(f.core.journal().len(), before);
 }
 
 fn generation_tagged_code(tag: u32) -> Vec<u8> {

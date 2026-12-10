@@ -521,7 +521,8 @@ impl TrustedCore {
     }
 
     /// Execute the active generation of `slot_id` inside `pal_trap` + `pal_abi`.
-    /// On any hardware fault or timeout, atomically rolls back to last-known-good.
+    /// A fault selects an eligible older generation only if this snapshot is
+    /// still active; otherwise reports superseded/disabled state explicitly.
     pub fn dispatch(
         &self,
         slot_id: &str,
@@ -537,9 +538,11 @@ impl TrustedCore {
     /// (`pal::trap::isolated_call`: Seatbelt deny-default on `macos-aarch64`,
     /// `seccomp` strict mode on `linux-x86_64`, closed FDs, rlimits, and watchdog).
     ///
-    /// On any hardware trap or watchdog timeout, atomically rolls back the slot to
-    /// its last-known-good generation and logs `SlotTrapFault` + `SlotRolledBack`
-    /// to the `AuditJournal`.
+    /// Worker faults use SlotRegistry recovery: record the fault, select an
+    /// eligible older generation, and emit SlotRolledBack only for a real switch.
+    /// A stale fault is reported as superseded; absence of an eligible generation
+    /// disables dispatch. A trusted baseline runs in-process only when
+    /// `require_sandbox` is false; requesting sandboxing rejects it before execution.
     pub fn dispatch_isolated(
         &self,
         slot_id: &str,
@@ -551,6 +554,11 @@ impl TrustedCore {
             .map_err(|e| CoreError::Slot(SlotError::Pal(e)))?;
         let active_gen = self.slots.active_generation(slot_id)?;
         let Some(code_bytes) = active_gen.raw_bytes() else {
+            if cfg.require_sandbox {
+                return Err(CoreError::Slot(SlotError::Pal(pal::PalError::InvalidArgument(
+                    "trusted baseline executes in-process and cannot satisfy require_sandbox",
+                ))));
+            }
             // Safe-mode baseline (gen-0) is a Trusted Core function, not raw untrusted code.
             let mut ctx = HostCtx::empty();
             let mut buf = vec![0u8; out_cap.min(cfg.max_output_bytes)];
@@ -605,18 +613,14 @@ impl TrustedCore {
     ) -> Result<(i64, HostcallContext), CoreError> {
         let generation = self.slots.active_generation(slot_id)?;
         let mut hc = HostcallContext::new(generation.id.as_u64());
-        let mut host_ctx = hc.as_host_ctx();
-        let ret = self
-            .slots
-            .dispatch_snapshot(
-                slot_id, generation, &mut host_ctx, (input, out_buf), timeout_ms,
-            )
-            .map_err(CoreError::Dispatch)?;
+        let ret = crate::hostcall::with_invocation(&mut hc, input, out_buf, |host_ctx, out_buf| {
+            self.slots.dispatch_snapshot(slot_id, generation, host_ctx, (input, out_buf), timeout_ms)
+        }).map_err(CoreError::Dispatch)?;
         Ok((ret, hc))
     }
 
     /// Execute the active generation of `slot_id` with a bounded [`HostcallContext`],
-    /// and on any runtime trap/timeout rollback (`DispatchError::TrappedAndRolledBack`),
+    /// and on every actual runtime fault (rollback, superseded or no-fallback),
     /// monotonically append `input` into `[generate.vars.<var_name>] values` in `suite_path`
     /// via `pal::fs::atomic_write` before returning the structured rollback error.
     pub fn dispatch_with_regression_capture(
@@ -630,7 +634,7 @@ impl TrustedCore {
     ) -> Result<(i64, HostcallContext), CoreError> {
         match self.dispatch_with_hostcalls(slot_id, input, out_buf, timeout_ms) {
             Ok(ok) => Ok(ok),
-            Err(CoreError::Dispatch(err @ DispatchError::TrappedAndRolledBack { .. })) => {
+            Err(CoreError::Dispatch(err)) if err.is_runtime_fault() => {
                 append_suite_regression(
                     suite_path,
                     var_name,
@@ -696,6 +700,99 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    fn native_seven() -> &'static [u8] {
+        #[cfg(target_arch = "aarch64")]
+        { &[0xe0, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6] }
+        #[cfg(target_arch = "x86_64")]
+        { &[0xb8, 7, 0, 0, 0, 0xc3] }
+    }
+
+    #[test]
+    fn deterministic_snapshot_handoff_covers_hostcalls_and_isolated_baseline() {
+        for isolated in [false, true] {
+            let dir = temp_state_dir("snapshot-handoff");
+            let core = Arc::new(TrustedCore::new(&dir).unwrap());
+            core.register_slot("test").unwrap();
+            let generation = core.stage_generation("test", native_seven(), "seven").unwrap();
+            let activate = core.clone();
+            crate::slot::AFTER_SNAPSHOT.with(|hook| hook.set(move || {
+                activate.activate_generation("test", generation.id).unwrap();
+            }));
+            if isolated {
+                let result = core.dispatch_isolated("test", &[], 0, &Default::default()).unwrap();
+                assert_eq!(result.status, 0, "must execute retained baseline, not new gen-1");
+                assert!(!result.isolation.worker_process);
+            } else {
+                let (status, context) = core.dispatch_with_hostcalls("test", &[], &mut [], 100).unwrap();
+                assert_eq!(status, 0);
+                assert_eq!(context.generation_id(), 0);
+            }
+            assert_eq!(core.slot_status("test").unwrap().active_generation.0, 1);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn staging_wait_does_not_hold_dispatch_or_recovery_locks() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = temp_state_dir("staging-availability");
+        let core = Arc::new(TrustedCore::new(&dir).unwrap());
+        core.register_slot("test").unwrap();
+        core.stage_and_activate("test", native_seven(), "active").unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let writer = core.clone();
+        let staging = std::thread::spawn(move || {
+            crate::slot::BEFORE_STAGE_APPEND.with(|hook| hook.set(move || {
+                entered_tx.send(()).unwrap();
+                resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            }));
+            writer.stage_generation("test", native_seven(), "pending").unwrap();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let reader = core.clone();
+        let dispatch = std::thread::spawn(move || {
+            let value = reader.dispatch("test", &mut HostCtx::empty(), &[], &mut [], 100).unwrap();
+            let error = reader.slots().rollback_on_external_trap("test", GenerationId(0), pal::TrapInfo {
+                kind: pal::TrapKind::Ill, fault_addr: 0, fault_pc: 1,
+            });
+            done_tx.send((value, error)).unwrap();
+        });
+        let progress = done_rx.recv_timeout(Duration::from_secs(1));
+        // Always release/join probes before asserting, including on an old locking bug.
+        resume_tx.send(()).unwrap();
+        staging.join().unwrap(); dispatch.join().unwrap();
+        let (value, error) = progress.expect("stage I/O must not block active snapshot or recovery");
+        assert_eq!(value, 7);
+        assert!(matches!(error, DispatchError::TrappedSuperseded { .. }));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn post_write_sync_failure_is_an_indeterminate_intent_not_publication() {
+        let dir = temp_state_dir("post-write-error");
+        let core = Arc::new(TrustedCore::new(&dir).unwrap());
+        core.register_slot("test").unwrap();
+        let generation = core.stage_generation("test", native_seven(), "seven").unwrap();
+        let observed = Arc::new(AtomicU64::new(u64::MAX));
+        let observer = core.clone();
+        let seen = observed.clone();
+        pal::BEFORE_APPEND_SYNC.with(|hook| hook.set(move || {
+            seen.store(observer.slot_status("test").unwrap().active_generation.0, Ordering::SeqCst);
+        }));
+        pal::FAIL_APPEND_SYNC.with(|flag| flag.set(true));
+        let error = core.activate_generation("test", generation.id).unwrap_err();
+        let written = std::fs::read_to_string(core.journal().journal_path()).unwrap();
+        assert!(written.contains("SlotActivated"), "a complete intent escaped before sync failed");
+        assert!(error.to_string().contains("may have been written"));
+        assert_eq!(observed.load(Ordering::SeqCst), 0, "no transient publication while sync is pending");
+        assert_eq!(core.slot_status("test").unwrap().active_generation.0, 0);
+        // Disk-sequence/tail recovery belongs to the journal owner (F6 pending merge).
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

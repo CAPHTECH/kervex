@@ -1,18 +1,17 @@
 //! Slot Registry & Generation Table for Kervex Trusted Core.
 //!
 //! Manages named Peripheral Slots with immutable versioned generations:
-//! - Generation `0` is always an immutable safe-mode baseline fallback.
+//! - Generation `0` is immutable baseline code, eligible as fallback only until it faults.
 //! - Every custom generation (`1`, `2`, ...) holds its SHA-256 provenance digest
 //!   and a sealed `W^X` `pal::CodeRegion`.
 //! - Active and fallback generation indices are packed into a single `AtomicU64`
 //!   so activation and fault-triggered rollback commit atomically without torn
 //!   state across concurrent or sequential dispatches.
 //! - `dispatch(...)` executes the active generation inside `pal::trap::trap_run`
-//!   + `pal::abi::abi_call`; on ANY hardware trap (`SIGILL`, `SIGSEGV`, `SIGBUS`,
-//!     `SIGFPE`, `SIGTRAP`) or watchdog `Timeout`, it immediately atomically rolls
-//!     back to the last-known-good generation, appends `SlotTrapFault` and
-//!     `SlotRolledBack` to the `AuditJournal`, persists the manifest snapshot, and
-//!     returns `Err(DispatchError::TrappedAndRolledBack { .. })`.
+//!   + `pal::abi::abi_call`. A hardware trap or watchdog timeout records the fault
+//!   and changes state only if that snapshot is still active: select an eligible
+//!   older generation, or disable execution if none remains. Only a real eligible
+//!   rollback appends SlotRolledBack; stale reports return a superseded outcome.
 
 use crate::journal::{
     now_unix_ms, sha256_hex, AuditJournal, JournalError, JournalEvent, SlotManifestEntry,
@@ -23,6 +22,12 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_STAGE_APPEND: pal::TestHook = pal::TestHook::default();
+    pub(crate) static AFTER_SNAPSHOT: pal::TestHook = pal::TestHook::default();
+}
 
 /// Monotonic generation identifier within a Peripheral Slot (`0` = safe-mode baseline).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -127,6 +132,12 @@ pub struct SlotStatus {
     pub fallback_generation: GenerationId,
     pub active_sha256: String,
     pub generation_count: usize,
+    /// False means no eligible generation exists; the displayed 0/0 is metadata,
+    /// not permission to execute a baseline that has already faulted.
+    pub dispatchable: bool,
+    /// Whether `fallback_generation` names an eligible older target. A displayed
+    /// zero is only metadata when this is false (including an active baseline).
+    pub fallback_available: bool,
 }
 
 /// Errors produced by slot registration, staging, activation, or manual rollback.
@@ -142,8 +153,11 @@ pub enum SlotError {
     CapacityExceeded(String),
     NoFallbackAvailable(String),
     GenerationTrapped(GenerationId),
+    NoEligibleGeneration(String),
     Pal(PalError),
     Journal(JournalError),
+    /// Append may have written some/all of the record before failing to sync.
+    JournalIntent(JournalError),
 }
 
 impl fmt::Display for SlotError {
@@ -163,8 +177,10 @@ impl fmt::Display for SlotError {
                 write!(f, "slot '{id}' has no fallback generation to roll back to")
             }
             SlotError::GenerationTrapped(id) => write!(f, "generation {id} previously trapped"),
+            SlotError::NoEligibleGeneration(id) => write!(f, "slot '{id}' has no eligible generation"),
             SlotError::Pal(err) => write!(f, "PAL error: {err}"),
             SlotError::Journal(err) => write!(f, "journal error: {err}"),
+            SlotError::JournalIntent(err) => write!(f, "indeterminate journal intent (record may have been written): {err}"),
         }
     }
 }
@@ -187,6 +203,7 @@ impl From<JournalError> for SlotError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DispatchError {
     SlotNotFound(String),
+    NoEligibleGeneration(String),
     Pal(PalError),
     /// The active generation triggered a hardware trap or watchdog timeout and
     /// was immediately atomically rolled back to `rolled_back_to`.
@@ -197,38 +214,62 @@ pub enum DispatchError {
         trap_info: TrapInfo,
         journal_error: Option<String>,
     },
-    /// The safe-mode baseline generation itself trapped (no lower fallback exists).
-    TrappedBaseline {
+    /// A real fault, but a concurrent transition already selected the live state.
+    TrappedSuperseded {
         slot_id: String,
+        trapped_generation: GenerationId,
+        current_generation: Option<GenerationId>,
         trap_info: TrapInfo,
+        journal_error: Option<String>,
+    },
+    /// The fault disabled execution because even the baseline is known bad.
+    TrappedNoFallback {
+        slot_id: String,
+        trapped_generation: GenerationId,
+        trap_info: TrapInfo,
+        journal_error: Option<String>,
     },
 }
 
 impl fmt::Display for DispatchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DispatchError::SlotNotFound(id) => write!(f, "slot '{id}' not found"),
-            DispatchError::Pal(err) => write!(f, "PAL dispatch error: {err}"),
+            DispatchError::SlotNotFound(id) => return write!(f, "slot '{id}' not found"),
+            DispatchError::NoEligibleGeneration(id) => return write!(f, "slot '{id}' has no eligible generation"),
+            DispatchError::Pal(err) => return write!(f, "PAL dispatch error: {err}"),
             DispatchError::TrappedAndRolledBack {
                 slot_id,
                 trapped_generation,
                 rolled_back_to,
                 trap_info,
-                journal_error,
+                ..
             } => {
                 write!(
                     f,
                     "slot '{slot_id}' {trapped_generation} trapped ({trap_info}) and rolled back to {rolled_back_to}"
                 )?;
-                if let Some(jerr) = journal_error {
-                    write!(f, " (journal warning: {jerr})")?;
-                }
-                Ok(())
             }
-            DispatchError::TrappedBaseline { slot_id, trap_info } => {
-                write!(f, "slot '{slot_id}' baseline trapped ({trap_info})")
+            DispatchError::TrappedSuperseded { slot_id, trapped_generation, current_generation, trap_info, .. } => {
+                write!(f, "slot '{slot_id}' {trapped_generation} trapped ({trap_info}); superseded by {current_generation:?}, no active switch")?;
+            }
+            DispatchError::TrappedNoFallback { slot_id, trapped_generation, trap_info, .. } => {
+                write!(f, "slot '{slot_id}' {trapped_generation} trapped ({trap_info}); no eligible fallback, execution disabled")?;
             }
         }
+        let warning = match self {
+            Self::TrappedAndRolledBack { journal_error, .. }
+            | Self::TrappedSuperseded { journal_error, .. }
+            | Self::TrappedNoFallback { journal_error, .. } => journal_error,
+            _ => unreachable!(),
+        };
+        if let Some(warning) = warning { write!(f, " (journal warning: {warning})")?; }
+        Ok(())
+    }
+}
+
+impl DispatchError {
+    pub fn is_runtime_fault(&self) -> bool {
+        matches!(self, Self::TrappedAndRolledBack { .. } | Self::TrappedSuperseded { .. } | Self::TrappedNoFallback { .. })
     }
 }
 
@@ -253,6 +294,8 @@ struct SlotEntry {
     generations: RwLock<Vec<Arc<SlotGeneration>>>,
     /// Serializes transitions and their journal intents. Every edge strictly decreases.
     history: Mutex<Vec<GenerationHistory>>,
+    /// Only staging writers wait for staging I/O; readers/recovery never take it.
+    staging: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -262,11 +305,14 @@ struct GenerationHistory {
 }
 
 fn eligible_ancestor(history: &[GenerationHistory], mut idx: u32) -> u32 {
-    while idx != 0 && history[idx as usize].trapped {
+    while idx != NO_GENERATION && history[idx as usize].trapped {
+        if idx == 0 { return NO_GENERATION; }
         idx = history[idx as usize].prior;
     }
     idx
 }
+
+const NO_GENERATION: u32 = u32::MAX;
 
 impl SlotEntry {
     fn new(id: String, baseline_fn: SlotEntryFn, baseline_desc: String) -> Self {
@@ -284,6 +330,7 @@ impl SlotEntry {
             state: AtomicU64::new(pack_state(0, 0)),
             generations: RwLock::new(vec![baseline]),
             history: Mutex::new(vec![GenerationHistory::default()]),
+            staging: Mutex::new(()),
         }
     }
 
@@ -298,6 +345,10 @@ impl SlotEntry {
 
     fn status(&self) -> SlotStatus {
         let (active_idx, fallback_idx) = self.active_and_fallback();
+        let dispatchable = active_idx != NO_GENERATION;
+        let fallback_available = dispatchable && active_idx != 0 && fallback_idx != NO_GENERATION;
+        let active_idx = if dispatchable { active_idx } else { 0 };
+        let fallback_idx = if fallback_idx == NO_GENERATION { 0 } else { fallback_idx };
         let gens = self.generations.read().unwrap_or_else(|e| e.into_inner());
         let active_gen = &gens[active_idx as usize];
         let fallback_gen = &gens[fallback_idx as usize];
@@ -307,6 +358,8 @@ impl SlotEntry {
             fallback_generation: fallback_gen.id,
             active_sha256: active_gen.sha256.clone(),
             generation_count: gens.len(),
+            dispatchable,
+            fallback_available,
         }
     }
 }
@@ -340,6 +393,8 @@ impl SlotRegistry {
     }
 
     /// Register a new Peripheral Slot with a custom safe-mode baseline fallback (`gen-0`).
+    /// If that function faults it is recorded as bad like any other generation;
+    /// absent another eligible generation the slot becomes non-dispatchable.
     pub fn register_slot_with_baseline(
         &self,
         slot_id: impl Into<String>,
@@ -400,12 +455,12 @@ impl SlotRegistry {
         pal::mem::seal_rx(&mut region)?;
 
         let generation = {
-            let mut gens = slot.generations.write().unwrap_or_else(|e| e.into_inner());
-            let mut history = slot.history.lock().unwrap_or_else(|e| e.into_inner());
-            if gens.len() >= (u32::MAX as usize) {
+            let _writer = slot.staging.lock().unwrap_or_else(|e| e.into_inner());
+            let count = slot.generations.read().unwrap_or_else(|e| e.into_inner()).len();
+            if count >= (u32::MAX as usize) {
                 return Err(SlotError::CapacityExceeded(slot_id.to_string()));
             }
-            let gen_id = GenerationId::new(gens.len() as u64);
+            let gen_id = GenerationId::new(count as u64);
             let gen = Arc::new(SlotGeneration {
                 id: gen_id,
                 sha256: digest.clone(),
@@ -416,13 +471,18 @@ impl SlotRegistry {
             });
             // Do not expose an index that another thread could activate before
             // its staging provenance is durable (or after append failure).
+            #[cfg(test)]
+            BEFORE_STAGE_APPEND.with(|hook| hook.run());
             self.journal.append(JournalEvent::SlotStaged {
                 slot_id: slot_id.to_string(),
                 generation: gen.id.as_u64(),
                 artifact_sha256: digest,
                 size_bytes: code.len(),
                 description: desc,
-            })?;
+            }).map_err(SlotError::JournalIntent)?;
+            // Publication lock order is history -> generations, never held over I/O.
+            let mut history = slot.history.lock().unwrap_or_else(|e| e.into_inner());
+            let mut gens = slot.generations.write().unwrap_or_else(|e| e.into_inner());
             gens.push(Arc::clone(&gen));
             history.push(GenerationHistory::default());
             gen
@@ -435,7 +495,8 @@ impl SlotRegistry {
 
     /// Journal then atomically activate `generation`, retaining strictly older,
     /// previously active nonfaulted rollback ancestry. Known-trapped generations
-    /// cannot be reactivated; activating baseline always selects `(0, 0)`.
+    /// cannot be reactivated, including a failed custom baseline. A healthy
+    /// baseline selects `(0, 0)`; no-eligible state never authorizes its execution.
     pub fn activate(&self, slot_id: &str, generation: GenerationId) -> Result<SlotStatus, SlotError> {
         let slot = self.get_slot(slot_id)?;
         let target_idx = u32::try_from(generation.as_u64()).map_err(|_| {
@@ -472,9 +533,9 @@ impl SlotRegistry {
             self.journal.append(JournalEvent::SlotActivated {
                 slot_id: slot_id.to_string(),
                 generation: target_gen.id.as_u64(),
-                previous_generation: (active != target_idx).then_some(active as u64),
+                previous_generation: (active != target_idx && active != NO_GENERATION).then_some(active as u64),
                 artifact_sha256: target_gen.sha256.clone(),
-            })?;
+            }).map_err(SlotError::JournalIntent)?;
             history[target_idx as usize].prior = next_fallback;
             slot.state
                 .store(pack_state(target_idx, next_fallback), Ordering::Release);
@@ -504,17 +565,20 @@ impl SlotRegistry {
         {
             let history = slot.history.lock().unwrap_or_else(|e| e.into_inner());
             let (active, fallback) = slot.active_and_fallback();
-            if active == 0 {
+            if active == 0 || active == NO_GENERATION {
                 return Err(SlotError::NoFallbackAvailable(slot_id.to_string()));
             }
             let to = eligible_ancestor(&history, fallback);
+            if to == NO_GENERATION {
+                return Err(SlotError::NoFallbackAvailable(slot_id.to_string()));
+            }
             let next_fallback = eligible_ancestor(&history, history[to as usize].prior);
             self.journal.append(JournalEvent::SlotRolledBack {
                 slot_id: slot_id.to_string(),
                 from_generation: active as u64,
                 to_generation: to as u64,
                 reason: reason_str,
-            })?;
+            }).map_err(SlotError::JournalIntent)?;
             slot.state
                 .store(pack_state(to, next_fallback), Ordering::Release);
         }
@@ -527,9 +591,10 @@ impl SlotRegistry {
     /// `pal::abi::abi_call` containment.
     ///
     /// On ANY hardware trap (`SIGILL`, `SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGTRAP`)
-    /// or watchdog `Timeout`, immediately atomically rolls back to the previous
-    /// last-known-good generation, logs `SlotTrapFault` + `SlotRolledBack` to
-    /// the `AuditJournal`, and returns `Err(DispatchError::TrappedAndRolledBack)`.
+    /// or watchdog `Timeout`, records the fault and rolls back only if the
+    /// snapshotted generation is still active. Stale reports return
+    /// `TrappedSuperseded`; no eligible fallback disables execution and returns
+    /// `TrappedNoFallback`. A failed baseline is never dispatched again.
     pub fn dispatch(
         &self,
         slot_id: &str,
@@ -540,7 +605,10 @@ impl SlotRegistry {
     ) -> Result<i64, DispatchError> {
         let generation = self
             .active_generation(slot_id)
-            .map_err(|_| DispatchError::SlotNotFound(slot_id.to_string()))?;
+            .map_err(|err| match err {
+                SlotError::NoEligibleGeneration(id) => DispatchError::NoEligibleGeneration(id),
+                _ => DispatchError::SlotNotFound(slot_id.to_string()),
+            })?;
         self.dispatch_snapshot(slot_id, generation, ctx, (input, out_buf), timeout_ms)
     }
 
@@ -569,14 +637,15 @@ impl SlotRegistry {
 
         // Guest execution must not own Rust resources across longjmp. Hostcall
         // callbacks explicitly suspend recovery until their Rust work is finished.
-        let run_res = pal::trap::trap_run(timeout_ms, || unsafe {
+        let run_res = unsafe { pal::trap::trap_run(timeout_ms, || {
             pal::abi::abi_call(entry, ctx_ptr, in_ptr, in_len, out_ptr, out_cap)
-        });
+        }) };
 
         match run_res {
             Ok(Ok(status)) => Ok(status),
             Ok(Err(pal_err)) => Err(DispatchError::Pal(pal_err)),
-            Err(trap_info) => Err(self.recover_trap(&slot, active_gen.id, trap_info)),
+            Err(PalError::Trap(trap_info)) => Err(self.recover_trap(&slot, active_gen.id, trap_info)),
+            Err(error) => Err(DispatchError::Pal(error)),
         }
     }
 
@@ -589,12 +658,19 @@ impl SlotRegistry {
     pub fn active_generation(&self, slot_id: &str) -> Result<Arc<SlotGeneration>, SlotError> {
         let slot = self.get_slot(slot_id)?;
         let (active_idx, _) = slot.active_and_fallback();
-        Ok(slot.generation_by_index(active_idx as usize))
+        if active_idx == NO_GENERATION {
+            return Err(SlotError::NoEligibleGeneration(slot_id.to_string()));
+        }
+        let generation = slot.generation_by_index(active_idx as usize);
+        #[cfg(test)]
+        AFTER_SNAPSHOT.with(|hook| hook.run());
+        Ok(generation)
     }
 
     /// Atomically roll back `slot_id` following a hardware trap or watchdog timeout
     /// caught in an external OS-isolated worker (`pal::trap::isolated_call`), logging
-    /// `SlotTrapFault` + `SlotRolledBack` and updating the atomic manifest snapshot.
+    /// the fault and an actual eligible rollback, if any. Stale/disabled outcomes
+    /// are explicit errors, not fictional rollback events or successful switches.
     pub fn rollback_on_external_trap(
         &self,
         slot_id: &str,
@@ -614,13 +690,6 @@ impl SlotRegistry {
         trap_info: TrapInfo,
     ) -> DispatchError {
         let slot_id = slot.id.as_str();
-        if trapped_generation == GenerationId::BASELINE {
-            return DispatchError::TrappedBaseline {
-                slot_id: slot_id.to_string(),
-                trap_info,
-            };
-        }
-
         let mut journal_err = None;
         let mut record_error = |result: Result<(), JournalError>| {
             if let Err(err) = result {
@@ -630,7 +699,7 @@ impl SlotRegistry {
                 });
             }
         };
-        let rolled_back_to;
+        let (switched, next_active);
         {
             let mut history = slot.history.lock().unwrap_or_else(|e| e.into_inner());
             let Ok(idx) = usize::try_from(trapped_generation.0) else {
@@ -646,9 +715,11 @@ impl SlotRegistry {
             faulted.trapped = true;
             let (active, fallback) = slot.active_and_fallback();
             let eligible = eligible_ancestor(&history, fallback);
-            let switched = active as usize == idx;
-            let next_active = if switched { eligible } else { active };
-            let next_fallback = if switched {
+            switched = active as usize == idx;
+            next_active = if switched { eligible } else { active };
+            let next_fallback = if next_active == NO_GENERATION {
+                NO_GENERATION
+            } else if switched {
                 eligible_ancestor(&history, history[next_active as usize].prior)
             } else {
                 eligible
@@ -657,7 +728,6 @@ impl SlotRegistry {
             // potentially slow/failing disk I/O. The lock still serializes events.
             slot.state
                 .store(pack_state(next_active, next_fallback), Ordering::Release);
-            rolled_back_to = GenerationId(next_active as u64);
             record_error(
                 self.journal.append(JournalEvent::SlotTrapFault {
                     slot_id: slot_id.to_string(),
@@ -667,7 +737,7 @@ impl SlotRegistry {
                     fault_pc: trap_info.fault_pc as u64,
                 }).map(|_| ()),
             );
-            if switched {
+            if switched && next_active != NO_GENERATION {
                 record_error(
                     self.journal.append(JournalEvent::SlotRolledBack {
                         slot_id: slot_id.to_string(),
@@ -683,10 +753,22 @@ impl SlotRegistry {
         }
         record_error(self.persist_manifest());
 
+        if !switched {
+            return DispatchError::TrappedSuperseded {
+                slot_id: slot_id.to_string(), trapped_generation,
+                current_generation: (next_active != NO_GENERATION).then_some(GenerationId(next_active as u64)),
+                trap_info, journal_error: journal_err,
+            };
+        }
+        if next_active == NO_GENERATION {
+            return DispatchError::TrappedNoFallback {
+                slot_id: slot_id.to_string(), trapped_generation, trap_info, journal_error: journal_err,
+            };
+        }
         DispatchError::TrappedAndRolledBack {
             slot_id: slot_id.to_string(),
             trapped_generation,
-            rolled_back_to,
+            rolled_back_to: GenerationId(next_active as u64),
             trap_info,
             journal_error: journal_err,
         }

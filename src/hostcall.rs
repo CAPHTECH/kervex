@@ -19,12 +19,61 @@
 //! All callbacks are panic-free across the FFI boundary (`catch_unwind`), enforce hard
 //! per-call caps on log count, log byte length, and metric count, and escape control
 //! characters in logged bytes for prompt-injection hygiene (`mukoz` docs/08 §8.6).
+//! Default callbacks resolve `user_data` only against the live invocation that
+//! `TrustedCore::dispatch_with_hostcalls` registered. Log reads are limited to
+//! that invocation's Rust-owned input/output slices; arbitrary guest pointers
+//! return -3, invalid/unregistered contexts return -1 (generation query: 0).
+//! These checks do not make native code that can overwrite Core memory a sandbox.
 
 use std::ffi::c_void;
+use std::cell::Cell;
 use std::fmt::Write as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use crate::pal::HostCtx;
+
+struct Invocation {
+    context: *mut HostcallContext,
+    readable: [(usize, usize); 2],
+    busy: Cell<bool>,
+}
+
+thread_local! { static CURRENT: Cell<*const Invocation> = const { Cell::new(std::ptr::null()) }; }
+
+struct InvocationGuard(*const Invocation);
+impl Drop for InvocationGuard {
+    fn drop(&mut self) { CURRENT.with(|current| current.set(self.0)); }
+}
+
+/// Registers only live Rust-owned input/output slices. No guest pointer supplies
+/// a context or authorizes a readable allocation. The registration outlives guest
+/// recovery and is removed before the context/buffers can move or be dropped.
+pub(crate) fn with_invocation<T>(
+    context: &mut HostcallContext,
+    input: &[u8],
+    output: &mut [u8],
+    f: impl FnOnce(&mut HostCtx, &mut [u8]) -> T,
+) -> T {
+    let mut raw = context.as_host_ctx();
+    let invocation = Invocation {
+        context,
+        readable: [(input.as_ptr() as usize, input.len()), (output.as_ptr() as usize, output.len())],
+        busy: Cell::new(false),
+    };
+    let _guard = InvocationGuard(CURRENT.with(|current| current.replace(&invocation)));
+    f(&mut raw, output)
+}
+
+impl Invocation {
+    fn permits(&self, ptr: *const u8, len: usize) -> bool {
+        if len == 0 { return true; }
+        let start = ptr as usize;
+        let Some(end) = start.checked_add(len) else { return false; };
+        self.readable.iter().any(|&(base, size)| {
+            base.checked_add(size).is_some_and(|limit| start >= base && end <= limit)
+        })
+    }
+}
 
 /// Current C-ABI version of [`HostcallTable`].
 pub const HOSTCALL_ABI_VERSION: u32 = 1;
@@ -120,8 +169,9 @@ impl HostcallContext {
 
     /// Build a [`HostCtx`] referencing this [`HostcallContext`] and [`DEFAULT_HOSTCALL_TABLE`].
     ///
-    /// The returned `HostCtx` is valid for as long as `self` remains pinned in place and
-    /// alive for the duration of the peripheral call.
+    /// The raw handle requires `self` to stay in place/alive. Supplied default
+    /// callbacks additionally require the Core's scoped invocation registration;
+    /// this handle alone does not authorize dereferencing `user_data` or log bytes.
     pub fn as_host_ctx(&mut self) -> HostCtx {
         HostCtx {
             user_data: (self as *mut HostcallContext) as *mut c_void,
@@ -205,13 +255,13 @@ extern "C" fn hostcall_log_bytes(
         return -1;
     }
 
-    run_callback(-1, || {
-        let ctx = unsafe { &mut *(user_data as *mut HostcallContext) };
+    run_callback(-1, user_data, |ctx, invocation| {
         if ctx.logs.len() >= ctx.max_logs {
             ctx.dropped_logs = ctx.dropped_logs.saturating_add(1);
             return -2;
         }
         let copy_len = len.min(ctx.max_log_bytes);
+        if !invocation.permits(ptr, copy_len) { return -3; }
         let slice = if copy_len == 0 {
             &[][..]
         } else {
@@ -228,8 +278,7 @@ extern "C" fn hostcall_record_metric(user_data: *mut c_void, metric_id: u32, val
         return -1;
     }
 
-    run_callback(-1, || {
-        let ctx = unsafe { &mut *(user_data as *mut HostcallContext) };
+    run_callback(-1, user_data, |ctx, _| {
         if ctx.metrics.len() >= ctx.max_metrics {
             ctx.dropped_metrics = ctx.dropped_metrics.saturating_add(1);
             return -2;
@@ -244,15 +293,32 @@ extern "C" fn hostcall_get_generation(user_data: *mut c_void) -> u64 {
         return 0;
     }
 
-    run_callback(0, || {
-        let ctx = unsafe { &*(user_data as *const HostcallContext) };
+    run_callback(0, user_data, |ctx, _| {
         ctx.generation_id
     })
 }
 
-fn run_callback<T: Copy>(default: T, f: impl FnOnce() -> T) -> T {
-    crate::pal::run_hostcall(|| catch_unwind(AssertUnwindSafe(f)).unwrap_or(default))
+fn run_callback<T: Copy>(default: T, data: *mut c_void, f: impl FnOnce(&mut HostcallContext, &Invocation) -> T) -> T {
+    crate::pal::run_hostcall(|| CURRENT.with(|current| {
+        let invocation = current.get();
+        if invocation.is_null() { return default; }
+        let invocation = unsafe { &*invocation };
+        if invocation.context.cast::<c_void>() != data || invocation.busy.replace(true) {
+            return default;
+        }
+        struct Busy<'a>(&'a Cell<bool>);
+        impl Drop for Busy<'_> { fn drop(&mut self) { self.0.set(false); } }
+        let _busy = Busy(&invocation.busy);
+        catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(test)]
+            CALLBACK_HOOK.with(|hook| hook.run());
+            f(unsafe { &mut *invocation.context }, invocation)
+        })).unwrap_or(default)
+    }))
 }
+
+#[cfg(test)]
+thread_local! { static CALLBACK_HOOK: crate::pal::TestHook = crate::pal::TestHook::default(); }
 
 #[cfg(test)]
 mod tests {
@@ -266,36 +332,60 @@ mod tests {
         const SIGUSR2: i32 = 31;
         #[cfg(target_os = "linux")]
         const SIGUSR2: i32 = 12;
-        let completed = std::sync::atomic::AtomicBool::new(false);
-        let result = crate::pal::trap::trap_run(0, || run_callback(-1, || {
-            unsafe { raise(SIGUSR2); }
-            completed.store(true, std::sync::atomic::Ordering::SeqCst);
-            7
-        }));
-        assert_eq!(result, Ok(7), "host Rust must not be abandoned by SIGUSR2");
-        assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
+        for entry in 0..3 {
+            let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = completed.clone();
+            CALLBACK_HOOK.with(|hook| hook.set(move || {
+                unsafe { raise(SIGUSR2); }
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }));
+            let mut context = HostcallContext::new(7);
+            let input = b"ok".as_slice();
+            let result = with_invocation(&mut context, input, &mut [], |raw, _| unsafe {
+                crate::pal::trap::trap_run(0, || call_entry(entry, raw, input))
+            });
+            assert_eq!(result, Ok([2, 0, 7][entry]), "actual callback {entry} must suspend recovery");
+            assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
+        }
+    }
+
+    fn call_entry(entry: usize, raw: &HostCtx, bytes: &[u8]) -> i64 {
+        let table = &DEFAULT_HOSTCALL_TABLE;
+        match entry {
+            0 => (table.log_bytes)(raw.user_data, 0, bytes.as_ptr(), bytes.len()),
+            1 => (table.record_metric)(raw.user_data, 1, 9),
+            2 => (table.get_generation)(raw.user_data) as i64,
+            _ => unreachable!(),
+        }
     }
 
     #[test]
     fn expired_hostcall_finishes_destructors_before_timeout() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        struct Completed<'a>(&'a AtomicBool);
-        impl Drop for Completed<'_> {
-            fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
-        }
-        let dropped = AtomicBool::new(false);
-        let guest_resumed = AtomicBool::new(false);
-        let result = crate::pal::trap::trap_run(5, || {
-            run_callback(-1, || {
-                let _completed = Completed(&dropped);
-                std::thread::sleep(std::time::Duration::from_millis(30));
-                7
+        if !crate::pal::probe_child("hostcall::tests::expired_hostcall_finishes_destructors_before_timeout", |_| None) { return; }
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        struct Completed(Arc<AtomicBool>);
+        impl Drop for Completed { fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); } }
+        // Deliberately overlap watchdog expiry with both the panic hook and unwind.
+        std::panic::set_hook(Box::new(|_| std::thread::sleep(std::time::Duration::from_millis(30))));
+        for entry in 0..3 {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let flag = dropped.clone();
+            CALLBACK_HOOK.with(|hook| hook.set(move || {
+                let _completed = Completed(flag);
+                panic!("caught host callback panic");
+            }));
+            let guest_resumed = AtomicBool::new(false);
+            let mut context = HostcallContext::new(7);
+            let result = with_invocation(&mut context, b"ok", &mut [], |raw, _| unsafe {
+                crate::pal::trap::trap_run(5, || {
+                    let _ = call_entry(entry, raw, b"ok");
+                    guest_resumed.store(true, Ordering::SeqCst);
+                })
             });
-            guest_resumed.store(true, Ordering::SeqCst);
-        });
-        assert_eq!(result.unwrap_err().kind, crate::pal::TrapKind::Timeout);
-        assert!(dropped.load(Ordering::SeqCst));
-        assert!(!guest_resumed.load(Ordering::SeqCst));
+            assert!(matches!(result, Err(crate::pal::PalError::Trap(crate::pal::TrapInfo { kind: crate::pal::TrapKind::Timeout, .. }))));
+            assert!(dropped.load(Ordering::SeqCst));
+            assert!(!guest_resumed.load(Ordering::SeqCst));
+        }
     }
 
     #[test]
@@ -314,15 +404,16 @@ mod tests {
         assert!(!raw_ctx.hostcall_table.is_null());
 
         let table = unsafe { &*(raw_ctx.hostcall_table as *const HostcallTable) };
-        assert_eq!((table.get_generation)(raw_ctx.user_data), 42);
-
         let msg = b"hello\n\x1b[31minject\r\t\\ok";
+        with_invocation(&mut hctx, msg, &mut [], |raw_ctx, _| {
+        assert_eq!((table.get_generation)(raw_ctx.user_data), 42);
         let rc = (table.log_bytes)(raw_ctx.user_data, 1, msg.as_ptr(), msg.len());
         assert_eq!(rc, msg.len() as i64);
         assert_eq!(
             (table.record_metric)(raw_ctx.user_data, 7, -12345),
             0
         );
+        });
 
         assert_eq!(hctx.logs().len(), 1);
         assert_eq!(hctx.logs()[0].level, 1);
@@ -349,15 +440,14 @@ mod tests {
         assert_eq!((table.get_generation)(ptr::null_mut()), 0);
 
         let mut hctx = HostcallContext::with_limits(9, 2, 4, 2);
-        let raw_ctx = hctx.as_host_ctx();
-
+        let long_msg = b"abcdefghij";
+        with_invocation(&mut hctx, long_msg, &mut [], |raw_ctx, _| {
         // Null ptr with non-zero len fails safely.
         assert_eq!((table.log_bytes)(raw_ctx.user_data, 0, ptr::null(), 8), -1);
         // Null ptr with zero len is accepted cleanly as empty log.
         assert_eq!((table.log_bytes)(raw_ctx.user_data, 0, ptr::null(), 0), 0);
 
         // Oversized message is truncated to max_log_bytes (4).
-        let long_msg = b"abcdefghij";
         assert_eq!(
             (table.log_bytes)(raw_ctx.user_data, 2, long_msg.as_ptr(), long_msg.len()),
             4
@@ -372,6 +462,7 @@ mod tests {
         assert_eq!((table.record_metric)(raw_ctx.user_data, 1, 10), 0);
         assert_eq!((table.record_metric)(raw_ctx.user_data, 2, 20), 0);
         assert_eq!((table.record_metric)(raw_ctx.user_data, 3, 30), -2);
+        });
 
         assert_eq!(hctx.logs().len(), 2);
         assert_eq!(hctx.logs()[0].message, "");
@@ -379,5 +470,45 @@ mod tests {
         assert_eq!(hctx.dropped_logs(), 1);
         assert_eq!(hctx.metrics().len(), 2);
         assert_eq!(hctx.dropped_metrics(), 1);
+    }
+
+    #[test]
+    fn default_table_rejects_invalid_context_and_unregistered_ranges() {
+        let table = &DEFAULT_HOSTCALL_TABLE;
+        let invalid = std::ptr::dangling_mut::<c_void>();
+        assert_eq!((table.log_bytes)(invalid, 0, std::ptr::dangling::<u8>(), 4), -1);
+        assert_eq!((table.record_metric)(invalid, 1, 3), -1);
+        assert_eq!((table.get_generation)(invalid), 0);
+        let mut context = HostcallContext::new(8);
+        let stale = context.as_host_ctx();
+        assert_eq!((table.get_generation)(stale.user_data), 0, "unregistered context is rejected");
+        with_invocation(&mut context, b"safe", &mut [], |raw, _| {
+            assert_eq!((table.log_bytes)(raw.user_data, 0, std::ptr::dangling::<u8>(), 4), -3);
+            assert_eq!((table.log_bytes)(raw.user_data, 0, usize::MAX as *const u8, 4), -3);
+            assert_eq!((table.log_bytes)(invalid, 0, b"safe".as_ptr(), 4), -1);
+            assert_eq!((table.record_metric)(invalid, 1, 3), -1);
+            assert_eq!((table.get_generation)(invalid), 0);
+        });
+        assert!(context.logs().is_empty());
+        assert!(context.metrics().is_empty());
+    }
+
+    #[test]
+    fn genuine_host_fault_is_not_recovered_as_a_guest_fault() {
+        if !crate::pal::probe_child_exit("hostcall::tests::genuine_host_fault_is_not_recovered_as_a_guest_fault", 120) { return; }
+        // Test-only exit witness on the genuine Core/default-handler path avoids
+        // OS crash-report files while proving no guest longjmp handles the fault.
+        crate::pal::HOST_FAULT_EXIT.store(true, std::sync::atomic::Ordering::SeqCst);
+        CALLBACK_HOOK.with(|hook| hook.set(|| unsafe {
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!("mov x9, #0", "ldr x9, [x9]", out("x9") _);
+            #[cfg(target_arch = "x86_64")]
+            core::arch::asm!("xor rax, rax", "mov rax, [rax]", out("rax") _);
+        }));
+        let mut context = HostcallContext::new(7);
+        let result = with_invocation(&mut context, &[], &mut [], |raw, _| unsafe {
+            crate::pal::trap::trap_run(100, || call_entry(2, raw, &[]))
+        });
+        panic!("host fault incorrectly recovered: {result:?}");
     }
 }
