@@ -293,7 +293,7 @@ impl CoreUpgrader {
                 "--new-source <dir> is required for every upgrade mode".to_string(),
             )
         })?;
-        let new_version = target_package_version(new_source)?;
+        let new_version = target_package_version(new_source, cfg.cargo_timeout_ms)?;
         let new_fp = compute_source_fingerprint(new_source)?;
         let store = LedgerStore::open_or_create(&cfg.ledger_dir)?;
         store.validate_binding(&cfg.twin_state_dir)?;
@@ -301,15 +301,16 @@ impl CoreUpgrader {
             crate::paths::validate_explicit_seed(seed).map_err(UpgradeError::InvalidConfig)?;
         }
         if let Some(user) = cfg.user_slots_dir.as_deref() {
-            crate::paths::validate_user_slot_tree(Some(&upgrade_seed(cfg)), user)
-                .map_err(UpgradeError::InvalidConfig)?;
+            let seed = upgrade_seed(cfg);
+            if cfg.dry_run {
+                crate::paths::validate_distribution_write_root(user)
+                    .and_then(|()| crate::paths::validate_slot_layers(Some(&seed), user))
+            } else {
+                crate::overlay::validate_sync_targets(&seed, user, pal::target_info().pal_id)
+            }
+            .map_err(UpgradeError::InvalidConfig)?;
         }
-        let all_entries = store.list_entries()?;
-        let active_entries: Vec<_> = all_entries
-            .iter()
-            .filter(|entry| entry.status == EvolutionStatus::Active)
-            .cloned()
-            .collect();
+        let (all_entries, active_entries) = store.upgrade_entries()?;
 
         if active_entries.is_empty() {
             if cfg.dry_run {
@@ -386,6 +387,7 @@ impl CoreUpgrader {
 
         for entry in &active_entries {
             let mut updated = entry.clone();
+            updated.status = EvolutionStatus::Active;
 
             let absorption = classify_absorption(&scratch_dir, entry);
             if absorption == Absorption::All {
@@ -613,68 +615,69 @@ fn upgrade_seed(cfg: &UpgradeConfig) -> PathBuf {
     })
 }
 
-fn target_package_version(source: &Path) -> Result<String, UpgradeError> {
-    let raw = std::fs::read_to_string(source.join("Cargo.toml"))?;
-    let mut package = false;
-    let mut fields = BTreeMap::new();
-    for line in raw.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.starts_with('[') {
-            package = line == "[package]";
-            continue;
-        }
-        if package {
-            if let Some((key, value)) = line.split_once('=') {
-                let value = value.trim();
-                if let Some(literal) = value
-                    .strip_prefix('"')
-                    .and_then(|v| v.strip_suffix('"'))
-                    .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-                {
-                    if fields.insert(key.trim(), literal).is_some() {
-                        return Err(UpgradeError::InvalidConfig(
-                            "duplicate package metadata field".to_string(),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    let version = fields.get("version").copied().unwrap_or("");
-    let valid = fields.get("name") == Some(&"kervex")
-        && valid_package_version(version)
-        && ["src/main.rs", "src/lib.rs"].iter().any(|path| {
-            std::fs::read_to_string(source.join(path)).is_ok_and(|text| !text.trim().is_empty())
-        });
-    if !valid {
-        return Err(UpgradeError::InvalidConfig("--new-source must contain a Kervex package with a literal version and nonempty Rust source".to_string()));
-    }
-    Ok(version.to_string())
-}
+fn target_package_version(source: &Path, timeout_ms: u64) -> Result<String, UpgradeError> {
+    use crate::gate::json::{parse_json, JsonValue};
+    use crate::pal::proc::{proc_run, ProcSpec};
 
-fn valid_package_version(version: &str) -> bool {
-    let (version, build) = version
-        .split_once('+')
-        .map_or((version, None), |(version, build)| (version, Some(build)));
-    let (core, pre) = version
-        .split_once('-')
-        .map_or((version, None), |(core, pre)| (core, Some(pre)));
-    let number =
-        |part: &str| part.parse::<u64>().is_ok() && !(part.len() > 1 && part.starts_with('0'));
-    let identifiers = |value: &str, prerelease: bool| {
-        value.split('.').all(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                && (!prerelease || !part.bytes().all(|byte| byte.is_ascii_digit()) || number(part))
-        })
+    let source = source.canonicalize()?;
+    let manifest = source.join("Cargo.toml");
+    let invalid = || {
+        UpgradeError::InvalidConfig("--new-source must name the manifest directory of a Kervex package with nonempty Rust source".to_string())
     };
-    let parts: Vec<_> = core.split('.').collect();
-    parts.len() == 3
-        && parts.iter().all(|part| number(part))
-        && pre.is_none_or(|value| identifiers(value, true))
-        && build.is_none_or(|value| identifiers(value, false))
+    let manifest_arg = manifest.to_str().ok_or_else(invalid)?;
+    let spec = ProcSpec::new("cargo")
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--frozen",
+            "--manifest-path",
+            manifest_arg,
+        ])
+        .env_allowlist([
+            "PATH",
+            "HOME",
+            "USER",
+            "TMPDIR",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+        ])
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .timeout_ms(timeout_ms);
+    let result = proc_run(&spec).map_err(|err| UpgradeError::Io(err.to_string()))?;
+    if result.timed_out || result.stdout_truncated || result.exit_code != Some(0) {
+        return Err(UpgradeError::InvalidConfig(format!(
+            "could not resolve Cargo metadata for --new-source: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        )));
+    }
+    let output = std::str::from_utf8(&result.stdout).map_err(|_| invalid())?;
+    let metadata = parse_json(output).map_err(UpgradeError::InvalidConfig)?;
+    let package = metadata
+        .get("packages")
+        .and_then(JsonValue::as_array)
+        .and_then(|packages| {
+            packages.iter().find(|package| {
+                package
+                    .get("manifest_path")
+                    .and_then(JsonValue::as_str)
+                    .map(Path::new)
+                    == Some(manifest.as_path())
+                    && package.get("name").and_then(JsonValue::as_str) == Some("kervex")
+            })
+        })
+        .ok_or_else(invalid)?;
+    if !["src/main.rs", "src/lib.rs"].iter().any(|path| {
+        std::fs::read_to_string(source.join(path)).is_ok_and(|text| !text.trim().is_empty())
+    }) {
+        return Err(invalid());
+    }
+    package
+        .get("version")
+        .and_then(JsonValue::as_str)
+        .map(str::to_string)
+        .ok_or_else(invalid)
 }
 
 #[derive(PartialEq, Eq)]

@@ -11,13 +11,11 @@ use crate::pal::fs::atomic_write;
 use crate::regression::{append_suite_regression_raw, extract_suite_var_values};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const ORIGIN_FILENAME: &str = ".kervex-origin.json";
 pub const ORIGIN_SCHEMA_VERSION: u32 = 1;
-
-static COW_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Provenance layer of a discovered Peripheral Slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,6 +184,7 @@ pub fn materialize_slot_cow(
         )
     })?;
     let dest = user_slots_dir.join(dir_name);
+    crate::paths::validate_distribution_write_root(user_slots_dir)?;
     crate::paths::validate_slot_write(seed_slot_dir.parent(), user_slots_dir, &dest)?;
     std::fs::create_dir_all(user_slots_dir).map_err(|e| {
         format!(
@@ -195,17 +194,12 @@ pub fn materialize_slot_cow(
     })?;
 
     if !dest.exists() {
-        let seq = COW_SEQ.fetch_add(1, Ordering::Relaxed);
-        let stage = user_slots_dir.join(format!(
-            ".{}.cow.{}.{}",
-            dir_name.to_string_lossy(),
-            std::process::id(),
-            seq
-        ));
-        if let Err(err) = copy_slot_dir_recursive(seed_slot_dir, &stage) {
-            let _ = std::fs::remove_dir_all(&stage);
-            return Err(err);
-        }
+        let mut nonce = [0u8; 16];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut source| source.read_exact(&mut nonce))
+            .map_err(|err| format!("failed to obtain CoW staging nonce: {err}"))?;
+        let stage = user_slots_dir.join(format!(".kervex-cow-{:032x}", u128::from_le_bytes(nonce)));
+        copy_slot_dir_exclusive(seed_slot_dir, &stage)?;
         let contract_sha = contract_path
             .and_then(|p| std::fs::read(p).ok())
             .map(|b| sha256_hex(&b))
@@ -321,19 +315,37 @@ pub fn inspect_or_sync_user_slot(
     suite_filename: &str,
     apply_safe_merge: bool,
 ) -> Result<SlotSyncStatus, String> {
-    let user_root = user_slot_dir
-        .parent()
-        .ok_or_else(|| "user slot has no parent".to_string())?;
-    crate::paths::validate_slot_write(
-        Some(seed_slots_dir),
-        user_root,
-        &user_slot_dir.join(suite_filename),
-    )?;
-    crate::paths::validate_slot_write(
-        Some(seed_slots_dir),
-        user_root,
-        &user_slot_dir.join(ORIGIN_FILENAME),
-    )?;
+    inspect_user_slot(
+        seed_slots_dir,
+        user_slot_dir,
+        suite_filename,
+        SyncMode::from_apply(apply_safe_merge),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncMode {
+    Preview,
+    Admit,
+    Apply,
+}
+
+impl SyncMode {
+    fn from_apply(apply: bool) -> Self {
+        if apply {
+            Self::Apply
+        } else {
+            Self::Preview
+        }
+    }
+}
+
+fn inspect_user_slot(
+    seed_slots_dir: &Path,
+    user_slot_dir: &Path,
+    suite_filename: &str,
+    mode: SyncMode,
+) -> Result<SlotSyncStatus, String> {
     let origin_path = user_slot_dir.join(ORIGIN_FILENAME);
     if !origin_path.is_file() {
         return Ok(SlotSyncStatus::NotFromSeed);
@@ -380,7 +392,17 @@ pub fn inspect_or_sync_user_slot(
         return Ok(SlotSyncStatus::UpToDate);
     }
 
-    if apply_safe_merge {
+    if mode != SyncMode::Preview {
+        let user_root = user_slot_dir
+            .parent()
+            .ok_or_else(|| "user slot has no parent".to_string())?;
+        crate::paths::validate_distribution_write_root(user_root)?;
+        for target in [&user_suite, &origin_path] {
+            crate::paths::validate_slot_write(Some(seed_slots_dir), user_root, target)?;
+        }
+        if mode == SyncMode::Admit {
+            return Ok(SlotSyncStatus::UpToDate);
+        }
         let added = merge_seed_suite_regressions(&seed_suite, &user_suite)?;
         meta.seed_suite_sha256 = current_suite_sha;
         meta.seed_kervex_version = env!("CARGO_PKG_VERSION").to_string();
@@ -408,7 +430,30 @@ pub fn inspect_all_user_slots(
     host_pal_id: &str,
     apply_safe_merge: bool,
 ) -> Result<Vec<(String, SlotSyncStatus)>, String> {
-    crate::paths::validate_user_slot_tree(Some(seed_slots_dir), user_slots_dir)?;
+    inspect_user_slots(
+        seed_slots_dir,
+        user_slots_dir,
+        host_pal_id,
+        SyncMode::from_apply(apply_safe_merge),
+    )
+}
+
+pub(crate) fn validate_sync_targets(
+    seed: &Path,
+    user: &Path,
+    host_pal_id: &str,
+) -> Result<(), String> {
+    crate::paths::validate_distribution_write_root(user)?;
+    inspect_user_slots(seed, user, host_pal_id, SyncMode::Admit).map(|_| ())
+}
+
+fn inspect_user_slots(
+    seed_slots_dir: &Path,
+    user_slots_dir: &Path,
+    host_pal_id: &str,
+    mode: SyncMode,
+) -> Result<Vec<(String, SlotSyncStatus)>, String> {
+    crate::paths::validate_slot_layers(Some(seed_slots_dir), user_slots_dir)?;
     if !user_slots_dir.is_dir() {
         return Ok(Vec::new());
     }
@@ -439,8 +484,7 @@ pub fn inspect_all_user_slots(
         } else {
             continue;
         };
-        let status =
-            inspect_or_sync_user_slot(seed_slots_dir, &dir, suite_filename, apply_safe_merge)?;
+        let status = inspect_user_slot(seed_slots_dir, &dir, suite_filename, mode)?;
         results.push((name, status));
     }
     Ok(results)
@@ -451,8 +495,12 @@ pub fn import_user_bundle(
     seed: Option<&Path>,
     req: &crate::audit::BundleImportRequest<'_>,
 ) -> Result<crate::audit::BundleImportReport, String> {
-    crate::paths::validate_user_slot_tree(seed, &req.slots_dir)?;
-    crate::audit::import_slot_bundle(req).map_err(|e| e.to_string())
+    crate::paths::validate_distribution_write_root(&req.slots_dir)?;
+    crate::paths::validate_slot_layers(seed, &req.slots_dir)?;
+    crate::audit::import_slot_bundle_checked(req, |target| {
+        crate::paths::validate_slot_replace(seed, &req.slots_dir, target)
+    })
+    .map_err(|e| e.to_string())
 }
 
 fn compute_missing_regressions(
@@ -481,9 +529,16 @@ fn compute_missing_regressions(
     Ok(pending)
 }
 
-fn copy_slot_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dst)
-        .map_err(|e| format!("failed to create '{}': {e}", dst.display()))?;
+fn copy_slot_dir_exclusive(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir(dst).map_err(|e| format!("failed to create '{}': {e}", dst.display()))?;
+    let result = copy_slot_contents(src, dst);
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(dst);
+    }
+    result
+}
+
+fn copy_slot_contents(src: &Path, dst: &Path) -> Result<(), String> {
     let entries =
         std::fs::read_dir(src).map_err(|e| format!("failed to read '{}': {e}", src.display()))?;
     for entry in entries {
@@ -495,7 +550,7 @@ fn copy_slot_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         let src_path = entry.path();
         let dst_path = dst.join(&name);
         if src_path.is_dir() {
-            copy_slot_dir_recursive(&src_path, &dst_path)?;
+            copy_slot_dir_exclusive(&src_path, &dst_path)?;
         } else if src_path.is_file() {
             std::fs::copy(&src_path, &dst_path).map_err(|e| {
                 format!(
@@ -507,4 +562,50 @@ fn copy_slot_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn stale_cow_stage_is_neither_written_into_nor_cleaned_up() {
+        let root =
+            std::env::temp_dir().join(format!("kervex-cow-collision-{}", std::process::id()));
+        let seed = root.join("seed/example");
+        let user = root.join("user");
+        let stale = user.join(".kervex-cow-00000000000000000000000000000000");
+        std::fs::create_dir_all(&seed).unwrap();
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(seed.join("suite.toml"), "schema = \"mukoz.suite/1\"\n").unwrap();
+        std::fs::write(stale.join("sentinel"), "prior stage only").unwrap();
+        let untouched = root.join("outside-stage");
+        std::fs::write(&untouched, "must not change").unwrap();
+        symlink(&untouched, stale.join("suite.toml")).unwrap();
+
+        assert!(copy_slot_dir_exclusive(&seed, &stale).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&untouched).unwrap(),
+            "must not change"
+        );
+        assert_eq!(
+            std::fs::read_to_string(stale.join("sentinel")).unwrap(),
+            "prior stage only"
+        );
+        assert_eq!(
+            std::fs::read_link(stale.join("suite.toml")).unwrap(),
+            untouched
+        );
+        let published = materialize_slot_cow(&seed, &user, "suite.toml", None).unwrap();
+        assert!(!published.join("sentinel").exists());
+        assert!(published.join(ORIGIN_FILENAME).is_file());
+        assert!(!published
+            .join("suite.toml")
+            .symlink_metadata()
+            .unwrap()
+            .is_symlink());
+        assert!(stale.join("sentinel").is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

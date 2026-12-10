@@ -277,20 +277,29 @@ impl LedgerStore {
     /// Load all entries in deterministic ledger order.
     pub fn list_entries(&self) -> Result<Vec<EvolutionEntry>, LedgerError> {
         let state = self.read_state()?;
-        let mut entries = state
-            .applied()?
-            .map(|s| s.entries.clone())
-            .unwrap_or_default();
-        for entry in &mut entries {
-            if let Some(enabled) = state.selection.get(&entry.id) {
-                entry.status = if *enabled {
-                    EvolutionStatus::Active
-                } else {
-                    EvolutionStatus::Disabled
-                };
-            }
-        }
-        Ok(entries)
+        Ok(state
+            .applied_entries()?
+            .iter()
+            .cloned()
+            .map(|mut entry| {
+                entry.status = state.effective_status(&entry);
+                entry
+            })
+            .collect())
+    }
+
+    /// Keep recorded applicability separate from the replay projection when staging an upgrade.
+    pub(crate) fn upgrade_entries(
+        &self,
+    ) -> Result<(Vec<EvolutionEntry>, Vec<EvolutionEntry>), LedgerError> {
+        let state = self.read_state()?;
+        let entries = state.applied_entries()?;
+        let active = entries
+            .iter()
+            .filter(|entry| state.effective_status(entry) == EvolutionStatus::Active)
+            .cloned()
+            .collect();
+        Ok((entries.to_vec(), active))
     }
 
     /// Load all entries currently marked [`EvolutionStatus::Active`].
@@ -318,7 +327,7 @@ impl LedgerStore {
             })?;
         let version = rec.base_kervex_version.clone();
         let fingerprint = rec.base_source_fingerprint.clone();
-        let entries = self.list_entries()?;
+        let entries = self.read_state()?.applied_entries()?.to_vec();
         let added =
             self.stage_snapshot(twin_dir, record, &version, &fingerprint, entries, vec![rec])?;
         Ok(added.into_iter().next().expect("one new evolution"))
@@ -345,8 +354,8 @@ impl LedgerStore {
             .and_then(|s| s.entries.iter().find(|entry| entry.id == id))
             .cloned()
             .ok_or_else(|| LedgerError::NotFound(id.to_string()))?;
-        entry.status = status;
         state.selection.insert(id.to_string(), enabled);
+        entry.status = state.effective_status(&entry);
         self.write_state(&mut state)?;
         Ok(entry)
     }
@@ -426,8 +435,13 @@ impl LedgerStore {
     }
 
     fn read_state(&self) -> Result<LedgerState, LedgerError> {
-        match std::fs::read_to_string(self.ledger_path()) {
-            Ok(raw) => parse_state(&raw),
+        let path = self.ledger_path();
+        match path.symlink_metadata() {
+            Ok(metadata) if metadata.is_file() => parse_state(&std::fs::read_to_string(&path)?),
+            Ok(_) => Err(LedgerError::Io(format!(
+                "ledger is not a regular file: {}",
+                path.display()
+            ))),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(LedgerState::default()),
             Err(err) => Err(err.into()),
         }
@@ -526,6 +540,23 @@ fn validate_entry(entry: &EvolutionEntry) -> Result<(), LedgerError> {
 }
 
 impl LedgerState {
+    fn applied_entries(&self) -> Result<&[EvolutionEntry], LedgerError> {
+        Ok(self
+            .applied()?
+            .map_or(&[], |snapshot| snapshot.entries.as_slice()))
+    }
+
+    fn effective_status(&self, entry: &EvolutionEntry) -> EvolutionStatus {
+        if entry.status == EvolutionStatus::AbsorbedByUpstream {
+            return EvolutionStatus::AbsorbedByUpstream;
+        }
+        match self.selection.get(&entry.id) {
+            Some(true) => EvolutionStatus::Active,
+            Some(false) => EvolutionStatus::Disabled,
+            None => entry.status,
+        }
+    }
+
     fn applied(&self) -> Result<Option<&LedgerSnapshot>, LedgerError> {
         let Some(dir) = &self.twin_dir else {
             return Ok(None);
@@ -1128,18 +1159,53 @@ mod review_tests {
         let entry = f.record(&record);
         f.commit();
         let before = std::fs::read(f.store.ledger_path()).unwrap();
-        let original = std::fs::metadata(f.store.root()).unwrap().permissions();
-        std::fs::set_permissions(f.store.root(), std::fs::Permissions::from_mode(0o555)).unwrap();
-        let outcome = f.store.set_status(&entry.id, EvolutionStatus::Disabled);
-        std::fs::set_permissions(f.store.root(), original).unwrap();
+        let mut candidate = f.store.read_state().unwrap();
+        candidate.selection.insert(entry.id.clone(), false);
+        let moved = f.store.root().join("prior-ledger.json");
+        std::fs::rename(f.store.ledger_path(), &moved).unwrap();
+        std::fs::create_dir(f.store.ledger_path()).unwrap();
+        let marker = f.store.ledger_path().join("not-a-file");
+        std::fs::write(&marker, "obstruction").unwrap();
         assert!(
-            outcome.is_err(),
-            "read-only parent must reject the atomic replacement"
+            f.store.write_state(&mut candidate).is_err(),
+            "a file cannot atomically replace a directory, even as root"
         );
+        assert_eq!(std::fs::read(&moved).unwrap(), before);
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "obstruction");
+        std::fs::remove_dir_all(f.store.ledger_path()).unwrap();
+        std::fs::rename(moved, f.store.ledger_path()).unwrap();
         assert_eq!(std::fs::read(f.store.ledger_path()).unwrap(), before);
         assert_eq!(
             f.store.load_entry(&entry.id).unwrap().status,
             EvolutionStatus::Active
+        );
+    }
+
+    #[test]
+    fn only_verified_not_found_is_an_empty_ledger() {
+        use std::os::unix::fs::symlink;
+        let f = Fixture::new("manifest-types");
+        assert!(f.store.load_ledger().unwrap().entry_ids.is_empty());
+        std::fs::create_dir_all(f.store.root()).unwrap();
+        let path = f.store.ledger_path();
+        std::fs::create_dir(&path).unwrap();
+        assert!(f.store.load_ledger().is_err());
+        assert!(f.store.prepare_stage(&f.twin).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        symlink(f.root.join("missing-manifest"), &path).unwrap();
+        assert!(
+            f.store.load_ledger().is_err(),
+            "dangling link is not verified absence"
+        );
+        assert!(f.store.list_entries().is_err());
+        assert!(f.store.prepare_stage(&f.twin).is_err());
+        std::fs::remove_file(&path).unwrap();
+        symlink(&path, &path).unwrap();
+        assert!(f.store.load_ledger().is_err());
+        assert!(f.store.prepare_stage(&f.twin).is_err());
+        assert_eq!(
+            TwinSupervisor::open(&f.twin).unwrap().status().pending_slot,
+            None
         );
     }
 

@@ -601,6 +601,13 @@ impl Drop for TempDirCleanup {
 ///    leaves `slots_dir` untouched.
 /// 4. Atomically renames the staging directory into `<slots_dir>/<dir_name>`.
 pub fn import_slot_bundle(req: &BundleImportRequest<'_>) -> Result<BundleImportReport, AuditError> {
+    import_slot_bundle_checked(req, |_| Ok(()))
+}
+
+pub(crate) fn import_slot_bundle_checked(
+    req: &BundleImportRequest<'_>,
+    check_destination: impl Fn(&Path) -> Result<(), String>,
+) -> Result<BundleImportReport, AuditError> {
     // Step 1: Fail-closed integrity check BEFORE touching `slots_dir`.
     let verify_rep = verify_slot_bundle(&req.bundle_dir)?;
     if !verify_rep.ok {
@@ -645,7 +652,8 @@ pub fn import_slot_bundle(req: &BundleImportRequest<'_>) -> Result<BundleImportR
     };
 
     let target_dir = req.slots_dir.join(&dir_name);
-    if target_dir.exists() && !req.overwrite {
+    let replace_existing = target_dir.exists();
+    if replace_existing && !req.overwrite {
         return Err(AuditError::BundleInvalid(format!(
             "target slot directory already exists: {} (enable overwrite to replace)",
             target_dir.display()
@@ -679,14 +687,20 @@ pub fn import_slot_bundle(req: &BundleImportRequest<'_>) -> Result<BundleImportR
 
     let suite_filename = suite_filename_for_target(&manifest.target);
 
+    // Resolve every replacement/cleanup path before creating the staging directory.
+    let nonce = now_unix_ms();
+    let pid = std::process::id();
+    let staging_dir = req.slots_dir.join(format!(
+        ".kervex-import-{dir_name}-{pid}-{nonce}"
+    ));
+    let backup_dir = req.slots_dir.join(format!(
+        ".kervex-import-bak-{dir_name}-{pid}-{nonce}"
+    ));
+    for path in [&target_dir, &staging_dir].into_iter().chain(replace_existing.then_some(&backup_dir)) {
+        check_destination(path).map_err(AuditError::BundleInvalid)?;
+    }
     // Step 2: Stage into a sibling temp directory inside `slots_dir`.
     std::fs::create_dir_all(&req.slots_dir)?;
-    let staging_dir = req.slots_dir.join(format!(
-        ".kervex-import-{}-{}-{}",
-        dir_name,
-        std::process::id(),
-        now_unix_ms()
-    ));
     let _ = std::fs::remove_dir_all(&staging_dir);
     std::fs::create_dir_all(&staging_dir)?;
     let mut staging_guard = TempDirCleanup::new(staging_dir.clone());
@@ -742,13 +756,7 @@ pub fn import_slot_bundle(req: &BundleImportRequest<'_>) -> Result<BundleImportR
     }
 
     // Step 4: Atomically move staging_dir -> target_dir.
-    if target_dir.exists() {
-        let backup_dir = req.slots_dir.join(format!(
-            ".kervex-import-bak-{}-{}-{}",
-            dir_name,
-            std::process::id(),
-            now_unix_ms()
-        ));
+    if replace_existing {
         let _ = std::fs::remove_dir_all(&backup_dir);
         std::fs::rename(&target_dir, &backup_dir).map_err(|e| {
             AuditError::Io(format!(

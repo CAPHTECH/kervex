@@ -1092,8 +1092,8 @@ fn cmd_start(args: &[String]) -> ExitCode {
     cmd_run(&forwarded)
 }
 
-fn resolve_cli_seed(explicit: Option<&Path>, user: &Path) -> Result<Option<PathBuf>, ExitCode> {
-    resolve_seed_slots_dir(explicit, user).map_err(|err| {
+fn resolve_cli_seed(explicit: Option<&Path>, user: &Path, home_slots: &Path) -> Result<Option<PathBuf>, ExitCode> {
+    resolve_seed_slots_dir(explicit, user, home_slots).map_err(|err| {
         eprintln!("Error: {err}");
         ExitCode::from(2)
     })
@@ -1152,7 +1152,7 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
 
     let target = pal::target_info();
     let paths = KervexPaths::from_home(resolve_home(home_opt.as_deref()));
-    let slots_dir = match resolve_cli_seed(slots_opt.as_deref(), &paths.user_slots_dir) {
+    let slots_dir = match resolve_cli_seed(slots_opt.as_deref(), &paths.user_slots_dir, &paths.user_slots_dir) {
         Ok(seed) => seed,
         Err(code) => return code,
     };
@@ -1450,7 +1450,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
 
     let paths = KervexPaths::from_home(resolve_home(home_opt.as_deref()));
     let user_dir = user_slots_opt.unwrap_or_else(|| paths.user_slots_dir.clone());
-    let slots_dir = match resolve_cli_seed(slots_dir_opt.as_deref(), &user_dir) {
+    let slots_dir = match resolve_cli_seed(slots_dir_opt.as_deref(), &user_dir, &paths.user_slots_dir) {
         Ok(seed) => seed,
         Err(code) => return code,
     };
@@ -2030,8 +2030,8 @@ fn cmd_import_bundle(args: &[String]) -> ExitCode {
     };
     let paths = KervexPaths::from_home(resolve_home(home.as_deref()));
     let seed_opt = slots_dir;
-    let slots_dir = user_slots.unwrap_or(paths.user_slots_dir);
-    let seed = match resolve_cli_seed(seed_opt.as_deref(), &slots_dir) {
+    let slots_dir = user_slots.unwrap_or_else(|| paths.user_slots_dir.clone());
+    let seed = match resolve_cli_seed(seed_opt.as_deref(), &slots_dir, &paths.user_slots_dir) {
         Ok(seed) => seed,
         Err(code) => return code,
     };
@@ -2804,7 +2804,7 @@ fn cmd_slots(args: &[String]) -> ExitCode {
     let target = pal::target_info();
     let paths = KervexPaths::from_home(resolve_home(home_opt.as_deref()));
     let user_dir = user_slots_opt.unwrap_or_else(|| paths.user_slots_dir.clone());
-    let seed_dir = match resolve_cli_seed(slots_opt.as_deref(), &user_dir) {
+    let seed_dir = match resolve_cli_seed(slots_opt.as_deref(), &user_dir, &paths.user_slots_dir) {
         Ok(seed) => seed,
         Err(code) => return code,
     };

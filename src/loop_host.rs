@@ -174,9 +174,6 @@ impl SlotCatalog {
         dirs.sort();
 
         for dir in dirs {
-            if origin != SlotOrigin::Seed {
-                crate::paths::validate_slot_write(None, slots_dir, &dir).map_err(LoopHostError::Catalog)?;
-            }
             if let Some(entry) = Self::read_slot_dir(&dir, host_pal_id, origin, &dir)? {
                 slots.insert(entry.slot_id.clone(), entry);
             }
@@ -1460,6 +1457,7 @@ impl AgentLoopHost {
         }
 
         let user = self.config.writable_dir().ok_or_else(|| "no writable user slot layer configured".to_string())?;
+        crate::paths::validate_distribution_write_root(user)?;
         crate::paths::validate_slot_write(self.config.seed_dir(), user, &slot.suite_path)?;
         Ok(slot)
     }
