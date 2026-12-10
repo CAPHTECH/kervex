@@ -606,7 +606,7 @@ fn offline_parse_loop_action_evolve_core_filters_forbidden_focus_files() {
 }
 
 #[test]
-fn offline_natural_language_evolve_core_routes_to_core_evolver_with_focus_files() {
+fn offline_natural_language_evolve_core_only_suggests_explicit_command() {
     let dir = TempDirGuard::new("nl-evolve-core");
     let slots_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");
     let src_dir = dir.path().join("synthetic_src");
@@ -634,6 +634,7 @@ fn offline_natural_language_evolve_core_routes_to_core_evolver_with_focus_files(
             .expect("chmod dummy bin");
     }
     let _ = TwinSupervisor::init(&twin_dir, &dummy_bin, "init").expect("init twin supervisor");
+    let twin_before = std::fs::read(twin_dir.join("twin_state.json")).unwrap();
 
     let seen = Arc::new(Mutex::new(Vec::<SynthesisRequest>::new()));
     let agent = ScriptedAgent::with_recorder(
@@ -644,7 +645,7 @@ fn offline_natural_language_evolve_core_routes_to_core_evolver_with_focus_files(
                 r#"KERVEX_ACTION: {"action":"evolve_core","goal":"Fix REPL UTF-8 backspace","focus_files":["src/loop_host.rs","src/twin.rs"]}"#,
                 None,
             ),
-            // Turn 2: CoreEvolver receives the goal + forwarded focus_files; emit forbidden patch so CoreEvolver exits fast & deterministically
+            // Poison response: a second call would show unauthorized CoreEvolver execution.
             mock_resp(
                 Some("evolve-1"),
                 r#"KERVEX_CORE_PATCH: {"summary":"illegal touch","edits":[{"path":"src/twin.rs","find":"x","replace":"y"}]}"#,
@@ -657,40 +658,43 @@ fn offline_natural_language_evolve_core_routes_to_core_evolver_with_focus_files(
     let core =
         TrustedCore::with_backend(dir.path().join("state"), Box::new(agent)).expect("init core");
     let gate = VerificationGate::from_driver(MockShaDriver::accepting(vec![]));
-    let cfg = LoopHostConfig::new(&slots_dir, dir.path().join("store"), dir.path().join("work"))
-        .source_dir(&src_dir)
-        .twin_state_dir(&twin_dir)
-        .max_iterations(1);
+    let cfg = LoopHostConfig::new(
+        &slots_dir,
+        dir.path().join("store"),
+        dir.path().join("work"),
+    )
+    .source_dir(&src_dir)
+    .twin_state_dir(&twin_dir)
+    .max_iterations(1);
     let mut host = AgentLoopHost::new(core, gate, cfg).expect("init host");
 
     let report = host.handle_line("日本語入力でBackspaceを押すとUTF-8エラーになるので直して");
-    assert!(!report.ok);
-    assert_eq!(report.action_taken, "evolve_core");
-    assert!(
-        report.output.contains("immutable boundary violation"),
-        "expected CoreEvolver immutable boundary error, got: {}",
-        report.output
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "NL must not call CoreEvolver"
+    );
+    assert!(report.ok);
+    assert_eq!(report.action_taken, "respond");
+    assert!(report.output.contains("/evolve-core"));
+    assert!(!report.handoff_requested);
+    assert!(!report.exit_requested);
+    assert!(!dir.path().join("work/evolve_core").exists());
+    assert_eq!(
+        std::fs::read(twin_dir.join("twin_state.json")).unwrap(),
+        twin_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(src_dir.join("src/loop_host.rs")).unwrap(),
+        "// FOCUS_MARKER_LOOP_HOST_SENTINEL\npub fn repl_stub() {}\n"
     );
 
     let reqs = seen.lock().unwrap();
-    assert_eq!(reqs.len(), 2, "expected planner call + CoreEvolver call");
+    assert_eq!(reqs.len(), 1, "expected only planner call");
     assert_eq!(reqs[0].slot_id, "loop.planner");
     assert!(
-        reqs[0].prompt.contains("\"action\":\"evolve_core\""),
-        "router prompt must advertise evolve_core when source_dir & twin_state_dir are configured"
-    );
-    assert_eq!(reqs[1].slot_id, "core.evolve");
-    assert!(
-        reqs[1].prompt.contains("Fix REPL UTF-8 backspace"),
-        "CoreEvolver prompt must carry planner goal"
-    );
-    assert!(
-        reqs[1].prompt.contains("FOCUS_MARKER_LOOP_HOST_SENTINEL"),
-        "CoreEvolver prompt must include content from validated focus_files (src/loop_host.rs)"
-    );
-    assert!(
-        !reqs[1].prompt.contains("### `src/twin.rs`"),
-        "forbidden focus file src/twin.rs must have been filtered out before CoreEvolver"
+        !reqs[0].prompt.contains("\"action\":\"evolve_core\""),
+        "router must never advertise executable NL evolution"
     );
 }
 
@@ -712,17 +716,19 @@ fn offline_natural_language_evolve_core_fails_closed_without_twin_state() {
     let core =
         TrustedCore::with_backend(dir.path().join("state"), Box::new(agent)).expect("init core");
     let gate = VerificationGate::from_driver(MockShaDriver::accepting(vec![]));
-    let cfg = LoopHostConfig::new(&slots_dir, dir.path().join("store"), dir.path().join("work"));
+    let cfg = LoopHostConfig::new(
+        &slots_dir,
+        dir.path().join("store"),
+        dir.path().join("work"),
+    );
     let mut host = AgentLoopHost::new(core, gate, cfg).expect("init host");
 
     let report = host.handle_line("REPLのバグを直して");
-    assert!(!report.ok);
-    assert_eq!(report.action_taken, "evolve_core");
+    assert!(report.ok);
+    assert_eq!(report.action_taken, "respond");
     assert!(
-        report
-            .output
-            .contains("Twin Core state directory not configured"),
-        "expected missing twin_state_dir message, got: {}",
+        report.output.contains("/evolve-core"),
+        "expected explicit command guidance, got: {}",
         report.output
     );
 
@@ -736,6 +742,62 @@ fn offline_natural_language_evolve_core_fails_closed_without_twin_state() {
         !reqs[0].prompt.contains("\"action\":\"evolve_core\""),
         "router prompt must NOT advertise evolve_core when source_dir/twin_state_dir are unconfigured"
     );
+}
+
+#[test]
+fn tty_ctrl_c_exits_without_dispatching_partial_line() {
+    for input in [
+        b"\x03".as_slice(),
+        b"partial\x03\n",
+        b"\xe3\x81\x03\n",
+        b"partial\x1b[\x03\n",
+        b"partial\x1bO\x03\n",
+        b"partial\x1b\x03\n",
+    ] {
+        let mut out = Vec::new();
+        assert_eq!(
+            read_tty_line_from_bytes(&mut Cursor::new(input), &mut out).unwrap(),
+            None
+        );
+    }
+}
+
+#[test]
+fn evolve_core_suggestion_and_explicit_command_share_cwd_prerequisites() {
+    assert!(std::env::current_dir()
+        .unwrap()
+        .join("Cargo.toml")
+        .is_file());
+    let dir = TempDirGuard::new("evolve-prerequisites");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut response = mock_resp(None, "not an action", None);
+    // A stale/malicious planner may put the alias only in raw_output.
+    response.raw_output = r#"{"action":"evolve-core","goal":"change core"}"#.into();
+    let agent = ScriptedAgent::with_recorder(vec![response], Arc::clone(&seen));
+    let core = TrustedCore::with_backend(dir.path().join("state"), Box::new(agent)).unwrap();
+    let gate = VerificationGate::from_driver(MockShaDriver::accepting(vec![]));
+    let cfg = LoopHostConfig::new(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots"),
+        dir.path().join("store"),
+        dir.path().join("work"),
+    )
+    .twin_state_dir(dir.path().join("uninitialized-twin"));
+    let mut host = AgentLoopHost::new(core, gate, cfg).unwrap();
+    let report = host.handle_line("please change core");
+    assert_eq!(report.action_taken, "respond");
+    assert!(report.output.contains("/evolve-core"));
+    assert!(!report.handoff_requested);
+    assert!(!dir.path().join("work/evolve_core").exists());
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].prompt.contains("operator run /evolve-core"));
+    drop(requests);
+    let explicit = host.handle_line("/evolve-core explicitly authorized change");
+    // Prerequisites resolved identically; the uninitialized twin is then denied
+    // by CoreEvolver, not by a contradictory host eligibility guard.
+    assert_eq!(explicit.action_taken, "evolve_core");
+    assert!(explicit.output.contains("[DENIED]"), "{}", explicit.output);
+    assert!(!explicit.output.contains("not configured"));
 }
 
 #[test]

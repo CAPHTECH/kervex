@@ -14,6 +14,7 @@
 //!   automatically triggers `SelfRewritingLoop` under `mukoz` (`ACCEPT_WITHIN_SCOPE`),
 //!   promotes into `W^X` memory, and retries the dispatch.
 
+use crate::agent::proc_util::decode_hex as decode_hex_bytes;
 use crate::agent::SynthesisRequest;
 use crate::audit::{import_slot_bundle, BundleImportRequest, BundleImportVerify};
 use crate::core::{CoreError, TrustedCore};
@@ -877,7 +878,15 @@ impl AgentLoopHost {
     pub fn run_repl_with_handoff<R: BufRead, W: Write>(
         &mut self,
         mut reader: R,
+        writer: W,
+    ) -> std::io::Result<bool> {
+        self.run_repl_input(writer, |writer| read_pipe_line(&mut reader, writer))
+    }
+
+    fn run_repl_input<W: Write>(
+        &mut self,
         mut writer: W,
+        mut read_line: impl FnMut(&mut W) -> std::io::Result<Option<String>>,
     ) -> std::io::Result<bool> {
         writeln!(
             writer,
@@ -892,13 +901,12 @@ impl AgentLoopHost {
             "Type /help for operator commands, /quit to exit, or enter a natural-language instruction."
         )?;
 
-        let mut raw = Vec::new();
         loop {
             write!(writer, "kervex> ")?;
             writer.flush()?;
-            raw.clear();
-            let n = match reader.read_until(b'\n', &mut raw) {
-                Ok(n) => n,
+            let line = match read_line(&mut writer) {
+                Ok(Some(line)) => line,
+                Ok(None) => return Ok(false),
                 Err(err) if is_recoverable_read_error(&err) => {
                     writeln!(writer, "[RECOVERED INPUT ERROR] {err} — continuing session.")?;
                     writer.flush()?;
@@ -906,11 +914,6 @@ impl AgentLoopHost {
                 }
                 Err(err) => return Err(err),
             };
-            if n == 0 {
-                writeln!(writer)?;
-                return Ok(false);
-            }
-            let line = decode_line_bytes_utf8_safe(&raw);
             let report = self.handle_line_guarded(&line);
             if !report.output.is_empty() {
                 writeln!(writer, "{}", report.output)?;
@@ -945,66 +948,12 @@ impl AgentLoopHost {
         }
 
         let mut reader = stdin.lock();
-        let mut writer = stdout.lock();
-
-        writeln!(
-            writer,
-            "Kervex Agent Loop Host v{} (target={}, agent={}, slots={})",
-            env!("CARGO_PKG_VERSION"),
-            self.core.target().pal_id,
-            self.core.agent().kind(),
-            self.catalog.len()
-        )?;
-        writeln!(
-            writer,
-            "Type /help for operator commands, /quit to exit, or enter a natural-language instruction."
-        )?;
-
-        loop {
-            write!(writer, "kervex> ")?;
-            writer.flush()?;
-
-            let line_res = match crate::pal::tty::RawModeGuard::enter_raw_mode() {
-                Ok(Some(_raw_guard)) => read_tty_line_from_bytes(&mut reader, &mut writer),
-                Ok(None) | Err(_) => {
-                    let mut raw = Vec::new();
-                    match reader.read_until(b'\n', &mut raw) {
-                        Ok(0) => {
-                            writeln!(writer)?;
-                            Ok(None)
-                        }
-                        Ok(_) => Ok(Some(decode_line_bytes_utf8_safe(&raw))),
-                        Err(err) => Err(err),
-                    }
-                }
-            };
-
-            let line_opt = match line_res {
-                Ok(opt) => opt,
-                Err(err) if is_recoverable_read_error(&err) => {
-                    writeln!(writer, "[RECOVERED INPUT ERROR] {err} — continuing session.")?;
-                    writer.flush()?;
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
-
-            let Some(line) = line_opt else {
-                return Ok(false);
-            };
-
-            let report = self.handle_line_guarded(&line);
-            if !report.output.is_empty() {
-                writeln!(writer, "{}", report.output)?;
+        self.run_repl_input(stdout.lock(), |writer| {
+            match crate::pal::tty::RawModeGuard::enter_raw_mode() {
+                Ok(Some(_raw_guard)) => read_tty_line_from_bytes(&mut reader, writer),
+                Ok(None) | Err(_) => read_pipe_line(&mut reader, writer),
             }
-            writer.flush()?;
-            if report.handoff_requested {
-                return Ok(true);
-            }
-            if report.exit_requested {
-                return Ok(false);
-            }
-        }
+        })
     }
 
     fn handle_slash_command(&mut self, line: &str) -> LoopTurnReport {
@@ -1194,9 +1143,10 @@ impl AgentLoopHost {
                 &objective,
                 verify_input.as_deref(),
             ),
-            LoopAction::EvolveCore { goal, focus_files } => {
-                self.execute_evolve_core_with_focus(&goal, &focus_files)
-            }
+            LoopAction::EvolveCore { .. } => LoopTurnReport::ok(
+                "respond",
+                "Core evolution requires an explicit operator command. Run /evolve-core <goal> explicitly.",
+            ),
             LoopAction::Status => LoopTurnReport::ok("status", self.format_slots_status()),
             LoopAction::Respond { message } => LoopTurnReport::ok("respond", message),
         }
@@ -1549,42 +1499,13 @@ impl AgentLoopHost {
     }
 
     fn execute_evolve_core(&mut self, goal: &str) -> LoopTurnReport {
-        self.execute_evolve_core_with_focus(goal, &[])
-    }
-
-    fn execute_evolve_core_with_focus(
-        &mut self,
-        goal: &str,
-        focus_files: &[PathBuf],
-    ) -> LoopTurnReport {
-        let source_dir = match self.config.source_dir.clone() {
-            Some(dir) => dir,
-            None => match std::env::current_dir() {
-                Ok(cwd) if cwd.join("Cargo.toml").is_file() => cwd,
-                _ => {
-                    return LoopTurnReport::err(
-                        "evolve_core",
-                        "Core source directory not configured (pass --source-dir <dir> or run from the Kervex workspace root).",
-                    );
-                }
-            },
-        };
-
-        let env_twin = std::env::var(ENV_TWIN_STATE)
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        let supervised = env_twin.is_some();
-        let Some(twin_state_dir) = self.config.twin_state_dir.clone().or(env_twin) else {
-            return LoopTurnReport::err(
-                "evolve_core",
-                "Twin Core state directory not configured (run under kervex-supervisor or pass --twin-state <dir>).",
-            );
+        let (source_dir, twin_state_dir, supervised) = match self.evolve_context() {
+            Ok(context) => context,
+            Err(message) => return LoopTurnReport::err("evolve_core", message),
         };
 
         let evolve_work = self.config.work_dir.join("evolve_core");
         let mut cfg = CoreEvolveConfig::new(source_dir, twin_state_dir, evolve_work, goal)
-            .focus_files(focus_files.iter().cloned())
             .max_iterations(self.config.max_iterations)
             .per_turn_timeout_ms(self.config.evolve_turn_timeout_ms);
         if let Some(ref ledger_dir) = self.config.evolutions_dir {
@@ -1966,21 +1887,19 @@ impl AgentLoopHost {
         }
     }
 
-    fn can_advertise_evolve_core(&self) -> bool {
+    fn evolve_context(&self) -> Result<(PathBuf, PathBuf, bool), &'static str> {
+        let source = self.config.source_dir.clone().or_else(|| {
+            std::env::current_dir().ok().filter(|cwd| cwd.join("Cargo.toml").is_file())
+        })
+            .ok_or("Core source directory not configured (pass --source-dir <dir> or run from the Kervex workspace root).")?;
         let env_twin = std::env::var(ENV_TWIN_STATE)
             .ok()
-            .is_some_and(|s| !s.is_empty());
-        let has_twin = self.config.twin_state_dir.is_some() || env_twin;
-        if !has_twin {
-            return false;
-        }
-        if self.config.source_dir.is_some() {
-            return true;
-        }
-        env_twin
-            && std::env::current_dir()
-                .map(|cwd| cwd.join("Cargo.toml").is_file())
-                .unwrap_or(false)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let supervised = env_twin.is_some();
+        let twin = self.config.twin_state_dir.clone().or(env_twin)
+            .ok_or("Twin Core state directory not configured (run under kervex-supervisor or pass --twin-state <dir>).")?;
+        Ok((source, twin, supervised))
     }
 
     fn build_router_prompt(&self, instruction: &str) -> String {
@@ -2057,11 +1976,9 @@ impl AgentLoopHost {
              - Rewrite a slot or targeted module of a linked slot (and optionally dispatch verify_input afterward):\n\
                KERVEX_ACTION: {\"action\":\"rewrite\",\"slot_id\":\"<id>\",\"module\":\"<optional module>\",\"objective\":\"<goal>\",\"verify_input\":\"<optional utf8>\"}\n",
         );
-        if self.can_advertise_evolve_core() {
+        if self.evolve_context().is_ok() {
             out.push_str(
-                "- Evolve Kervex Core itself (fix bugs or add Core/REPL/agent features outside the peripheral slots; runs isolated scratch build/test + Twin Core A/B handoff):\n\
-                   KERVEX_ACTION: {\"action\":\"evolve_core\",\"goal\":\"<clear technical goal>\",\"focus_files\":[\"src/...\"]}\n\
-                   (focus_files is optional; editable .rs files under src/ and tests/ except immutable supervisor/twin files)\n",
+                "- For Core/REPL/agent changes, Respond suggesting the operator run /evolve-core <goal> explicitly. Never execute core evolution through natural-language routing.\n",
             );
         }
         out.push_str(
@@ -2264,29 +2181,6 @@ fn parse_call_input(raw: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-fn decode_hex_bytes(input: &str) -> Option<Vec<u8>> {
-    let stripped = input
-        .trim()
-        .strip_prefix("0x")
-        .or_else(|| input.trim().strip_prefix("0X"))
-        .unwrap_or(input.trim());
-    let cleaned: String = stripped
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    if !cleaned.len().is_multiple_of(2) {
-        return None;
-    }
-    let bytes = cleaned.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for &[hi_b, lo_b] in bytes.as_chunks::<2>().0 {
-        let hi = (hi_b as char).to_digit(16)?;
-        let lo = (lo_b as char).to_digit(16)?;
-        out.push(((hi << 4) | lo) as u8);
-    }
-    Some(out)
-}
-
 fn sanitize_filename(s: &str) -> String {
     s.chars()
         .map(|c| {
@@ -2362,7 +2256,7 @@ fn parse_first_input_var(contract_toml: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal Self-Contained RFC 8259 JSON Parser for LoopAction Routing
+// Independent JSON subset parser for LoopAction routing (not strict RFC 8259).
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -2406,12 +2300,14 @@ impl JsonValue {
 }
 
 struct JsonParser<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
 
 fn parse_json(input: &str) -> Result<JsonValue, String> {
     let mut p = JsonParser {
+        input,
         bytes: input.as_bytes(),
         pos: 0,
     };
@@ -2573,9 +2469,7 @@ impl<'a> JsonParser<'a> {
                 }
                 c if c < 0x20 => return Err("unescaped control".to_string()),
                 _ => {
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                        .map_err(|_| "invalid utf8")?;
-                    let ch = rest.chars().next().ok_or("eof")?;
+                    let ch = self.input[self.pos..].chars().next().ok_or("eof")?;
                     out.push(ch);
                     self.pos += ch.len_utf8();
                 }
@@ -2644,6 +2538,19 @@ fn is_recoverable_read_error(err: &std::io::Error) -> bool {
             | std::io::ErrorKind::WouldBlock
             | std::io::ErrorKind::TimedOut
     )
+}
+
+fn read_pipe_line<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+) -> std::io::Result<Option<String>> {
+    let mut raw = Vec::new();
+    if reader.read_until(b'\n', &mut raw)? == 0 {
+        writeln!(writer)?;
+        Ok(None)
+    } else {
+        Ok(Some(decode_line_bytes_utf8_safe(&raw)))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2822,6 +2729,7 @@ fn erase_terminal_columns<W: Write>(writer: &mut W, cols: usize) -> std::io::Res
 ///   character in both memory and terminal display.
 /// - Ctrl-U (`0x15`) clears the entire current line visually and in memory.
 /// - Ctrl-D (`0x04`) returns `Ok(None)` (EOF) when the line is empty.
+/// - Ctrl-C (`0x03`) exits without executing a partial line (PAL must disable ISIG).
 /// - Enter (`\r` / `\n`) echoes `\n` and returns `Ok(Some(line))`.
 /// - Ignores ANSI escape sequences (`\x1b[...`, `\x1bO.`) and invalid/truncated
 ///   UTF-8 byte sequences cleanly without crashing.
@@ -2854,6 +2762,13 @@ pub fn read_tty_line_from_bytes<R: Read, W: Write>(
                     return Ok(None);
                 }
             }
+            0x03 => {
+                // PAL must disable ISIG so Ctrl-C reaches this branch. Returning
+                // exits the read scope and restores termios through the guard.
+                writer.write_all(b"^C\n")?;
+                writer.flush()?;
+                return Ok(None);
+            }
             0x7F | 0x08 => {
                 // Backspace / DEL: pop one complete Unicode scalar value & erase its exact width
                 if let Some(ch) = chars.pop() {
@@ -2872,13 +2787,21 @@ pub fn read_tty_line_from_bytes<R: Read, W: Write>(
                     if b2 == b'[' {
                         for _ in 0..32 {
                             match read_one_byte_raw(reader, &mut pending)? {
+                                Some(0x03) => {
+                                    pending = Some(0x03);
+                                    break;
+                                }
                                 Some(b) if (0x40..=0x7E).contains(&b) => break,
                                 Some(_) => continue,
                                 None => break,
                             }
                         }
                     } else if b2 == b'O' {
-                        let _ = read_one_byte_raw(reader, &mut pending)?;
+                        if read_one_byte_raw(reader, &mut pending)? == Some(0x03) {
+                            pending = Some(0x03);
+                        }
+                    } else if b2 == 0x03 {
+                        pending = Some(0x03);
                     }
                 }
             }
@@ -2932,6 +2855,18 @@ pub fn read_tty_line_from_bytes<R: Read, W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routing_json_long_strings_preserve_current_grammar() {
+        for content in ["ascii", "日本語🙂"] {
+            let text = content.repeat(32_000);
+            let parsed = parse_json(&format!("\"{text}\"")).unwrap();
+            assert_eq!(parsed.as_str(), Some(text.as_str()));
+        }
+        assert_eq!(parse_call_input("hex:").unwrap(), Vec::<u8>::new());
+        assert_eq!(parse_call_input("hex:0X aB 01").unwrap(), vec![0xab, 1]);
+        assert!(parse_call_input("hex:a").is_err());
+    }
 
     #[test]
     fn test_parse_loop_action_variants_and_fail_closed() {

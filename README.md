@@ -118,7 +118,7 @@ You can also run `cargo run` directly (`kervex` is configured as `default-run`),
 ### Inside the REPL
 
 - **Operator commands:** `/help`, `/slots`, `/use <codex|claude|agy>`, `/call <slot_id> <text|hex:...>` (or `/call <linked_slot> <n|0x...>` for native `u64` dispatch on `mukoz.link/1` assemblies via `LinkedAssembly`), `/rewrite <slot_id> [--module <name>] <objective>` (on linked multi-module slots, defaults `--module` to the last non-entry module, verifies via `SelfRewritingLoop::run_module`, and hot-swaps live into `LinkedAssembly::hot_swap_module`), `/import-bundle <bundle_dir> [slot_dir_name] [--verify] [--overwrite]`, `/evolve-core <goal>` (bypasses natural-language routing), `/journal [n]`, `/quit`.
-- **Natural-language instructions:** routed through the active `AgentBackend` into structured actions (`Dispatch` with automatic `mukoz`-gated self-rewrite auto-healing if a slot is still at `gen-0` safe-mode or traps, `Rewrite` with optional `module` target and immediate verification dispatch, `Status`, or `Respond`).
+- **Natural-language instructions:** routed through the active `AgentBackend` into structured actions (`Dispatch` with automatic `mukoz`-gated self-rewrite auto-healing if a slot is still at `gen-0` safe-mode or traps, `Rewrite` with optional `module` target and immediate verification dispatch, `Status`, or `Respond`). Core evolution is never executed by natural-language routing: it can only suggest that the operator explicitly run `/evolve-core <goal>`.
 - **Binary overrides:** set `KERVEX_CODEX_BIN`, `KERVEX_CLAUDE_BIN`, or `KERVEX_AGY_BIN` to pin an explicit backend executable path.
 
 ---

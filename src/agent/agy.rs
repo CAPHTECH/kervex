@@ -7,7 +7,7 @@
 //! Supports both structured JSON (`--output-format json`, default) and plain
 //! text (`--output-format text`) responses.
 
-use crate::agent::json::{self, JsonValue};
+use crate::agent::json::JsonValue;
 use crate::agent::proc_util;
 use crate::agent::{
     AgentBackend, AgentError, BackendCapabilities, BackendHealth, BackendKind, SynthesisRequest,
@@ -17,6 +17,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 const BACKEND_ID: &str = "agy";
+// Linux MAX_ARG_STRLEN is 128 KiB including NUL. Reserve the final byte.
+const MAX_PROMPT_BYTES: usize = 128 * 1024 - 1;
 
 /// Configuration for [`AgyBackend`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,9 +53,9 @@ impl Default for AgyConfig {
             binary,
             output_format: "json".to_string(),
             model: None,
-            mode: None,
+            mode: Some("plan".into()),
             effort: None,
-            sandbox: false,
+            sandbox: true,
             disable_slash_commands: true,
             extra_args: Vec::new(),
             env: Vec::new(),
@@ -200,6 +202,15 @@ impl AgentBackend for AgyBackend {
 
     fn synthesize(&self, req: &SynthesisRequest) -> Result<SynthesisResponse, AgentError> {
         let args = self.build_args(req);
+        if args[1].len() > MAX_PROMPT_BYTES {
+            return Err(AgentError::InvalidResponse {
+                backend: BACKEND_ID.into(),
+                detail: format!(
+                    "prompt size {} bytes exceeds argv limit of {MAX_PROMPT_BYTES} bytes",
+                    args[1].len()
+                ),
+            });
+        }
         let output = proc_util::run_command_with_timeout(
             BACKEND_ID,
             &self.config.binary,
@@ -207,28 +218,9 @@ impl AgentBackend for AgyBackend {
             req.working_dir.as_deref(),
             &self.config.env,
             req.effective_timeout_ms(),
+            None,
         )?;
-
-        if output.exit_code != Some(0) {
-            let detail = if output.stderr.trim().is_empty() {
-                output.stdout.trim().to_string()
-            } else {
-                output.stderr.trim().to_string()
-            };
-            return Err(AgentError::ProcessFailed {
-                backend: BACKEND_ID.to_string(),
-                exit_code: output.exit_code,
-                stderr: detail,
-            });
-        }
-
-        let trimmed = output.stdout.trim();
-        if trimmed.is_empty() {
-            return Err(AgentError::InvalidResponse {
-                backend: BACKEND_ID.to_string(),
-                detail: "agy returned empty stdout".to_string(),
-            });
-        }
+        let trimmed = super::validate_cli_output(BACKEND_ID, &output)?;
 
         let mut metadata = BTreeMap::new();
         metadata.insert(
@@ -248,10 +240,11 @@ impl AgentBackend for AgyBackend {
             });
         }
 
-        let parsed = parse_json_payload(trimmed).map_err(|err| AgentError::InvalidResponse {
-            backend: BACKEND_ID.to_string(),
-            detail: format!("failed to parse agy JSON output: {err}"),
-        })?;
+        let parsed =
+            super::parse_json_payload(trimmed).map_err(|err| AgentError::InvalidResponse {
+                backend: BACKEND_ID.to_string(),
+                detail: format!("failed to parse agy JSON output: {err}"),
+            })?;
 
         if parsed
             .get("is_error")
@@ -308,7 +301,7 @@ impl AgentBackend for AgyBackend {
         let artifact_bytes = parsed
             .get("artifact_hex")
             .and_then(JsonValue::as_str)
-            .and_then(proc_util::decode_hex);
+            .and_then(proc_util::decode_artifact_hex);
 
         if let Some(status) = parsed.get("status").and_then(JsonValue::as_str) {
             metadata.insert("status".to_string(), status.to_string());
@@ -319,7 +312,10 @@ impl AgentBackend for AgyBackend {
         if let Some(duration) = parsed.get("duration_ms").and_then(JsonValue::as_i64) {
             metadata.insert("duration_ms".to_string(), duration.to_string());
         } else if let Some(secs) = parsed.get("duration_seconds").and_then(JsonValue::as_f64) {
-            metadata.insert("duration_ms".to_string(), format!("{}", (secs * 1000.0) as u64));
+            metadata.insert(
+                "duration_ms".to_string(),
+                format!("{}", (secs * 1000.0) as u64),
+            );
         }
         if let Some(turns) = parsed.get("num_turns").and_then(JsonValue::as_i64) {
             metadata.insert("num_turns".to_string(), turns.to_string());
@@ -335,21 +331,4 @@ impl AgentBackend for AgyBackend {
             metadata,
         })
     }
-}
-
-fn parse_json_payload(trimmed: &str) -> Result<JsonValue, String> {
-    if let Ok(val) = json::parse(trimmed) {
-        if val.as_object().is_some() {
-            return Ok(val);
-        }
-        return Err("expected top-level JSON object".to_string());
-    }
-    if let Some(last_line) = trimmed.lines().rev().find(|l| !l.trim().is_empty()) {
-        let val = json::parse(last_line.trim())?;
-        if val.as_object().is_some() {
-            return Ok(val);
-        }
-        return Err("expected top-level JSON object".to_string());
-    }
-    Err("no JSON object found in stdout".to_string())
 }

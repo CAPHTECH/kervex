@@ -22,7 +22,11 @@ Regardless of which growth driver generates or repairs a Peripheral Slot (or pro
 +-------------------------------------------------------------------+
 ```
 
-Because `src/agent/*` sits inside the Kervex workspace alongside the Trusted Core, the entire multi-backend module is implemented in **pure Rust `std`** with zero external crate dependencies (including an internal RFC 8259 JSON parser/serializer), keeping the TCB small, auditable, and offline-buildable.
+Because `src/agent/*` sits inside the Kervex workspace alongside the Trusted Core, the multi-backend module uses **Rust `std` plus minimal Unix process-group FFI**, with zero external crate dependencies, keeping it auditable and offline-buildable. Agent envelopes use an internal JSON parser/serializer; other modules have independent parsers, including a narrower, non-strict LoopAction routing parser. These are not one shared RFC 8259 implementation.
+
+Built-in defaults are read-only proposal modes: Codex uses a read-only sandbox, Claude uses restricted plan mode with only Read/Grep/Glob available, and AGY uses plan mode with terminal sandbox restrictions. **Under default configuration, peripheral synthesis must return artifact bytes inline as hex**, rather than depending on writing an artifact file. Core evolution returns patch descriptions for the host to validate and apply. Operator configuration can broaden the defaults; it is trusted operator input, not permission granted by agent output. AGY's documented terminal sandbox is not evidence of complete filesystem or custom-tool confinement. No real-backend permission enforcement is established by the offline mock tests.
+
+Natural-language planning cannot execute core evolution, even if the backend returns an `evolve_core` action. It responds with explicit `/evolve-core <goal>` guidance; only that operator command or the `evolve-core` CLI starts evolution.
 
 ---
 
@@ -77,9 +81,11 @@ Kervex Core                                    codex app-server
 ```
 
 Key design properties:
-- **Multi-Turn Repair:** Passing `SynthesisRequest::session_id` automatically switches step 3 from `thread/start` to `thread/resume`, preserving thread context across iterative `mukoz` counterexample repair rounds.
-- **Fail-Closed Approval Handling:** If the server emits a bidirectional approval request (e.g. `item/commandExecution/requestApproval` or `item/fileChange/requestApproval`), Kervex replies automatically according to `ApprovalPolicy` (`ApprovalPolicy::Decline` by default) so headless synthesis never deadlocks or silently grants privileged side effects.
-- **Hard Deadline & Clean Reaping:** `StdioProcessTransport` reads stdout/stderr on dedicated threads and enforces `timeout_ms` via bounded channel receives; on timeout or drop, stdin is closed and the child process is terminated and reaped.
+- **Multi-Turn Repair:** Passing `SynthesisRequest::session_id` switches `thread/start` to `thread/resume`, preserving thread context. Both requests send the same configured sandbox, RPC approval policy, model, and working directory (when set); resume additionally sends threadId. Tests verify outgoing JSON, not the real app-server's enforcement.
+- **Approval Handling:** Incoming approval requests are answered with `ApprovalPolicy::Decline` by default. Separately, the default RPC `approvalPolicy="never"` asks the server not to request interactive approval: the read-only sandbox, not the absence of approval requests, constrains execution. Operator configuration can override these policies.
+- **Deadline & Bounded I/O:** Reads and all writes (including setup and approval replies) share the request deadline. The stdout reader has a one-frame bounded channel; incoming frames are limited to 1 MiB, the retained transcript to 8 MiB (including line separators), accumulated message deltas to 4 MiB, and stderr to 256 KiB. Oversized buffers are errors, never successful truncated proposals. Serialization, spawning, OS scheduling, and teardown can add overhead; this is not a real-time latency guarantee.
+- **Process Ownership:** Each invocation has its own Unix process group. Normal CLI exit polling uses `waitid` with `WNOWAIT`, so the unreaped leader pins the group's numeric identity. On success, error, timeout, or transport drop, Kervex signals the group, retires its registry entry, lets any in-flight scan finish using that identity, then reaps the leader and joins the I/O workers. This requires exclusive ownership of leader reaping (no external reaper or auto-reaping SIGCHLD policy). Process groups do not contain deliberately escaping descendants (for example, a child that creates a new session); they are not a security sandbox.
+- **Host Termination:** Before the first backend spawn, Kervex installs process-wide SIGINT/SIGTERM/SIGHUP handlers with `sigaction` and records the owning host PID. A fixed registry permits at most 64 simultaneously live backend groups. One final scan sends SIGKILL to registered groups **after** observing zero outstanding publishers, before restoring and re-raising the triggering signal. If publication is in progress, the last publisher can finish termination instead. The handler and publish section mask termination signals and PAL trap/watchdog signals, including SIGUSR2, without replacing the PAL dispositions. A non-exec fork child cannot scan the copied registry; it re-raises its own signal with the default disposition where the OS permits those calls. Backend exec children receive default termination dispositions and the original mask. The handler uses only native atomics and async-signal-safe Unix calls, without allocation, locks or waiting. OS spawn/scheduling can delay cancellation; host SIGKILL and deliberate backend escape are outside this guarantee.
 - **Testable Transport Boundary:** Protocol state handling runs over the `CodexTransport` / `CodexTransportFactory` traits, enabling both mock executable stdio tests and deterministic in-memory pipe tests without network access or API keys.
 
 ### 2. Claude Code — Secondary Backend (`src/agent/claude.rs`)
@@ -87,7 +93,8 @@ Key design properties:
 `ClaudeCodeBackend` invokes the `claude` CLI in non-interactive headless JSON mode:
 
 ```sh
-claude -p <rendered_prompt> --output-format json \
+claude -p --output-format json \
+  --restricted --strict-mcp-config --tools Read,Grep,Glob \
   [--model <model>] \
   [--permission-mode <mode>] \
   [--allowedTools <csv>] \
@@ -97,6 +104,9 @@ claude -p <rendered_prompt> --output-format json \
 
 - Parses the JSON envelope on `stdout` (`result`, `session_id`, `is_error`, `subtype`, `total_cost_usd`, `duration_ms`, `num_turns`, and optional `structured_output` / artifact fields).
 - Fails closed on non-zero exit status, `is_error: true`, malformed JSON, or wall-clock timeout.
+- Sends the rendered prompt on stdin (not argv), closing stdin after delivery. The same timeout covers stdin delivery and output collection. CLI stdout/stderr capture is limited to 8 MiB per stream; overflow is an error.
+- Defaults `--permission-mode` to `plan`; restricted mode confines file tools to working directories and removes ambient user/project/local settings. `--strict-mcp-config` excludes ambient MCP configurations, and `--tools` limits available built-ins, unlike an auto-approval allowlist. Resume receives these restrictions as well. The synthesis working directory is the supplied work/scratch directory.
+- `--bare` is optional minimal execution, not a blanket security or local-config-free guarantee; managed policy/hooks can still apply. Explicit operator flags/configuration may broaden defaults.
 
 ### 3. AGY (Antigravity CLI) — Secondary Backend (`src/agent/agy.rs`)
 
@@ -114,7 +124,9 @@ agy --print <rendered_prompt> --output-format json \
 ```
 
 - Supports structured `--output-format json` (default, extracting `result`/`response`/`text`, `conversation_id`, and metadata) as well as `--output-format text`.
-- Enforces both CLI-side `--print-timeout` and process-level hard timeout killing on overrun.
+- Defaults to `--mode plan --sandbox --disable-slash-commands` on new and resumed turns. The installed help describes the sandbox as **terminal restrictions**, not complete filesystem/custom-tool confinement. This limitation remains unverified against real agent execution.
+- Retains the rendered prompt in argv for the existing JSON/text output protocol: local help documents stdin for stream-json (which requires a different output protocol), not plain-text stdin with this protocol. Before spawn, rejects prompts over 131,071 UTF-8 bytes, reserving the NUL byte under Linux's 128 KiB per-argument ceiling. **AGY prompts remain visible to process inspection (`ps`)**; the limit does not provide confidentiality or guarantee against total argv/environment size limits.
+- Enforces CLI-side `--print-timeout` and process-level deadline with group cleanup on overrun. Stdout/stderr have explicit 8 MiB per-stream capture limits, shared with Claude.
 
 ---
 
