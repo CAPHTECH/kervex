@@ -205,7 +205,7 @@ extern "C" fn hostcall_log_bytes(
         return -1;
     }
 
-    catch_unwind(AssertUnwindSafe(|| {
+    run_callback(-1, || {
         let ctx = unsafe { &mut *(user_data as *mut HostcallContext) };
         if ctx.logs.len() >= ctx.max_logs {
             ctx.dropped_logs = ctx.dropped_logs.saturating_add(1);
@@ -220,8 +220,7 @@ extern "C" fn hostcall_log_bytes(
         let message = sanitize_untrusted_bytes(slice, ctx.max_log_bytes);
         ctx.logs.push(HostcallLogEntry { level, message });
         copy_len as i64
-    }))
-    .unwrap_or(-1)
+    })
 }
 
 extern "C" fn hostcall_record_metric(user_data: *mut c_void, metric_id: u32, value: i64) -> i64 {
@@ -229,7 +228,7 @@ extern "C" fn hostcall_record_metric(user_data: *mut c_void, metric_id: u32, val
         return -1;
     }
 
-    catch_unwind(AssertUnwindSafe(|| {
+    run_callback(-1, || {
         let ctx = unsafe { &mut *(user_data as *mut HostcallContext) };
         if ctx.metrics.len() >= ctx.max_metrics {
             ctx.dropped_metrics = ctx.dropped_metrics.saturating_add(1);
@@ -237,8 +236,7 @@ extern "C" fn hostcall_record_metric(user_data: *mut c_void, metric_id: u32, val
         }
         ctx.metrics.push(HostcallMetric { metric_id, value });
         0
-    }))
-    .unwrap_or(-1)
+    })
 }
 
 extern "C" fn hostcall_get_generation(user_data: *mut c_void) -> u64 {
@@ -246,17 +244,59 @@ extern "C" fn hostcall_get_generation(user_data: *mut c_void) -> u64 {
         return 0;
     }
 
-    catch_unwind(AssertUnwindSafe(|| {
+    run_callback(0, || {
         let ctx = unsafe { &*(user_data as *const HostcallContext) };
         ctx.generation_id
-    }))
-    .unwrap_or(0)
+    })
+}
+
+fn run_callback<T: Copy>(default: T, f: impl FnOnce() -> T) -> T {
+    crate::pal::run_hostcall(|| catch_unwind(AssertUnwindSafe(f)).unwrap_or(default))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ptr;
+
+    #[test]
+    fn hostcall_scope_defers_signals_until_host_return() {
+        extern "C" { fn raise(sig: i32) -> i32; }
+        #[cfg(target_os = "macos")]
+        const SIGUSR2: i32 = 31;
+        #[cfg(target_os = "linux")]
+        const SIGUSR2: i32 = 12;
+        let completed = std::sync::atomic::AtomicBool::new(false);
+        let result = crate::pal::trap::trap_run(0, || run_callback(-1, || {
+            unsafe { raise(SIGUSR2); }
+            completed.store(true, std::sync::atomic::Ordering::SeqCst);
+            7
+        }));
+        assert_eq!(result, Ok(7), "host Rust must not be abandoned by SIGUSR2");
+        assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn expired_hostcall_finishes_destructors_before_timeout() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Completed<'a>(&'a AtomicBool);
+        impl Drop for Completed<'_> {
+            fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
+        }
+        let dropped = AtomicBool::new(false);
+        let guest_resumed = AtomicBool::new(false);
+        let result = crate::pal::trap::trap_run(5, || {
+            run_callback(-1, || {
+                let _completed = Completed(&dropped);
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                7
+            });
+            guest_resumed.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(result.unwrap_err().kind, crate::pal::TrapKind::Timeout);
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(!guest_resumed.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn test_hostcall_table_layout_and_callbacks() {

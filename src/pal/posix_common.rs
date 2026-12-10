@@ -4,14 +4,19 @@
 //! `errno` accessors, and `sync_parent_dir`) are supplied by the active target module
 //! (`macos_aarch64` or `linux_x86_64`).
 
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::mem::MaybeUninit;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::{
@@ -20,6 +25,154 @@ use super::{
 };
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Run resource-number/TTY probes alone, without rebinding the test runner's
+/// stdin or racing unrelated tests that may reuse a just-closed descriptor.
+#[cfg(test)]
+pub(crate) fn probe_child(
+    name: &str,
+    configure: impl FnOnce(&mut Command) -> Option<File>,
+) -> bool {
+    if std::env::var("KERVEX_PAL_PROBE").as_deref() == Ok(name) {
+        return true;
+    }
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", name, "--nocapture"]).env("KERVEX_PAL_PROBE", name);
+    let _keep_alive = configure(&mut command);
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{}{}",
+        String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    false
+}
+
+/// Storage outlives both the signal recovery point and watchdog. Fields touched
+/// by the handler are atomic; host-only deadline is read only while disarmed.
+#[repr(C)]
+pub(crate) struct TrapFrame {
+    pub jmp_buf: [u64; 25],
+    pub active: AtomicBool,
+    pub trap_kind: AtomicU32,
+    pub fault_addr: AtomicUsize,
+    pub fault_pc: AtomicUsize,
+    prev: *mut TrapFrame,
+    deadline: Option<Instant>,
+}
+
+struct TrapGuard {
+    frame: Box<TrapFrame>,
+    watchdog_state: Arc<(Mutex<bool>, Condvar)>,
+    watchdog: UnsafeCell<Option<JoinHandle<()>>>,
+}
+
+impl Drop for TrapGuard {
+    fn drop(&mut self) {
+        self.frame.active.store(false, Ordering::SeqCst);
+        let (lock, cvar) = &*self.watchdog_state;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+        if let Some(handle) = self.watchdog.get_mut().take() {
+            let _ = handle.join();
+        }
+        // Keep the inner disarmed frame installed until its watchdog is stopped;
+        // a late signal must not target an enclosing live frame.
+        unsafe { sys::set_trap_frame(self.frame.prev) };
+    }
+}
+
+#[inline(never)]
+unsafe fn invoke_trapped<F: FnOnce() -> T, T>(
+    frame: *mut TrapFrame,
+    f: *mut Option<F>,
+    out: *mut MaybeUninit<T>,
+) {
+    let f = (*f).take().expect("trapped closure present");
+    (*frame).active.store(true, Ordering::SeqCst);
+    let val = f();
+    (*frame).active.store(false, Ordering::SeqCst);
+    (*out).write(val);
+}
+
+#[inline(never)]
+pub fn trap_run<F: FnOnce() -> T, T>(timeout_ms: u64, f: F) -> Result<T, TrapInfo> {
+    sys::ensure_trap_runtime_initialized();
+    let mut guard = TrapGuard {
+        frame: Box::new(TrapFrame {
+            jmp_buf: [0; 25],
+            active: AtomicBool::new(false),
+            trap_kind: AtomicU32::new(TrapKind::None as u32),
+            fault_addr: AtomicUsize::new(0),
+            fault_pc: AtomicUsize::new(0),
+            prev: sys::current_trap_frame(),
+            deadline: (timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(timeout_ms)),
+        }),
+        watchdog_state: Arc::new((Mutex::new(false), Condvar::new())),
+        watchdog: UnsafeCell::new(None),
+    };
+    let frame = &mut *guard.frame as *mut TrapFrame;
+    let mut f_slot = Some(f);
+    let mut out = MaybeUninit::uninit();
+    unsafe { sys::set_trap_frame(frame) };
+    // Direct FFI call: a wrapper around setjmp would leave a dead recovery stack.
+    let jumped = unsafe { sys::sigsetjmp(&mut (*frame).jmp_buf, 1) };
+    if jumped == 0 {
+        if timeout_ms > 0 {
+            let tid = unsafe { sys::pthread_self() };
+            let state = Arc::clone(&guard.watchdog_state);
+            let handle = thread::spawn(move || {
+                let (lock, cvar) = &*state;
+                let done = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (mut done, _) = cvar
+                    .wait_timeout_while(done, Duration::from_millis(timeout_ms), |done| !*done)
+                    .unwrap_or_else(|e| e.into_inner());
+                while !*done {
+                    drop(done);
+                    unsafe {
+                        sys::pthread_kill(tid, sys::SIGUSR2);
+                    }
+                    let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    (done, _) = cvar
+                        .wait_timeout_while(g, Duration::from_millis(5), |d| !*d)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+            });
+            unsafe {
+                std::ptr::write_volatile(guard.watchdog.get(), Some(handle));
+            }
+        }
+        unsafe {
+            invoke_trapped(frame, &mut f_slot, &mut out);
+        }
+    }
+    let result = if jumped == 0 {
+        Ok(unsafe { out.assume_init() })
+    } else {
+        Err(TrapInfo {
+            kind: TrapKind::from_u32(guard.frame.trap_kind.load(Ordering::SeqCst)),
+            fault_addr: guard.frame.fault_addr.load(Ordering::SeqCst),
+            fault_pc: guard.frame.fault_pc.load(Ordering::SeqCst),
+        })
+    };
+    drop(guard);
+    result
+}
+
+/// All callbacks return scalars: no host-owned result/destructor may be skipped
+/// when the expired guest deadline is delivered after host Rust has finished.
+pub(crate) fn hostcall<F: FnOnce() -> T, T: Copy>(f: F) -> T {
+    let frame = sys::current_trap_frame();
+    if frame.is_null() || !unsafe { (*frame).active.swap(false, Ordering::SeqCst) } {
+        return f();
+    }
+    let result = f(); // callbacks catch Rust panics before leaving this scope
+    unsafe {
+        if (*frame).deadline.is_some_and(|d| Instant::now() >= d) {
+            (*frame).trap_kind.store(TrapKind::Timeout as u32, Ordering::SeqCst);
+            sys::siglongjmp(&mut (*frame).jmp_buf, 1);
+        }
+        (*frame).active.store(true, Ordering::SeqCst);
+    }
+    result
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -40,7 +193,6 @@ extern "C" {
     fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
     fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-    fn close(fd: i32) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
 }
@@ -709,8 +861,87 @@ pub(crate) const ISO_FLAG_SANDBOX_APPLIED: u8 = 1 << 0;
 pub(crate) const ISO_FLAG_FDS_CLOSED: u8 = 1 << 1;
 pub(crate) const ISO_FLAG_RLIMITS_APPLIED: u8 = 1 << 2;
 
+/// The child has no Core hostcall state. Reject an attempted callback explicitly
+/// instead of passing a null context and blaming the resulting SEGV on its code.
+pub(crate) fn isolated_host_ctx(pipe_fd: i32) -> super::HostCtx {
+    use crate::hostcall::HOSTCALL_ABI_VERSION;
+    super::HostCtx {
+        user_data: pipe_fd as usize as *mut c_void,
+        hostcall_table: (&ISOLATED_HOSTCALL_TABLE as *const crate::hostcall::HostcallTable).cast(),
+        flags: u64::from(HOSTCALL_ABI_VERSION),
+    }
+}
+
+unsafe fn reject_isolated_hostcall(data: *mut c_void) -> ! {
+    raw_write_all(data as usize as i32, &encode_isolated_setup_err_header(5, 0));
+    sys::raw_sys_exit(0)
+}
+
+extern "C" fn reject_log(data: *mut c_void, _: u32, _: *const u8, _: usize) -> i64 {
+    unsafe { reject_isolated_hostcall(data) }
+}
+extern "C" fn reject_metric(data: *mut c_void, _: u32, _: i64) -> i64 {
+    unsafe { reject_isolated_hostcall(data) }
+}
+extern "C" fn reject_generation(data: *mut c_void) -> u64 {
+    unsafe { reject_isolated_hostcall(data) }
+}
+
+static ISOLATED_HOSTCALL_TABLE: crate::hostcall::HostcallTable = crate::hostcall::HostcallTable {
+    abi_version: crate::hostcall::HOSTCALL_ABI_VERSION,
+    table_size: std::mem::size_of::<crate::hostcall::HostcallTable>() as u32,
+    log_bytes: reject_log,
+    record_metric: reject_metric,
+    get_generation: reject_generation,
+};
+
 const SIGKILL_POSIX: i32 = 9;
 const WNOHANG_POSIX: i32 = 1;
+
+struct IsolatedChild {
+    pid: i32,
+    pipe: Option<OwnedFd>,
+}
+
+impl IsolatedChild {
+    fn reap(&mut self, options: i32) -> Result<Option<i32>, PalError> {
+        loop {
+            let mut status = 0;
+            let r = unsafe { waitpid(self.pid, &mut status, options) };
+            if r == self.pid {
+                self.pid = 0;
+                return Ok(Some(status));
+            }
+            if r == 0 {
+                return Ok(None);
+            }
+            let errno = sys::last_errno();
+            if errno == sys::EINTR {
+                continue;
+            }
+            // ECHILD: ownership is gone; never signal a potentially reused PID.
+            if errno == 10 {
+                self.pid = 0;
+            }
+            return Err(PalError::OsError {
+                op: "waitpid(isolated_call)",
+                errno,
+            });
+        }
+    }
+}
+
+impl Drop for IsolatedChild {
+    fn drop(&mut self) {
+        drop(self.pipe.take());
+        if self.pid > 0 {
+            unsafe {
+                kill(self.pid, SIGKILL_POSIX);
+            }
+            let _ = self.reap(0);
+        }
+    }
+}
 
 /// Async-signal-safe raw write loop for child worker -> parent pipe.
 pub(crate) unsafe fn raw_write_all(fd: i32, buf: &[u8]) {
@@ -776,15 +1007,11 @@ pub(crate) fn isolated_parent_wait(
     cfg: &IsolatedCallConfig,
     sandbox_mechanism: &'static str,
 ) -> Result<Result<IsolatedCallOutcome, TrapInfo>, PalError> {
-    if let Err(e) = set_nonblocking(pipe_rd) {
-        unsafe {
-            let _ = close(pipe_rd);
-            let _ = kill(child_pid, SIGKILL_POSIX);
-            let mut st = 0;
-            let _ = waitpid(child_pid, &mut st, 0);
-        }
-        return Err(e);
-    }
+    let mut child = IsolatedChild {
+        pid: child_pid,
+        pipe: Some(unsafe { OwnedFd::from_raw_fd(pipe_rd) }),
+    };
+    set_nonblocking(pipe_rd)?;
 
     let max_frame = ISOLATED_HEADER_LEN.saturating_add(effective_out_cap);
     let mut buf = Vec::with_capacity(ISOLATED_HEADER_LEN.min(max_frame));
@@ -818,12 +1045,6 @@ pub(crate) fn isolated_parent_wait(
             if err == sys::EINTR {
                 continue;
             }
-            unsafe {
-                let _ = close(pipe_rd);
-                let _ = kill(child_pid, SIGKILL_POSIX);
-                let mut st = 0;
-                let _ = waitpid(child_pid, &mut st, 0);
-            }
             return Err(PalError::OsError {
                 op: "poll(isolated_call)",
                 errno: err,
@@ -841,16 +1062,8 @@ pub(crate) fn isolated_parent_wait(
         }
     }
 
-    unsafe {
-        let _ = close(pipe_rd);
-    }
-
-    let mut wstatus: i32 = 0;
+    drop(child.pipe.take());
     if timed_out {
-        unsafe {
-            let _ = kill(child_pid, SIGKILL_POSIX);
-            let _ = waitpid(child_pid, &mut wstatus, 0);
-        }
         return Ok(Err(TrapInfo {
             kind: TrapKind::Timeout,
             fault_addr: 0,
@@ -858,28 +1071,20 @@ pub(crate) fn isolated_parent_wait(
         }));
     }
 
-    // Reap child cleanly (with brief fallback kill if it lingered past pipe EOF).
+    // Bound reaping even if a guest closes its result descriptor then loops.
     let reap_deadline = Instant::now() + Duration::from_millis(200);
-    loop {
-        let r = unsafe { waitpid(child_pid, &mut wstatus, WNOHANG_POSIX) };
-        if r == child_pid {
-            break;
-        }
-        if r < 0 {
-            if sys::last_errno() == sys::EINTR {
-                continue;
-            }
-            break;
+    let wstatus = loop {
+        if let Some(status) = child.reap(WNOHANG_POSIX)? {
+            break status;
         }
         if Instant::now() >= reap_deadline {
             unsafe {
-                let _ = kill(child_pid, SIGKILL_POSIX);
-                let _ = waitpid(child_pid, &mut wstatus, 0);
+                kill(child.pid, SIGKILL_POSIX);
             }
-            break;
+            break child.reap(0)?.expect("blocking wait reaps child");
         }
         std::thread::sleep(Duration::from_millis(2));
-    }
+    };
 
     if buf.len() < ISOLATED_HEADER_LEN {
         // Child was killed by kernel before writing a frame (e.g., Linux SECCOMP_MODE_STRICT
@@ -942,6 +1147,9 @@ pub(crate) fn isolated_parent_wait(
         }
         ISOLATED_TAG_SETUP_ERR => {
             let step = buf[1];
+            if step == 5 {
+                return Err(PalError::InvalidArgument("hostcalls unsupported in isolated worker"));
+            }
             let errno = i32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
             let op = match step {
                 1 => "isolated_mmap_code",
@@ -955,5 +1163,41 @@ pub(crate) fn isolated_parent_wait(
         _ => Err(PalError::Io(format!(
             "isolated worker returned unknown wire tag {tag}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+    use std::os::fd::IntoRawFd;
+    extern "C" { fn fork() -> i32; fn pause() -> i32; fn close(fd: i32) -> i32; }
+
+    #[test]
+    fn isolated_parent_read_error_cleans_up_child_and_pipe() {
+        // Descriptor numbers can be reused by other test threads immediately
+        // after close. Observe EBADF/ECHILD in a dedicated single-test process.
+        if !probe_child("pal::posix_common::isolation_tests::isolated_parent_read_error_cleans_up_child_and_pipe", |_| None) {
+            return;
+        }
+        let fd = File::open(std::env::temp_dir()).unwrap().into_raw_fd();
+        let pid = unsafe { fork() };
+        assert!(pid >= 0);
+        if pid == 0 { loop { unsafe { pause(); } } }
+        let result = isolated_parent_wait(pid, fd, 0, &IsolatedCallConfig::default(), "test");
+        // Observe both resources even before asserting the original error, so a
+        // failing pre-fix test cleans up its deliberately created probe child.
+        let fd_closed = unsafe { fcntl(fd, sys::F_GETFL) } < 0;
+        let mut status = 0;
+        let reaped = unsafe { waitpid(pid, &mut status, WNOHANG_POSIX) } == -1;
+        if !fd_closed { unsafe { close(fd); } }
+        if !reaped { unsafe { kill(pid, SIGKILL_POSIX); waitpid(pid, &mut status, 0); } }
+        assert!(matches!(result, Err(PalError::OsError { op: "read", .. })), "{result:?}");
+        assert!(fd_closed, "read error must close owned descriptor");
+        assert!(reaped, "read error must kill and reap child");
+    }
+
+    #[test]
+    fn isolated_sigxcpu_is_timeout() {
+        assert_eq!(sys::signal_to_trap_kind(24), TrapKind::Timeout);
     }
 }

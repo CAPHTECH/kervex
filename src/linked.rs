@@ -297,7 +297,6 @@ struct LoadedModule {
     base_addr: usize,
     exports: BTreeMap<String, usize>,
     sha256: String,
-    raw_bytes: Vec<u8>,
     region: CodeRegion,
 }
 
@@ -305,7 +304,6 @@ struct LoadedModule {
 /// fixed-address import table and live per-module `W^X` hot-swap support.
 pub struct LinkedAssembly {
     import_table: DataRegion,
-    imports: BTreeMap<u16, String>,
     modules: Vec<LoadedModule>,
 }
 
@@ -472,7 +470,6 @@ impl LinkedAssembly {
                 base_addr,
                 exports: spec.exports.clone(),
                 sha256,
-                raw_bytes: bytes,
                 region,
             });
         }
@@ -486,13 +483,12 @@ impl LinkedAssembly {
 
         Ok(Self {
             import_table,
-            imports: manifest.imports.clone(),
             modules: loaded_modules,
         })
     }
 
-    /// Replace ONLY `module_name`'s `W^X` `CodeRegion` in place and refresh the read-only
-    /// import table (`unseal_rw` -> rewrite -> `seal_ro`), leaving all other modules untouched.
+    /// Replace ONLY `module_name`'s `W^X` region at its fixed address. Import addresses
+    /// remain unchanged. A destructive mapping failure permanently disables the assembly.
     ///
     /// Returns the new module's lowercase SHA-256 hex digest.
     pub fn hot_swap_module(
@@ -500,6 +496,7 @@ impl LinkedAssembly {
         module_name: &str,
         new_bytes: &[u8],
     ) -> Result<String, LinkedError> {
+        self.ensure_executable()?;
         let mod_idx = self
             .modules
             .iter()
@@ -528,60 +525,25 @@ impl LinkedAssembly {
         }
 
         let base_addr = self.modules[mod_idx].base_addr;
-        let old_bytes = self.modules[mod_idx].raw_bytes.clone();
 
         // Free old mapping at `base_addr` before re-mapping at the same fixed address.
         self.modules[mod_idx].region.free()?;
 
-        let remap_result = (|| -> Result<CodeRegion, PalError> {
-            let mut region = CodeRegion::alloc_rw(base_addr, new_bytes.len())?;
-            region.write(0, new_bytes)?;
-            region.seal_rx()?;
-            Ok(region)
-        })();
-
-        match remap_result {
-            Ok(new_region) => {
-                let new_sha = sha256_hex(new_bytes);
-                self.modules[mod_idx].region = new_region;
-                self.modules[mod_idx].raw_bytes = new_bytes.to_vec();
-                self.modules[mod_idx].sha256 = new_sha.clone();
-
-                // Controlled import table refresh (`unseal_rw` -> rewrite -> `seal_ro`).
-                self.refresh_import_table()?;
-                Ok(new_sha)
-            }
-            Err(err) => {
-                // Best-effort restore of previous module bytes so the assembly stays intact.
-                if let Ok(mut restored) = CodeRegion::alloc_rw(base_addr, old_bytes.len()) {
-                    if restored.write(0, &old_bytes).is_ok() && restored.seal_rx().is_ok() {
-                        self.modules[mod_idx].region = restored;
-                    }
-                }
-                Err(LinkedError::Pal(err))
-            }
-        }
+        let mut region = CodeRegion::alloc_rw(base_addr, new_bytes.len())?;
+        region.write(0, new_bytes)?;
+        region.seal_rx()?;
+        let sha = sha256_hex(new_bytes);
+        self.modules[mod_idx].region = region;
+        self.modules[mod_idx].sha256 = sha.clone();
+        Ok(sha)
     }
 
-    fn refresh_import_table(&mut self) -> Result<(), LinkedError> {
-        let mut updates = Vec::with_capacity(self.imports.len());
-        for (&slot_idx, target_sym) in &self.imports {
-            let addr = self.entry_addr(target_sym)?;
-            updates.push(((slot_idx as usize) * 8, addr));
-        }
-
-        self.import_table.unseal_rw()?;
-        let write_res = (|| -> Result<(), PalError> {
-            for (byte_off, addr) in updates {
-                self.import_table
-                    .write(byte_off, &(addr as u64).to_le_bytes())?;
-            }
+    fn ensure_executable(&self) -> Result<(), LinkedError> {
+        if self.modules.iter().all(|m| m.region.is_executable()) {
             Ok(())
-        })();
-        let seal_res = self.import_table.seal_ro();
-        write_res?;
-        seal_res?;
-        Ok(())
+        } else {
+            Err(LinkedError::Pal(PalError::NotExecutable))
+        }
     }
 
     /// Invoke a `bv64 -> bv64` entry symbol (`unsafe extern "C" fn(u64) -> u64`) under
@@ -651,6 +613,7 @@ impl LinkedAssembly {
 
     /// Resolve a `"module.symbol"` qualified name to its sealed executable address.
     pub fn entry_addr(&self, symbol: &str) -> Result<usize, LinkedError> {
+        self.ensure_executable()?;
         let (mod_name, sym_name) = split_qualified_symbol(symbol)?;
         let module = self
             .modules
@@ -902,6 +865,23 @@ mod tests {
     }
 
     #[test]
+    fn failed_destructive_remap_permanently_rejects_every_entry_path() {
+        let _guard = LINKED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let manifest = parse_link_manifest(&PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("slots/linked_pipeline/link.{}.toml", std::env::consts::ARCH))).unwrap();
+        let mut assembly = LinkedAssembly::load_from_manifest(&manifest, &BTreeMap::new()).unwrap();
+        let base = assembly.module_base_addr("transform").unwrap();
+        // Occupy the second page: old single-page mapping fits, replacement cannot.
+        let _obstacle = CodeRegion::alloc_rw(base + pal::page_size(), pal::page_size()).unwrap();
+        let bytes = vec![0; pal::page_size() + 1];
+        assert!(assembly.hot_swap_module("transform", &bytes).is_err());
+        assert!(matches!(assembly.entry_addr("main.run"), Err(LinkedError::Pal(PalError::NotExecutable))));
+        assert!(matches!(assembly.call_u64_1("main.run", 1, 100), Err(LinkedError::Pal(PalError::NotExecutable))));
+        assert!(matches!(unsafe { assembly.call_slot_entry("main.run", std::ptr::null_mut(), &[], &mut [], 100) }, Err(LinkedError::Pal(PalError::NotExecutable))));
+        assert!(assembly.hot_swap_module("transform", &native_transform_x2()).is_err(), "unusable assembly cannot be revived");
+    }
+
+    #[test]
     fn test_linked_assembly_native_exec_hot_swap_and_trap() {
         let _guard = LINKED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -939,6 +919,8 @@ mod tests {
         let mut assembly =
             LinkedAssembly::load_from_manifest(&manifest, &overrides).expect("load linked assembly");
         assert_eq!(assembly.import_table_addr(), default_import_table_addr());
+        let imports_before = assembly.import_table.as_slice().to_vec();
+        assert!(matches!(LinkedAssembly::load_from_manifest(&manifest, &overrides), Err(LinkedError::Pal(PalError::FixedPlacementFailed { .. }))));
 
         let main_sha_before = assembly.module_sha256("main").unwrap().to_string();
         let xform_sha_v1 = assembly.module_sha256("transform").unwrap().to_string();
@@ -955,6 +937,8 @@ mod tests {
             .expect("hot_swap_module transform v2");
         assert_ne!(xform_sha_v2, xform_sha_v1);
         assert_eq!(assembly.module_sha256("main"), Some(main_sha_before.as_str()));
+        assert_eq!(assembly.import_table.as_slice(), imports_before);
+        assert!(!assembly.import_table.is_writable());
 
         // Now `main.run(20)` computes 3 * 20 + 1 = 61!
         let r2 = assembly

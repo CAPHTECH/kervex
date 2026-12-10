@@ -547,6 +547,8 @@ impl TrustedCore {
         out_cap: usize,
         cfg: &IsolatedCallConfig,
     ) -> Result<IsolatedCallOutcome, CoreError> {
+        cfg.validate()
+            .map_err(|e| CoreError::Slot(SlotError::Pal(e)))?;
         let active_gen = self.slots.active_generation(slot_id)?;
         let Some(code_bytes) = active_gen.raw_bytes() else {
             // Safe-mode baseline (gen-0) is a Trusted Core function, not raw untrusted code.
@@ -554,7 +556,9 @@ impl TrustedCore {
             let mut buf = vec![0u8; out_cap.min(cfg.max_output_bytes)];
             let status = self
                 .slots
-                .dispatch(slot_id, &mut ctx, input, &mut buf, cfg.timeout_ms)
+                .dispatch_snapshot(
+                    slot_id, active_gen, &mut ctx, (input, &mut buf), cfg.timeout_ms,
+                )
                 .map_err(CoreError::Dispatch)?;
             let out_len = if status > 0 {
                 (status as usize).min(buf.len())
@@ -599,12 +603,14 @@ impl TrustedCore {
         out_buf: &mut [u8],
         timeout_ms: u64,
     ) -> Result<(i64, HostcallContext), CoreError> {
-        let status = self.slots.slot_status(slot_id)?;
-        let mut hc = HostcallContext::new(status.active_generation.as_u64());
+        let generation = self.slots.active_generation(slot_id)?;
+        let mut hc = HostcallContext::new(generation.id.as_u64());
         let mut host_ctx = hc.as_host_ctx();
         let ret = self
             .slots
-            .dispatch(slot_id, &mut host_ctx, input, out_buf, timeout_ms)
+            .dispatch_snapshot(
+                slot_id, generation, &mut host_ctx, (input, out_buf), timeout_ms,
+            )
             .map_err(CoreError::Dispatch)?;
         Ok((ret, hc))
     }

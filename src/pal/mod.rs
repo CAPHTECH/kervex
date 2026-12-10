@@ -32,6 +32,7 @@ compile_error!("Kervex PAL currently supports only macos-aarch64 and linux-x86_6
 mod posix_common;
 
 pub use posix_common::PalChild;
+pub(crate) use posix_common::hostcall as run_hostcall;
 
 #[allow(dead_code)]
 pub(crate) const REGION_FLAG_GUARDED: i32 = 1 << 0;
@@ -578,7 +579,7 @@ impl fmt::Display for TrapInfo {
 /// Configuration for OS-isolated worker execution via [`trap::isolated_call`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IsolatedCallConfig {
-    /// Parent wall-clock watchdog timeout in milliseconds (`0` disables timeout).
+    /// Required nonzero parent wall-clock watchdog timeout in milliseconds.
     pub timeout_ms: u64,
     /// Hard `RLIMIT_CPU` budget in seconds applied inside the worker child.
     pub cpu_limit_secs: u64,
@@ -587,6 +588,15 @@ pub struct IsolatedCallConfig {
     /// Fail closed (`Err(PalError)`) if the OS sandbox (`sandbox_init` / `SECCOMP_MODE_STRICT`)
     /// cannot be applied (for example when already nested inside an outer Seatbelt sandbox).
     pub require_sandbox: bool,
+}
+
+impl IsolatedCallConfig {
+    pub(crate) fn validate(&self) -> Result<(), PalError> {
+        if self.timeout_ms == 0 {
+            return Err(PalError::InvalidArgument("isolated_call requires a nonzero timeout"));
+        }
+        Ok(())
+    }
 }
 
 impl Default for IsolatedCallConfig {
@@ -629,16 +639,22 @@ pub mod trap {
     /// and optional watchdog timeout (`timeout_ms > 0`) containment.
     ///
     /// On trap or timeout, recovers cleanly via `siglongjmp` without terminating the
-    /// Trusted Core and returns `Err(TrapInfo)`.
+    /// guest's caller and returns `Err(TrapInfo)`. Rust panic unwinding disarms the
+    /// frame, stops its watchdog, and restores enclosing TLS before freeing it.
+    ///
+    /// Longjmp skips guest-side Rust destructors: the protected body must not own
+    /// allocations/locks requiring cleanup. This is not a general Rust exception
+    /// boundary or memory sandbox. A signal between `f` returning and the separate
+    /// disarm instruction can still discard a successful result as Timeout.
     pub fn trap_run<F, T>(timeout_ms: u64, f: F) -> Result<T, TrapInfo>
     where
         F: FnOnce() -> T,
     {
-        sys::trap_run(timeout_ms, f)
+        super::posix_common::trap_run(timeout_ms, f)
     }
 
     /// Execute raw peripheral machine code inside an OS-isolated forked worker child
-    /// (closed FDs, scrubbed env, rlimits, `SA_ONSTACK` trap handler, and Seatbelt
+    /// (attempted FD closure, removed environment enumeration, rlimits, trap handler, and Seatbelt
     /// deny-default on `macos-aarch64` or `SECCOMP_MODE_STRICT` on `linux-x86_64`).
     ///
     /// - `Ok(Ok(outcome))`: peripheral returned cleanly with `status`, `output`, and `isolation`.
@@ -647,12 +663,19 @@ pub mod trap {
     ///   the Trusted Core process.
     /// - `Err(pal_err)`: worker setup failed (or `cfg.require_sandbox` was requested and the
     ///   OS sandbox could not be entered).
+    ///
+    /// `cfg.timeout_ms` must be nonzero. Workers inherit Core memory: this is fault
+    /// containment, not confidentiality, and environment removal is not erasure.
+    /// Hostcall attempts are explicitly rejected with an error, without rollback.
+    /// macOS Seatbelt setup after multithreaded fork can still deadlock; the parent
+    /// deadline bounds waiting but cannot distinguish setup hangs from guest timeouts.
     pub fn isolated_call(
         code_bytes: &[u8],
         input: &[u8],
         out_cap: usize,
         cfg: &IsolatedCallConfig,
     ) -> Result<Result<IsolatedCallOutcome, TrapInfo>, PalError> {
+        cfg.validate()?;
         sys::isolated_call(code_bytes, input, out_cap, cfg)
     }
 }
@@ -822,8 +845,8 @@ pub mod tty {
         sys::is_stdin_tty()
     }
 
-    /// RAII guard that disables `ICANON` and `ECHO` (keeping `ISIG` enabled so Ctrl-C
-    /// works normally, with `VMIN = 1`, `VTIME = 0`) and unconditionally restores the
+    /// RAII guard that disables `ICANON`, `ECHO`, and `ISIG` (control bytes such as
+    /// Ctrl-C reach the line reader, with `VMIN = 1`, `VTIME = 0`) and restores the
     /// saved `termios` state on [`Drop`].
     #[derive(Debug)]
     pub struct RawModeGuard {
@@ -1107,6 +1130,27 @@ mod tests {
     }
 
     #[test]
+    fn trap_panic_restores_tls_and_stops_watchdog() {
+        // Inspect the pointer, never dereference the pre-fix dangling frame.
+        let panic = std::panic::catch_unwind(|| trap::trap_run(10_000, || panic!("probe")));
+        assert!(panic.is_err());
+        assert!(sys::current_trap_frame().is_null(), "panic must restore TLS");
+        assert_eq!(trap::trap_run(100, || 7), Ok(7));
+    }
+
+    #[test]
+    fn nested_trap_panic_restores_outer_frame() {
+        assert_eq!(trap::trap_run(0, || {
+            let outer = sys::current_trap_frame();
+            let panic = std::panic::catch_unwind(|| trap::trap_run(100, || panic!("inner")));
+            assert!(panic.is_err());
+            assert_eq!(sys::current_trap_frame(), outer);
+            9
+        }), Ok(9));
+        assert!(sys::current_trap_frame().is_null());
+    }
+
+    #[test]
     fn test_pal_proc_env_isolation_bounds_and_timeout() {
         // Ambient secret should NOT leak to child when not allowlisted.
         std::env::set_var("KERVEX_TEST_SECRET_ENV", "supersecret");
@@ -1239,6 +1283,54 @@ mod tests {
         let guard = tty::enter_raw_mode().expect("enter_raw_mode");
         assert_eq!(guard.is_some(), tty::is_stdin_tty());
         drop(guard);
+    }
+
+    #[test]
+    fn raw_mode_clears_isig_and_restores_original_termios() {
+        use std::os::fd::FromRawFd;
+        extern "C" {
+            fn openpty(master: *mut i32, slave: *mut i32, name: *mut u8,
+                term: *const c_void, size: *const c_void) -> i32;
+            fn tcgetattr(fd: i32, term: *mut sys::Termios) -> i32;
+        }
+        if !posix_common::probe_child("pal::tests::raw_mode_clears_isig_and_restores_original_termios", |command| {
+            let (mut master, mut slave) = (-1, -1);
+            assert_eq!(unsafe { openpty(&mut master, &mut slave, ptr::null_mut(), ptr::null(), ptr::null()) }, 0);
+            let master = unsafe { std::fs::File::from_raw_fd(master) };
+            let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+            command.stdin(slave);
+            Some(master)
+        }) {
+            return;
+        }
+        let read = || {
+            let mut value = std::mem::MaybeUninit::<sys::Termios>::uninit();
+            assert_eq!(unsafe { tcgetattr(0, value.as_mut_ptr()) }, 0);
+            unsafe { value.assume_init() }
+        };
+        let before = read();
+        let guard = tty::enter_raw_mode().unwrap().unwrap();
+        let raw = read();
+        #[cfg(target_os = "macos")]
+        let mask = 0x188;
+        #[cfg(target_os = "linux")]
+        let mask = 0xb;
+        assert_eq!(raw.c_lflag & mask, 0, "ISIG/ICANON/ECHO must all be clear");
+        drop(guard);
+        let restored = read();
+        // Darwin sets kernel-managed PENDIN when restoring canonical mode; it
+        // describes reprocessing pending input, not a changed user raw-mode flag.
+        #[cfg(target_os = "macos")]
+        let kernel_pending = 0x2000_0000;
+        #[cfg(target_os = "linux")]
+        let kernel_pending = 0;
+        assert_eq!(restored.c_lflag & !kernel_pending, before.c_lflag & !kernel_pending);
+        assert_eq!(restored.c_iflag, before.c_iflag);
+        assert_eq!(restored.c_oflag, before.c_oflag);
+        assert_eq!(restored.c_cflag, before.c_cflag);
+        assert_eq!(restored.c_cc, before.c_cc);
+        assert_eq!(restored.c_ispeed, before.c_ispeed);
+        assert_eq!(restored.c_ospeed, before.c_ospeed);
     }
 
     #[test]

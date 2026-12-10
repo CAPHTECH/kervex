@@ -11,20 +11,18 @@
 //!   glibc `__sigsetjmp`/`siglongjmp` + per-thread watchdog via `pthread_kill(..., SIGUSR2)`.
 //! - `pal_fs`: `fsync(fd)` on data file and parent directory.
 
-use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_void, CString};
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{compiler_fence, AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Once};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::sync::atomic::{compiler_fence, AtomicI32, AtomicU32, Ordering};
+use std::sync::Once;
+use super::posix_common::TrapFrame;
 
 use super::posix_common::{
     encode_isolated_ok_header, encode_isolated_setup_err_header, encode_isolated_trap_header,
-    isolated_parent_wait, raw_write_all, ISO_FLAG_FDS_CLOSED, ISO_FLAG_RLIMITS_APPLIED,
+    isolated_parent_wait, isolated_host_ctx, raw_write_all, ISO_FLAG_FDS_CLOSED, ISO_FLAG_RLIMITS_APPLIED,
     ISO_FLAG_SANDBOX_APPLIED,
 };
 use super::{
@@ -54,8 +52,6 @@ pub const F_SETFL: i32 = 4;
 pub const O_NONBLOCK: i32 = 0x800;
 pub type NfdsT = u64;
 
-const F_SETFD: i32 = 2;
-const FD_CLOEXEC: i32 = 1;
 const O_RDONLY: i32 = 0;
 const O_DIRECTORY: i32 = 0x1_0000;
 const O_CLOEXEC: i32 = 0x8_0000;
@@ -68,7 +64,6 @@ const RLIMIT_NOFILE: i32 = 7;
 const PR_SET_SECCOMP: i32 = 22;
 const PR_SET_NO_NEW_PRIVS: i32 = 38;
 const SECCOMP_MODE_STRICT: usize = 1;
-const SC_OPEN_MAX: i32 = 4;
 
 const TTY_ICANON: u32 = 0x2;
 const TTY_ECHO: u32 = 0x8;
@@ -91,7 +86,7 @@ const SIGTRAP: i32 = 5;
 const SIGBUS: i32 = 7;
 const SIGFPE: i32 = 8;
 const SIGSEGV: i32 = 11;
-const SIGUSR2: i32 = 12;
+pub(crate) const SIGUSR2: i32 = 12;
 const SIGALRM: i32 = 14;
 const SIGSYS: i32 = 31;
 
@@ -170,13 +165,14 @@ extern "C" {
     fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
     fn munmap(addr: *mut c_void, len: usize) -> i32;
 
+    #[cfg(test)]
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn fsync(fd: i32) -> i32;
     fn open(path: *const c_char, oflag: i32, ...) -> i32;
     fn close(fd: i32) -> i32;
-    fn pipe(fds: *mut i32) -> i32;
+    fn pipe2(fds: *mut i32, flags: i32) -> i32;
     fn fork() -> i32;
-    fn sysconf(name: i32) -> isize;
+    fn syscall(number: isize, ...) -> isize;
     fn setrlimit(resource: i32, rlp: *const RLimit) -> i32;
     fn clearenv() -> i32;
     fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
@@ -186,11 +182,12 @@ extern "C" {
 
     fn sigaction(sig: i32, act: *const SigAction, oact: *mut SigAction) -> i32;
     fn sigaltstack(ss: *const StackT, oss: *mut StackT) -> i32;
-    fn __sigsetjmp(env: *mut SigJmpBuf, savemask: i32) -> i32;
-    fn siglongjmp(env: *mut SigJmpBuf, val: i32) -> !;
+    #[link_name = "__sigsetjmp"]
+    pub(crate) fn sigsetjmp(env: *mut SigJmpBuf, savemask: i32) -> i32;
+    pub(crate) fn siglongjmp(env: *mut SigJmpBuf, val: i32) -> !;
 
-    fn pthread_self() -> PthreadT;
-    fn pthread_kill(thread: PthreadT, sig: i32) -> i32;
+    pub(crate) fn pthread_self() -> PthreadT;
+    pub(crate) fn pthread_kill(thread: PthreadT, sig: i32) -> i32;
     fn pthread_key_create(
         key: *mut PthreadKey,
         destructor: Option<unsafe extern "C" fn(*mut c_void)>,
@@ -555,14 +552,14 @@ pub unsafe fn abi_call_trampoline(
 static TRAP_INIT: Once = Once::new();
 static TRAP_TLS_KEY: AtomicU32 = AtomicU32::new(0);
 
-#[repr(C)]
-struct TrapFrame {
-    jmp_buf: SigJmpBuf,
-    active: AtomicBool,
-    trap_kind: AtomicU32,
-    fault_addr: AtomicUsize,
-    fault_pc: AtomicUsize,
-    prev: *mut TrapFrame,
+pub(crate) fn current_trap_frame() -> *mut TrapFrame {
+    if !TRAP_INIT.is_completed() { return ptr::null_mut(); }
+    unsafe { pthread_getspecific(TRAP_TLS_KEY.load(Ordering::Acquire)) as *mut TrapFrame }
+}
+
+pub(crate) unsafe fn set_trap_frame(frame: *mut TrapFrame) {
+    let rc = pthread_setspecific(TRAP_TLS_KEY.load(Ordering::Acquire), frame.cast());
+    assert_eq!(rc, 0, "pthread_setspecific failed");
 }
 
 struct AltStackGuard {
@@ -616,7 +613,7 @@ pub(crate) fn signal_to_trap_kind(sig: i32) -> TrapKind {
         SIGILL | SIGSYS => TrapKind::Ill,
         SIGFPE => TrapKind::Fpe,
         SIGTRAP => TrapKind::Trap,
-        SIGUSR2 | SIGALRM => TrapKind::Timeout,
+        SIGUSR2 | SIGALRM | 24 /* SIGXCPU */ => TrapKind::Timeout,
         _ => TrapKind::None,
     }
 }
@@ -678,7 +675,7 @@ unsafe extern "C" fn trap_signal_handler(
     let _ = sigaction(sig, &dfl, ptr::null_mut());
 }
 
-fn ensure_trap_runtime_initialized() {
+pub(crate) fn ensure_trap_runtime_initialized() {
     TRAP_INIT.call_once(|| {
         let mut key: PthreadKey = 0;
         let kr = unsafe { pthread_key_create(&mut key, None) };
@@ -699,126 +696,6 @@ fn ensure_trap_runtime_initialized() {
     });
 
     THREAD_ALT_STACK.with(|_| {});
-}
-
-#[inline(never)]
-unsafe fn invoke_trapped<F, T>(
-    frame: *mut TrapFrame,
-    timeout_ms: u64,
-    watchdog_state: &Arc<(Mutex<bool>, Condvar)>,
-    watchdog_handle: *mut Option<JoinHandle<()>>,
-    f_slot: *mut Option<F>,
-    out_slot: *mut MaybeUninit<T>,
-) where
-    F: FnOnce() -> T,
-{
-    if timeout_ms > 0 {
-        let target_tid = pthread_self();
-        let state = Arc::clone(watchdog_state);
-        let handle = thread::spawn(move || {
-            let (lock, cvar) = &*state;
-            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let (mut guard, _) = cvar
-                .wait_timeout_while(guard, Duration::from_millis(timeout_ms), |done| !*done)
-                .unwrap_or_else(|e| e.into_inner());
-            while !*guard {
-                drop(guard);
-                let _ = pthread_kill(target_tid, SIGUSR2);
-                let g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                let (g2, _) = cvar
-                    .wait_timeout_while(g, Duration::from_millis(5), |done| !*done)
-                    .unwrap_or_else(|e| e.into_inner());
-                guard = g2;
-            }
-        });
-        ptr::write_volatile(watchdog_handle, Some(handle));
-    }
-
-    (*frame).active.store(true, Ordering::SeqCst);
-    compiler_fence(Ordering::SeqCst);
-
-    let f = (*f_slot).take().expect("trapped closure present");
-    let val = f();
-
-    compiler_fence(Ordering::SeqCst);
-    (*frame).active.store(false, Ordering::SeqCst);
-    (*out_slot).write(val);
-}
-
-#[inline(never)]
-pub fn trap_run<F, T>(timeout_ms: u64, f: F) -> Result<T, TrapInfo>
-where
-    F: FnOnce() -> T,
-{
-    ensure_trap_runtime_initialized();
-
-    let key: PthreadKey = TRAP_TLS_KEY.load(Ordering::Acquire);
-    let prev = unsafe { pthread_getspecific(key) as *mut TrapFrame };
-
-    let mut frame = Box::new(TrapFrame {
-        jmp_buf: [0u64; 25],
-        active: AtomicBool::new(false),
-        trap_kind: AtomicU32::new(TrapKind::None as u32),
-        fault_addr: AtomicUsize::new(0),
-        fault_pc: AtomicUsize::new(0),
-        prev,
-    });
-    let frame_ptr: *mut TrapFrame = &mut *frame;
-
-    let watchdog_state = Arc::new((Mutex::new(false), Condvar::new()));
-    let watchdog_handle = UnsafeCell::new(None::<JoinHandle<()>>);
-    let mut f_slot = Some(f);
-    let mut out_slot = MaybeUninit::<T>::uninit();
-
-    unsafe {
-        let rc = pthread_setspecific(key, frame_ptr as *const c_void);
-        assert_eq!(rc, 0, "pthread_setspecific failed");
-    }
-
-    compiler_fence(Ordering::SeqCst);
-    let jumped = unsafe { __sigsetjmp(&mut (*frame_ptr).jmp_buf as *mut SigJmpBuf, 1) };
-    compiler_fence(Ordering::SeqCst);
-
-    if jumped == 0 {
-        unsafe {
-            invoke_trapped(
-                frame_ptr,
-                timeout_ms,
-                &watchdog_state,
-                watchdog_handle.get(),
-                &mut f_slot,
-                &mut out_slot,
-            );
-        }
-    }
-
-    unsafe {
-        (*frame_ptr).active.store(false, Ordering::SeqCst);
-        let _ = pthread_setspecific(key, (*frame_ptr).prev as *const c_void);
-    }
-
-    {
-        let (lock, cvar) = &*watchdog_state;
-        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *done = true;
-        cvar.notify_all();
-    }
-    if let Some(handle) = unsafe { (*watchdog_handle.get()).take() } {
-        let _ = handle.join();
-    }
-
-    if jumped == 0 {
-        Ok(unsafe { out_slot.assume_init() })
-    } else {
-        let kind = TrapKind::from_u32(frame.trap_kind.load(Ordering::SeqCst));
-        let fault_addr = frame.fault_addr.load(Ordering::SeqCst);
-        let fault_pc = frame.fault_pc.load(Ordering::SeqCst);
-        Err(TrapInfo {
-            kind,
-            fault_addr,
-            fault_pc,
-        })
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -867,7 +744,7 @@ static ISOLATED_CHILD_PIPE_FD: AtomicI32 = AtomicI32::new(-1);
 /// Raw Linux x86-64 `SYS_exit` (60) — required under `SECCOMP_MODE_STRICT` because
 /// glibc `_exit` invokes `exit_group` (231), which strict seccomp kills with SIGKILL.
 #[inline(always)]
-unsafe fn raw_sys_exit(code: usize) -> ! {
+pub(crate) unsafe fn raw_sys_exit(code: usize) -> ! {
     core::arch::asm!(
         "syscall",
         in("rax") 60usize,
@@ -893,13 +770,14 @@ unsafe extern "C" fn isolated_child_trap_handler(
 }
 
 unsafe fn child_close_fds_except(keep_fd: i32) -> bool {
-    let max_fd = sysconf(SC_OPEN_MAX).clamp(64, 4096) as i32;
-    for fd in 0..max_fd {
-        if fd != keep_fd {
-            let _ = close(fd);
-        }
-    }
-    true
+    // Linux >= 5.9, no capped loop or old-kernel fallback. Preserve only the pipe.
+    let below = keep_fd == 0 || close_fd_range(0, (keep_fd - 1) as u32);
+    let above = close_fd_range((keep_fd + 1) as u32, u32::MAX);
+    below && above
+}
+
+unsafe fn close_fd_range(first: u32, last: u32) -> bool {
+    syscall(436, first as usize, last as usize, 0usize) == 0
 }
 
 unsafe fn child_apply_rlimits(cpu_limit_secs: u64) -> bool {
@@ -939,19 +817,14 @@ pub fn isolated_call(
 
     let effective_out_cap = out_cap.min(cfg.max_output_bytes);
     let mut fds = [-1i32; 2];
-    if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+    if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
         return Err(PalError::OsError {
-            op: "pipe(isolated_call)",
+            op: "pipe2(isolated_call)",
             errno: last_errno(),
         });
     }
     let pipe_rd = fds[0];
     let pipe_wr = fds[1];
-
-    unsafe {
-        let _ = fcntl(pipe_rd, F_SETFD, FD_CLOEXEC);
-        let _ = fcntl(pipe_wr, F_SETFD, FD_CLOEXEC);
-    }
 
     let pid = unsafe { fork() };
     if pid < 0 {
@@ -1083,9 +956,10 @@ pub fn isolated_call(
             } else {
                 input.as_ptr()
             };
+            let mut host_ctx = isolated_host_ctx(pipe_wr);
             let status = abi_call_trampoline(
                 entry,
-                ptr::null_mut(),
+                &mut host_ctx,
                 in_ptr,
                 input.len(),
                 out_ptr,
@@ -1140,8 +1014,7 @@ pub(crate) fn tty_enter_raw_mode() -> Result<Option<Termios>, PalError> {
     }
     let orig = unsafe { orig.assume_init() };
     let mut raw = orig;
-    raw.c_lflag &= !(TTY_ICANON | TTY_ECHO);
-    raw.c_lflag |= TTY_ISIG;
+    raw.c_lflag &= !(TTY_ICANON | TTY_ECHO | TTY_ISIG);
     raw.c_cc[TTY_VMIN] = 1;
     raw.c_cc[TTY_VTIME] = 0;
 
@@ -1157,5 +1030,40 @@ pub(crate) fn tty_enter_raw_mode() -> Result<Option<Termios>, PalError> {
 pub(crate) fn tty_restore_mode(orig: &Termios) {
     unsafe {
         let _ = tcsetattr(0, TCSANOW, orig);
+    }
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    extern "C" { fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32; }
+
+    #[test]
+    fn linux_close_range_preserves_pipe_and_closes_high_fd() {
+        let mut fds = [-1; 2];
+        assert_eq!(unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) }, 0);
+        for fd in fds { assert_eq!(unsafe { fcntl(fd, 1) } & 1, 1, "pipe2 must set CLOEXEC atomically"); }
+        let high = unsafe { fcntl(fds[1], 1030, 8192) }; // F_DUPFD_CLOEXEC
+        assert!(high >= 8192);
+        let pid = unsafe { fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                let closed = child_close_fds_except(fds[1]);
+                let inaccessible = fcntl(high, 1) == -1 && last_errno() == 9;
+                raw_write_all(fds[1], &[u8::from(closed && inaccessible)]);
+                raw_sys_exit(0);
+            }
+        }
+        unsafe { close(high); close(fds[1]); }
+        let mut report = Vec::new();
+        unsafe { std::fs::File::from_raw_fd(fds[0]) }.read_to_end(&mut report).unwrap();
+        let mut status = 0;
+        assert_eq!(unsafe { waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0);
+        assert_eq!(report, [1]);
+        assert!(!unsafe { close_fd_range(10, 9) }, "failed syscall must not report closure success");
     }
 }
