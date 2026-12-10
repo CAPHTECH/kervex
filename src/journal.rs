@@ -92,6 +92,7 @@ pub(crate) fn append_sync_file(file: &mut File, path: &Path, bytes: &[u8]) -> io
 /// Lock files are never unlinked: doing so would create independent lock domains.
 pub(crate) struct FileLock {
     file: File,
+    owner_pid: u32,
 }
 
 impl FileLock {
@@ -105,7 +106,7 @@ impl FileLock {
                 std::fs::TryLockError::Error(err) => err,
             })?;
         }
-        Ok(Self { file })
+        Ok(Self { file, owner_pid: std::process::id() })
     }
 }
 
@@ -113,7 +114,9 @@ impl Drop for FileLock {
     fn drop(&mut self) {
         // CLOEXEC does not prevent fork inheritance. Release the lease when
         // this guard ends even if a child temporarily holds the description.
-        let _ = self.file.unlock();
+        if std::process::id() == self.owner_pid {
+            let _ = self.file.unlock();
+        }
     }
 }
 
@@ -1652,6 +1655,36 @@ mod tests {
         assert_eq!(status, 0);
         assert!(matches!(held, Err(ref err) if err.kind() == io::ErrorKind::WouldBlock));
         assert!(acquired.is_ok(), "the inherited copy outlived the lease's owner");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fork_child_dropping_inherited_guard_cannot_release_parent_lease() {
+        if !pal::probe_child("journal::tests::fork_child_dropping_inherited_guard_cannot_release_parent_lease", |_| None) {
+            return;
+        }
+        unsafe extern "C" {
+            fn fork() -> i32;
+            fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+            fn _exit(status: i32) -> !;
+        }
+        let dir = temp_dir("fork-lock-owner");
+        let path = dir.join("supervisor.lock");
+        let owner = FileLock::acquire(&path, false).unwrap();
+        let pid = unsafe { fork() };
+        if pid == 0 {
+            // Exercise the actual Rust destructor, then exit without unwinding other state.
+            drop(owner);
+            unsafe { _exit(0) }
+        }
+        assert!(pid > 0);
+        let mut status = 0;
+        assert_eq!(unsafe { waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0);
+        assert!(matches!(FileLock::acquire(&path, false), Err(ref err) if err.kind() == io::ErrorKind::WouldBlock),
+            "child drop unlocked the parent's live guard");
+        drop(owner);
+        assert!(FileLock::acquire(&path, false).is_ok());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
