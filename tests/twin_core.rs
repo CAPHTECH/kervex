@@ -1838,7 +1838,7 @@ fn upgrade_consumes_explicit_source_metadata_in_apply_and_preview() {
     let cargo = source.join("Cargo.toml");
     let invoke = |preview: bool, explicit: Option<&Path>| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_kervex"));
-        cmd.current_dir(tmp.path())
+        cmd.current_dir(&source)
             .arg("upgrade").arg("--no-ai").arg("--ledger").arg(&ledger)
             .arg("--seed-slots").arg(&seed_slots).arg("--user-slots").arg(&user_slots)
             .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test");
@@ -1852,12 +1852,17 @@ fn upgrade_consumes_explicit_source_metadata_in_apply_and_preview() {
         (&tmp.path().join("missing-source"), ""),
         (&source, "[package]\nname = \"fixture\"\n[workspace]\n"),
         (&source, "[package]\nname = \"fixture\"\nversion = \"not-semver\"\n[workspace]\n"),
+        (&source, "[package]\nname = \"fixture\"\ndescription = \"\"\"\nversion = \"8.9.1\"\n\"\"\"\n[workspace]\n"),
+        (&source, "[package]\nname = \"fixture\"\nversion = \"8.9.1\"\ndescription = '''\nambiguous after a real version\n'''\n[workspace]\n"),
+        (&source, "[package]\nname = \"fixture\"\nversion = \"8.9.1\"\nmetadata = {\nkey = \"value\"\n}\n[workspace]\n"),
+        (&PathBuf::new(), "[package]\nname = \"fixture\"\nversion = \"8.9.1\"\n[workspace]\n"),
     ] {
         std::fs::write(&cargo, contents).unwrap();
         for preview in [false, true] {
             let out = invoke(preview, Some(explicit));
             let diagnostic = String::from_utf8_lossy(&out.stderr);
-            if out.status.success() || !diagnostic.contains("Cargo.toml") || ready.exists()
+            let expected_error = if explicit.as_os_str().is_empty() { "--new-source path must not be empty" } else { "Cargo.toml" };
+            if out.status.success() || !diagnostic.contains(expected_error) || ready.exists()
                 || preflight.exists() || ledger.exists() || std::fs::read(&manifest).unwrap() != before
                 || std::fs::read_dir(&user_slots).unwrap().next().is_some()
             {
@@ -1869,8 +1874,15 @@ fn upgrade_consumes_explicit_source_metadata_in_apply_and_preview() {
             std::fs::write(&manifest, &before).unwrap();
         }
     }
-    std::fs::write(&cargo, "[package]\nname = \"fixture\"\nversion = \"8.9.1\" # project version\n[workspace]\n").unwrap();
-    for (preview, explicit, expected) in [(true, None, "binary"), (false, None, "binary"), (true, Some(source.as_path()), "8.9.1"), (false, Some(source.as_path()), "8.9.1")] {
+    for (preview, explicit, expected, version) in [
+        (true, None, "binary", "version = \"8.9.1\""),
+        (false, None, "binary", "version = \"8.9.1\""),
+        (true, Some(Path::new(".")), "0.0.0", "version = \"0.0.0\""),
+        (false, Some(Path::new(".")), "0.0.0", "version = \"0.0.0\""),
+        (true, Some(Path::new(".")), "8.9.1", "\"version\" = \"8.9.1\" # project version"),
+        (false, Some(Path::new(".")), "8.9.1", "\"version\" = \"8.9.1\" # project version"),
+    ] {
+        std::fs::write(&cargo, format!("[package]\nname = \"fixture\"\n{version}\n[workspace]\n")).unwrap();
         let out = invoke(preview, explicit);
         let text = String::from_utf8_lossy(&out.stdout);
         if !out.status.success() || !ready.exists() || !text.contains(&format!("Target Version: {expected}\n")) {
@@ -1882,6 +1894,71 @@ fn upgrade_consumes_explicit_source_metadata_in_apply_and_preview() {
     assert!(preflight.exists());
     assert_eq!(TwinSupervisor::open(&state).unwrap().status().pending_slot, Some(CoreSlot::B));
     assert_eq!(kervex::ledger::LedgerStore::open_or_create(&ledger).unwrap().load_ledger().unwrap().base_kervex_version, "8.9.1");
+}
+
+#[test]
+fn every_cli_path_option_rejects_explicit_empty_before_ready() {
+    let tmp = TempDirGuard::new("empty-cli-paths");
+    let ready = tmp.path().join("ready");
+    let cases: &[(&str, &[&str])] = &[
+        ("start", &["--home"]),
+        ("doctor", &["--home", "--slots-dir", "--source-dir", "--mukoz"]),
+        ("qualify", &["--store", "--mukoz"]),
+        ("gate-check", &["--suite", "--artifact", "--store", "--mukoz", "--policy", "--attest-sig", "--allowed-signers", "--signed-json"]),
+        ("promote", &["--suite", "--artifact", "--store", "--journal", "--mukoz", "--attest-sig", "--allowed-signers", "--signed-json"]),
+        ("rewrite", &["--suite", "--contract", "--binding", "--store", "--journal", "--work-dir", "--mukoz", "--policy"]),
+        ("run", &["--home", "--slots-dir", "--user-slots-dir", "--store", "--journal", "--work-dir", "--mukoz", "--source-dir", "--twin-state"]),
+        ("audit", &["--journal", "--twin-state", "--replay-store", "--artifact", "--mukoz", "--attest-sig", "--allowed-signers", "--signed-json"]),
+        ("export-bundle", &["--suite", "--artifact", "--journal", "--out"]),
+        ("verify-bundle", &["--bundle"]),
+        ("import-bundle", &["--bundle", "--slots-dir", "--name", "--store", "--mukoz"]),
+        ("run-linked", &["--link"]),
+        ("evolve-core", &["--source-dir", "--twin-state", "--work-dir", "--ledger", "--file"]),
+        ("upgrade", &["--home", "--twin-state", "--ledger", "--work-dir", "--new-bin", "--new-source", "--seed-slots", "--user-slots"]),
+        ("evolutions", &["--home", "--ledger"]),
+        ("slots", &["--home", "--slots-dir", "--user-slots-dir"]),
+    ];
+    let supervisor_cases: &[(&str, &[&str])] = &[
+        ("start", &["--home", "--state-dir", "--core-bin"]),
+        ("init", &["--state-dir", "--core-bin"]),
+        ("status", &["--state-dir"]),
+        ("stage", &["--state-dir", "--candidate", "--attest-sig", "--allowed-signers"]),
+        ("launch", &["--state-dir"]),
+        ("rollback", &["--state-dir"]),
+        ("journal", &["--state-dir"]),
+    ];
+    let mut failures = Vec::new();
+    for (binary, cases) in [(env!("CARGO_BIN_EXE_kervex"), cases), (env!("CARGO_BIN_EXE_kervex-supervisor"), supervisor_cases)] {
+        for (command, options) in cases {
+            for option in *options {
+                let mut cmd = Command::new(binary);
+                cmd.current_dir(tmp.path()).arg(command).arg(option).arg("")
+                    .env("KERVEX_HOME", tmp.path().join("home"))
+                    .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test");
+                if binary == env!("CARGO_BIN_EXE_kervex") && *command == "start" {
+                    cmd.arg("--no-supervisor");
+                }
+                // Keeps the pre-fix run nonmutating; must not mask the earlier empty path.
+                let out = cmd.arg("--round7-invalid-tail").output().unwrap();
+                let diagnostic = String::from_utf8_lossy(&out.stderr);
+                if out.status.code() != Some(2) || ready.exists() || !diagnostic.contains(&format!("{option} path must not be empty")) {
+                    failures.push((*command, *option, diagnostic.into_owned()));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "unvalidated path arguments: {failures:?}");
+    for value in ["", "transform="] {
+        let out = Command::new(env!("CARGO_BIN_EXE_kervex"))
+            .current_dir(tmp.path())
+            .args(["run-linked", "--module", value, "--round7-invalid-tail"])
+            .env("KERVEX_TWIN_READY_FILE", &ready)
+            .env("KERVEX_TWIN_TOKEN", "test")
+            .output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--module expects <name>=<file>"));
+        assert!(!ready.exists());
+    }
 }
 
 #[test]

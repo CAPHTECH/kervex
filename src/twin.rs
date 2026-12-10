@@ -38,6 +38,17 @@ pub const ENV_TWIN_READY_FILE: &str = "KERVEX_TWIN_READY_FILE";
 pub const ENV_TWIN_TOKEN: &str = "KERVEX_TWIN_TOKEN";
 pub const ENV_TWIN_STATE: &str = "KERVEX_TWIN_STATE";
 
+/// Read a supplied path in the supervisor or supervised CLI. An empty argument
+/// is not omission, and must not turn into a path relative to the current directory.
+pub fn next_cli_path<'a>(args: &'a [String], index: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *index += 1;
+    match args.get(*index).map(String::as_str) {
+        Some("") => Err(format!("{flag} path must not be empty")),
+        Some(path) => Ok(path),
+        None => Err(format!("missing value for {flag}")),
+    }
+}
+
 pub const DEFAULT_CORE_ATTESTATION_NAMESPACE: &str = "kervex-core-attestation";
 pub const DEFAULT_SELF_TEST_TIMEOUT_MS: u64 = 15_000;
 pub const DEFAULT_BOOT_TIMEOUT_MS: u64 = 5_000;

@@ -667,6 +667,7 @@ impl CoreEvolver {
                 "max_iterations must be >= 1".to_string(),
             ));
         }
+        require_source_path(&cfg.source_dir)?;
         // Fail fast if Twin Core state is not initialized.
         let _ = TwinSupervisor::open(&cfg.twin_state_dir)?;
         let prior_entries = cfg.ledger_dir.as_ref()
@@ -974,24 +975,14 @@ pub(crate) fn detect_default_developer_dir() -> Option<PathBuf> {
 pub(crate) fn read_package_version(source_dir: &Path) -> Result<String, EvolveError> {
     use crate::gate::json::{parse_json, JsonValue};
 
+    require_source_path(source_dir)?;
     let path = source_dir.join("Cargo.toml");
     let invalid = |message: &str| EvolveError::InvalidConfig(format!("{}: {message}", path.display()));
     let mut raw = String::new();
     open_regular(&path, false, false)
         .and_then(|mut file| file.read_to_string(&mut raw))
         .map_err(|e| invalid(&e.to_string()))?;
-    // Cargo can supply 0.0.0 for an omitted version. Provenance requires a declaration.
-    let mut package = false;
-    let declared = raw.lines().any(|line| {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if let Some(section) = line.strip_prefix('[').and_then(|line| line.strip_suffix(']')) {
-            package = section.trim() == "package";
-        }
-        package && line.split_once('=').is_some_and(|(key, _)| key.trim() == "version")
-    });
-    if !declared {
-        return Err(invalid("an explicit [package] version is required"));
-    }
+    require_package_version_declaration(&raw).map_err(invalid)?;
 
     let canonical = path.canonicalize().map_err(|e| invalid(&e.to_string()))?;
     let manifest = canonical.to_str().ok_or_else(|| invalid("manifest path is not UTF-8"))?;
@@ -1014,6 +1005,82 @@ pub(crate) fn read_package_version(source_dir: &Path) -> Result<String, EvolveEr
         .and_then(JsonValue::as_str)
         .map(str::to_owned)
         .ok_or_else(|| invalid("Cargo did not report a package version for this manifest"))
+}
+
+fn require_source_path(path: &Path) -> Result<(), EvolveError> {
+    if path.as_os_str().is_empty() {
+        return Err(EvolveError::InvalidConfig("source path must not be empty".into()));
+    }
+    Ok(())
+}
+
+// Admit only a direct version declaration in an unambiguous, single-line package
+// stanza. Cargo still validates the manifest and the version's TOML/SemVer syntax.
+fn require_package_version_declaration(raw: &str) -> Result<(), &'static str> {
+    const AMBIGUOUS: &str = "ambiguous TOML before or inside [package]; only understood single-line declarations are accepted";
+    let mut package = false;
+    let mut has_version = false;
+    for line in raw.lines() {
+        let line = single_line_toml(line).ok_or(AMBIGUOUS)?.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if package {
+                break;
+            }
+            package = matches!(section.trim(), "package" | "\"package\"" | "'package'");
+        } else if package {
+            let (key, value) = line.split_once('=').ok_or(AMBIGUOUS)?;
+            let key = key.trim();
+            let key = ['"', '\''].into_iter()
+                .find_map(|q| key.strip_prefix(q).and_then(|s| s.strip_suffix(q)))
+                .unwrap_or(key);
+            if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+                return Err(AMBIGUOUS);
+            }
+            if key == "version" {
+                let value = value.trim();
+                if has_version || value.len() < 2 || !value.starts_with('"') || !value.ends_with('"') {
+                    return Err("[package] version must be a single direct basic string");
+                }
+                has_version = true;
+            }
+        }
+    }
+    has_version.then_some(()).ok_or("an explicit [package] version is required")
+}
+
+// Reject rather than continue if a line could consume tokens on subsequent
+// lines, including before [package] where one could hide a fake table header.
+fn single_line_toml(line: &str) -> Option<&str> {
+    let mut chars = line.char_indices();
+    let mut quote = None;
+    let mut closing = Vec::new();
+    while let Some((i, ch)) = chars.next() {
+        if let Some(q) = quote {
+            if ch == '\\' && q == '"' {
+                chars.next()?;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '#' => return closing.is_empty().then_some(&line[..i]),
+            '"' | '\'' => {
+                if line[i + 1..].starts_with(if ch == '"' { "\"\"" } else { "''" }) {
+                    return None;
+                }
+                quote = Some(ch);
+            }
+            '[' => closing.push(']'),
+            '{' => closing.push('}'),
+            ']' | '}' if closing.pop() != Some(ch) => return None,
+            _ => {}
+        }
+    }
+    (quote.is_none() && closing.is_empty()).then_some(line)
 }
 
 pub(crate) fn snapshot_source_tree(source_dir: &Path, scratch_dir: &Path) -> Result<(), EvolveError> {

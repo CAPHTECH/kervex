@@ -16,7 +16,7 @@ use std::process::ExitCode;
 use kervex::journal::sha256_hex;
 use kervex::paths::{find_sibling_or_path_binary, resolve_home, KervexPaths};
 use kervex::twin::{
-    CoreAttestationSpec, CoreSlotRecord, PreflightPolicy, SuperviseLoopOptions, SuperviseOutcome,
+    next_cli_path, CoreAttestationSpec, CoreSlotRecord, PreflightPolicy, SuperviseLoopOptions, SuperviseOutcome,
     TwinCoreState, TwinSupervisor, DEFAULT_BOOT_TIMEOUT_MS, DEFAULT_CORE_ATTESTATION_NAMESPACE,
     DEFAULT_MAX_HANDOFFS, DEFAULT_MAX_RESTARTS, DEFAULT_SELF_TEST_TIMEOUT_MS,
 };
@@ -106,11 +106,11 @@ fn cmd_start(args: &[String]) -> Result<u8, String> {
                 println!("{USAGE}");
                 return Ok(0);
             }
-            "--home" => home_opt = Some(PathBuf::from(next_value(args, &mut i, "--home")?)),
+            "--home" => home_opt = Some(PathBuf::from(next_cli_path(args, &mut i, "--home")?)),
             "--state-dir" => {
-                state_dir = Some(PathBuf::from(next_value(args, &mut i, "--state-dir")?))
+                state_dir = Some(PathBuf::from(next_cli_path(args, &mut i, "--state-dir")?))
             }
-            "--core-bin" => core_bin = Some(PathBuf::from(next_value(args, &mut i, "--core-bin")?)),
+            "--core-bin" => core_bin = Some(PathBuf::from(next_cli_path(args, &mut i, "--core-bin")?)),
             "--boot-timeout-ms" => {
                 let raw = next_value(args, &mut i, "--boot-timeout-ms")?;
                 boot_timeout_ms = parse_u64(raw, "--boot-timeout-ms")?;
@@ -243,8 +243,8 @@ fn cmd_init(args: &[String]) -> Result<u8, String> {
                 println!("{USAGE}");
                 return Ok(0);
             }
-            "--state-dir" => state_dir = Some(PathBuf::from(next_value(args, &mut i, "--state-dir")?)),
-            "--core-bin" => core_bin = Some(PathBuf::from(next_value(args, &mut i, "--core-bin")?)),
+            "--state-dir" => state_dir = Some(PathBuf::from(next_cli_path(args, &mut i, "--state-dir")?)),
+            "--core-bin" => core_bin = Some(PathBuf::from(next_cli_path(args, &mut i, "--core-bin")?)),
             "--desc" => desc = next_value(args, &mut i, "--desc")?.to_string(),
             other => return Err(format!("unknown option for init: `{other}`")),
         }
@@ -283,7 +283,7 @@ fn cmd_status(args: &[String]) -> Result<u8, String> {
                 println!("{USAGE}");
                 return Ok(0);
             }
-            "--state-dir" => state_dir = Some(PathBuf::from(next_value(args, &mut i, "--state-dir")?)),
+            "--state-dir" => state_dir = Some(PathBuf::from(next_cli_path(args, &mut i, "--state-dir")?)),
             other => return Err(format!("unknown option for status: `{other}`")),
         }
         i += 1;
@@ -350,8 +350,8 @@ fn cmd_stage(args: &[String]) -> Result<u8, String> {
                 println!("{USAGE}");
                 return Ok(0);
             }
-            "--state-dir" => state_dir = Some(PathBuf::from(next_value(args, &mut i, "--state-dir")?)),
-            "--candidate" => candidate = Some(PathBuf::from(next_value(args, &mut i, "--candidate")?)),
+            "--state-dir" => state_dir = Some(PathBuf::from(next_cli_path(args, &mut i, "--state-dir")?)),
+            "--candidate" => candidate = Some(PathBuf::from(next_cli_path(args, &mut i, "--candidate")?)),
             "--desc" => desc = next_value(args, &mut i, "--desc")?.to_string(),
             "--skip-self-test" => skip_self_test = true,
             "--self-test-timeout-ms" => {
@@ -359,10 +359,10 @@ fn cmd_stage(args: &[String]) -> Result<u8, String> {
                 self_test_timeout_ms = Some(parse_u64(raw, "--self-test-timeout-ms")?);
             }
             "--attest-sig" => {
-                attest_sig = Some(PathBuf::from(next_value(args, &mut i, "--attest-sig")?));
+                attest_sig = Some(PathBuf::from(next_cli_path(args, &mut i, "--attest-sig")?));
             }
             "--allowed-signers" => {
-                allowed_signers = Some(PathBuf::from(next_value(
+                allowed_signers = Some(PathBuf::from(next_cli_path(
                     args,
                     &mut i,
                     "--allowed-signers",
@@ -438,7 +438,7 @@ fn cmd_launch(args: &[String]) -> Result<u8, String> {
                 println!("{USAGE}");
                 return Ok(0);
             }
-            "--state-dir" => state_dir = Some(PathBuf::from(next_value(args, &mut i, "--state-dir")?)),
+            "--state-dir" => state_dir = Some(PathBuf::from(next_cli_path(args, &mut i, "--state-dir")?)),
             "--boot-timeout-ms" => {
                 let raw = next_value(args, &mut i, "--boot-timeout-ms")?;
                 boot_timeout_ms = parse_u64(raw, "--boot-timeout-ms")?;
@@ -562,7 +562,7 @@ fn cmd_rollback(args: &[String]) -> Result<u8, String> {
                 println!("{USAGE}");
                 return Ok(0);
             }
-            "--state-dir" => state_dir = Some(PathBuf::from(next_value(args, &mut i, "--state-dir")?)),
+            "--state-dir" => state_dir = Some(PathBuf::from(next_cli_path(args, &mut i, "--state-dir")?)),
             other => return Err(format!("unknown option for rollback: `{other}`")),
         }
         i += 1;
@@ -591,7 +591,7 @@ fn cmd_journal(args: &[String]) -> Result<u8, String> {
                 println!("{USAGE}");
                 return Ok(0);
             }
-            "--state-dir" => state_dir = Some(PathBuf::from(next_value(args, &mut i, "--state-dir")?)),
+            "--state-dir" => state_dir = Some(PathBuf::from(next_cli_path(args, &mut i, "--state-dir")?)),
             "--limit" => {
                 let raw = next_value(args, &mut i, "--limit")?;
                 limit = Some(parse_usize(raw, "--limit")?);

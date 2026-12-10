@@ -43,7 +43,7 @@ use kervex::paths::{
 use kervex::rewrite::{RewriteConfig, RewriteError, RewriteOutcome, SelfRewritingLoop};
 use kervex::slot::{DispatchError, GenerationId};
 use kervex::twin::{
-    TwinSupervisor, ENV_TWIN_GENERATION, ENV_TWIN_READY_FILE, ENV_TWIN_SLOT, ENV_TWIN_STATE,
+    next_cli_path, TwinSupervisor, ENV_TWIN_GENERATION, ENV_TWIN_READY_FILE, ENV_TWIN_SLOT, ENV_TWIN_STATE,
     ENV_TWIN_TOKEN, TWIN_HANDOFF_EXIT_CODE,
 };
 use kervex::upgrade::{CoreUpgrader, UpgradeConfig};
@@ -316,14 +316,14 @@ fn cmd_qualify(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--store" => match next_arg(args, &mut i, "--store") {
+            "--store" => match next_cli_path(args, &mut i, "--store") {
                 Ok(v) => store = PathBuf::from(v),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--mukoz" => match next_arg(args, &mut i, "--mukoz") {
+            "--mukoz" => match next_cli_path(args, &mut i, "--mukoz") {
                 Ok(v) => mukoz_bin = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -383,35 +383,35 @@ fn cmd_gate_check(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--suite" => match next_arg(args, &mut i, "--suite") {
+            "--suite" => match next_cli_path(args, &mut i, "--suite") {
                 Ok(v) => suite = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--artifact" => match next_arg(args, &mut i, "--artifact") {
+            "--artifact" => match next_cli_path(args, &mut i, "--artifact") {
                 Ok(v) => artifact = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--store" => match next_arg(args, &mut i, "--store") {
+            "--store" => match next_cli_path(args, &mut i, "--store") {
                 Ok(v) => store = PathBuf::from(v),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--mukoz" => match next_arg(args, &mut i, "--mukoz") {
+            "--mukoz" => match next_cli_path(args, &mut i, "--mukoz") {
                 Ok(v) => mukoz_bin = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--policy" => match next_arg(args, &mut i, "--policy") {
+            "--policy" => match next_cli_path(args, &mut i, "--policy") {
                 Ok(v) => policy = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -419,14 +419,14 @@ fn cmd_gate_check(args: &[String]) -> ExitCode {
                 }
             },
             "--fail-fast" => fail_fast = true,
-            "--attest-sig" => match next_arg(args, &mut i, "--attest-sig") {
+            "--attest-sig" => match next_cli_path(args, &mut i, "--attest-sig") {
                 Ok(v) => attest_sig = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--allowed-signers" => match next_arg(args, &mut i, "--allowed-signers") {
+            "--allowed-signers" => match next_cli_path(args, &mut i, "--allowed-signers") {
                 Ok(v) => allowed_signers = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -440,7 +440,7 @@ fn cmd_gate_check(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--signed-json" => match next_arg(args, &mut i, "--signed-json") {
+            "--signed-json" => match next_cli_path(args, &mut i, "--signed-json") {
                 Ok(v) => signed_json = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -542,49 +542,49 @@ fn cmd_promote(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--suite" => match next_arg(args, &mut i, "--suite") {
+            "--suite" => match next_cli_path(args, &mut i, "--suite") {
                 Ok(v) => suite = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--artifact" => match next_arg(args, &mut i, "--artifact") {
+            "--artifact" => match next_cli_path(args, &mut i, "--artifact") {
                 Ok(v) => artifact = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--store" => match next_arg(args, &mut i, "--store") {
+            "--store" => match next_cli_path(args, &mut i, "--store") {
                 Ok(v) => store = PathBuf::from(v),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--journal" => match next_arg(args, &mut i, "--journal") {
+            "--journal" => match next_cli_path(args, &mut i, "--journal") {
                 Ok(v) => journal_dir = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--mukoz" => match next_arg(args, &mut i, "--mukoz") {
+            "--mukoz" => match next_cli_path(args, &mut i, "--mukoz") {
                 Ok(v) => mukoz_bin = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--attest-sig" => match next_arg(args, &mut i, "--attest-sig") {
+            "--attest-sig" => match next_cli_path(args, &mut i, "--attest-sig") {
                 Ok(v) => attest_sig = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--allowed-signers" => match next_arg(args, &mut i, "--allowed-signers") {
+            "--allowed-signers" => match next_cli_path(args, &mut i, "--allowed-signers") {
                 Ok(v) => allowed_signers = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -598,7 +598,7 @@ fn cmd_promote(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--signed-json" => match next_arg(args, &mut i, "--signed-json") {
+            "--signed-json" => match next_cli_path(args, &mut i, "--signed-json") {
                 Ok(v) => signed_json = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -770,21 +770,21 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--suite" => match next_arg(args, &mut i, "--suite") {
+            "--suite" => match next_cli_path(args, &mut i, "--suite") {
                 Ok(v) => suite = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--contract" => match next_arg(args, &mut i, "--contract") {
+            "--contract" => match next_cli_path(args, &mut i, "--contract") {
                 Ok(v) => contract = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--binding" => match next_arg(args, &mut i, "--binding") {
+            "--binding" => match next_cli_path(args, &mut i, "--binding") {
                 Ok(v) => binding = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -798,28 +798,28 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--store" => match next_arg(args, &mut i, "--store") {
+            "--store" => match next_cli_path(args, &mut i, "--store") {
                 Ok(v) => store = PathBuf::from(v),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--journal" => match next_arg(args, &mut i, "--journal") {
+            "--journal" => match next_cli_path(args, &mut i, "--journal") {
                 Ok(v) => journal_dir = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--work-dir" => match next_arg(args, &mut i, "--work-dir") {
+            "--work-dir" => match next_cli_path(args, &mut i, "--work-dir") {
                 Ok(v) => work_dir = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--mukoz" => match next_arg(args, &mut i, "--mukoz") {
+            "--mukoz" => match next_cli_path(args, &mut i, "--mukoz") {
                 Ok(v) => mukoz_bin = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -847,7 +847,7 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--policy" => match next_arg(args, &mut i, "--policy") {
+            "--policy" => match next_cli_path(args, &mut i, "--policy") {
                 Ok(v) => policy = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -1086,7 +1086,7 @@ fn cmd_start(args: &[String]) -> ExitCode {
             }
             "--home" => {
                 forwarded.push(args[i].clone());
-                match next_arg(args, &mut i, "--home") {
+                match next_cli_path(args, &mut i, "--home") {
                     Ok(v) => {
                         home_opt = Some(PathBuf::from(v));
                         forwarded.push(v.to_string());
@@ -1161,28 +1161,28 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--home" => match next_arg(args, &mut i, "--home") {
+            "--home" => match next_cli_path(args, &mut i, "--home") {
                 Ok(v) => home_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--slots-dir" => match next_arg(args, &mut i, "--slots-dir") {
+            "--slots-dir" => match next_cli_path(args, &mut i, "--slots-dir") {
                 Ok(v) => slots_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--source-dir" => match next_arg(args, &mut i, "--source-dir") {
+            "--source-dir" => match next_cli_path(args, &mut i, "--source-dir") {
                 Ok(v) => source_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--mukoz" => match next_arg(args, &mut i, "--mukoz") {
+            "--mukoz" => match next_cli_path(args, &mut i, "--mukoz") {
                 Ok(v) => mukoz_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -1380,7 +1380,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--home" => match next_arg(args, &mut i, "--home") {
+            "--home" => match next_cli_path(args, &mut i, "--home") {
                 Ok(v) => home_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -1388,14 +1388,14 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 }
             },
             "--ephemeral" => ephemeral = true,
-            "--slots-dir" => match next_arg(args, &mut i, "--slots-dir") {
+            "--slots-dir" => match next_cli_path(args, &mut i, "--slots-dir") {
                 Ok(v) => slots_dir_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--user-slots-dir" => match next_arg(args, &mut i, "--user-slots-dir") {
+            "--user-slots-dir" => match next_cli_path(args, &mut i, "--user-slots-dir") {
                 Ok(v) => user_slots_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -1409,28 +1409,28 @@ fn cmd_run(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--store" => match next_arg(args, &mut i, "--store") {
+            "--store" => match next_cli_path(args, &mut i, "--store") {
                 Ok(v) => store_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--journal" => match next_arg(args, &mut i, "--journal") {
+            "--journal" => match next_cli_path(args, &mut i, "--journal") {
                 Ok(v) => journal_dir = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--work-dir" => match next_arg(args, &mut i, "--work-dir") {
+            "--work-dir" => match next_cli_path(args, &mut i, "--work-dir") {
                 Ok(v) => work_dir = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--mukoz" => match next_arg(args, &mut i, "--mukoz") {
+            "--mukoz" => match next_cli_path(args, &mut i, "--mukoz") {
                 Ok(v) => mukoz_bin = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -1459,14 +1459,14 @@ fn cmd_run(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--source-dir" => match next_arg(args, &mut i, "--source-dir") {
+            "--source-dir" => match next_cli_path(args, &mut i, "--source-dir") {
                 Ok(v) => source_dir_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--twin-state" => match next_arg(args, &mut i, "--twin-state") {
+            "--twin-state" => match next_cli_path(args, &mut i, "--twin-state") {
                 Ok(v) => twin_state_dir = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -1659,21 +1659,21 @@ fn cmd_audit(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--journal" => match next_arg(args, &mut i, "--journal") {
+            "--journal" => match next_cli_path(args, &mut i, "--journal") {
                 Ok(v) => journal_dir = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--twin-state" => match next_arg(args, &mut i, "--twin-state") {
+            "--twin-state" => match next_cli_path(args, &mut i, "--twin-state") {
                 Ok(v) => twin_state = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--replay-store" => match next_arg(args, &mut i, "--replay-store") {
+            "--replay-store" => match next_cli_path(args, &mut i, "--replay-store") {
                 Ok(v) => replay_store = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -1687,28 +1687,28 @@ fn cmd_audit(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--artifact" => match next_arg(args, &mut i, "--artifact") {
+            "--artifact" => match next_cli_path(args, &mut i, "--artifact") {
                 Ok(v) => artifact = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--mukoz" => match next_arg(args, &mut i, "--mukoz") {
+            "--mukoz" => match next_cli_path(args, &mut i, "--mukoz") {
                 Ok(v) => mukoz_bin = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--attest-sig" => match next_arg(args, &mut i, "--attest-sig") {
+            "--attest-sig" => match next_cli_path(args, &mut i, "--attest-sig") {
                 Ok(v) => attest_sig = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--allowed-signers" => match next_arg(args, &mut i, "--allowed-signers") {
+            "--allowed-signers" => match next_cli_path(args, &mut i, "--allowed-signers") {
                 Ok(v) => allowed_signers = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -1722,7 +1722,7 @@ fn cmd_audit(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--signed-json" => match next_arg(args, &mut i, "--signed-json") {
+            "--signed-json" => match next_cli_path(args, &mut i, "--signed-json") {
                 Ok(v) => signed_json = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -1893,28 +1893,28 @@ fn cmd_export_bundle(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--suite" => match next_arg(args, &mut i, "--suite") {
+            "--suite" => match next_cli_path(args, &mut i, "--suite") {
                 Ok(v) => suite = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--artifact" => match next_arg(args, &mut i, "--artifact") {
+            "--artifact" => match next_cli_path(args, &mut i, "--artifact") {
                 Ok(v) => artifact = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--journal" => match next_arg(args, &mut i, "--journal") {
+            "--journal" => match next_cli_path(args, &mut i, "--journal") {
                 Ok(v) => journal_dir = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--out" => match next_arg(args, &mut i, "--out") {
+            "--out" => match next_cli_path(args, &mut i, "--out") {
                 Ok(v) => out_dir = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -1979,7 +1979,7 @@ fn cmd_verify_bundle(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--bundle" => match next_arg(args, &mut i, "--bundle") {
+            "--bundle" => match next_cli_path(args, &mut i, "--bundle") {
                 Ok(v) => bundle_dir = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -2040,21 +2040,21 @@ fn cmd_import_bundle(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--bundle" => match next_arg(args, &mut i, "--bundle") {
+            "--bundle" => match next_cli_path(args, &mut i, "--bundle") {
                 Ok(v) => bundle_dir = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--slots-dir" => match next_arg(args, &mut i, "--slots-dir") {
+            "--slots-dir" => match next_cli_path(args, &mut i, "--slots-dir") {
                 Ok(v) => slots_dir = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--name" => match next_arg(args, &mut i, "--name") {
+            "--name" => match next_cli_path(args, &mut i, "--name") {
                 Ok(v) => slot_dir_name = Some(v.to_string()),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -2063,14 +2063,14 @@ fn cmd_import_bundle(args: &[String]) -> ExitCode {
             },
             "--verify" => run_verify = true,
             "--overwrite" => overwrite = true,
-            "--store" => match next_arg(args, &mut i, "--store") {
+            "--store" => match next_cli_path(args, &mut i, "--store") {
                 Ok(v) => store = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--mukoz" => match next_arg(args, &mut i, "--mukoz") {
+            "--mukoz" => match next_cli_path(args, &mut i, "--mukoz") {
                 Ok(v) => mukoz_bin = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -2177,7 +2177,7 @@ fn cmd_run_linked(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--link" => match next_arg(args, &mut i, "--link") {
+            "--link" => match next_cli_path(args, &mut i, "--link") {
                 Ok(v) => link_path = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -2343,28 +2343,28 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--source-dir" => match next_arg(args, &mut i, "--source-dir") {
+            "--source-dir" => match next_cli_path(args, &mut i, "--source-dir") {
                 Ok(v) => source_dir = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--twin-state" => match next_arg(args, &mut i, "--twin-state") {
+            "--twin-state" => match next_cli_path(args, &mut i, "--twin-state") {
                 Ok(v) => twin_state = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--work-dir" => match next_arg(args, &mut i, "--work-dir") {
+            "--work-dir" => match next_cli_path(args, &mut i, "--work-dir") {
                 Ok(v) => work_dir = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--ledger" => match next_arg(args, &mut i, "--ledger") {
+            "--ledger" => match next_cli_path(args, &mut i, "--ledger") {
                 Ok(v) => ledger_dir = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -2378,7 +2378,7 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--file" => match next_arg(args, &mut i, "--file") {
+            "--file" => match next_cli_path(args, &mut i, "--file") {
                 Ok(v) => focus_files.push(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -2506,56 +2506,56 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--home" => match next_arg(args, &mut i, "--home") {
+            "--home" => match next_cli_path(args, &mut i, "--home") {
                 Ok(v) => home_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--twin-state" => match next_arg(args, &mut i, "--twin-state") {
+            "--twin-state" => match next_cli_path(args, &mut i, "--twin-state") {
                 Ok(v) => twin_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--ledger" => match next_arg(args, &mut i, "--ledger") {
+            "--ledger" => match next_cli_path(args, &mut i, "--ledger") {
                 Ok(v) => ledger_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--work-dir" => match next_arg(args, &mut i, "--work-dir") {
+            "--work-dir" => match next_cli_path(args, &mut i, "--work-dir") {
                 Ok(v) => work_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--new-bin" => match next_arg(args, &mut i, "--new-bin") {
+            "--new-bin" => match next_cli_path(args, &mut i, "--new-bin") {
                 Ok(v) => new_bin_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--new-source" => match next_arg(args, &mut i, "--new-source") {
+            "--new-source" => match next_cli_path(args, &mut i, "--new-source") {
                 Ok(v) => new_source_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--seed-slots" => match next_arg(args, &mut i, "--seed-slots") {
+            "--seed-slots" => match next_cli_path(args, &mut i, "--seed-slots") {
                 Ok(v) => seed_slots_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--user-slots" => match next_arg(args, &mut i, "--user-slots") {
+            "--user-slots" => match next_cli_path(args, &mut i, "--user-slots") {
                 Ok(v) => user_slots_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -2731,14 +2731,14 @@ fn cmd_evolutions(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--home" => match next_arg(args, &mut i, "--home") {
+            "--home" => match next_cli_path(args, &mut i, "--home") {
                 Ok(v) => home_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--ledger" => match next_arg(args, &mut i, "--ledger") {
+            "--ledger" => match next_cli_path(args, &mut i, "--ledger") {
                 Ok(v) => ledger_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -2895,21 +2895,21 @@ fn cmd_slots(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--home" => match next_arg(args, &mut i, "--home") {
+            "--home" => match next_cli_path(args, &mut i, "--home") {
                 Ok(v) => home_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--slots-dir" => match next_arg(args, &mut i, "--slots-dir") {
+            "--slots-dir" => match next_cli_path(args, &mut i, "--slots-dir") {
                 Ok(v) => slots_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
                 }
             },
-            "--user-slots-dir" => match next_arg(args, &mut i, "--user-slots-dir") {
+            "--user-slots-dir" => match next_cli_path(args, &mut i, "--user-slots-dir") {
                 Ok(v) => user_slots_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
