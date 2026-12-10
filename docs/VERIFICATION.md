@@ -175,7 +175,7 @@ If qualification is missing or fails, `mukoz` refuses to guess and returns `HOLD
 
 - **Supported Profiles:** `aarch64-leaf-v1`, `aarch64-leaf-nopad-v1` (omits NOP/BTI padding), and `aarch64-apple-amx-leaf-v1` (adds Apple AMX encodings).
 - **Enforced Properties:** Every 32-bit word must match the allowlist (unmatched words fail with `SFI_VIOLATION` at load time, exit `2`); writes to `x18` and `x30` (including `BL`) are forbidden; direct branches must stay 4-byte aligned inside `[0, len)`; the final word must be `B` or `RET`.
-- **Important Boundary:** `mukoz sfi` is **not** NaCl-style memory isolation, and **x86-64 SFI is intentionally omitted** because overlapping x86 instructions defeat linear-sweep decoding (ADR-28 / `docs/13` §2 B4–B5). Dynamic byte-level memory isolation is always enforced by `emulated` (`machine.memory.access`), backed at runtime by `pal_mem` guard pages and `pal_trap`.
+- **Important Boundary:** `mukoz sfi` is **not** NaCl-style memory isolation, and **x86-64 SFI is intentionally omitted** because overlapping x86 instructions defeat linear-sweep decoding (ADR-28 / `docs/13` §2 B4–B5). The emulated executor checks byte-level memory accesses within its evaluated cases. At runtime, `pal_trap` contains raised faults; guard pages do not cover all mappings or dispatch buffers.
 
 ---
 
@@ -183,7 +183,7 @@ If qualification is missing or fails, `mukoz` refuses to guess and returns `HOLD
 
 ### Invocation Modes & Exit Codes (Hybrid Verification Gate)
 
-Kervex implements a **hybrid Verification Gate** (`src/gate/`) behind a uniform `MukozDriver` trait so both execution paths share identical fail-closed admission logic, SHA-256 provenance checks, and attestation verification:
+Kervex implements a **hybrid Verification Gate** (`src/gate/`) behind the `MukozDriver` trait. Both paths share gate admission, provenance, and attestation checks, but have different execution controls:
 
 - **Default Zero-Dependency CLI Path (`CliMukozDriver`):**
   The default `kervex` build has **zero external crate dependencies**, keeping the Trusted Core TCB minimal. `CliMukozDriver` invokes the `mukoz` CLI via `pal::proc::proc_run`:
@@ -191,6 +191,7 @@ Kervex implements a **hybrid Verification Gate** (`src/gate/`) behind a uniform 
   mukoz check <suite.toml> --artifact <candidate.bin> --store <store_dir> --gate
   ```
   `mukoz` writes one JSON envelope to stdout: `{"api_version": "mukoz/1", "command": "check", "ok": ..., "data": ..., "errors": [...]}`.
+  - The CLI driver requires `api_version = "mukoz/1"` and searches the explicit `--mukoz` or `MUKOZ_BIN` selection first, then `PATH`, `~/bin`, and the executable directory.
   - **`ok: true` means the tool completed, NOT that the binary passed.** Always inspect `data.assessment.admission` (and note `data.assessment.release_authorized` is always `false`).
   - **Exit Codes under `--gate`:**
     - `0`: `ACCEPT_WITHIN_SCOPE`
@@ -201,7 +202,7 @@ Kervex implements a **hybrid Verification Gate** (`src/gate/`) behind a uniform 
     - `4`: Saving evidence to `.mukoz/` failed
 - **Optional Rust Library Fast Path (`crates/kervex-mukoz-api`, `InProcessMukozDriver`, ADR-29):**
   To keep root `kervex` 100% standalone and zero-dependency (never requiring a sibling `../mukoz` checkout during default builds), the in-process library adapter lives in an excluded companion crate [`crates/kervex-mukoz-api`](../crates/kervex-mukoz-api/Cargo.toml) linking `kervex`, `mukoz`, and `serde_json`. It exposes `InProcessMukozDriver` (implementing `kervex::gate::MukozDriver`) and `inproc_gate(...)`, calling `mukoz::api::check_with_options(suite, artifact, store, &CheckOptions { policy, modules, fail_fast })` alongside `mukoz::api::{platform_probe, platform_qualify, show, shrink, replay, sfi_check}` directly in-process. This reuses the persistent `mukoz-emu-icicle` child worker across checks (~0.34–0.55 ms warm p50 vs ~100 ms cold SLEIGH compile) while keeping the emulator isolated in its own OS process.
-  - Because `mukoz` specifies `rust-version = "1.97"`, building the companion crate requires Rust 1.97+ (e.g. `cargo +1.98.0 test --manifest-path crates/kervex-mukoz-api/Cargo.toml`) and `MUKOZ_EMU` pointing at `mukoz-emu-icicle` when the emulator is not sibling to the executable.
+  - Because `mukoz` specifies `rust-version = "1.97"`, building the companion crate requires Rust 1.97+ (e.g. `cargo +1.98.0 test --manifest-path crates/kervex-mukoz-api/Cargo.toml`). Set `MUKOZ_EMU` to the emulator file before starting the process; any explicit driver setting must agree. The in-process API refuses finite timeouts; `timeout_ms = 0` opts into an unbounded call. Use the CLI driver for bounded calls, including rewrite loops.
   - `--fail-fast` (`CheckOptions::fail_fast = true`) is permitted only for diagnostic/repair loops; promotion through `VerificationGate` always requires a full check with `fail_fast == false`.
 
 ### Reference Peripheral Slots
@@ -216,7 +217,7 @@ Three cross-platform reference slots verified against `mukoz check --gate` on bo
 
 | `mukoz` Verdict | Meaning | Kervex Core Action |
 | :--- | :--- | :--- |
-| **`ACCEPT_WITHIN_SCOPE`** | Every planned and regression case satisfied every required claim within `scope` on the evaluated executors. | **Admit (subject to policy):** Verify `scope` digests (`artifact.digest`, `contract_digest`, `binding_digest`, `suite_digest`, `target`, `evaluator`) and check `limitations`, log to Audit Journal, stage in `pal_mem`, and atomically swap slot generation. |
+| **`ACCEPT_WITHIN_SCOPE`** | The verifier accepted within its reported scope. | **Admit only after checks:** Verify the candidate digest (for linked reports, use the specific module), expected target and pinned digests when applicable, and any required attestation. Refuse skipped cases, `fail_fast_skipped_*`, `regression_cases_excluded`, and `regression_limit_reached_*` before staging. |
 | **`REJECT`** | At least one property (`ensures`, `machine.memory.access`, `machine.abi.*`, `effects.no_forbidden`, etc.) failed. | **Deny:** Do not stage. Inspect via `mukoz show <id> --disasm`, minimize via `mukoz shrink <id>`, and return structured counterexample JSON to the agent. |
 | **`HOLD`** | Evaluation was incomplete or blocked (`BUDGET_EXHAUSTED`, `UNSUPPORTED_DURING_RUN`, `ENGINE_NOT_QUALIFIED`, `NATIVE_NOT_PERMITTED`, `VACUOUS_SCOPE`, `LOW_ADMITTED_CASES`). | **Deny (Fail-Closed):** Never treat `HOLD` as pass. Abort promotion, surface the `HOLD` reason to the agent or operator, and retain the active slot generation. |
 
@@ -238,7 +239,7 @@ Three cross-platform reference slots verified against `mukoz check --gate` on bo
     '-- ACCEPT_WITHIN_SCOPE (on --fail-fast)
          |
          v
-  [Optional] mukoz optimize <suite> --artifact <cand> --out <opt.bin>
+  [Optional, single artifact only] mukoz optimize <suite> --artifact <cand> --out <opt.bin>
          |
          v
   [Gate] Full mukoz check (NO --fail-fast, --gate) or mukoz::api::check
@@ -259,6 +260,8 @@ Three cross-platform reference slots verified against `mukoz check --gate` on bo
 2. **Confirmation Without `--fail-fast`:** `--fail-fast` accelerates agent iteration, but Kervex's Trusted Core requires a full confirmation check without `--fail-fast` before promoting any slot generation.
 3. **Runtime Fault Feedback:** Because `ACCEPT_WITHIN_SCOPE` is scoped to enumerated cases, any input that triggers a `pal_trap` fault, watchdog timeout, or invariant violation at runtime triggers an immediate atomic rollback and is appended by the Core to the slot's `suite.toml` (`[generate.vars.<name>] values`) so future `mukoz check` runs cover it permanently.
 
+Linked candidates use `run_module`, not the single-artifact `run`; module optimization is rejected. Agent-returned artifact paths must be relative to the invocation's working directory, without parent components or symlinks, and must resolve to regular files within the candidate size limit.
+
 ---
 
 ## Security & Integrity Controls
@@ -266,16 +269,16 @@ Three cross-platform reference slots verified against `mukoz check --gate` on bo
 ### Threat Model
 
 - **Invalid/privileged instructions & unclosed control flow:** Caught statically by `mukoz sfi check` (AArch64) and dynamically by `mukoz-emu-icicle` / `pal_trap` (`SIGILL`).
-- **Out-of-bounds memory accesses:** Caught down to 1 byte by `emulated` (`machine.memory.access`) and at page granularity by `pal_mem` guard pages + `pal_trap` (`SIGSEGV`/`SIGBUS`).
+- **Out-of-bounds memory accesses:** `emulated` checks byte-level accesses for evaluated cases. Some relocatable code allocations use guard pages. Fixed-address code/data mappings and ordinary dispatch buffers do not have a general guard-page guarantee; `pal_trap` handles faults that actually occur.
 - **ABI / reserved-register corruption:** Caught by `emulated` (`machine.abi.callee_saved`, `machine.abi.flags`, `machine.abi.reserved` including `x18` and `AMX_LEFT_ENABLED`) and `pal_abi` trampolines.
 - **Non-termination & runaway syscalls:** Bounded by `instructions_per_case` / `wall_ms_per_case` (`HOLD: BUDGET_EXHAUSTED`), `[effects] allow` (`UNSUPPORTED_DURING_RUN` -> `HOLD` or `effects.no_forbidden` -> `REJECT`), and `pal_trap` runtime watchdogs.
 - **Untrusted output / prompt injection (`docs/08` §8.6):** `mukoz` isolates subject-controlled strings in escaped fields marked `untrusted`; Kervex's Core never parses subject stdout as agent instructions or admission metadata.
 
 ### Specification Immutability & Cryptographic Attestation (`docs/08` §8.8)
 
-- **Protected Specifications & Store:** The AI agent has **read-only** access to `contract.toml`, `binding.toml`, `link.toml`, `policy.toml`, and `.mukoz/`. It cannot weaken `ensures`, drop `[effects] allow = []`, or delete regression cases.
-- **Canonical Digest Binding:** The `scope` object in `mukoz check` outputs `artifact.digest`, `contract_digest`, `binding_digest`, `suite_digest` (canonical JSON SHA-256 of parsed TOML), `target`, and `evaluator`. Kervex verifies all of these against the on-disk slot files before staging.
-- **Operator Attestation (`ssh-keygen -Y`):** When human or CI sign-off is required before loading a high-privilege peripheral, an external owner signs the exact `mukoz check --gate` stdout bytes with `ssh-keygen -Y sign -n mukoz-attestation` using a key **inaccessible to the generating agent** (`ssh-agent`, CI secret, or FIDO `ed25519-sk`). Kervex's Core verifies the signature with `ssh-keygen -Y verify -n mukoz-attestation` and validates `scope.artifact.digest` and `scope.target` prior to `pal_mem` mapping.
+- **Rewrite specification snapshots:** Kervex compares the suite, contract, binding, and resolved link manifest and monitor contracts before and after each synthesis turn. A changed or unreadable file aborts the rewrite. Kervex's own regression appends occur outside turns. Snapshots are not filesystem permissions: they do not contain in-turn change-and-restore, background writers, or arbitrary changes to the evidence store.
+- **Digest binding:** The first rewrite report pins the contract and binding digests for subsequent admission. Kervex checks the on-disk candidate digest (or the named module digest), the expected target, and pinned or caller-supplied specification digests. It does not recompute `mukoz`'s canonical TOML digests or independently verify the reported evaluator.
+- **Operator Attestation (`ssh-keygen -Y`):** An operator signs the supplied check JSON payload bytes with `ssh-keygen -Y sign -n mukoz-attestation` using a key **inaccessible to the agent**. Kervex verifies the signature and requires the signed ACCEPT payload to match the current artifact, nonempty target, contract, binding, and suite. The signed bytes need not be identical to the current run's stdout. For `kervex audit --attest-sig`, supply `--expected-digest`, `--expected-contract-digest`, `--expected-binding-digest`, and `--expected-suite-digest`; `--expected-target` defaults to the host routine target.
 
 ### Known Scope Boundaries (`mukoz` Community Core)
 

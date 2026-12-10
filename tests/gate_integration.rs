@@ -160,7 +160,9 @@ impl MukozDriver for MockDriver {
         _budget: Option<usize>,
         _store: &Path,
     ) -> Result<String, GateError> {
-        Ok(format!("{{\"id\":\"{counterexample_id}\",\"shrunk\":true}}"))
+        Ok(format!(
+            "{{\"id\":\"{counterexample_id}\",\"shrunk\":true}}"
+        ))
     }
 
     fn replay(
@@ -169,7 +171,9 @@ impl MukozDriver for MockDriver {
         _artifact: Option<&Path>,
         _store: &Path,
     ) -> Result<String, GateError> {
-        Ok(format!("{{\"id\":\"{counterexample_id}\",\"passed\":true}}"))
+        Ok(format!(
+            "{{\"id\":\"{counterexample_id}\",\"passed\":true}}"
+        ))
     }
 
     fn sfi_check(&self, _artifact: &Path, profile: Option<&str>) -> Result<String, GateError> {
@@ -532,6 +536,31 @@ fn offline_reject_hold_load_errors_and_fail_fast_all_block_promotion() {
 }
 
 #[test]
+fn admission_rejects_excluded_or_limited_regressions() {
+    let dir = TempDirGuard::new("regression-limits");
+    let artifact = dir.path().join("candidate.bin");
+    let bytes = b"fixture";
+    std::fs::write(&artifact, bytes).unwrap();
+    let req = GateRequest::new(dir.path().join("suite.toml"), dir.path()).artifact(&artifact);
+    for limitation in ["regression_cases_excluded", "regression_limit_reached_1"] {
+        let data = mock_check_data_json(
+            "ACCEPT_WITHIN_SCOPE",
+            &artifact,
+            &sha256_hex(bytes),
+            pal::target_info().mukoz_routine_target,
+            &[],
+            &[],
+            &[limitation],
+        );
+        let gate = VerificationGate::from_driver(MockDriver::from_data_json(0, data));
+        assert!(
+            gate.verify_candidate(&req).is_err(),
+            "admitted {limitation}"
+        );
+    }
+}
+
+#[test]
 fn offline_real_ssh_keygen_attestation_passes_and_detects_tamper() {
     let dir = TempDirGuard::new("offline-attest");
     let state_dir = dir.path().join("state");
@@ -601,7 +630,10 @@ fn offline_real_ssh_keygen_attestation_passes_and_detects_tamper() {
         .status()
         .expect("invoke ssh-keygen -Y sign");
     assert!(sign.success(), "ssh-keygen -Y sign failed");
-    assert!(sig_path.is_file(), "signature file check.json.sig must exist");
+    assert!(
+        sig_path.is_file(),
+        "signature file check.json.sig must exist"
+    );
 
     let gate = VerificationGate::from_driver(MockDriver::from_data_json(0, data_json.clone()));
     let core = TrustedCore::new(&state_dir).expect("init core");
@@ -627,6 +659,27 @@ fn offline_real_ssh_keygen_attestation_passes_and_detects_tamper() {
         "owner@kervex"
     );
 
+    for field in ["contract", "binding", "suite"] {
+        let changed = data_json.replace(
+            &sha256_hex(format!("mock-{field}").as_bytes()),
+            &"9".repeat(64),
+        );
+        let changed_gate = VerificationGate::from_driver(MockDriver::from_data_json(0, changed));
+        assert!(
+            matches!(
+                changed_gate.verify_candidate(&req),
+                Err(GateError::AttestationFailed(_))
+            ),
+            "accepted different {field} scope"
+        );
+    }
+    let missing_target = data_json.replace(&format!("\"target\":\"{target}\""), "\"target\":null");
+    let missing_gate = VerificationGate::from_driver(MockDriver::from_data_json(0, missing_target));
+    assert!(matches!(
+        missing_gate.verify_candidate(&req),
+        Err(GateError::AttestationFailed(_))
+    ));
+
     // Tamper 1 byte in check.json (flip '0' -> '1' in run_id) -> must fail closed!
     let mut tampered = std::fs::read(&check_json_path).unwrap();
     let idx = tampered
@@ -639,7 +692,10 @@ fn offline_real_ssh_keygen_attestation_passes_and_detects_tamper() {
     let err = core
         .verify_and_promote_slot("slot.attested", &gate, &req)
         .expect_err("1-byte tamper in signed check.json must fail attestation");
-    assert!(matches!(err, CoreError::Gate(GateError::AttestationFailed(_))));
+    assert!(matches!(
+        err,
+        CoreError::Gate(GateError::AttestationFailed(_))
+    ));
 
     // Slot generation count did NOT advance on tampered attestation
     assert_eq!(

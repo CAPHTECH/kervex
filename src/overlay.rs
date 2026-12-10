@@ -8,7 +8,7 @@ use crate::gate::json::{parse_json, JsonValue};
 use crate::gate::parse_suite_metadata;
 use crate::journal::{now_unix_ms, sha256_hex};
 use crate::pal::fs::atomic_write;
-use crate::regression::{append_suite_regression_raw, extract_suite_var_values};
+use crate::regression::{append_suite_regression_raw, extract_suite_var_values, regression_values_equal};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -250,7 +250,7 @@ pub fn merge_seed_suite_regressions(
             seed_suite_path.display()
         )
     })?;
-    let seed_vars = extract_suite_var_values(&seed_text);
+    let seed_vars = extract_suite_var_values(&seed_text).map_err(|e| format!("{}: {e}", seed_suite_path.display()))?;
     let mut added = Vec::new();
     for (var, vals) in seed_vars {
         for val in vals {
@@ -393,17 +393,17 @@ fn compute_missing_regressions(
         .map_err(|e| format!("failed to read '{}': {e}", seed_suite_path.display()))?;
     let user_text = std::fs::read_to_string(user_suite_path)
         .map_err(|e| format!("failed to read '{}': {e}", user_suite_path.display()))?;
-    let user_vars = extract_suite_var_values(&user_text);
+    let user_vars = extract_suite_var_values(&user_text).map_err(|e| format!("{}: {e}", user_suite_path.display()))?;
     let mut existing: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (var, vals) in user_vars {
         existing.entry(var).or_default().extend(vals);
     }
 
     let mut pending = Vec::new();
-    for (var, vals) in extract_suite_var_values(&seed_text) {
+    for (var, vals) in extract_suite_var_values(&seed_text).map_err(|e| format!("{}: {e}", seed_suite_path.display()))? {
         let seen = existing.get(&var);
         for val in vals {
-            if !seen.is_some_and(|set| set.contains(&val)) {
+            if !seen.is_some_and(|set| set.iter().any(|old| regression_values_equal(old, &val))) {
                 pending.push(format!("{var}={val}"));
             }
         }

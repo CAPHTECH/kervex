@@ -11,7 +11,9 @@ use kervex::gate::{
 };
 use kervex::pal::HostCtx;
 use kervex::slot::GenerationId;
-use kervex_mukoz_api::{inproc_gate, inproc_gate_from_env_or_sibling, InProcessMukozConfig, InProcessMukozDriver};
+use kervex_mukoz_api::{
+    inproc_gate, inproc_gate_from_env_or_default, InProcessMukozConfig, InProcessMukozDriver,
+};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -103,7 +105,7 @@ fn inproc_driver_probe_and_qualify_succeed() {
     let tmp = TempDirGuard::new("probe-qualify");
     let store = tmp.path().join("store");
 
-    let driver = InProcessMukozDriver::from_env_or_sibling();
+    let driver = InProcessMukozDriver::from_env_or_default();
     assert_eq!(driver.name(), "inproc-mukoz-api");
     let probe = driver.platform_probe(&store).expect("platform_probe");
     assert!(probe.contains("host_id") || probe.contains("os"));
@@ -133,7 +135,7 @@ fn inproc_matches_cli_on_copy_bounded_and_promotes_live() {
     let mut_loop = bind_dir.join("mut_infinite_loop.bin");
 
     let cli_gate = VerificationGate::with_cli(CliMukozDriver::with_binary(sibling_mukoz_bin()));
-    let inproc_gate = inproc_gate_from_env_or_sibling();
+    let inproc_gate = inproc_gate_from_env_or_default();
 
     cli_gate
         .ensure_qualified(host_isa(), &cli_store)
@@ -147,16 +149,29 @@ fn inproc_matches_cli_on_copy_bounded_and_promotes_live() {
         .verify_candidate(&GateRequest::new(&suite, &cli_store).artifact(&good_bin))
         .expect("cli accept copy_bounded");
     let inproc_rep = inproc_gate
-        .verify_candidate(&GateRequest::new(&suite, &inproc_store).artifact(&good_bin))
+        .verify_candidate(
+            &GateRequest::new(&suite, &inproc_store)
+                .artifact(&good_bin)
+                .timeout_ms(0),
+        )
         .expect("inproc accept copy_bounded");
 
     assert_eq!(cli_rep.admission, Admission::AcceptWithinScope);
     assert_eq!(inproc_rep.admission, cli_rep.admission);
     assert_eq!(inproc_rep.scope.target, cli_rep.scope.target);
-    assert_eq!(inproc_rep.scope.contract_digest, cli_rep.scope.contract_digest);
-    assert_eq!(inproc_rep.scope.binding_digest, cli_rep.scope.binding_digest);
+    assert_eq!(
+        inproc_rep.scope.contract_digest,
+        cli_rep.scope.contract_digest
+    );
+    assert_eq!(
+        inproc_rep.scope.binding_digest,
+        cli_rep.scope.binding_digest
+    );
     assert_eq!(inproc_rep.scope.suite_digest, cli_rep.scope.suite_digest);
-    assert_eq!(inproc_rep.scope.artifact_digest, cli_rep.scope.artifact_digest);
+    assert_eq!(
+        inproc_rep.scope.artifact_digest,
+        cli_rep.scope.artifact_digest
+    );
 
     // 2. Promote through TrustedCore using InProcessMukozDriver and execute live W^X native code!
     let core = TrustedCore::new(&state_dir).expect("init core");
@@ -167,7 +182,9 @@ fn inproc_matches_cli_on_copy_bounded_and_promotes_live() {
         .verify_and_promote_slot(
             "slot.copy_bounded",
             &inproc_gate,
-            &GateRequest::new(&suite, &inproc_store).artifact(&good_bin),
+            &GateRequest::new(&suite, &inproc_store)
+                .artifact(&good_bin)
+                .timeout_ms(0),
         )
         .expect("promote copy_bounded via inproc gate");
     assert_eq!(promo.generation.id, GenerationId::new(1));
@@ -187,7 +204,9 @@ fn inproc_matches_cli_on_copy_bounded_and_promotes_live() {
         .verify_and_promote_slot(
             "slot.copy_bounded",
             &inproc_gate,
-            &GateRequest::new(&suite, &inproc_store).artifact(&mut_wrong),
+            &GateRequest::new(&suite, &inproc_store)
+                .artifact(&mut_wrong)
+                .timeout_ms(0),
         )
         .expect_err("mut_wrong_result must REJECT");
     let cex_id = match rej_err {
@@ -216,7 +235,9 @@ fn inproc_matches_cli_on_copy_bounded_and_promotes_live() {
         .verify_and_promote_slot(
             "slot.copy_bounded",
             &inproc_gate,
-            &GateRequest::new(&suite, &inproc_store).artifact(&mut_loop),
+            &GateRequest::new(&suite, &inproc_store)
+                .artifact(&mut_loop)
+                .timeout_ms(0),
         )
         .expect_err("mut_infinite_loop must HOLD");
     assert!(matches!(
@@ -235,7 +256,9 @@ fn inproc_matches_cli_on_copy_bounded_and_promotes_live() {
             .verify_and_promote_slot(
                 "slot.copy_bounded",
                 &inproc_gate,
-                &GateRequest::new(&suite, &inproc_store).artifact(&mut_sfi),
+                &GateRequest::new(&suite, &inproc_store)
+                    .artifact(&mut_sfi)
+                    .timeout_ms(0),
             )
             .expect_err("mut_sfi_x18 must fail SFI_VIOLATION");
         assert!(matches!(
@@ -268,7 +291,7 @@ fn inproc_matches_cli_on_slot_surgery_and_promotes_live() {
     let bad_outside = bind_dir.join("bad_outside_slot.bin");
 
     let cli_gate = VerificationGate::with_cli(CliMukozDriver::with_binary(sibling_mukoz_bin()));
-    let inproc_gate = inproc_gate_from_env_or_sibling();
+    let inproc_gate = inproc_gate_from_env_or_default();
 
     cli_gate
         .ensure_qualified(host_isa(), &cli_store)
@@ -281,15 +304,28 @@ fn inproc_matches_cli_on_slot_surgery_and_promotes_live() {
         .verify_candidate(&GateRequest::new(&suite, &cli_store).artifact(&good_slot))
         .expect("cli accept slot_surgery");
     let inproc_rep = inproc_gate
-        .verify_candidate(&GateRequest::new(&suite, &inproc_store).artifact(&good_slot))
+        .verify_candidate(
+            &GateRequest::new(&suite, &inproc_store)
+                .artifact(&good_slot)
+                .timeout_ms(0),
+        )
         .expect("inproc accept slot_surgery");
 
     assert_eq!(inproc_rep.admission, Admission::AcceptWithinScope);
     assert_eq!(inproc_rep.scope.target, cli_rep.scope.target);
-    assert_eq!(inproc_rep.scope.contract_digest, cli_rep.scope.contract_digest);
-    assert_eq!(inproc_rep.scope.binding_digest, cli_rep.scope.binding_digest);
+    assert_eq!(
+        inproc_rep.scope.contract_digest,
+        cli_rep.scope.contract_digest
+    );
+    assert_eq!(
+        inproc_rep.scope.binding_digest,
+        cli_rep.scope.binding_digest
+    );
     assert_eq!(inproc_rep.scope.suite_digest, cli_rep.scope.suite_digest);
-    assert_eq!(inproc_rep.scope.artifact_digest, cli_rep.scope.artifact_digest);
+    assert_eq!(
+        inproc_rep.scope.artifact_digest,
+        cli_rep.scope.artifact_digest
+    );
 
     let core = TrustedCore::new(&state_dir).expect("init core");
     core.register_slot("slot.xor_transform")
@@ -299,7 +335,9 @@ fn inproc_matches_cli_on_slot_surgery_and_promotes_live() {
         .verify_and_promote_slot(
             "slot.xor_transform",
             &inproc_gate,
-            &GateRequest::new(&suite, &inproc_store).artifact(&good_slot),
+            &GateRequest::new(&suite, &inproc_store)
+                .artifact(&good_slot)
+                .timeout_ms(0),
         )
         .expect("promote slot_surgery via inproc gate");
     assert_eq!(promo.generation.id, GenerationId::new(1));
@@ -320,7 +358,9 @@ fn inproc_matches_cli_on_slot_surgery_and_promotes_live() {
         .verify_and_promote_slot(
             "slot.xor_transform",
             &inproc_gate,
-            &GateRequest::new(&suite, &inproc_store).artifact(&bad_outside),
+            &GateRequest::new(&suite, &inproc_store)
+                .artifact(&bad_outside)
+                .timeout_ms(0),
         )
         .expect_err("bad_outside_slot must fail SLOT_MISMATCH");
     assert!(matches!(
@@ -352,7 +392,7 @@ fn inproc_and_cli_optimize_candidate_parity_on_copy_bounded() {
     let inproc_out = tmp.path().join("inproc_opt.bin");
 
     let cli_gate = VerificationGate::with_cli(CliMukozDriver::with_binary(sibling_mukoz_bin()));
-    let inproc_gate = inproc_gate_from_env_or_sibling();
+    let inproc_gate = inproc_gate_from_env_or_default();
 
     cli_gate
         .ensure_qualified("aarch64", &cli_store)

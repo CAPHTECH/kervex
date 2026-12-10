@@ -193,6 +193,7 @@ fn native_hostcall_code() -> Vec<u8> {
 struct ScriptedAgent {
     responses: Mutex<Vec<SynthesisResponse>>,
     seen_requests: Mutex<Vec<SynthesisRequest>>,
+    edit: Option<(usize, PathBuf)>,
 }
 
 impl ScriptedAgent {
@@ -200,6 +201,7 @@ impl ScriptedAgent {
         Self {
             responses: Mutex::new(responses),
             seen_requests: Mutex::new(Vec::new()),
+            edit: None,
         }
     }
 
@@ -234,7 +236,13 @@ impl AgentBackend for ScriptedAgent {
     }
 
     fn synthesize(&self, req: &SynthesisRequest) -> Result<SynthesisResponse, AgentError> {
-        self.seen_requests.lock().unwrap().push(req.clone());
+        let mut seen = self.seen_requests.lock().unwrap();
+        seen.push(req.clone());
+        if let Some((turn, path)) = &self.edit {
+            if *turn == seen.len() {
+                std::fs::write(path, "# changed in synthesis\n").unwrap();
+            }
+        }
         let mut queue = self.responses.lock().unwrap();
         if queue.is_empty() {
             return Err(AgentError::InvalidResponse {
@@ -267,6 +275,8 @@ enum MockGateMode {
     AcceptOnlySha(String),
     AlwaysReject,
     NonRecoverableHold,
+    SpecDrift(&'static str),
+    OptimizedDenial(bool),
 }
 
 struct MockRewriteDriver {
@@ -302,8 +312,18 @@ impl MukozDriver for MockRewriteDriver {
         let bytes = std::fs::read(art).unwrap();
         let sha = sha256_hex(&bytes);
         let target = pal::target_info().mukoz_routine_target;
-        let contract_d = sha256_hex(b"mock-contract");
-        let binding_d = sha256_hex(b"mock-binding");
+        let drift =
+            |field| !req.fail_fast && matches!(self.mode, MockGateMode::SpecDrift(f) if f == field);
+        let contract_d = sha256_hex(if drift("contract") {
+            b"changed"
+        } else {
+            b"mock-contract"
+        });
+        let binding_d = sha256_hex(if drift("binding") {
+            b"changed"
+        } else {
+            b"mock-binding"
+        });
         let suite_d = sha256_hex(b"mock-suite");
 
         let (exit_code, admission, reasons, findings, failed) = match &self.mode {
@@ -320,6 +340,10 @@ impl MukozDriver for MockRewriteDriver {
             MockGateMode::NonRecoverableHold => {
                 (10, "HOLD", "[\"ENGINE_NOT_QUALIFIED\"]", "[]", 0)
             }
+            MockGateMode::OptimizedDenial(hold) if !req.fail_fast => {
+                if *hold { (10, "HOLD", "[]", "[]", 0) } else { (11, "REJECT", "[]", "[]", 1) }
+            }
+            MockGateMode::SpecDrift(_) | MockGateMode::OptimizedDenial(_) => (0, "ACCEPT_WITHIN_SCOPE", "[]", "[]", 0),
         };
 
         let data_json = format!(
@@ -380,17 +404,152 @@ impl MukozDriver for MockRewriteDriver {
         _artifact: Option<&Path>,
         _store: &Path,
     ) -> Result<String, GateError> {
-        Ok(format!("{{\"id\":\"{counterexample_id}\",\"passed\":true}}"))
+        Ok(format!(
+            "{{\"id\":\"{counterexample_id}\",\"passed\":true}}"
+        ))
     }
 
     fn sfi_check(&self, _artifact: &Path, _profile: Option<&str>) -> Result<String, GateError> {
         Ok("{\"allowed\":true}".to_string())
+    }
+
+    fn optimize(
+        &self,
+        _: &Path,
+        _: &Path,
+        out: &Path,
+        _: Option<usize>,
+        _: &Path,
+    ) -> Result<String, GateError> {
+        assert!(matches!(self.mode, MockGateMode::OptimizedDenial(_)));
+        std::fs::write(out, b"optimized").unwrap();
+        Ok(r#"{"admission":"ACCEPT_WITHIN_SCOPE"}"#.into())
     }
 }
 
 // ---------------------------------------------------------------------------
 // 1. Offline Deterministic Tests
 // ---------------------------------------------------------------------------
+
+#[test]
+fn rewrite_rejects_agent_spec_mutation() {
+    for (field, turn) in [("suite", 1), ("contract", 2), ("binding", 1)] {
+        let tmp = TempDirGuard::new("spec-edit");
+        let suite = tmp.path().join("suite.toml");
+        std::fs::write(
+            &suite,
+            "contract = 'contract.toml'\nbinding = 'binding.toml'\n",
+        )
+        .unwrap();
+        for file in ["contract.toml", "binding.toml"] {
+            std::fs::write(tmp.path().join(file), "# fixture\n").unwrap();
+        }
+        let core = TrustedCore::new(tmp.path().join("state")).unwrap();
+        core.register_slot("slot.test").unwrap();
+        let config = RewriteConfig::new(
+            "slot.test",
+            suite,
+            tmp.path(),
+            tmp.path().join("work"),
+            "test",
+        );
+        let candidate = native_copy_code();
+        let gate = VerificationGate::from_driver(MockRewriteDriver::new(
+            MockGateMode::AcceptOnlySha(sha256_hex(&candidate)),
+        ));
+        let mut agent = ScriptedAgent::new(if turn == 1 {
+            vec![make_response(None, "candidate", "", Some(candidate))]
+        } else {
+            vec![
+                make_response(None, "first", "", Some(native_buggy_code())),
+                make_response(None, "candidate", "", Some(candidate)),
+            ]
+        });
+        agent.edit = Some((turn, tmp.path().join(format!("{field}.toml"))));
+        let err = SelfRewritingLoop::run(&core, &agent, &gate, &config)
+            .expect_err("agent spec mutation must block promotion");
+        assert!(
+            err.to_string().contains("changed during synthesis"),
+            "{err}"
+        );
+        assert_eq!(
+            core.slot_status("slot.test").unwrap().active_generation,
+            GenerationId::BASELINE
+        );
+    }
+}
+
+#[test]
+fn rewrite_pins_first_report_contract_and_binding() {
+    for field in ["contract", "binding"] {
+        let tmp = TempDirGuard::new("spec-drift");
+        let suite = tmp.path().join("suite.toml");
+        std::fs::write(&suite, "# suite\n").unwrap();
+        let core = TrustedCore::new(tmp.path().join("state")).unwrap();
+        core.register_slot("slot.test").unwrap();
+        let config = RewriteConfig::new(
+            "slot.test",
+            suite,
+            tmp.path(),
+            tmp.path().join("work"),
+            "test",
+        );
+        let gate =
+            VerificationGate::from_driver(MockRewriteDriver::new(MockGateMode::SpecDrift(field)));
+        let agent = ScriptedAgent::new(vec![make_response(
+            None,
+            "candidate",
+            "",
+            Some(native_copy_code()),
+        )]);
+        assert!(
+            matches!(SelfRewritingLoop::run(&core, &agent, &gate, &config), Err(RewriteError::Core(CoreError::Gate(GateError::DigestMismatch { field: actual, .. }))) if actual == field)
+        );
+        assert_eq!(
+            core.slot_status("slot.test").unwrap().active_generation,
+            GenerationId::BASELINE
+        );
+    }
+}
+
+#[test]
+fn optimized_denial_history_matches_selected_candidate() {
+    for hold in [false, true] {
+        let tmp = TempDirGuard::new("optimized-history");
+        let suite = tmp.path().join("suite.toml");
+        std::fs::write(&suite, "# suite\n").unwrap();
+        let core = TrustedCore::new(tmp.path().join("state")).unwrap();
+        core.register_slot("slot.test").unwrap();
+        let config = RewriteConfig::new(
+            "slot.test",
+            suite,
+            tmp.path(),
+            tmp.path().join("work"),
+            "test",
+        )
+        .max_iterations(1)
+        .enable_optimize(true);
+        let gate = VerificationGate::from_driver(MockRewriteDriver::new(
+            MockGateMode::OptimizedDenial(hold),
+        ));
+        let agent = ScriptedAgent::new(vec![make_response(
+            None,
+            "candidate",
+            "",
+            Some(native_copy_code()),
+        )]);
+        let Err(RewriteError::MaxIterationsExceeded { history, .. }) =
+            SelfRewritingLoop::run(&core, &agent, &gate, &config)
+        else {
+            panic!("expected full denial")
+        };
+        let record = &history[0];
+        let bytes = std::fs::read(record.artifact_path.as_ref().unwrap()).unwrap();
+        assert_eq!(bytes, b"optimized");
+        assert_eq!(record.artifact_bytes_len, Some(bytes.len()));
+        assert_eq!(record.artifact_sha256, Some(sha256_hex(&bytes)));
+    }
+}
 
 #[test]
 fn offline_multiturn_reject_repair_and_promote() {
@@ -469,8 +628,14 @@ fn offline_multiturn_reject_repair_and_promote() {
         .prior_feedback
         .as_deref()
         .expect("turn 2 must receive prior_feedback");
-    assert!(fb.contains("cex-1"), "feedback must include counterexample ID: {fb}");
-    assert!(fb.contains("ensures"), "feedback must include failing property: {fb}");
+    assert!(
+        fb.contains("cex-1"),
+        "feedback must include counterexample ID: {fb}"
+    );
+    assert!(
+        fb.contains("ensures"),
+        "feedback must include failing property: {fb}"
+    );
 
     // Live W^X dispatch succeeds with promoted Generation 1
     let mut out = [0u8; 32];
@@ -498,7 +663,7 @@ fn offline_option_b_rejects_assembly_text_without_assembler() {
     );
     // Direct materializer check fails closed with InvalidRawArtifact
     assert!(matches!(
-        extract_raw_artifact_bytes(&asm_resp),
+        extract_raw_artifact_bytes(&asm_resp, &std::fs::File::open(dir.path()).unwrap()),
         Err(RewriteError::InvalidRawArtifact(_))
     ));
 
@@ -585,7 +750,11 @@ fn offline_real_native_hostcall_e2e() {
     core.register_slot("slot.hc").expect("register slot");
 
     let gen1 = core
-        .stage_and_activate("slot.hc", &native_hostcall_code(), "native hostcall routine")
+        .stage_and_activate(
+            "slot.hc",
+            &native_hostcall_code(),
+            "native hostcall routine",
+        )
         .expect("stage & activate hostcall routine");
     assert_eq!(gen1.id, GenerationId::new(1));
 
@@ -639,7 +808,14 @@ fn offline_runtime_trap_rolls_back_and_captures_suite_regression() {
     let trigger_input = [0xde, 0xad, 0xbe, 0xef];
     let mut out = [0u8; 16];
     let err = core
-        .dispatch_with_regression_capture("slot.cap", &suite_path, "src", &trigger_input, &mut out, 500)
+        .dispatch_with_regression_capture(
+            "slot.cap",
+            &suite_path,
+            "src",
+            &trigger_input,
+            &mut out,
+            500,
+        )
         .expect_err("trapping gen2 must roll back and capture regression");
 
     match err {
@@ -859,7 +1035,11 @@ fn live_mukoz_multiturn_rewrite_optimize_and_regression_capture() {
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[1].session_id.as_deref(), Some("live-sess-1"));
     assert!(
-        reqs[1].prior_feedback.as_deref().unwrap_or("").contains("REJECT"),
+        reqs[1]
+            .prior_feedback
+            .as_deref()
+            .unwrap_or("")
+            .contains("REJECT"),
         "turn 2 must receive real REJECT diagnostics"
     );
 

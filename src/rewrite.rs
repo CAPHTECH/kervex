@@ -17,15 +17,19 @@
 use crate::agent::{AgentBackend, AgentError, SynthesisRequest, SynthesisResponse};
 use crate::core::{CoreError, PromotionResult, TrustedCore};
 use crate::gate::{
-    parse_suite_metadata, Admission, AttestationRequirement, CounterexampleDiagnostic, GateError,
-    GateReport, GateRequest, OptimizeReport, SuiteMetadata, VerificationGate,
+    module_digest, parse_suite_metadata, sha256_matches, Admission, AttestationRequirement,
+    CounterexampleDiagnostic, GateError, GateReport, GateRequest, OptimizeReport, SuiteMetadata,
+    VerificationGate,
 };
 use crate::journal::sha256_hex;
 use crate::linked::{
     parse_link_manifest, DEFAULT_LINUX_IMPORT_TABLE_ADDR, DEFAULT_MACOS_IMPORT_TABLE_ADDR,
 };
 use crate::pal;
+use std::collections::BTreeSet;
 use std::fmt;
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -375,7 +379,7 @@ impl From<CoreError> for RewriteError {
 ///
 /// Resolution order:
 /// 1. `resp.artifact_bytes` (must be non-empty).
-/// 2. `resp.artifact_path` (must be an existing non-empty binary file; source
+/// 2. `resp.artifact_path` (a relative path to a regular binary file below `working_root`, without symlinks; source
 ///    extensions such as `.s`/`.asm`/`.c`/`.rs`/`.txt` are rejected).
 /// 3. Explicit hex payload inside `resp.proposed_summary` or `resp.raw_output`:
 ///    - A line beginning with `KERVEX_ARTIFACT_HEX: <hex>`, OR
@@ -383,7 +387,10 @@ impl From<CoreError> for RewriteError {
 ///
 /// Any assembly source, empty payload, odd-length hex, or non-hex token fails
 /// closed with [`RewriteError::InvalidRawArtifact`].
-pub fn extract_raw_artifact_bytes(resp: &SynthesisResponse) -> Result<Vec<u8>, RewriteError> {
+pub fn extract_raw_artifact_bytes(
+    resp: &SynthesisResponse,
+    working_root: &File,
+) -> Result<Vec<u8>, RewriteError> {
     if let Some(ref bytes) = resp.artifact_bytes {
         return validate_raw_bytes(bytes.clone(), "response.artifact_bytes");
     }
@@ -398,26 +405,7 @@ pub fn extract_raw_artifact_bytes(resp: &SynthesisResponse) -> Result<Vec<u8>, R
                 )));
             }
         }
-        let meta = std::fs::metadata(path).map_err(|e| {
-            RewriteError::InvalidRawArtifact(format!(
-                "artifact_path '{}' is unreadable: {e}",
-                path.display()
-            ))
-        })?;
-        if !meta.is_file() {
-            return Err(RewriteError::InvalidRawArtifact(format!(
-                "artifact_path '{}' is not a regular file",
-                path.display()
-            )));
-        }
-        if meta.len() as usize > MAX_RAW_ARTIFACT_BYTES {
-            return Err(RewriteError::InvalidRawArtifact(format!(
-                "artifact_path '{}' exceeds {} bytes",
-                path.display(),
-                MAX_RAW_ARTIFACT_BYTES
-            )));
-        }
-        let bytes = std::fs::read(path).map_err(|e| {
+        let bytes = read_confined_artifact(working_root, path).map_err(|e| {
             RewriteError::InvalidRawArtifact(format!(
                 "failed to read artifact_path '{}': {e}",
                 path.display()
@@ -451,6 +439,71 @@ pub fn extract_raw_artifact_bytes(resp: &SynthesisResponse) -> Result<Vec<u8>, R
     Err(RewriteError::InvalidRawArtifact(
         "agent response contained neither artifact_bytes, a .bin artifact_path, KERVEX_ARTIFACT_HEX:, nor a ```hex / ```binhex block (assembly/source text is rejected under Option B)"
             .to_string(),
+    ))
+}
+
+fn read_confined_artifact(root: &File, path: &Path) -> io::Result<Vec<u8>> {
+    use std::ffi::{c_char, c_int, CString};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+
+    #[cfg(target_os = "macos")]
+    const FLAGS: (c_int, c_int, c_int, c_int) = (0x100, 0x1000000, 0x100000, 0x4);
+    #[cfg(target_os = "linux")]
+    const FLAGS: (c_int, c_int, c_int, c_int) = (0x20000, 0x80000, 0x10000, 0x800);
+    let (no_follow, cloexec, directory, nonblock) = FLAGS;
+    unsafe extern "C" {
+        fn openat(dirfd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
+    }
+
+    let mut components = path
+        .components()
+        .filter(|part| *part != Component::CurDir)
+        .peekable();
+    let mut parent = None::<File>;
+    while let Some(part) = components.next() {
+        let Component::Normal(name) = part else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a relative path without parent components",
+            ));
+        };
+        let name = CString::new(name.as_bytes())?;
+        let leaf = components.peek().is_none();
+        let flags = no_follow | cloexec | if leaf { nonblock } else { directory };
+        // SAFETY: name is one NUL-terminated path component; the directory fd is live.
+        // No O_CREAT flag is set, so openat needs no variadic mode argument.
+        let fd = unsafe {
+            openat(
+                parent.as_ref().unwrap_or(root).as_raw_fd(),
+                name.as_ptr(),
+                flags,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a fresh owned file descriptor.
+        let file = unsafe { File::from_raw_fd(fd) };
+        if leaf {
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || metadata.len() > MAX_RAW_ARTIFACT_BYTES as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected a regular file within the artifact size limit",
+                ));
+            }
+            let mut bytes = Vec::new();
+            file.take(MAX_RAW_ARTIFACT_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            return Ok(bytes);
+        }
+        parent = Some(file);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "empty artifact path",
     ))
 }
 
@@ -815,6 +868,11 @@ impl SelfRewritingLoop {
                 "max_iterations must be >= 1".to_string(),
             ));
         }
+        if cfg.module_name.is_some() {
+            return Err(RewriteError::InvalidConfig(
+                "use run_module for linked module rewrites".into(),
+            ));
+        }
 
         std::fs::create_dir_all(&cfg.work_dir).map_err(|e| {
             RewriteError::Io(format!(
@@ -823,43 +881,17 @@ impl SelfRewritingLoop {
             ))
         })?;
 
-        let suite_meta = parse_suite_metadata(&cfg.suite_path).ok();
-        let suite_context = read_optional_context(&cfg.suite_path)?;
-        let resolved_contract = cfg
-            .contract_path
-            .as_deref()
-            .or_else(|| suite_meta.as_ref().and_then(|m| m.contract.as_deref()));
-        let resolved_binding = cfg
-            .binding_path
-            .as_deref()
-            .or_else(|| suite_meta.as_ref().and_then(|m| m.binding.as_deref()));
-        let contract_context = resolved_contract
-            .map(read_optional_context)
-            .transpose()?
-            .flatten();
-        let binding_context = resolved_binding
-            .map(read_optional_context)
-            .transpose()?
-            .flatten();
+        let root = File::open(&cfg.work_dir).map_err(|e| RewriteError::Io(e.to_string()))?;
+        let specs = RewriteSpecs::load(cfg)?;
+        let mut cfg = cfg.clone();
 
         let target_tuple = cfg
             .expected_target
             .clone()
             .unwrap_or_else(|| core.target().mukoz_routine_target.to_string());
 
-        let mut base_prompt =
-            build_option_b_prompt(&cfg.objective, &target_tuple, suite_meta.as_ref());
-        if let Some(ref mod_name) = cfg.module_name {
-            let trimmed = mod_name.trim();
-            if !trimmed.is_empty() {
-                append_module_target_section(
-                    &mut base_prompt,
-                    trimmed,
-                    &target_tuple,
-                    suite_meta.as_ref(),
-                );
-            }
-        }
+        let base_prompt =
+            build_option_b_prompt(&cfg.objective, &target_tuple, Some(&specs.metadata));
 
         let started = Instant::now();
         let mut session_id: Option<String> = None;
@@ -873,15 +905,12 @@ impl SelfRewritingLoop {
             let turn_timeout = cfg.per_turn_timeout_ms.min(remaining_ms).max(1);
 
             let mut synth_req = SynthesisRequest::new(&cfg.slot_id, &target_tuple, &base_prompt);
-            synth_req.contract_context = contract_context.clone();
-            synth_req.binding_context = binding_context.clone();
-            synth_req.suite_context = suite_context.clone();
             synth_req.prior_feedback = prior_feedback.clone();
             synth_req.session_id = session_id.clone();
             synth_req.working_dir = Some(cfg.work_dir.clone());
             synth_req.timeout_ms = turn_timeout;
 
-            let resp = backend.synthesize(&synth_req)?;
+            let resp = specs.synthesize(backend, synth_req)?;
             if let Some(ref sid) = resp.session_id {
                 if !sid.is_empty() {
                     session_id = Some(sid.clone());
@@ -889,12 +918,7 @@ impl SelfRewritingLoop {
             }
 
             // Strict Option B: extract raw machine-code bytes only (zero assembler/compiler).
-            let raw_bytes = match extract_raw_artifact_bytes(&resp) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    return Err(err);
-                }
-            };
+            let raw_bytes = extract_raw_artifact_bytes(&resp, &root)?;
 
             let artifact_sha = sha256_hex(&raw_bytes);
             let candidate_path = cfg.work_dir.join(format!("iter_{iter}.bin"));
@@ -912,9 +936,10 @@ impl SelfRewritingLoop {
                 .per_turn_timeout_ms
                 .min(remaining_budget_ms(started, cfg.total_timeout_ms))
                 .max(1);
-            let fast_req = build_gate_request(cfg, &candidate_path, &target_tuple, true, fast_timeout);
+            let fast_req =
+                build_gate_request(&cfg, &candidate_path, &target_tuple, true, fast_timeout);
 
-            match gate.diagnose_fast(&fast_req) {
+            match diagnose_with_pins(gate, &fast_req, &mut cfg) {
                 Ok(report) => match report.admission {
                     Admission::AcceptWithinScope => {
                         // Passed fast loop — continue to optional optimize + full gate confirmation.
@@ -922,8 +947,13 @@ impl SelfRewritingLoop {
                     Admission::Reject => {
                         let cx_id = first_counterexample_id(&report);
                         let diag = cx_id.as_deref().and_then(|id| {
-                            gate.diagnose_counterexample(id, &cfg.store_dir, cfg.shrink_budget, true)
-                                .ok()
+                            gate.diagnose_counterexample(
+                                id,
+                                &cfg.store_dir,
+                                cfg.shrink_budget,
+                                true,
+                            )
+                            .ok()
                         });
                         let feedback = format_report_feedback(&report, diag.as_ref());
                         history.push(RewriteIterationRecord {
@@ -998,6 +1028,8 @@ impl SelfRewritingLoop {
 
             // Stage 3b: Optional `mukoz optimize` deletion search.
             let mut promote_path = candidate_path.clone();
+            let mut promote_sha = artifact_sha;
+            let mut promote_len = raw_bytes.len();
             let mut optimized_report: Option<OptimizeReport> = None;
             if cfg.enable_optimize {
                 let opt_path = cfg.work_dir.join(format!("iter_{iter}_opt.bin"));
@@ -1014,6 +1046,10 @@ impl SelfRewritingLoop {
                             .unwrap_or(false)
                     {
                         promote_path = opt_path;
+                        let bytes = std::fs::read(&promote_path)
+                            .map_err(|e| RewriteError::Io(e.to_string()))?;
+                        promote_len = bytes.len();
+                        promote_sha = sha256_hex(&bytes);
                         optimized_report = Some(opt);
                     }
                 }
@@ -1027,17 +1063,16 @@ impl SelfRewritingLoop {
                 .min(remaining_budget_ms(started, cfg.total_timeout_ms))
                 .max(1);
             let full_req =
-                build_gate_request(cfg, &promote_path, &target_tuple, false, full_timeout);
+                build_gate_request(&cfg, &promote_path, &target_tuple, false, full_timeout);
 
             match core.verify_and_promote_slot(&cfg.slot_id, gate, &full_req) {
                 Ok(promotion) => {
-                    let final_bytes = std::fs::read(&promote_path).unwrap_or(raw_bytes);
-                    let final_sha = sha256_hex(&final_bytes);
+                    let final_sha = promotion.generation.sha256.clone();
                     history.push(RewriteIterationRecord {
                         iteration: iter,
                         session_id: session_id.clone(),
                         artifact_path: Some(promote_path.clone()),
-                        artifact_bytes_len: Some(final_bytes.len()),
+                        artifact_bytes_len: Some(promotion.generation.size_bytes),
                         artifact_sha256: Some(final_sha.clone()),
                         outcome: RewriteIterationOutcome::Promoted {
                             generation_id: promotion.generation.id.as_u64(),
@@ -1069,8 +1104,8 @@ impl SelfRewritingLoop {
                         iteration: iter,
                         session_id: session_id.clone(),
                         artifact_path: Some(promote_path),
-                        artifact_bytes_len: Some(raw_bytes.len()),
-                        artifact_sha256: Some(artifact_sha),
+                        artifact_bytes_len: Some(promote_len),
+                        artifact_sha256: Some(promote_sha),
                         outcome: RewriteIterationOutcome::Rejected {
                             reasons: report.reasons.clone(),
                             counterexample_id: cx_id,
@@ -1095,8 +1130,8 @@ impl SelfRewritingLoop {
                         iteration: iter,
                         session_id: session_id.clone(),
                         artifact_path: Some(promote_path),
-                        artifact_bytes_len: Some(raw_bytes.len()),
-                        artifact_sha256: Some(artifact_sha),
+                        artifact_bytes_len: Some(promote_len),
+                        artifact_sha256: Some(promote_sha),
                         outcome: RewriteIterationOutcome::HoldRecoverable {
                             reasons: report.reasons.clone(),
                         },
@@ -1132,6 +1167,11 @@ impl SelfRewritingLoop {
         gate: &VerificationGate,
         cfg: &RewriteConfig,
     ) -> Result<ModuleRewriteOutcome, RewriteError> {
+        if cfg.enable_optimize {
+            return Err(RewriteError::InvalidConfig(
+                "module rewrites do not support optimization".into(),
+            ));
+        }
         if cfg.slot_id.trim().is_empty() {
             return Err(RewriteError::InvalidConfig(
                 "slot_id must not be empty".to_string(),
@@ -1161,24 +1201,9 @@ impl SelfRewritingLoop {
             ))
         })?;
 
-        let suite_meta = parse_suite_metadata(&cfg.suite_path).ok();
-        let suite_context = read_optional_context(&cfg.suite_path)?;
-        let resolved_contract = cfg
-            .contract_path
-            .as_deref()
-            .or_else(|| suite_meta.as_ref().and_then(|m| m.contract.as_deref()));
-        let resolved_binding = cfg
-            .binding_path
-            .as_deref()
-            .or_else(|| suite_meta.as_ref().and_then(|m| m.binding.as_deref()));
-        let contract_context = resolved_contract
-            .map(read_optional_context)
-            .transpose()?
-            .flatten();
-        let binding_context = resolved_binding
-            .map(read_optional_context)
-            .transpose()?
-            .flatten();
+        let root = File::open(&cfg.work_dir).map_err(|e| RewriteError::Io(e.to_string()))?;
+        let specs = RewriteSpecs::load(cfg)?;
+        let mut cfg = cfg.clone();
 
         let target_tuple = cfg
             .expected_target
@@ -1186,12 +1211,12 @@ impl SelfRewritingLoop {
             .unwrap_or_else(|| pal::target_info().mukoz_routine_target.to_string());
 
         let mut base_prompt =
-            build_option_b_prompt(&cfg.objective, &target_tuple, suite_meta.as_ref());
+            build_option_b_prompt(&cfg.objective, &target_tuple, Some(&specs.metadata));
         append_module_target_section(
             &mut base_prompt,
             &module_name,
             &target_tuple,
-            suite_meta.as_ref(),
+            Some(&specs.metadata),
         );
 
         let started = Instant::now();
@@ -1206,15 +1231,12 @@ impl SelfRewritingLoop {
             let turn_timeout = cfg.per_turn_timeout_ms.min(remaining_ms).max(1);
 
             let mut synth_req = SynthesisRequest::new(&cfg.slot_id, &target_tuple, &base_prompt);
-            synth_req.contract_context = contract_context.clone();
-            synth_req.binding_context = binding_context.clone();
-            synth_req.suite_context = suite_context.clone();
             synth_req.prior_feedback = prior_feedback.clone();
             synth_req.session_id = session_id.clone();
             synth_req.working_dir = Some(cfg.work_dir.clone());
             synth_req.timeout_ms = turn_timeout;
 
-            let resp = backend.synthesize(&synth_req)?;
+            let resp = specs.synthesize(backend, synth_req)?;
             if let Some(ref sid) = resp.session_id {
                 if !sid.is_empty() {
                     session_id = Some(sid.clone());
@@ -1222,7 +1244,7 @@ impl SelfRewritingLoop {
             }
 
             // Strict Option B: extract raw machine-code bytes only (zero assembler/compiler).
-            let raw_bytes = extract_raw_artifact_bytes(&resp)?;
+            let raw_bytes = extract_raw_artifact_bytes(&resp, &root)?;
             let artifact_sha = sha256_hex(&raw_bytes);
             let candidate_path = cfg.work_dir.join(format!("iter_{iter}.bin"));
             std::fs::write(&candidate_path, &raw_bytes).map_err(|e| {
@@ -1240,9 +1262,9 @@ impl SelfRewritingLoop {
                 .min(remaining_budget_ms(started, cfg.total_timeout_ms))
                 .max(1);
             let fast_req =
-                build_gate_request(cfg, &candidate_path, &target_tuple, true, fast_timeout);
+                build_gate_request(&cfg, &candidate_path, &target_tuple, true, fast_timeout);
 
-            match gate.diagnose_fast(&fast_req) {
+            match diagnose_with_pins(gate, &fast_req, &mut cfg) {
                 Ok(report) => match report.admission {
                     Admission::AcceptWithinScope => {
                         // Passed fast loop — proceed to full fail-closed confirmation gate.
@@ -1250,8 +1272,13 @@ impl SelfRewritingLoop {
                     Admission::Reject => {
                         let cx_id = first_counterexample_id(&report);
                         let diag = cx_id.as_deref().and_then(|id| {
-                            gate.diagnose_counterexample(id, &cfg.store_dir, cfg.shrink_budget, true)
-                                .ok()
+                            gate.diagnose_counterexample(
+                                id,
+                                &cfg.store_dir,
+                                cfg.shrink_budget,
+                                true,
+                            )
+                            .ok()
                         });
                         let feedback = format_report_feedback(&report, diag.as_ref());
                         history.push(RewriteIterationRecord {
@@ -1330,7 +1357,7 @@ impl SelfRewritingLoop {
                 .min(remaining_budget_ms(started, cfg.total_timeout_ms))
                 .max(1);
             let full_req =
-                build_gate_request(cfg, &candidate_path, &target_tuple, false, full_timeout);
+                build_gate_request(&cfg, &candidate_path, &target_tuple, false, full_timeout);
 
             match gate.verify_candidate(&full_req) {
                 Ok(report) => {
@@ -1343,14 +1370,8 @@ impl SelfRewritingLoop {
                         ))
                     })?;
                     let disk_sha = sha256_hex(&disk_bytes);
-                    let reported_mod_digest = report
-                        .scope
-                        .modules
-                        .iter()
-                        .find(|m| m.name == module_name)
-                        .map(|m| m.digest.as_str())
-                        .unwrap_or("");
-                    if reported_mod_digest.is_empty() || reported_mod_digest != disk_sha {
+                    let reported_mod_digest = module_digest(&report.scope, &module_name)?;
+                    if !sha256_matches(reported_mod_digest, &disk_sha) {
                         return Err(RewriteError::Gate(GateError::DigestMismatch {
                             field: "module",
                             expected: reported_mod_digest.to_string(),
@@ -1626,17 +1647,124 @@ pub fn build_option_b_prompt(
     out
 }
 
-fn read_optional_context(path: &Path) -> Result<Option<String>, RewriteError> {
-    if !path.exists() {
-        return Ok(None);
+struct RewriteSpecs {
+    metadata: SuiteMetadata,
+    suite: PathBuf,
+    paths: Vec<PathBuf>,
+    contract: Option<PathBuf>,
+    binding: Option<PathBuf>,
+}
+
+impl RewriteSpecs {
+    fn load(cfg: &RewriteConfig) -> Result<Self, RewriteError> {
+        let metadata = parse_suite_metadata(&cfg.suite_path)?;
+        let mut paths = BTreeSet::new();
+        let mut suites = vec![(cfg.suite_path.clone(), metadata.clone())];
+        let mut seen_suites = BTreeSet::new();
+        while let Some((suite, meta)) = suites.pop() {
+            if !seen_suites
+                .insert(std::fs::canonicalize(&suite).map_err(|e| RewriteError::Io(e.to_string()))?)
+            {
+                continue;
+            }
+            paths.insert(suite);
+            paths.extend([meta.contract, meta.binding].into_iter().flatten());
+            if let Some(link) = meta.link_path {
+                let manifest = parse_link_manifest(&link)
+                    .map_err(|e| RewriteError::InvalidConfig(e.to_string()))?;
+                paths.insert(link);
+                for suite in manifest.monitors.into_values() {
+                    let meta = parse_suite_metadata(&suite)?;
+                    suites.push((suite, meta));
+                }
+            }
+        }
+        paths.extend(
+            [cfg.contract_path.clone(), cfg.binding_path.clone()]
+                .into_iter()
+                .flatten(),
+        );
+        Ok(Self {
+            contract: cfg
+                .contract_path
+                .clone()
+                .or_else(|| metadata.contract.clone()),
+            binding: cfg
+                .binding_path
+                .clone()
+                .or_else(|| metadata.binding.clone()),
+            suite: cfg.suite_path.clone(),
+            metadata,
+            paths: paths.into_iter().collect(),
+        })
     }
-    let text = std::fs::read_to_string(path).map_err(|e| {
-        RewriteError::Io(format!(
-            "failed to read spec context {}: {e}",
-            path.display()
-        ))
-    })?;
-    Ok(Some(text))
+
+    fn synthesize(
+        &self,
+        backend: &dyn AgentBackend,
+        mut request: SynthesisRequest,
+    ) -> Result<SynthesisResponse, RewriteError> {
+        let snapshot = self
+            .paths
+            .iter()
+            .map(|path| {
+                std::fs::read_to_string(path).map_err(|e| {
+                    RewriteError::Io(format!("failed to read spec {}: {e}", path.display()))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let context = |path: &Path| {
+            self.paths
+                .iter()
+                .position(|entry| entry == path)
+                .map(|i| snapshot[i].clone())
+        };
+        request.contract_context = self.contract.as_deref().and_then(context);
+        request.binding_context = self.binding.as_deref().and_then(context);
+        request.suite_context = context(&self.suite);
+        let response = backend.synthesize(&request);
+        for (path, bytes) in self.paths.iter().zip(snapshot) {
+            if !std::fs::read(path).is_ok_and(|actual| actual == bytes.as_bytes()) {
+                return Err(RewriteError::Io(format!(
+                    "verification input {} changed during synthesis",
+                    path.display()
+                )));
+            }
+        }
+        Ok(response?)
+    }
+}
+
+fn diagnose_with_pins(
+    gate: &VerificationGate,
+    req: &GateRequest,
+    cfg: &mut RewriteConfig,
+) -> Result<GateReport, GateError> {
+    let report = gate.diagnose_fast(req)?;
+    for (field, pin, actual) in [
+        (
+            "contract",
+            &mut cfg.expected_contract_digest,
+            &report.scope.contract_digest,
+        ),
+        (
+            "binding",
+            &mut cfg.expected_binding_digest,
+            &report.scope.binding_digest,
+        ),
+    ] {
+        let expected = pin.as_deref().unwrap_or(actual);
+        if !sha256_matches(expected, actual) {
+            return Err(GateError::DigestMismatch {
+                field,
+                expected: expected.to_owned(),
+                actual: actual.clone(),
+                report: Box::new(report.clone()),
+            });
+        }
+        pin.get_or_insert_with(|| actual.clone());
+    }
+    Ok(report)
 }
 
 fn build_gate_request(
@@ -1652,12 +1780,7 @@ fn build_gate_request(
         .expected_target(target_tuple);
 
     if let Some(ref mod_name) = cfg.module_name {
-        let trimmed = mod_name.trim();
-        if !trimmed.is_empty() {
-            req = req.module(trimmed.to_string(), artifact_path);
-        } else {
-            req = req.artifact(artifact_path);
-        }
+        req = req.module(mod_name.trim(), artifact_path);
     } else {
         req = req.artifact(artifact_path);
     }
@@ -1686,12 +1809,7 @@ fn first_counterexample_id(report: &GateReport) -> Option<String> {
         .counterexample_ids
         .first()
         .cloned()
-        .or_else(|| {
-            report
-                .findings
-                .first()
-                .map(|f| f.counterexample_id.clone())
-        })
+        .or_else(|| report.findings.first().map(|f| f.counterexample_id.clone()))
         .filter(|s| !s.is_empty())
 }
 
@@ -1766,14 +1884,57 @@ mod tests {
     }
 
     #[test]
+    fn artifact_path_rejects_outside_absolute_bin() {
+        let outside = temp_file("bin", &[1, 2, 3]);
+        let response = make_response("ok", "", None, Some(outside.clone()));
+        let result = extract_raw_artifact_bytes(&response, &File::open(".").unwrap());
+        std::fs::remove_file(outside).unwrap();
+        assert!(matches!(result, Err(RewriteError::InvalidRawArtifact(_))));
+    }
+
+    #[test]
+    fn artifact_path_confines_relative_paths_and_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+        let outside = temp_file("bin", &[1, 2, 3]);
+        let root_path = outside.with_extension("dir");
+        std::fs::create_dir(&root_path).unwrap();
+        std::fs::create_dir(root_path.join("nested")).unwrap();
+        std::fs::write(root_path.join("nested/candidate.bin"), [4, 5, 6]).unwrap();
+        symlink(&outside, root_path.join("linked.bin")).unwrap();
+        symlink(outside.parent().unwrap(), root_path.join("linked-dir")).unwrap();
+        let root = File::open(&root_path).unwrap();
+        let read_path = |path: PathBuf| {
+            extract_raw_artifact_bytes(&make_response("fixture", "", None, Some(path)), &root)
+        };
+        for rejected in [
+            Path::new("..").join(outside.file_name().unwrap()),
+            PathBuf::from("linked.bin"),
+            Path::new("linked-dir").join(outside.file_name().unwrap()),
+            PathBuf::from("nested"),
+        ] {
+            assert!(matches!(
+                read_path(rejected),
+                Err(RewriteError::InvalidRawArtifact(_))
+            ));
+        }
+        assert_eq!(read_path("nested/candidate.bin".into()).unwrap(), [4, 5, 6]);
+        std::fs::remove_dir_all(root_path).unwrap();
+        std::fs::remove_file(outside).unwrap();
+    }
+
+    fn extract(response: &SynthesisResponse) -> Result<Vec<u8>, RewriteError> {
+        extract_raw_artifact_bytes(response, &File::open(".").unwrap())
+    }
+
+    #[test]
     fn extract_accepts_inline_artifact_bytes_and_rejects_empty() {
         let resp = make_response("ok", "", Some(vec![0xc0, 0x03, 0x5f, 0xd6]), None);
-        let bytes = extract_raw_artifact_bytes(&resp).expect("inline bytes");
+        let bytes = extract(&resp).expect("inline bytes");
         assert_eq!(bytes, vec![0xc0, 0x03, 0x5f, 0xd6]);
 
         let empty = make_response("ok", "", Some(Vec::new()), None);
         assert!(matches!(
-            extract_raw_artifact_bytes(&empty),
+            extract(&empty),
             Err(RewriteError::InvalidRawArtifact(_))
         ));
     }
@@ -1781,15 +1942,16 @@ mod tests {
     #[test]
     fn extract_accepts_bin_path_and_rejects_assembly_source_paths() {
         let bin_path = temp_file("bin", &[0x00, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6]);
-        let resp = make_response("ok", "", None, Some(bin_path.clone()));
-        let bytes = extract_raw_artifact_bytes(&resp).expect("bin file");
+        let resp = make_response("ok", "", None, Some(bin_path.file_name().unwrap().into()));
+        let root = File::open(bin_path.parent().unwrap()).unwrap();
+        let bytes = extract_raw_artifact_bytes(&resp, &root).expect("bin file");
         assert_eq!(bytes.len(), 8);
         let _ = std::fs::remove_file(&bin_path);
 
         let asm_path = temp_file("s", b".text\nmov x0, #0\nret\n");
-        let resp_asm = make_response("ok", "", None, Some(asm_path.clone()));
+        let resp_asm = make_response("ok", "", None, Some(asm_path.file_name().unwrap().into()));
         assert!(matches!(
-            extract_raw_artifact_bytes(&resp_asm),
+            extract_raw_artifact_bytes(&resp_asm, &root),
             Err(RewriteError::InvalidRawArtifact(_))
         ));
         let _ = std::fs::remove_file(&asm_path);
@@ -1804,7 +1966,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            extract_raw_artifact_bytes(&resp_marker).unwrap(),
+            extract(&resp_marker).unwrap(),
             vec![0x00, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6]
         );
 
@@ -1815,28 +1977,28 @@ mod tests {
             None,
         );
         assert_eq!(
-            extract_raw_artifact_bytes(&resp_fence).unwrap(),
+            extract(&resp_fence).unwrap(),
             vec![0x48, 0xc7, 0xc0, 0x00, 0x00, 0x00, 0x00, 0xc3]
         );
 
         // Reject assembly text
         let resp_asm = make_response("```asm\nmov x0, #0\nret\n```", "", None, None);
         assert!(matches!(
-            extract_raw_artifact_bytes(&resp_asm),
+            extract(&resp_asm),
             Err(RewriteError::InvalidRawArtifact(_))
         ));
 
         // Reject odd-length hex
         let resp_odd = make_response("KERVEX_ARTIFACT_HEX: abc", "", None, None);
         assert!(matches!(
-            extract_raw_artifact_bytes(&resp_odd),
+            extract(&resp_odd),
             Err(RewriteError::InvalidRawArtifact(_))
         ));
 
         // Reject non-hex inside ```hex fence
         let resp_bad_fence = make_response("```hex\nmov x0, #0\n```", "", None, None);
         assert!(matches!(
-            extract_raw_artifact_bytes(&resp_bad_fence),
+            extract(&resp_bad_fence),
             Err(RewriteError::InvalidRawArtifact(_))
         ));
     }
@@ -1915,9 +2077,10 @@ mod tests {
         assert!(caller_fb.contains("blame=caller"));
         assert!(caller_fb.contains("Boundary Blame Hint (caller)"));
 
-        let mod_cfg = RewriteConfig::new("pipeline.double_inc", "suite.toml", "store", "work", "fix")
-            .module_name("transform")
-            .policy_path("policy.toml");
+        let mod_cfg =
+            RewriteConfig::new("pipeline.double_inc", "suite.toml", "store", "work", "fix")
+                .module_name("transform")
+                .policy_path("policy.toml");
         let greq = build_gate_request(
             &mod_cfg,
             Path::new("iter_1.bin"),

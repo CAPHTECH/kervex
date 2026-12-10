@@ -34,7 +34,7 @@ use kervex::gate::{
 };
 use kervex::journal::{hex_encode, sha256_hex};
 use kervex::pal::{self, IsolatedCallConfig, TrapKind};
-use kervex::rewrite::{RewriteConfig, RewriteOutcome, SelfRewritingLoop};
+use kervex::rewrite::{RewriteConfig, SelfRewritingLoop};
 use kervex::slot::{DispatchError, GenerationId};
 use kervex::twin::{CoreSlot, PreflightPolicy, TwinSupervisor};
 use std::collections::BTreeMap;
@@ -485,7 +485,8 @@ impl MukozDriver for MockBlameDriver {
                   \"suite_digest\":\"{sd}\",\
                   \"evaluator\":\"emulated\",\
                   \"target\":\"{target}\",\
-                  \"artifact\":{{\"path\":\"{}\",\"digest\":\"{sha}\",\"bytes\":{}}},\
+                  \"artifact\":{{\"digest\":\"{composite}\",\"bytes\":{}}},\
+                  \"modules\":[{{\"name\":\"transform\",\"digest\":\"{sha}\",\"bytes\":{}}}],\
                   \"cases_planned\":64,\
                   \"cases_completed\":64,\
                   \"cases_failed\":{failed},\
@@ -494,8 +495,7 @@ impl MukozDriver for MockBlameDriver {
               }},\
               \"findings\":{findings}\
             }}",
-            mod_path.display(),
-            bytes.len()
+            bytes.len(), bytes.len(), composite = sha256_hex(b"linked-composite")
         );
         Ok(DriverCheckOutput {
             exit_code: Some(exit_code),
@@ -552,8 +552,6 @@ fn offline_multimodule_blame_aware_rewrite_loop() {
         },
     ]);
 
-    let core = TrustedCore::new(tmp.path().join("state")).unwrap();
-    core.register_slot("pipeline.double_inc").unwrap();
     let gate = VerificationGate::from_driver(MockBlameDriver { good_sha });
 
     let cfg = RewriteConfig::new(
@@ -566,13 +564,9 @@ fn offline_multimodule_blame_aware_rewrite_loop() {
     .module_name("transform")
     .max_iterations(3);
 
-    let outcome = SelfRewritingLoop::run(&core, &agent, &gate, &cfg)
+    let outcome = SelfRewritingLoop::run_module(&agent, &gate, &cfg)
         .expect("blame-aware rewrite must repair on turn 2");
-    match outcome {
-        RewriteOutcome::Promoted {
-            iterations_used, ..
-        } => assert_eq!(iterations_used, 2),
-    }
+    assert_eq!(outcome.iterations_used, 2);
 
     let reqs = agent.requests();
     assert_eq!(reqs.len(), 2);

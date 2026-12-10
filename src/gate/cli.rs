@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use crate::pal::proc::{proc_run, ProcSpec};
 
 use super::json::{parse_json, JsonValue};
-use super::{Admission, DriverCheckOutput, DriverCheckRequest, GateError, MukozDriver};
+use super::{
+    parse_check_admission, require_envelope_version, DriverCheckOutput, DriverCheckRequest,
+    GateError, MukozDriver,
+};
 
 const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 const DEFAULT_MAX_STDOUT_BYTES: usize = 32 * 1024 * 1024;
@@ -14,7 +17,7 @@ const DEFAULT_MAX_STDERR_BYTES: usize = 4 * 1024 * 1024;
 /// Configuration for [`CliMukozDriver`].
 #[derive(Debug, Clone)]
 pub struct CliMukozConfig {
-    /// Explicit path to the `mukoz` executable (overrides `$MUKOZ_BIN` / sibling / `PATH`).
+    /// Explicit path to the `mukoz` executable (overrides environment and discovery).
     pub mukoz_bin: Option<PathBuf>,
     /// Optional explicit path to `mukoz-emu-icicle` passed via `MUKOZ_EMU`.
     pub emu_bin: Option<PathBuf>,
@@ -67,8 +70,7 @@ impl CliMukozDriver {
     /// Resolve the `mukoz` executable path using deterministic precedence:
     /// 1. Explicit `config.mukoz_bin`
     /// 2. `$MUKOZ_BIN`
-    /// 3. Sibling workspace build (`../mukoz/target/{release,debug}/mukoz`)
-    /// 4. `mukoz` on `$PATH`
+    /// 3. `mukoz` on `$PATH`, then `~/bin`, then executable-adjacent
     pub fn resolve_binary(&self) -> Result<PathBuf, GateError> {
         if let Some(ref explicit) = self.config.mukoz_bin {
             if explicit.is_file() {
@@ -103,20 +105,12 @@ impl CliMukozDriver {
             }
         }
 
-        for candidate in sibling_mukoz_candidates() {
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-
-        if let Some(found) = find_in_path("mukoz") {
-            return Ok(found);
-        }
-
-        Err(GateError::BinaryNotFound(
-            "could not locate `mukoz` binary (set MUKOZ_BIN, pass --mukoz, build ../mukoz, or add to PATH)"
-                .to_string(),
-        ))
+        discover_binary("mukoz").ok_or_else(|| {
+            GateError::BinaryNotFound(
+                "could not locate `mukoz` binary (set MUKOZ_BIN, pass --mukoz, or add to PATH)"
+                    .into(),
+            )
+        })
     }
 
     fn run_mukoz(
@@ -186,13 +180,7 @@ impl CliMukozDriver {
             ))
         })?;
 
-        if let Some(ver) = env.get("api_version").and_then(JsonValue::as_str) {
-            if ver != "mukoz/1" {
-                return Err(GateError::Protocol(format!(
-                    "{op}: unsupported mukoz api_version `{ver}` (expected `mukoz/1`)"
-                )));
-            }
-        }
+        require_envelope_version(&env)?;
 
         let ok = env.get("ok").and_then(JsonValue::as_bool).ok_or_else(|| {
             GateError::Protocol(format!("{op}: mukoz envelope missing boolean `ok` field"))
@@ -290,16 +278,7 @@ impl MukozDriver for CliMukozDriver {
         let (exit_code, stdout, stderr) = self.run_mukoz("check", args, req.timeout_ms)?;
         let data = self.parse_envelope("check", exit_code, &stdout, &stderr)?;
 
-        let admission_str = data
-            .get("assessment")
-            .and_then(|a| a.get("admission"))
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| {
-                GateError::Protocol("check: missing `data.assessment.admission`".to_string())
-            })?;
-        let admission: Admission = admission_str.parse().map_err(|_| {
-            GateError::Protocol(format!("check: unknown admission `{admission_str}`"))
-        })?;
+        let admission = parse_check_admission(&data)?;
 
         // Fail closed if `--gate` exit code disagrees with JSON admission verdict.
         let expected_exit = admission.gate_exit_code();
@@ -319,13 +298,13 @@ impl MukozDriver for CliMukozDriver {
     fn show(&self, id: &str, disasm: bool, store: &Path) -> Result<String, GateError> {
         let mut args = vec![
             "show".to_string(),
-            id.to_string(),
             "--store".to_string(),
             store.to_string_lossy().into_owned(),
         ];
         if disasm {
             args.push("--disasm".to_string());
         }
+        args.extend(["--".into(), id.into()]);
         let (exit_code, stdout, stderr) = self.run_mukoz("show", args, 0)?;
         let data = self.parse_envelope("show", exit_code, &stdout, &stderr)?;
         Ok(data.to_json_string())
@@ -339,7 +318,6 @@ impl MukozDriver for CliMukozDriver {
     ) -> Result<String, GateError> {
         let mut args = vec![
             "shrink".to_string(),
-            counterexample_id.to_string(),
             "--store".to_string(),
             store.to_string_lossy().into_owned(),
         ];
@@ -347,6 +325,7 @@ impl MukozDriver for CliMukozDriver {
             args.push("--budget".to_string());
             args.push(b.to_string());
         }
+        args.extend(["--".into(), counterexample_id.into()]);
         let (exit_code, stdout, stderr) = self.run_mukoz("shrink", args, 0)?;
         let data = self.parse_envelope("shrink", exit_code, &stdout, &stderr)?;
         Ok(data.to_json_string())
@@ -360,7 +339,6 @@ impl MukozDriver for CliMukozDriver {
     ) -> Result<String, GateError> {
         let mut args = vec![
             "replay".to_string(),
-            counterexample_id.to_string(),
             "--store".to_string(),
             store.to_string_lossy().into_owned(),
         ];
@@ -368,6 +346,7 @@ impl MukozDriver for CliMukozDriver {
             args.push("--artifact".to_string());
             args.push(art.to_string_lossy().into_owned());
         }
+        args.extend(["--".into(), counterexample_id.into()]);
         let (exit_code, stdout, stderr) = self.run_mukoz("replay", args, 0)?;
         let data = self.parse_envelope("replay", exit_code, &stdout, &stderr)?;
         Ok(data.to_json_string())
@@ -476,28 +455,21 @@ fn extract_envelope_error(
     )
 }
 
-fn sibling_mukoz_candidates() -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            out.push(dir.join("mukoz"));
-        }
-    }
-    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
-        let root = PathBuf::from(manifest_dir);
-        if let Some(parent) = root.parent() {
-            out.push(parent.join("mukoz/target/release/mukoz"));
-            out.push(parent.join("mukoz/target/debug/mukoz"));
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Some(parent) = cwd.parent() {
-            out.push(parent.join("mukoz/target/release/mukoz"));
-            out.push(parent.join("mukoz/target/debug/mukoz"));
-        }
-    }
-    out.push(crate::paths::resolve_home(None).join("bin/mukoz"));
-    out
+/// Look for a verifier executable in PATH, home/bin, then beside this executable.
+pub fn discover_binary(binary: &str) -> Option<PathBuf> {
+    find_in_path(binary)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join("bin").join(binary))
+                .filter(|p| p.is_file())
+        })
+        .or_else(|| {
+            std::env::current_exe().ok().and_then(|exe| {
+                exe.parent()
+                    .map(|dir| dir.join(binary))
+                    .filter(|p| p.is_file())
+            })
+        })
 }
 
 fn find_in_path(binary: &str) -> Option<PathBuf> {
@@ -509,4 +481,89 @@ fn find_in_path(binary: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_verifier_precedes_development_candidates() {
+        if let Some(expected) = std::env::var_os("KERVEX_TEST_EXPECTED_MUKOZ") {
+            assert_eq!(
+                CliMukozDriver::from_env_or_default()
+                    .resolve_binary()
+                    .unwrap(),
+                PathBuf::from(&expected)
+            );
+            assert_eq!(
+                CliMukozDriver::with_binary(&expected)
+                    .resolve_binary()
+                    .unwrap(),
+                PathBuf::from(expected)
+            );
+            return;
+        }
+        let dir = super::super::tests::temp_dir("discovery");
+        let cwd = dir.join("work");
+        let bin = dir.join("path-bin");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::create_dir(&bin).unwrap();
+        let development = dir.join("mukoz/target/release");
+        std::fs::create_dir_all(&development).unwrap();
+        std::fs::write(development.join("mukoz"), []).unwrap();
+        std::fs::write(bin.join("mukoz"), []).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "gate::cli::tests::path_verifier_precedes_development_candidates",
+            ])
+            .current_dir(cwd)
+            .env_remove("MUKOZ_BIN")
+            .env("PATH", &bin)
+            .env("HOME", &dir)
+            .env("KERVEX_TEST_EXPECTED_MUKOZ", bin.join("mukoz"))
+            .status()
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn diagnostic_ids_are_positional_after_delimiter() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = super::super::tests::temp_dir("diagnostic_argv");
+        let verifier = dir.join("mock-verifier");
+        std::fs::write(
+            &verifier,
+            r#"#!/bin/sh
+while [ "$#" -gt 2 ]; do shift; done
+[ "$1" = -- ] && [ "$2" = --help ] || exit 2
+printf '%s\n' '{"api_version":"mukoz/1","ok":true,"data":{}}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&verifier, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let driver = CliMukozDriver::with_binary(verifier);
+        assert!(driver.show("--help", true, &dir).is_ok());
+        assert!(driver.shrink("--help", Some(1), &dir).is_ok());
+        assert!(driver
+            .replay("--help", Some(Path::new("fixture.bin")), &dir)
+            .is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cli_rejects_unversioned_envelope() {
+        let driver = CliMukozDriver::from_env_or_default();
+        for envelope in [
+            r#"{"ok":true,"data":{}}"#,
+            r#"{"ok":true,"api_version":null,"data":{}}"#,
+        ] {
+            assert!(matches!(
+                driver.parse_envelope("check", Some(0), envelope, ""),
+                Err(GateError::Protocol(_))
+            ));
+        }
+    }
 }

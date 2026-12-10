@@ -16,14 +16,14 @@
 pub mod attest;
 pub mod cli;
 
-pub use attest::{verify_attestation, AttestationReport, AttestationRequirement};
+pub use attest::{verify_attestation, AttestationReport, AttestationRequirement, AttestationScope};
 pub use cli::{CliMukozConfig, CliMukozDriver};
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use crate::journal::sha256_hex;
+use crate::journal::{is_valid_sha256_hex, normalize_sha256_hex, sha256_hex};
 use crate::pal::PalError;
 
 /// Admission verdict returned by `mukoz check`.
@@ -374,9 +374,7 @@ pub fn parse_suite_metadata(suite_path: &Path) -> Result<SuiteMetadata, GateErro
         ))
     })?;
 
-    let base_dir = suite_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty());
+    let base_dir = suite_path.parent().filter(|p| !p.as_os_str().is_empty());
 
     let mut suite_id = None;
     let mut contract = None;
@@ -580,9 +578,7 @@ fn parse_binding_link_and_entry(
         ))
     })?;
 
-    let binding_dir = binding_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty());
+    let binding_dir = binding_path.parent().filter(|p| !p.as_os_str().is_empty());
 
     let mut link_path: Option<PathBuf> = None;
     let mut entry_kind: Option<String> = None;
@@ -778,7 +774,9 @@ fn parse_toml_slot_inline_table(raw: &str) -> Result<(usize, usize), String> {
     let inner = s
         .strip_prefix('{')
         .and_then(|x| x.strip_suffix('}'))
-        .ok_or_else(|| format!("expected inline table `{{ offset = ..., len = ... }}`, got `{s}`"))?;
+        .ok_or_else(|| {
+            format!("expected inline table `{{ offset = ..., len = ... }}`, got `{s}`")
+        })?;
 
     let mut offset = None;
     let mut len = None;
@@ -1050,10 +1048,22 @@ impl VerificationGate {
         {
             return Err(GateError::FailFastDisallowedForAdmission);
         }
+        if let Some(limitation) = report.limitations.iter().find(|l| {
+            *l == "regression_cases_excluded" || l.starts_with("regression_limit_reached_")
+        }) {
+            return Err(GateError::Protocol(format!(
+                "incomplete regression coverage forbids admission: {limitation}"
+            )));
+        }
 
         // Verify on-disk candidate SHA-256 against `scope.artifact.digest` (single-artifact suite)
         // or `scope.modules[]` + composite `scope.artifact.digest` (`mukoz.link/1` multi-module suite).
         if report.scope.modules.is_empty() {
+            if !req.modules.is_empty() {
+                return Err(GateError::Protocol(
+                    "missing linked module provenance".into(),
+                ));
+            }
             let artifact_path = resolve_artifact_path(req, &report.scope.artifact_path)?;
             let disk_bytes = std::fs::read(&artifact_path).map_err(|e| {
                 GateError::Io(format!(
@@ -1064,7 +1074,7 @@ impl VerificationGate {
             let disk_sha = sha256_hex(&disk_bytes);
             report.disk_artifact_sha256 = Some(disk_sha.clone());
 
-            if report.scope.artifact_digest.is_empty() || disk_sha != report.scope.artifact_digest {
+            if !sha256_matches(&disk_sha, &report.scope.artifact_digest) {
                 return Err(GateError::DigestMismatch {
                     field: "artifact",
                     expected: report.scope.artifact_digest.clone(),
@@ -1073,13 +1083,10 @@ impl VerificationGate {
                 });
             }
         } else {
-            if report.scope.artifact_digest.is_empty() {
-                return Err(GateError::DigestMismatch {
-                    field: "artifact",
-                    expected: String::new(),
-                    actual: String::new(),
-                    report: Box::new(report),
-                });
+            if !sha256_matches(&report.scope.artifact_digest, &report.scope.artifact_digest) {
+                return Err(GateError::Protocol(
+                    "invalid linked composite digest".into(),
+                ));
             }
 
             // Every explicitly overridden module must match its reported `scope.modules[]` digest.
@@ -1091,27 +1098,42 @@ impl VerificationGate {
                     ))
                 })?;
                 let mod_sha = sha256_hex(&mod_bytes);
-                let expected = report
-                    .scope
-                    .modules
-                    .iter()
-                    .find(|m| &m.name == mod_name)
-                    .map(|m| m.digest.clone())
-                    .unwrap_or_default();
-                if expected.is_empty() || mod_sha != expected {
+                let expected = module_digest(&report.scope, mod_name)?;
+                if !sha256_matches(&mod_sha, expected) {
                     return Err(GateError::DigestMismatch {
                         field: "module",
-                        expected,
+                        expected: expected.to_owned(),
                         actual: mod_sha,
                         report: Box::new(report),
                     });
                 }
             }
 
-            // If an artifact path is present (typically the entry module `main.bin`), verify
-            // its on-disk SHA-256 matches either the composite digest or one of `scope.modules[]`.
+            // An explicit artifact selects the entry. A reported path can instead
+            // name a requested module override, which was already checked above.
             if req.artifact.is_some() || !report.scope.artifact_path.is_empty() {
                 let artifact_path = resolve_artifact_path(req, &report.scope.artifact_path)?;
+                let mut named = req
+                    .modules
+                    .iter()
+                    .filter(|(_, path)| req.artifact.is_none() && *path == artifact_path);
+                let expected = if let Some((name, _)) = named.next() {
+                    if named.next().is_some() {
+                        return Err(GateError::Protocol("ambiguous linked artifact path".into()));
+                    }
+                    module_digest(&report.scope, name)?.to_owned()
+                } else {
+                    let metadata = parse_suite_metadata(&req.suite)?;
+                    let entry = metadata
+                        .entry_symbol
+                        .as_deref()
+                        .and_then(|symbol| symbol.split_once('.'))
+                        .map(|(name, _)| name)
+                        .ok_or_else(|| {
+                            GateError::Protocol("linked suite has no qualified entry symbol".into())
+                        })?;
+                    module_digest(&report.scope, entry)?.to_owned()
+                };
                 let disk_bytes = std::fs::read(&artifact_path).map_err(|e| {
                     GateError::Io(format!(
                         "failed to read linked artifact {} for SHA-256 verification: {e}",
@@ -1121,20 +1143,18 @@ impl VerificationGate {
                 let disk_sha = sha256_hex(&disk_bytes);
                 report.disk_artifact_sha256 = Some(disk_sha.clone());
 
-                let matches_composite = disk_sha == report.scope.artifact_digest;
-                let matches_module = report
-                    .scope
-                    .modules
-                    .iter()
-                    .any(|m| !m.digest.is_empty() && m.digest == disk_sha);
-                if !matches_composite && !matches_module {
+                if !sha256_matches(&disk_sha, &expected) {
                     return Err(GateError::DigestMismatch {
                         field: "artifact",
-                        expected: report.scope.artifact_digest.clone(),
+                        expected,
                         actual: disk_sha,
                         report: Box::new(report),
                     });
                 }
+            } else if req.modules.is_empty() {
+                return Err(GateError::Protocol(
+                    "missing linked artifact and module overrides".into(),
+                ));
             }
         }
 
@@ -1151,7 +1171,7 @@ impl VerificationGate {
 
         // Verify optional spec digests.
         if let Some(ref exp) = req.expected_contract_digest {
-            if &report.scope.contract_digest != exp {
+            if !sha256_matches(&report.scope.contract_digest, exp) {
                 return Err(GateError::DigestMismatch {
                     field: "contract",
                     expected: exp.clone(),
@@ -1161,7 +1181,7 @@ impl VerificationGate {
             }
         }
         if let Some(ref exp) = req.expected_binding_digest {
-            if &report.scope.binding_digest != exp {
+            if !sha256_matches(&report.scope.binding_digest, exp) {
                 return Err(GateError::DigestMismatch {
                     field: "binding",
                     expected: exp.clone(),
@@ -1171,7 +1191,7 @@ impl VerificationGate {
             }
         }
         if let Some(ref exp) = req.expected_suite_digest {
-            if &report.scope.suite_digest != exp {
+            if !sha256_matches(&report.scope.suite_digest, exp) {
                 return Err(GateError::DigestMismatch {
                     field: "suite",
                     expected: exp.clone(),
@@ -1183,8 +1203,7 @@ impl VerificationGate {
 
         // Verify optional operator cryptographic attestation.
         if let Some(ref att_req) = req.attestation {
-            let att_report =
-                verify_attestation(att_req, &report.scope.artifact_digest, &report.scope.target)?;
+            let att_report = verify_attestation(att_req, (&report.scope).into())?;
             report.attestation = Some(att_report);
         }
 
@@ -1311,13 +1330,28 @@ impl VerificationGate {
     }
 }
 
-fn resolve_artifact_path(req: &GateRequest, scope_path: &str) -> Result<PathBuf, GateError> {
+/// Compare valid SHA-256 digests with or without the `sha256:` prefix.
+pub fn sha256_matches(left: &str, right: &str) -> bool {
+    let left = normalize_sha256_hex(left);
+    left == normalize_sha256_hex(right) && is_valid_sha256_hex(left)
+}
+
+pub(crate) fn module_digest<'a>(scope: &'a ScopeInfo, name: &str) -> Result<&'a str, GateError> {
+    let mut matches = scope.modules.iter().filter(|module| module.name == name);
+    let first = matches.next().filter(|_| matches.next().is_none());
+    first.map(|module| module.digest.as_str()).ok_or_else(|| {
+        GateError::Protocol(format!("expected exactly one scope module named {name}"))
+    })
+}
+
+/// Resolve the explicit candidate or the verifier-reported artifact path.
+pub fn resolve_artifact_path(req: &GateRequest, scope_path: &str) -> Result<PathBuf, GateError> {
     if let Some(ref art) = req.artifact {
         return Ok(art.clone());
     }
     if !scope_path.is_empty() {
         let p = PathBuf::from(scope_path);
-        if p.is_file() {
+        if p.is_absolute() || p.is_file() {
             return Ok(p);
         }
         if let Some(suite_dir) = req.suite.parent() {
@@ -1334,10 +1368,40 @@ fn resolve_artifact_path(req: &GateRequest, scope_path: &str) -> Result<PathBuf,
     ))
 }
 
+/// Parse the admission verdict from a driver's check data object.
+fn parse_check_admission(data: &json::JsonValue) -> Result<Admission, GateError> {
+    let admission = data
+        .get("assessment")
+        .and_then(|assessment| assessment.get("admission"))
+        .and_then(json::JsonValue::as_str)
+        .ok_or_else(|| GateError::Protocol("check data missing `assessment.admission`".into()))?;
+    admission
+        .parse()
+        .map_err(|_| GateError::Protocol(format!("unrecognized admission verdict `{admission}`")))
+}
+
+/// Parse admission from serialized in-process check data.
+pub fn check_data_admission(data: &str) -> Result<Admission, GateError> {
+    let data = json::parse_json(data).map_err(|err| GateError::Protocol(err.to_string()))?;
+    parse_check_admission(&data)
+}
+
+fn require_envelope_version(envelope: &json::JsonValue) -> Result<(), GateError> {
+    if envelope
+        .get("api_version")
+        .and_then(json::JsonValue::as_str)
+        != Some("mukoz/1")
+    {
+        return Err(GateError::Protocol(
+            "expected envelope api_version `mukoz/1`".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn parse_gate_report(output: &DriverCheckOutput) -> Result<GateReport, GateError> {
-    let data = json::parse_json(&output.data_json).map_err(|e| {
-        GateError::Protocol(format!("failed to parse check data JSON: {e}"))
-    })?;
+    let data = json::parse_json(&output.data_json)
+        .map_err(|e| GateError::Protocol(format!("failed to parse check data JSON: {e}")))?;
 
     let run_id = data
         .get("run_id")
@@ -1345,19 +1409,11 @@ fn parse_gate_report(output: &DriverCheckOutput) -> Result<GateReport, GateError
         .unwrap_or_default()
         .to_string();
 
-    let assessment = data.get("assessment").ok_or_else(|| {
-        GateError::Protocol("check data missing `assessment` object".to_string())
-    })?;
+    let assessment = data
+        .get("assessment")
+        .ok_or_else(|| GateError::Protocol("check data missing `assessment` object".to_string()))?;
 
-    let admission_str = assessment
-        .get("admission")
-        .and_then(json::JsonValue::as_str)
-        .ok_or_else(|| {
-            GateError::Protocol("check data missing `assessment.admission`".to_string())
-        })?;
-    let admission: Admission = admission_str.parse().map_err(|_| {
-        GateError::Protocol(format!("unrecognized admission verdict `{admission_str}`"))
-    })?;
+    let admission = parse_check_admission(&data)?;
 
     let release_authorized = assessment
         .get("release_authorized")
@@ -1394,7 +1450,9 @@ fn parse_gate_report(output: &DriverCheckOutput) -> Result<GateReport, GateError
         suite_digest: str_field(scope_val, "suite_digest"),
         evaluator: str_field(scope_val, "evaluator"),
         target: str_field(scope_val, "target"),
-        artifact_path: artifact_obj.map(|a| str_field(a, "path")).unwrap_or_default(),
+        artifact_path: artifact_obj
+            .map(|a| str_field(a, "path"))
+            .unwrap_or_default(),
         artifact_digest: artifact_obj
             .map(|a| str_field(a, "digest"))
             .unwrap_or_default(),
@@ -1492,9 +1550,7 @@ fn str_field(obj: &json::JsonValue, key: &str) -> String {
 }
 
 fn u64_field(obj: &json::JsonValue, key: &str) -> u64 {
-    obj.get(key)
-        .and_then(json::JsonValue::as_u64)
-        .unwrap_or(0)
+    obj.get(key).and_then(json::JsonValue::as_u64).unwrap_or(0)
 }
 
 fn str_vec_field(obj: &json::JsonValue, key: &str) -> Vec<String> {
@@ -1656,7 +1712,9 @@ pub(crate) mod json {
 
         fn parse_value(&mut self) -> Result<JsonValue, String> {
             self.skip_ws();
-            let b = self.peek().ok_or_else(|| "unexpected end of JSON".to_string())?;
+            let b = self
+                .peek()
+                .ok_or_else(|| "unexpected end of JSON".to_string())?;
             match b {
                 b'n' => self.parse_literal(b"null", JsonValue::Null),
                 b't' => self.parse_literal(b"true", JsonValue::Bool(true)),
@@ -1751,8 +1809,7 @@ pub(crate) mod json {
             }
             let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
                 .map_err(|_| "invalid hex escape".to_string())?;
-            let val =
-                u16::from_str_radix(hex, 16).map_err(|_| format!("invalid hex `{hex}`"))?;
+            let val = u16::from_str_radix(hex, 16).map_err(|_| format!("invalid hex `{hex}`"))?;
             self.pos += 4;
             Ok(val)
         }
@@ -1863,7 +1920,7 @@ mod tests {
 
     static GATE_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    pub(super) fn temp_dir(tag: &str) -> PathBuf {
         let seq = GATE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "kervex-gate-test-{}-{}-{}",
@@ -2007,7 +2064,10 @@ mod tests {
             .expected_target("aarch64/raw/apple-arm64/none");
         let report = gate.verify_candidate(&req).expect("admitted");
         assert_eq!(report.admission, Admission::AcceptWithinScope);
-        assert_eq!(report.disk_artifact_sha256.as_deref(), Some(digest.as_str()));
+        assert_eq!(
+            report.disk_artifact_sha256.as_deref(),
+            Some(digest.as_str())
+        );
         assert!(!report.release_authorized);
 
         // Fail-fast is strictly forbidden on admission calls.
@@ -2046,13 +2106,8 @@ mod tests {
         let digest = sha256_hex(b"1234");
 
         // HOLD must fail closed.
-        let hold_data = sample_check_data_json(
-            "HOLD",
-            &art,
-            &digest,
-            "aarch64/raw/apple-arm64/none",
-            0,
-        );
+        let hold_data =
+            sample_check_data_json("HOLD", &art, &digest, "aarch64/raw/apple-arm64/none", 0);
         let hold_gate = VerificationGate::from_driver(MockDriver {
             check_result: Ok(DriverCheckOutput {
                 exit_code: Some(10),
@@ -2131,7 +2186,15 @@ mod tests {
         let key = dir.join("owner_ed25519");
         let gen = proc_run(
             &ProcSpec::new("ssh-keygen")
-                .args(["-q", "-t", "ed25519", "-N", "", "-f", &key.to_string_lossy()])
+                .args([
+                    "-q",
+                    "-t",
+                    "ed25519",
+                    "-N",
+                    "",
+                    "-f",
+                    &key.to_string_lossy(),
+                ])
                 .env_allowlist(["PATH"]),
         )
         .expect("ssh-keygen generate");
@@ -2176,23 +2239,39 @@ mod tests {
         assert_eq!(sign.exit_code, Some(0));
 
         let sig_path = dir.join("check.json.sig");
-        let att_req = AttestationRequirement::new(
-            &sig_path,
-            &allowed_signers,
-            "owner@kervex",
-            &check_json,
-        );
+        let att_req =
+            AttestationRequirement::new(&sig_path, &allowed_signers, "owner@kervex", &check_json);
 
         // Valid signature + matching digest & target succeeds.
-        let report =
-            verify_attestation(&att_req, &digest, "aarch64/raw/apple-arm64/none").expect("valid");
+        let parsed = json::parse_json(&envelope).unwrap();
+        let scope = parsed
+            .get("data")
+            .unwrap()
+            .get("assessment")
+            .unwrap()
+            .get("scope")
+            .unwrap();
+        let expected = AttestationScope {
+            artifact_digest: &digest,
+            target: "aarch64/raw/apple-arm64/none",
+            contract_digest: scope.get("contract_digest").unwrap().as_str().unwrap(),
+            binding_digest: scope.get("binding_digest").unwrap().as_str().unwrap(),
+            suite_digest: scope.get("suite_digest").unwrap().as_str().unwrap(),
+        };
+        let report = verify_attestation(&att_req, expected).expect("valid");
         assert_eq!(report.signer_identity, "owner@kervex");
         assert_eq!(report.signed_artifact_digest, digest);
 
         // Wrong expected digest fails closed.
         let wrong_digest = "f".repeat(64);
         assert!(matches!(
-            verify_attestation(&att_req, &wrong_digest, "aarch64/raw/apple-arm64/none"),
+            verify_attestation(
+                &att_req,
+                AttestationScope {
+                    artifact_digest: &wrong_digest,
+                    ..expected
+                }
+            ),
             Err(GateError::AttestationFailed(_))
         ));
 
@@ -2201,7 +2280,7 @@ mod tests {
         tampered.push(b' ');
         std::fs::write(&check_json, &tampered).unwrap();
         assert!(matches!(
-            verify_attestation(&att_req, &digest, "aarch64/raw/apple-arm64/none"),
+            verify_attestation(&att_req, expected),
             Err(GateError::AttestationFailed(_))
         ));
 
@@ -2376,8 +2455,7 @@ exit 2
 
         // 2. slots/slot_surgery/suite.aarch64.toml (ADR-33 base + slot)
         let surgery_suite = root.join("slots/slot_surgery/suite.aarch64.toml");
-        let surgery_meta =
-            parse_suite_metadata(&surgery_suite).expect("parse slot_surgery suite");
+        let surgery_meta = parse_suite_metadata(&surgery_suite).expect("parse slot_surgery suite");
         assert_eq!(
             surgery_meta.suite_id.as_deref(),
             Some("slot.xor_transform.aarch64")
@@ -2395,10 +2473,7 @@ exit 2
             Some(root.join("slots/slot_surgery/bindings/macos-aarch64/good_slot.bin"))
         );
         assert_eq!(surgery_meta.max_bytes, Some(256));
-        assert_eq!(
-            surgery_meta.sfi_profile.as_deref(),
-            Some("aarch64-leaf-v1")
-        );
+        assert_eq!(surgery_meta.sfi_profile.as_deref(), Some("aarch64-leaf-v1"));
         assert_eq!(
             surgery_meta.base,
             Some(root.join("slots/slot_surgery/bindings/macos-aarch64/base.bin"))
@@ -2568,8 +2643,13 @@ slot = { offset = 0x40, len = 0x10 }
         };
 
         // 1. Valid multi-module suite (composite artifact.digest + entry main.bin + matching --module override) -> ACCEPT
-        let req_ok = GateRequest::new(dir.join("suite.toml"), &dir)
-            .module("transform", &xform_bin);
+        let req_ok = GateRequest::new(dir.join("suite.toml"), &dir).module("transform", &xform_bin);
+        std::fs::write(&req_ok.suite, "binding = 'binding.toml'\n").unwrap();
+        std::fs::write(
+            dir.join("binding.toml"),
+            "[entry]\nkind = 'symbol'\nsymbol = 'main.run'\n",
+        )
+        .unwrap();
         let rep = make_gate()
             .verify_candidate(&req_ok)
             .expect("linked multi-module verification must succeed");
@@ -2582,25 +2662,43 @@ slot = { offset = 0x40, len = 0x10 }
         assert_eq!(rep.scope.modules[1].digest, xform_sha);
         assert_eq!(rep.disk_artifact_sha256.as_deref(), Some(main_sha.as_str()));
 
+        assert!(
+            make_gate()
+                .verify_candidate(&req_ok.clone().artifact(&xform_bin))
+                .is_err(),
+            "linked entry cannot borrow another module's digest"
+        );
+
         // 2. Tampered --module override -> fail closed with DigestMismatch { field: "module" }
-        let req_bad_mod = GateRequest::new(dir.join("suite.toml"), &dir)
-            .module("transform", &tampered_bin);
+        let req_bad_mod =
+            GateRequest::new(dir.join("suite.toml"), &dir).module("transform", &tampered_bin);
         let err_mod = make_gate()
             .verify_candidate(&req_bad_mod)
             .expect_err("tampered module override must be rejected");
         assert!(
-            matches!(err_mod, GateError::DigestMismatch { field: "module", .. }),
+            matches!(
+                err_mod,
+                GateError::DigestMismatch {
+                    field: "module",
+                    ..
+                }
+            ),
             "expected DigestMismatch(module), got {err_mod:?}"
         );
 
         // 3. Tampered entry artifact (matches neither composite nor any module digest) -> DigestMismatch { field: "artifact" }
-        let req_bad_art = GateRequest::new(dir.join("suite.toml"), &dir)
-            .artifact(&tampered_bin);
+        let req_bad_art = GateRequest::new(dir.join("suite.toml"), &dir).artifact(&tampered_bin);
         let err_art = make_gate()
             .verify_candidate(&req_bad_art)
             .expect_err("tampered entry artifact must be rejected");
         assert!(
-            matches!(err_art, GateError::DigestMismatch { field: "artifact", .. }),
+            matches!(
+                err_art,
+                GateError::DigestMismatch {
+                    field: "artifact",
+                    ..
+                }
+            ),
             "expected DigestMismatch(artifact), got {err_art:?}"
         );
 
@@ -2632,9 +2730,8 @@ slot = { offset = 0x40, len = 0x10 }
         assert_eq!(linked_rel.entry_symbol.as_deref(), Some("main.run"));
 
         // 2. Single-artifact suite (`slots/copy_bounded/suite.aarch64.toml`)
-        let copy_meta =
-            parse_suite_metadata(&root.join("slots/copy_bounded/suite.aarch64.toml"))
-                .expect("parse copy_bounded suite metadata");
+        let copy_meta = parse_suite_metadata(&root.join("slots/copy_bounded/suite.aarch64.toml"))
+            .expect("parse copy_bounded suite metadata");
         assert_eq!(copy_meta.link_path, None);
         assert_eq!(copy_meta.entry_symbol, None);
     }
