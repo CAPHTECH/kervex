@@ -472,18 +472,15 @@ fn extract_envelope_error(
     )
 }
 
-/// Look for a verifier executable in PATH, home/bin, then beside this executable.
-/// Returns an absolute path without resolving symlinks.
+/// Look for a verifier executable in PATH, home/bin, then beside the installed
+/// Kervex executable. Returns an absolute path without resolving symlinks.
 pub fn discover_binary(binary: &str) -> Option<PathBuf> {
     executable_on_path(OsStr::new(binary))
         .or_else(|| {
             std::env::var_os("HOME")
                 .and_then(|home| executable_path(&PathBuf::from(home).join("bin").join(binary)))
         })
-        .or_else(|| {
-            let exe = std::env::current_exe().ok()?;
-            executable_path(&exe.parent()?.join(binary))
-        })
+        .or_else(|| executable_path(&crate::paths::installed_exe_dir()?.join(binary)))
 }
 
 

@@ -41,8 +41,10 @@ const MAX_FEEDBACK_CHARS: usize = 4_096;
 const MAX_FOCUS_FILE_CHARS: usize = 12_000;
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Forbidden exact paths (Layer 0.5 Micro-Supervisor, Twin Core state machine,
-/// and build/licensing roots).
+/// Forbidden exact paths: the trust root the AI must not edit (verification gate,
+/// W^X loader/slot registry/hostcalls, Twin supervisor/state/journal, ledger,
+/// upgrade, overlay/import, this guard) and every module that code calls to make
+/// its checks, plus build/licensing roots.
 const FORBIDDEN_EXACT_PATHS: &[&str] = &[
     "src/bin/kervex-supervisor.rs",
     "src/twin.rs",
@@ -52,6 +54,16 @@ const FORBIDDEN_EXACT_PATHS: &[&str] = &[
     "src/toml.rs",
     "src/lib.rs",
     "src/paths.rs",
+    "src/core.rs",
+    "src/slot.rs",
+    "src/hostcall.rs",
+    "src/linked.rs",
+    "src/regression.rs",
+    "src/ledger.rs",
+    "src/upgrade.rs",
+    "src/overlay.rs",
+    "src/audit.rs",
+    "src/rewrite.rs",
     "Cargo.toml",
     "Cargo.lock",
     "build.rs",
@@ -152,7 +164,7 @@ KERVEX_CORE_PATCH: {"summary":"prose placeholder fixed","edits":[{"path":"src/ex
                 let name = format!("{}{}", name[..1].to_ascii_uppercase(), &name[1..]);
                 if parent.is_empty() { name } else { format!("{parent}/{name}") }
             })
-            .chain(["src/Pal/mod.rs".into(), "src/PAL/posix_common.rs".into()])
+            .chain(["src/Pal/mod.rs".into(), "src/PAL/posix_common.rs".into(), "src/Gate/cli.rs".into()])
             .collect();
         let accepted: Vec<_> = aliases
             .iter()
@@ -207,7 +219,7 @@ fn isolated_home() {
 
 /// Forbidden top-level directories (contracts, companion crates, Git metadata).
 const FORBIDDEN_PREFIXES: &[&str] = &[
-    ".git/", "slots/", "crates/", "docs/", ".github/", "src/pal/",
+    ".git/", "slots/", "crates/", "docs/", ".github/", "src/pal/", "src/gate/",
 ];
 
 /// Errors returned by [`CoreEvolver`], [`validate_editable_path`], or [`parse_core_patch`].
@@ -683,9 +695,10 @@ impl CoreEvolver {
             Ok::<_, EvolveError>(rel)
         }).collect::<Result<Vec<_>, _>>()?;
         let cargo = crate::paths::require_tool("cargo").map_err(EvolveError::InvalidConfig)?;
-        source_package_version(&cargo, &cfg.source_dir, cfg.cargo_timeout_ms)
+        let version = source_package_version(&cargo, &cfg.source_dir, cfg.cargo_timeout_ms)
             .map_err(EvolveError::InvalidConfig)?;
         if let Some((_, admitted)) = &ledger {
+            admitted.validate_evolve_baseline(&version, &compute_source_fingerprint(&cfg.source_dir)?)?;
             admitted.check_before_ready()?;
         }
         ready();
@@ -707,6 +720,14 @@ impl CoreEvolver {
             "[evolve] snapshotted scratch workspace: {}",
             scratch_dir.display()
         );
+        // The ledger records the baseline that was actually built: this snapshot.
+        let baseline = match &ledger {
+            Some(_) => Some((
+                source_package_version(&cargo, &scratch_dir, cfg.cargo_timeout_ms).map_err(EvolveError::Io)?,
+                compute_source_fingerprint(&scratch_dir)?,
+            )),
+            None => None,
+        };
 
         // Stack all prior active evolutions from the Evolution Ledger onto the
         // scratch snapshot (using a separate backup map so iteration retries
@@ -772,7 +793,7 @@ impl CoreEvolver {
                 backend.name(),
                 cfg.per_turn_timeout_ms / 1000
             );
-            let resp = backend.synthesize(&req)?;
+            let resp = guard_scratch(&scratch_dir, || backend.synthesize(&req))??;
             if let Some(sid) = resp.session_id.clone() {
                 session_id = Some(sid);
             }
@@ -821,13 +842,13 @@ impl CoreEvolver {
                     "[evolve] iter {}/{}: running cargo test --offline --all-targets...",
                     iter, cfg.max_iterations
                 );
-                if let Err(err_msg) = run_cargo(
+                if let Err(err_msg) = guard_scratch(&scratch_dir, || run_cargo(
                     &cargo,
                     &scratch_dir,
                     &["test", "--offline", "--all-targets"],
                     cfg.cargo_timeout_ms,
                     cfg.developer_dir.as_deref(),
-                ) {
+                ))? {
                     let fb = format!("Iteration {iter} `cargo test` failed:\n{err_msg}");
                     last_feedback = fb.clone();
                     prior_feedback = Some(fb);
@@ -840,13 +861,13 @@ impl CoreEvolver {
                     "[evolve] iter {}/{}: running cargo clippy --offline --all-targets -- -D warnings...",
                     iter, cfg.max_iterations
                 );
-                if let Err(err_msg) = run_cargo(
+                if let Err(err_msg) = guard_scratch(&scratch_dir, || run_cargo(
                     &cargo,
                     &scratch_dir,
                     &["clippy", "--offline", "--all-targets", "--", "-D", "warnings"],
                     cfg.cargo_timeout_ms,
                     cfg.developer_dir.as_deref(),
-                ) {
+                ))? {
                     let fb = format!("Iteration {iter} `cargo clippy` failed:\n{err_msg}");
                     last_feedback = fb.clone();
                     prior_feedback = Some(fb);
@@ -863,13 +884,13 @@ impl CoreEvolver {
                 "[evolve] iter {}/{}: building kervex binary...",
                 iter, cfg.max_iterations
             );
-            if let Err(err_msg) = run_cargo(
+            if let Err(err_msg) = guard_scratch(&scratch_dir, || run_cargo(
                 &cargo,
                 &scratch_dir,
                 build_args,
                 cfg.cargo_timeout_ms,
                 cfg.developer_dir.as_deref(),
-            ) {
+            ))? {
                 let fb = format!("Iteration {iter} `cargo build` failed:\n{err_msg}");
                 last_feedback = fb.clone();
                 prior_feedback = Some(fb);
@@ -903,9 +924,7 @@ impl CoreEvolver {
                 None => TwinSupervisor::open(&cfg.twin_state_dir)?,
             };
             let ledger_record = if let Some((store, admitted)) = &mut ledger {
-                let version = source_package_version(&cargo, &cfg.source_dir, cfg.cargo_timeout_ms)
-                    .map_err(EvolveError::Io)?;
-                let fingerprint = compute_source_fingerprint(&cfg.source_dir)?;
+                let (version, fingerprint) = baseline.clone().expect("ledger baseline read from the snapshot");
                 admitted.validate_evolve_baseline(&version, &fingerprint)?;
                 admitted.prepare_stage(store)?;
                 Some((store, admitted, version, fingerprint))
@@ -1186,6 +1205,55 @@ pub(crate) fn apply_patch_in_scratch(
     Ok(edited.into_iter().collect())
 }
 
+/// Run foreign code (an agent turn, or Cargo executing candidate tests and build
+/// scripts) in `scratch_dir` and refuse any change it made there, so the built tree
+/// is always the snapshot plus the structured patches Kervex applied itself.
+/// Cargo output (`target/`) and cwd-local runtime state (`.kervex/`) are excluded.
+pub(crate) fn guard_scratch<T>(scratch_dir: &Path, run: impl FnOnce() -> T) -> Result<T, EvolveError> {
+    let before = scratch_manifest(scratch_dir)?;
+    let out = run();
+    let after = scratch_manifest(scratch_dir)?;
+    if let Some(path) = before
+        .keys()
+        .chain(after.keys())
+        .find(|path| before.get(*path) != after.get(*path))
+    {
+        return Err(EvolveError::ForbiddenPath {
+            path: path.display().to_string(),
+            reason: "scratch file changed outside the structured patch".to_string(),
+        });
+    }
+    Ok(out)
+}
+
+fn scratch_manifest(scratch_dir: &Path) -> Result<BTreeMap<PathBuf, String>, EvolveError> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, String>) -> Result<(), EvolveError> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let rel = path.strip_prefix(root).expect("walked below root").to_path_buf();
+            if dir == root && (entry.file_name() == "target" || entry.file_name() == ".kervex") {
+                continue;
+            }
+            let ty = entry.file_type()?;
+            if ty.is_dir() {
+                walk(root, &path, out)?;
+            } else {
+                let digest = if ty.is_file() {
+                    crate::journal::sha256_hex(&std::fs::read(&path)?)
+                } else {
+                    format!("{ty:?}")
+                };
+                out.insert(rel, digest);
+            }
+        }
+        Ok(())
+    }
+    let mut out = BTreeMap::new();
+    walk(scratch_dir, scratch_dir, &mut out)?;
+    Ok(out)
+}
+
 pub(crate) fn run_cargo(
     cargo: &Path,
     scratch_dir: &Path,
@@ -1289,6 +1357,15 @@ fn collect_rs_files_recursive(base: &Path, dir: &Path, out: &mut Vec<(String, us
     }
 }
 
+/// The `[Immutable Boundary Rules]` prompt section shared by every Core patch request.
+pub(crate) fn boundary_rules() -> String {
+    format!(
+        "[Immutable Boundary Rules]\n- You may ONLY edit existing `.rs` files under `src/` or `tests/`.\n- NEVER edit protected files: {}; protected directories: {}.\n- Do not change files yourself: only the returned patch is applied and built.\n",
+        FORBIDDEN_EXACT_PATHS.join(", "),
+        FORBIDDEN_PREFIXES.join(", ")
+    )
+}
+
 fn build_evolve_prompt(
     scratch_dir: &Path,
     cfg: &CoreEvolveConfig,
@@ -1305,12 +1382,8 @@ fn build_evolve_prompt(
             out.push_str(&format!("- {item}\n"));
         }
     }
-    out.push_str("\n\n[Immutable Boundary Rules]\n");
-    out.push_str("- You may ONLY edit existing `.rs` files under `src/` or `tests/`.\n");
-    out.push_str(&format!(
-        "- NEVER edit protected files: {}; protected directories: {}.\n",
-        FORBIDDEN_EXACT_PATHS.join(", "), FORBIDDEN_PREFIXES.join(", ")
-    ));
+    out.push_str("\n\n");
+    out.push_str(&boundary_rules());
     out.push_str("- Keep zero external crate dependencies (`std` only) and zero `clippy -D warnings` issues.\n\n");
     out.push_str("[Execution Guidance]\n");
     out.push_str("- Your working directory (`cwd`) is the isolated scratch copy of the repository.\n");

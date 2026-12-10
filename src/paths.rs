@@ -564,15 +564,18 @@ pub fn detect_source_dir(explicit: Option<&Path>) -> Option<PathBuf> {
 
 /// Searches beside the running executable first, then on `$PATH`, for `name`.
 pub fn find_sibling_or_path_binary(name: &str) -> Option<PathBuf> {
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join(name);
-            if let Some(path) = executable_path(&candidate) {
-                return Some(path);
-            }
-        }
+    installed_exe_dir()
+        .and_then(|dir| executable_path(&dir.join(name)))
+        .or_else(|| executable_on_path(std::ffi::OsStr::new(name)))
+}
+
+/// Directory of the installed Kervex executables. A supervised Core runs a private
+/// boot copy under the Twin home, so it uses the directory its supervisor reports.
+pub fn installed_exe_dir() -> Option<PathBuf> {
+    match env::var_os(crate::twin::ENV_TWIN_INSTALL_DIR).filter(|dir| !dir.is_empty()) {
+        Some(dir) => Some(PathBuf::from(dir)),
+        None => env::current_exe().ok()?.parent().map(Path::to_path_buf),
     }
-    executable_on_path(std::ffi::OsStr::new(name))
 }
 
 /// The backend instance and availability observed at selection, not a name to re-resolve.

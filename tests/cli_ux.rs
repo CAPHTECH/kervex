@@ -304,3 +304,30 @@ fn mukoz_bare_selection_matches_doctor() {
 fn mukoz_dotted_selection_matches_doctor() {
     assert_mukoz_selection("./fixture-mukoz", "", "local");
 }
+
+#[test]
+fn supervised_core_resolves_siblings_beside_the_installed_executable() {
+    let tmp = TempDir::new("kervex-ux-install-dir");
+    let root = tmp.path().canonicalize().unwrap();
+    let install = root.join("install");
+    fs::create_dir(&install).unwrap();
+    for name in ["mukoz", "kervex-supervisor"] {
+        fs::write(install.join(name), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(install.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    // A supervised Core runs a boot copy elsewhere; its supervisor names the installation.
+    let doctor = Command::new(env!("CARGO_BIN_EXE_kervex"))
+        .args(["doctor", "--home", root.join("home").to_str().unwrap()])
+        .current_dir(&root)
+        .env("HOME", &root)
+        .env("PATH", "/usr/bin:/bin")
+        .env_remove("MUKOZ_BIN")
+        .env(kervex::twin::ENV_TWIN_INSTALL_DIR, &install)
+        .output_guarded()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&doctor.stdout);
+    for name in ["mukoz", "kervex-supervisor"] {
+        let line = format!("[OK] {name}: {}", install.join(name).display());
+        assert!(stdout.contains(&line), "missing `{line}`:\n{stdout}");
+    }
+}

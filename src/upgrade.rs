@@ -15,7 +15,7 @@
 use crate::agent::{AgentBackend, SynthesisRequest};
 use crate::evolve::{
     apply_patch_in_scratch, detect_default_developer_dir, parse_core_patch_from_response,
-    restore_backups, run_cargo, snapshot_source_tree, validate_editable_path, CorePatch,
+    boundary_rules, guard_scratch, restore_backups, run_cargo, snapshot_source_tree, validate_editable_path, CorePatch,
     EvolveError, DEFAULT_EVOLVE_CARGO_TIMEOUT_MS, DEFAULT_EVOLVE_TURN_TIMEOUT_MS,
 };
 use crate::journal::now_unix_ms;
@@ -357,7 +357,10 @@ impl CoreUpgrader {
         for entry in &mut all_entries {
             // Even unselected entries need a new applicability decision. Only
             // upstream itself can prove absorption without replaying this entry.
-            if active_entries.iter().any(|active| active.id == entry.id) {
+            // An absorbed revision is final: it is never replayed or reclassified.
+            if entry.status == EvolutionStatus::AbsorbedByUpstream
+                || active_entries.iter().any(|active| active.id == entry.id)
+            {
                 continue;
             }
             let action = if classify_absorption(new_source, entry) == Absorption::All {
@@ -763,7 +766,7 @@ fn rebase_entry_with_ai(
         req.working_dir = Some(scratch_dir.to_path_buf());
         req.timeout_ms = timeout_ms;
 
-        let resp = backend.synthesize(&req).map_err(EvolveError::Agent)?;
+        let resp = guard_scratch(scratch_dir, || backend.synthesize(&req))?.map_err(EvolveError::Agent)?;
         if let Some(sid) = resp.session_id.clone() {
             session_id = Some(sid);
         }
@@ -805,7 +808,7 @@ fn verify_and_build_with_optional_repair(
     new_version: &str,
     cfg: &UpgradeConfig,
 ) -> Result<(PathBuf, Option<CorePatch>), UpgradeError> {
-    match verify_and_build_once(cargo, scratch_dir, cfg) {
+    match guard_scratch(scratch_dir, || verify_and_build_once(cargo, scratch_dir, cfg))? {
         Ok(bin) => Ok((bin, None)),
         Err(first_err) => {
             if !cfg.allow_ai_rebase {
@@ -834,7 +837,7 @@ fn verify_and_build_with_optional_repair(
                 req.working_dir = Some(scratch_dir.to_path_buf());
                 req.timeout_ms = cfg.per_turn_timeout_ms;
 
-                let resp = agent.synthesize(&req).map_err(EvolveError::Agent)?;
+                let resp = guard_scratch(scratch_dir, || agent.synthesize(&req))?.map_err(EvolveError::Agent)?;
                 if let Some(sid) = resp.session_id.clone() {
                     session_id = Some(sid);
                 }
@@ -862,7 +865,7 @@ fn verify_and_build_with_optional_repair(
                     continue;
                 }
 
-                match verify_and_build_once(cargo, scratch_dir, cfg) {
+                match guard_scratch(scratch_dir, || verify_and_build_once(cargo, scratch_dir, cfg))? {
                     Ok(bin) => {
                         return Ok((bin, Some(patch)));
                     }
@@ -960,9 +963,8 @@ fn build_rebase_prompt(
         ));
     }
 
-    out.push_str("\n[Immutable Boundary Rules]\n");
-    out.push_str("- You may ONLY edit existing `.rs` files under `src/` or `tests/`.\n");
-    out.push_str("- NEVER edit `src/bin/kervex-supervisor.rs`, `src/twin.rs`, `Cargo.toml`, `Cargo.lock`, `build.rs`, `slots/**`, or `crates/**`.\n");
+    out.push('\n');
+    out.push_str(&boundary_rules());
     out.push_str("- Respond with a single `KERVEX_CORE_PATCH: {\"summary\":...,\"edits\":[{\"path\":...,\"find\":...,\"replace\":...}]}` JSON object.\n");
 
     out.push_str("\n[Current Upstream Target File Contents]\n");
@@ -1002,9 +1004,8 @@ fn build_repair_prompt(
             entry.id, entry.goal, entry.summary
         ));
     }
-    out.push_str("\n[Immutable Boundary Rules]\n");
-    out.push_str("- You may ONLY edit existing `.rs` files under `src/` or `tests/`.\n");
-    out.push_str("- NEVER edit `src/bin/kervex-supervisor.rs`, `src/twin.rs`, `Cargo.toml`, `Cargo.lock`, `build.rs`, `slots/**`, or `crates/**`.\n");
+    out.push('\n');
+    out.push_str(&boundary_rules());
     out.push_str("- Return a single `KERVEX_CORE_PATCH: {...}` fixing the test/compile issue described in Prior Feedback.\n");
     out
 }

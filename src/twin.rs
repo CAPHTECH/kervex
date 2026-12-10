@@ -12,13 +12,14 @@
 //!   under `boot_timeout_ms`, atomically commits `pending_slot -> active_slot` on
 //!   validated post-initialization readiness, and rolls back an unready pending
 //!   slot on tamper, crash, bad token, or startup hang. No post-ready liveness guarantee.
-//! - Runtime recovery classifies signal deaths and exit101 as crashes, not ordinary errors.
+//! - Runtime recovery classifies fault-signal deaths and exit101 as crashes, not
+//!   ordinary errors or termination signals.
 //! - Host permissions must protect the installed supervisor; this is not a same-UID sandbox.
 
 use crate::json::{parse_json_checked, require_unsigned_integer, write_string as write_json_str, JsonValue, SchemaToken};
 use crate::journal::{
     append_sync_file, is_valid_sha256_hex, now_unix_ms, open_append, open_regular, random_hex,
-    sha256_hex, FileLock, PrivateDir, NONBLOCK,
+    repair_torn_tail, sha256_hex, FileLock, PrivateDir, NONBLOCK,
 };
 use crate::pal::fs::atomic_write;
 use crate::pal::proc::{proc_run, ProcSpec};
@@ -38,6 +39,9 @@ pub const ENV_TWIN_GENERATION: &str = "KERVEX_TWIN_GENERATION";
 pub const ENV_TWIN_READY_FILE: &str = "KERVEX_TWIN_READY_FILE";
 pub const ENV_TWIN_TOKEN: &str = "KERVEX_TWIN_TOKEN";
 pub const ENV_TWIN_STATE: &str = "KERVEX_TWIN_STATE";
+/// Directory of the supervising installation. A supervised Core executes a private
+/// boot copy, so executable-relative lookups must use this instead of its own path.
+pub const ENV_TWIN_INSTALL_DIR: &str = "KERVEX_TWIN_INSTALL_DIR";
 
 /// Read a supplied path in the supervisor or supervised CLI. An empty argument
 /// is not omission, and must not turn into a path relative to the current directory.
@@ -65,6 +69,9 @@ pub const TWIN_HANDOFF_EXIT_CODE: i32 = 75;
 pub const DEFAULT_MAX_HANDOFFS: usize = 4;
 /// Default cap on consecutive post-boot crash recoveries in [`TwinSupervisor::supervise_loop`].
 pub const DEFAULT_MAX_RESTARTS: usize = 3;
+/// Core arguments that boot a handed-off candidate to readiness without work. A
+/// one-shot command (`--once`) already ran in the Core that requested the handoff.
+const HANDOFF_PROBE_ARGS: &[&str] = &["twin-status"];
 
 const STATE_FILENAME: &str = "twin_state.json";
 const JOURNAL_FILENAME: &str = "twin_journal.jsonl";
@@ -886,8 +893,6 @@ impl TwinSupervisor {
         let standby = self.state.standby_slot();
         let generation = self.state.next_generation();
         let dest = slots_dir.join(standby.binary_filename());
-        std::fs::rename(&temp_staged, &dest)?;
-        std::fs::File::open(&slots_dir)?.sync_all()?;
 
         let desc = description.into();
         let record = CoreSlotRecord {
@@ -900,6 +905,16 @@ impl TwinSupervisor {
             description: desc.clone(),
         };
 
+        // Publish the pending record before replacing the standby bytes. A crash
+        // between the two leaves a pending digest that launch rejects as tampered,
+        // never a record that claims bytes no longer on disk.
+        self.state.set_slot_record(record.clone());
+        self.state.pending_slot = Some(standby);
+        self.state.last_event = format!("CandidateStaged Slot {standby} (gen-{generation})");
+        self.save_state()?;
+        std::fs::rename(&temp_staged, &record.binary_path)?;
+        std::fs::File::open(&slots_dir)?.sync_all()?;
+
         self.append_journal(&TwinJournalEvent::PreflightPassed {
             slot: standby,
             generation,
@@ -910,11 +925,6 @@ impl TwinSupervisor {
                 checks_passed.join(",")
             },
         })?;
-
-        self.state.set_slot_record(record.clone());
-        self.state.pending_slot = Some(standby);
-        self.state.last_event = format!("CandidateStaged Slot {standby} (gen-{generation})");
-        self.save_state()?;
 
         self.append_journal(&TwinJournalEvent::CandidateStaged {
             slot: standby,
@@ -931,10 +941,11 @@ impl TwinSupervisor {
     ///
     /// - If a verified pending candidate writes the valid per-boot ready token
     ///   within `boot_timeout_ms`, immediately commits `active_slot = pending_slot`.
-    /// - If an unready pending candidate is tampered, crashes, writes a bad token,
-    ///   exits cleanly without readiness, or hangs past `boot_timeout_ms`, clears
+    /// - If an unready pending candidate is tampered, exits for any reason before
+    ///   readiness, writes a bad token, or hangs past `boot_timeout_ms`, clears
     ///   `pending_slot`, logs `BootRolledBack`, and relaunches the intact `active_slot`.
-    /// - Ordinary nonzero exits are returned as-is; no post-ready hang detection.
+    /// - Ordinary nonzero exits of a ready or active Core are returned as-is; no
+    ///   post-ready hang detection.
     pub fn supervise_launch(
         &mut self,
         args: &[String],
@@ -1036,15 +1047,6 @@ impl TwinSupervisor {
                         stderr: child_out.stderr,
                     })
                 }
-                Ok(child_out) if child_out.exit_code != 0 && !is_crash(child_out.exit_code) => {
-                    Ok(SuperviseOutcome::ActiveRan {
-                        slot: pending,
-                        generation: pending_rec.generation,
-                        exit_code: child_out.exit_code,
-                        stdout: child_out.stdout,
-                        stderr: child_out.stderr,
-                    })
-                }
                 Ok(child_out) => {
                     let reason = format!(
                         "pending Core Slot {pending} exited without boot readiness (status {}) ({})",
@@ -1102,7 +1104,9 @@ impl TwinSupervisor {
     ///
     /// - Clean exit (`0`) or exhausted handoff/restart budgets always terminate cleanly
     ///   (never infinite-loops).
-    /// - On signal death, exit101 (Rust panic), or active startup watchdog failure when
+    /// - A followed handoff relaunches with the same arguments, except that a one-shot
+    ///   (`--once`) command is not replayed: the candidate boots with `twin-status`.
+    /// - On fault-signal death, exit101 (Rust panic), or active startup watchdog failure when
     ///   `opts.auto_recover` is enabled and `restarts < opts.max_restarts`:
     ///   - If the standby slot (`active.other()`) has a previously committed
     ///     (`committed_at_unix_ms.is_some()`) binary whose on-disk SHA-256 matches its
@@ -1121,6 +1125,8 @@ impl TwinSupervisor {
         let mut restarts = 0usize;
         let mut crashed_slots = [false; 2];
         let mut restart = None;
+        let probe: Vec<String> = HANDOFF_PROBE_ARGS.iter().map(|arg| arg.to_string()).collect();
+        let mut args = args;
 
         loop {
             match self.supervise_launch_inner(
@@ -1155,6 +1161,9 @@ impl TwinSupervisor {
                         {
                             handoffs += 1;
                             crashed_slots = [false, false];
+                            if args.iter().any(|arg| arg == "--once") {
+                                args = &probe;
+                            }
                             continue;
                         }
                         return Ok(outcome);
@@ -1436,8 +1445,13 @@ impl TwinSupervisor {
         let executable = prepare_executable(&bytes, &boot_dir.0)?;
         before_spawn(&executable);
 
+        let exe = std::env::current_exe()?;
+        let install_dir = exe.parent().ok_or_else(|| {
+            TwinError::Io(format!("supervisor executable has no directory: {}", exe.display()))
+        })?;
         let mut cmd = Command::new(&executable);
         cmd.args(args)
+            .env(ENV_TWIN_INSTALL_DIR, install_dir)
             .env(ENV_TWIN_SLOT, record.slot.as_str())
             .env(ENV_TWIN_GENERATION, record.generation.to_string())
             .env(ENV_TWIN_READY_FILE, &ready_file)
@@ -1589,7 +1603,7 @@ impl TwinSupervisor {
 
         Ok(MonitoredOutput {
             ready: ready_ok,
-            exit_code: final_status.code().unwrap_or(-1),
+            exit_code: exit_code(final_status),
             stdout: String::from_utf8_lossy(&capture.stdout_bytes).into_owned(),
             stderr: String::from_utf8_lossy(&capture.stderr_bytes).into_owned(),
         })
@@ -1601,11 +1615,14 @@ impl TwinSupervisor {
         Ok(())
     }
 
+    /// Callers may hold `state.lock`; `journal.lock` is always acquired innermost.
     fn append_journal(&self, event: &TwinJournalEvent) -> Result<(), TwinError> {
         let mut line = event.to_json_line(now_unix_ms());
         line.push('\n');
         let path = self.state_dir.join(JOURNAL_FILENAME);
+        let _lock = FileLock::acquire(&self.state_dir.join("journal.lock"), true)?;
         let mut file = open_append(&path)?;
+        repair_torn_tail(&mut file, &path)?;
         append_sync_file(&mut file, &path, line.as_bytes())?;
         Ok(())
     }
@@ -1625,8 +1642,27 @@ struct MonitoredOutput {
     stderr: String,
 }
 
+/// A process exit code, or the negated signal number of a signal death.
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    status
+        .code()
+        .unwrap_or_else(|| -status.signal().expect("a Unix status without a code has a signal"))
+}
+
+/// A Rust panic (exit101) or a fault signal is a crash. Termination signals
+/// (TERM/KILL/INT/HUP, e.g. an operator or the OOM killer) are not.
 fn is_crash(exit_code: i32) -> bool {
-    exit_code == -1 || exit_code == 101
+    const SIGILL: i32 = 4;
+    const SIGTRAP: i32 = 5;
+    const SIGABRT: i32 = 6;
+    const SIGFPE: i32 = 8;
+    #[cfg(target_os = "macos")]
+    const SIGBUS: i32 = 10;
+    #[cfg(target_os = "linux")]
+    const SIGBUS: i32 = 7;
+    const SIGSEGV: i32 = 11;
+    exit_code == 101 || [SIGILL, SIGTRAP, SIGABRT, SIGFPE, SIGBUS, SIGSEGV].contains(&-exit_code)
 }
 
 #[cfg(test)]
