@@ -804,6 +804,101 @@ fn rewrite_scopes_duplicate_keys_to_the_link_module_element() {
 }
 
 #[test]
+fn rewrite_decodes_context_hints_strictly_without_following_references() {
+    for module in [false, true] {
+        for invalid in [None, Some("contract"), Some("binding")] {
+            let tmp = TempDirGuard::new("rewrite-context-hints");
+            let contract_hint = tmp.path().join("contract-hint.toml");
+            let binding_hint = tmp.path().join("binding-hint.toml");
+            let text = "link = 'hint-only-missing.toml'\n# café\n";
+            for (kind, path) in [("contract", &contract_hint), ("binding", &binding_hint)] {
+                let bytes = if invalid == Some(kind) {
+                    &[0xff]
+                } else {
+                    text.as_bytes()
+                };
+                std::fs::write(path, bytes).unwrap();
+            }
+            let cfg = test_rewrite_config(tmp.path(), module)
+                .contract_path(&contract_hint)
+                .binding_path(&binding_hint)
+                .max_iterations(1);
+            std::fs::write(&cfg.suite_path, "# suite\n").unwrap();
+            let core = test_rewrite_core(tmp.path());
+            let agent = ScriptedAgent::new(vec![fixture_response()]);
+            let driver = MockRewriteDriver::new(MockGateMode::AcceptOnlySha(sha256_hex(
+                &native_copy_code(),
+            )));
+            let checks = driver.check_calls.clone();
+            let gate = VerificationGate::from_driver(driver);
+            let result = run_test_rewrite(module, &core, &agent, &gate, &cfg);
+            if let Some(kind) = invalid {
+                assert!(
+                    matches!(&result, Err(RewriteError::Io(message)) if message.contains(&format!("{kind}-hint.toml")) && message.contains("UTF-8")),
+                    "module={module}, hint={kind}: {result:?}"
+                );
+                assert!(agent.requests().is_empty());
+                assert_eq!(checks.load(Ordering::Relaxed), 0);
+                assert_eq!(
+                    core.slot_status("slot.test").unwrap().active_generation,
+                    GenerationId::BASELINE
+                );
+            } else {
+                assert_eq!(result.unwrap(), native_copy_code());
+                let requests = agent.requests();
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0].contract_context.as_deref(), Some(text));
+                assert_eq!(requests[0].binding_context.as_deref(), Some(text));
+                assert_eq!(checks.load(Ordering::Relaxed), 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn rewrite_ignores_changes_to_existing_overridden_artifact() {
+    assert_unused_default_can_change(false);
+}
+
+#[test]
+fn module_rewrite_ignores_changes_to_existing_overridden_module() {
+    assert_unused_default_can_change(true);
+}
+
+fn assert_unused_default_can_change(module: bool) {
+    let tmp = TempDirGuard::new("existing-overridden-default");
+    let cfg = test_rewrite_config(tmp.path(), module).max_iterations(1);
+    let default = if module {
+        write_linked_rewrite_fixture(tmp.path(), TWO_EXPORT_TABLES, true);
+        tmp.path().join("worker.bin")
+    } else {
+        let path = tmp.path().join("default.bin");
+        std::fs::write(&cfg.suite_path, "[artifact]\npath = 'default.bin'\n").unwrap();
+        std::fs::write(&path, b"unused default").unwrap();
+        path
+    };
+    assert!(default.is_file());
+    let mut agent = ScriptedAgent::new(vec![fixture_response()]);
+    let path = default.clone();
+    agent.action = Some(Box::new(move |_, _| {
+        std::fs::write(&path, b"changed unused default").unwrap()
+    }));
+    let core = test_rewrite_core(tmp.path());
+    let driver =
+        MockRewriteDriver::new(MockGateMode::AcceptOnlySha(sha256_hex(&native_copy_code())));
+    let checks = driver.check_calls.clone();
+    let gate = VerificationGate::from_driver(driver);
+    let result = run_test_rewrite(module, &core, &agent, &gate, &cfg);
+    assert_eq!(
+        result.unwrap_or_else(|err| panic!("module={module}: {err}")),
+        native_copy_code()
+    );
+    assert_eq!(std::fs::read(default).unwrap(), b"changed unused default");
+    assert_eq!(agent.requests().len(), 1);
+    assert_eq!(checks.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 fn rewrite_uses_generated_candidate_without_a_default_artifact() {
     for relative in [false, true] {
         let tmp = TempDirGuard::new("missing-default");

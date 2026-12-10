@@ -1911,13 +1911,18 @@ impl RewriteSpecs {
             }
         }
         let context = |path: &Path| {
-            snapshot
-                .get(path)
-                .map(|(_, bytes)| String::from_utf8_lossy(bytes).into_owned())
+            std::str::from_utf8(&snapshot[path].1)
+                .map(str::to_owned)
+                .map_err(|e| {
+                    RewriteError::Io(format!(
+                        "verification context {} is not UTF-8: {e}",
+                        path.display()
+                    ))
+                })
         };
-        request.contract_context = self.contract.as_deref().and_then(context);
-        request.binding_context = self.binding.as_deref().and_then(context);
-        request.suite_context = context(&self.suite);
+        request.contract_context = self.contract.as_deref().map(context).transpose()?;
+        request.binding_context = self.binding.as_deref().map(context).transpose()?;
+        request.suite_context = Some(context(&self.suite)?);
         let response = backend.synthesize(&request);
         for (path, (resolved, bytes)) in snapshot {
             if !std::fs::canonicalize(&path).is_ok_and(|current| current == resolved)
