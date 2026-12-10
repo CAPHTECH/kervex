@@ -115,6 +115,8 @@ pub struct RewriteConfig {
     pub expected_suite_digest: Option<String>,
     /// Optional `mukoz.link/1` module name to replace via `--module <name>=<file>`.
     pub module_name: Option<String>,
+    /// Optional monitored standalone suite for `module_name` verified alongside the linked suite.
+    pub monitor_suite_path: Option<PathBuf>,
     /// Optional owner `policy.toml` path forwarded via `--policy <file>` (e.g., native trial zones).
     pub policy_path: Option<PathBuf>,
     /// Optional `ssh-keygen -Y verify -n mukoz-attestation` requirement for promotion.
@@ -150,6 +152,7 @@ impl RewriteConfig {
             expected_binding_digest: None,
             expected_suite_digest: None,
             module_name: None,
+            monitor_suite_path: None,
             policy_path: None,
             attestation: None,
         }
@@ -217,6 +220,11 @@ impl RewriteConfig {
 
     pub fn module_name(mut self, module_name: impl Into<String>) -> Self {
         self.module_name = Some(module_name.into());
+        self
+    }
+
+    pub fn monitor_suite_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.monitor_suite_path = Some(path.into());
         self
     }
 
@@ -552,12 +560,24 @@ fn looks_like_text_source(bytes: &[u8]) -> bool {
 /// - `Some(Ok(bytes))` if valid raw bytes were decoded.
 /// - `Some(Err(RewriteError::InvalidRawArtifact(_)))` if a marker/fence was
 ///   found but contained invalid/empty/odd-length hex.
+fn strip_optional_bullet_and_backticks(raw: &str) -> &str {
+    let s = raw.trim();
+    let s = s
+        .strip_prefix("- ")
+        .or_else(|| s.strip_prefix("* "))
+        .map_or(s, str::trim);
+    s.strip_prefix('`')
+        .and_then(|inner| inner.strip_suffix('`'))
+        .map_or(s, str::trim)
+}
+
 fn extract_hex_from_text(text: &str) -> Option<Result<Vec<u8>, RewriteError>> {
-    // 1. Explicit marker line: `KERVEX_ARTIFACT_HEX: <hex>`
+    // 1. Explicit marker line: `KERVEX_ARTIFACT_HEX: <hex>` (tolerating optional bullet/backticks)
     for line in text.lines() {
-        let trimmed = line.trim();
+        let trimmed = strip_optional_bullet_and_backticks(line);
         if let Some(rest) = trimmed.strip_prefix("KERVEX_ARTIFACT_HEX:") {
-            return Some(decode_strict_hex(rest, "KERVEX_ARTIFACT_HEX"));
+            let cleaned = strip_optional_bullet_and_backticks(rest);
+            return Some(decode_strict_hex(cleaned, "KERVEX_ARTIFACT_HEX"));
         }
     }
 
@@ -899,8 +919,15 @@ impl SelfRewritingLoop {
             .clone()
             .unwrap_or_else(|| core.target().mukoz_routine_target.to_string());
 
-        let base_prompt =
+        let mut base_prompt =
             build_option_b_prompt(&cfg.objective, &target_tuple, Some(&specs.metadata));
+        append_spec_contexts(
+            &mut base_prompt,
+            specs.contract.as_deref(),
+            specs.binding.as_deref(),
+            "Contract (contract.toml)",
+            "Binding (binding.toml)",
+        );
 
         let started = Instant::now();
         let mut session_id: Option<String> = None;
@@ -927,7 +954,18 @@ impl SelfRewritingLoop {
             }
 
             // Strict Option B: extract raw machine-code bytes only (zero assembler/compiler).
-            let raw_bytes = extract_raw_artifact_bytes(&resp, &root)?;
+            let raw_bytes = match extract_raw_or_retry_feedback(
+                &resp,
+                &root,
+                iter,
+                cfg.max_iterations,
+                &session_id,
+                &mut history,
+                &mut prior_feedback,
+            )? {
+                Some(b) => b,
+                None => continue,
+            };
 
             let artifact_sha = sha256_hex(&raw_bytes);
             let candidate_path = cfg.work_dir.join(format!("iter_{iter}.bin"));
@@ -1226,6 +1264,7 @@ impl SelfRewritingLoop {
             &module_name,
             &target_tuple,
             Some(&specs.metadata),
+            specs.contract.as_deref(),
         );
 
         let started = Instant::now();
@@ -1253,7 +1292,18 @@ impl SelfRewritingLoop {
             }
 
             // Strict Option B: extract raw machine-code bytes only (zero assembler/compiler).
-            let raw_bytes = extract_raw_artifact_bytes(&resp, &root)?;
+            let raw_bytes = match extract_raw_or_retry_feedback(
+                &resp,
+                &root,
+                iter,
+                cfg.max_iterations,
+                &session_id,
+                &mut history,
+                &mut prior_feedback,
+            )? {
+                Some(b) => b,
+                None => continue,
+            };
             let artifact_sha = sha256_hex(&raw_bytes);
             let candidate_path = cfg.work_dir.join(format!("iter_{iter}.bin"));
             std::fs::write(&candidate_path, &raw_bytes).map_err(|e| {
@@ -1273,88 +1323,44 @@ impl SelfRewritingLoop {
             let fast_req =
                 build_gate_request(&cfg, &candidate_path, &target_tuple, true, fast_timeout);
 
-            match diagnose_with_pins(gate, &fast_req, &mut cfg) {
-                Ok(report) => match report.admission {
-                    Admission::AcceptWithinScope => {
-                        // Passed fast loop — proceed to full fail-closed confirmation gate.
-                    }
-                    Admission::Reject => {
-                        let cx_id = first_counterexample_id(&report);
-                        let diag = cx_id.as_deref().and_then(|id| {
-                            gate.diagnose_counterexample(
-                                id,
-                                &cfg.store_dir,
-                                cfg.shrink_budget,
-                                true,
-                            )
-                            .ok()
-                        });
-                        let feedback = format_report_feedback(&report, diag.as_ref());
-                        history.push(RewriteIterationRecord {
-                            iteration: iter,
-                            session_id: session_id.clone(),
-                            artifact_path: Some(candidate_path),
-                            artifact_bytes_len: Some(raw_bytes.len()),
-                            artifact_sha256: Some(artifact_sha),
-                            outcome: RewriteIterationOutcome::Rejected {
-                                reasons: report.reasons.clone(),
-                                counterexample_id: cx_id,
-                            },
-                            feedback_sent: Some(feedback.clone()),
-                        });
-                        prior_feedback = Some(feedback);
-                        continue;
-                    }
-                    Admission::Hold => {
-                        if is_non_recoverable_hold(&report) {
-                            return Err(RewriteError::NonRecoverableHold {
-                                reasons: report.reasons.clone(),
-                                report: Box::new(report),
-                                history,
-                            });
-                        }
-                        let feedback = format_report_feedback(&report, None);
-                        history.push(RewriteIterationRecord {
-                            iteration: iter,
-                            session_id: session_id.clone(),
-                            artifact_path: Some(candidate_path),
-                            artifact_bytes_len: Some(raw_bytes.len()),
-                            artifact_sha256: Some(artifact_sha),
-                            outcome: RewriteIterationOutcome::HoldRecoverable {
-                                reasons: report.reasons.clone(),
-                            },
-                            feedback_sent: Some(feedback.clone()),
-                        });
-                        prior_feedback = Some(feedback);
-                        continue;
-                    }
-                },
-                Err(gate_err) => {
-                    if let GateError::DriverError {
-                        ref code,
-                        ref message,
-                        ..
-                    } = gate_err
-                    {
-                        if is_recoverable_load_error(code) {
-                            let feedback = format_counterexample_feedback(&gate_err, None);
-                            history.push(RewriteIterationRecord {
-                                iteration: iter,
-                                session_id: session_id.clone(),
-                                artifact_path: Some(candidate_path),
-                                artifact_bytes_len: Some(raw_bytes.len()),
-                                artifact_sha256: Some(artifact_sha),
-                                outcome: RewriteIterationOutcome::LoadRejected {
-                                    code: code.clone(),
-                                    message: message.clone(),
-                                },
-                                feedback_sent: Some(feedback.clone()),
-                            });
-                            prior_feedback = Some(feedback);
-                            continue;
-                        }
-                    }
-                    return Err(RewriteError::Gate(gate_err));
+            if !handle_fast_gate_outcome(
+                diagnose_with_pins(gate, &fast_req, &mut cfg),
+                gate,
+                &cfg,
+                iter,
+                &session_id,
+                &candidate_path,
+                raw_bytes.len(),
+                &artifact_sha,
+                &mut history,
+                &mut prior_feedback,
+            )? {
+                continue;
+            }
+
+            if let Some(ref mon_suite) = cfg.monitor_suite_path {
+                let mon_fast_timeout = cfg
+                    .per_turn_timeout_ms
+                    .min(remaining_budget_ms(started, cfg.total_timeout_ms))
+                    .max(1);
+                let mon_req = GateRequest::new(mon_suite, &cfg.store_dir)
+                    .artifact(&candidate_path)
+                    .fail_fast(true)
+                    .timeout_ms(mon_fast_timeout)
+                    .expected_target(&target_tuple);
+                if !handle_fast_gate_outcome(
+                    gate.diagnose_fast(&mon_req),
+                    gate,
+                    &cfg,
+                    iter,
+                    &session_id,
+                    &candidate_path,
+                    raw_bytes.len(),
+                    &artifact_sha,
+                    &mut history,
+                    &mut prior_feedback,
+                )? {
+                    continue;
                 }
             }
 
@@ -1389,6 +1395,31 @@ impl SelfRewritingLoop {
                         }));
                     }
 
+                    if let Some(ref mon_suite) = cfg.monitor_suite_path {
+                        let mon_full_timeout = cfg
+                            .per_turn_timeout_ms
+                            .min(remaining_budget_ms(started, cfg.total_timeout_ms))
+                            .max(1);
+                        let mon_req = GateRequest::new(mon_suite, &cfg.store_dir)
+                            .artifact(&candidate_path)
+                            .timeout_ms(mon_full_timeout)
+                            .expected_target(&target_tuple);
+                        if !handle_full_denial(
+                            gate.verify_candidate(&mon_req),
+                            gate,
+                            &cfg,
+                            iter,
+                            &session_id,
+                            &candidate_path,
+                            raw_bytes.len(),
+                            &artifact_sha,
+                            &mut history,
+                            &mut prior_feedback,
+                        )? {
+                            continue;
+                        }
+                    }
+
                     history.push(RewriteIterationRecord {
                         iteration: iter,
                         session_id: session_id.clone(),
@@ -1413,57 +1444,19 @@ impl SelfRewritingLoop {
                         history,
                     });
                 }
-                Err(GateError::AdmissionDenied {
-                    admission: Admission::Reject,
-                    report,
-                }) => {
-                    let cx_id = first_counterexample_id(&report);
-                    let diag = cx_id.as_deref().and_then(|id| {
-                        gate.diagnose_counterexample(id, &cfg.store_dir, cfg.shrink_budget, true)
-                            .ok()
-                    });
-                    let feedback = format_report_feedback(&report, diag.as_ref());
-                    history.push(RewriteIterationRecord {
-                        iteration: iter,
-                        session_id: session_id.clone(),
-                        artifact_path: Some(candidate_path),
-                        artifact_bytes_len: Some(raw_bytes.len()),
-                        artifact_sha256: Some(artifact_sha),
-                        outcome: RewriteIterationOutcome::Rejected {
-                            reasons: report.reasons.clone(),
-                            counterexample_id: cx_id,
-                        },
-                        feedback_sent: Some(feedback.clone()),
-                    });
-                    prior_feedback = Some(feedback);
-                }
-                Err(GateError::AdmissionDenied {
-                    admission: Admission::Hold,
-                    report,
-                }) => {
-                    if is_non_recoverable_hold(&report) {
-                        return Err(RewriteError::NonRecoverableHold {
-                            reasons: report.reasons.clone(),
-                            report,
-                            history,
-                        });
-                    }
-                    let feedback = format_report_feedback(&report, None);
-                    history.push(RewriteIterationRecord {
-                        iteration: iter,
-                        session_id: session_id.clone(),
-                        artifact_path: Some(candidate_path),
-                        artifact_bytes_len: Some(raw_bytes.len()),
-                        artifact_sha256: Some(artifact_sha),
-                        outcome: RewriteIterationOutcome::HoldRecoverable {
-                            reasons: report.reasons.clone(),
-                        },
-                        feedback_sent: Some(feedback.clone()),
-                    });
-                    prior_feedback = Some(feedback);
-                }
-                Err(gate_err) => {
-                    return Err(RewriteError::Gate(gate_err));
+                err_res => {
+                    let _ = handle_full_denial(
+                        err_res,
+                        gate,
+                        &cfg,
+                        iter,
+                        &session_id,
+                        &candidate_path,
+                        raw_bytes.len(),
+                        &artifact_sha,
+                        &mut history,
+                        &mut prior_feedback,
+                    )?;
                 }
             }
         }
@@ -1490,19 +1483,301 @@ fn resolve_import_table_addr(target_tuple: &str, suite_meta: Option<&SuiteMetada
     }
 }
 
+fn read_prompt_snippet(path: &Path, max_bytes: usize) -> Option<String> {
+    let bytes = read_regular_file(path).ok()?;
+    let truncated = bytes.len() > max_bytes;
+    let slice = if truncated { &bytes[..max_bytes] } else { &bytes };
+    let text = String::from_utf8_lossy(slice).into_owned();
+    if truncated {
+        Some(format!("{text}\n...[truncated]"))
+    } else {
+        Some(text)
+    }
+}
+
+fn append_spec_contexts(
+    prompt: &mut String,
+    contract: Option<&Path>,
+    binding: Option<&Path>,
+    contract_heading: &str,
+    binding_heading: &str,
+) {
+    if let Some(cp) = contract {
+        if let Some(text) = read_prompt_snippet(cp, 16_384) {
+            prompt.push_str(&format!("\n\n[{contract_heading}]\n{}", text.trim_end()));
+        }
+    }
+    if let Some(bp) = binding {
+        if let Some(text) = read_prompt_snippet(bp, 8_192) {
+            prompt.push_str(&format!("\n\n[{binding_heading}]\n{}", text.trim_end()));
+        }
+    }
+}
+
+fn extract_raw_or_retry_feedback(
+    resp: &SynthesisResponse,
+    working_root: &File,
+    iter: usize,
+    max_iterations: usize,
+    session_id: &Option<String>,
+    history: &mut Vec<RewriteIterationRecord>,
+    prior_feedback: &mut Option<String>,
+) -> Result<Option<Vec<u8>>, RewriteError> {
+    match extract_raw_artifact_bytes(resp, working_root) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(RewriteError::InvalidRawArtifact(reason))
+            if resp.artifact_path.is_none()
+                && resp.artifact_bytes.is_none()
+                && iter < max_iterations =>
+        {
+            let feedback = format!(
+                "Previous response was rejected (Option B): {reason}\n\
+                 Do NOT ask questions, do NOT emit assembly source or explanations without machine-code hex.\n\
+                 Synthesize the complete raw machine-code bytes and output ONLY:\n\
+                 KERVEX_ARTIFACT_HEX: <lowercase_hex_bytes>"
+            );
+            history.push(RewriteIterationRecord {
+                iteration: iter,
+                session_id: session_id.clone(),
+                artifact_path: None,
+                artifact_bytes_len: None,
+                artifact_sha256: None,
+                outcome: RewriteIterationOutcome::InvalidArtifact {
+                    reason: reason.clone(),
+                },
+                feedback_sent: Some(feedback.clone()),
+            });
+            *prior_feedback = Some(feedback);
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_fast_gate_outcome(
+    res: Result<GateReport, GateError>,
+    gate: &VerificationGate,
+    cfg: &RewriteConfig,
+    iter: usize,
+    session_id: &Option<String>,
+    candidate_path: &Path,
+    raw_len: usize,
+    artifact_sha: &str,
+    history: &mut Vec<RewriteIterationRecord>,
+    prior_feedback: &mut Option<String>,
+) -> Result<bool, RewriteError> {
+    match res {
+        Ok(report) => match report.admission {
+            Admission::AcceptWithinScope => Ok(true),
+            Admission::Reject => {
+                let cx_id = first_counterexample_id(&report);
+                let diag = cx_id.as_deref().and_then(|id| {
+                    gate.diagnose_counterexample(id, &cfg.store_dir, cfg.shrink_budget, true)
+                        .ok()
+                });
+                let feedback = format_report_feedback(&report, diag.as_ref());
+                history.push(RewriteIterationRecord {
+                    iteration: iter,
+                    session_id: session_id.clone(),
+                    artifact_path: Some(candidate_path.to_path_buf()),
+                    artifact_bytes_len: Some(raw_len),
+                    artifact_sha256: Some(artifact_sha.to_string()),
+                    outcome: RewriteIterationOutcome::Rejected {
+                        reasons: report.reasons.clone(),
+                        counterexample_id: cx_id,
+                    },
+                    feedback_sent: Some(feedback.clone()),
+                });
+                *prior_feedback = Some(feedback);
+                Ok(false)
+            }
+            Admission::Hold => {
+                if is_non_recoverable_hold(&report) {
+                    return Err(RewriteError::NonRecoverableHold {
+                        reasons: report.reasons.clone(),
+                        report: Box::new(report),
+                        history: std::mem::take(history),
+                    });
+                }
+                let feedback = format_report_feedback(&report, None);
+                history.push(RewriteIterationRecord {
+                    iteration: iter,
+                    session_id: session_id.clone(),
+                    artifact_path: Some(candidate_path.to_path_buf()),
+                    artifact_bytes_len: Some(raw_len),
+                    artifact_sha256: Some(artifact_sha.to_string()),
+                    outcome: RewriteIterationOutcome::HoldRecoverable {
+                        reasons: report.reasons.clone(),
+                    },
+                    feedback_sent: Some(feedback.clone()),
+                });
+                *prior_feedback = Some(feedback);
+                Ok(false)
+            }
+        },
+        Err(gate_err) => {
+            if let GateError::DriverError {
+                ref code,
+                ref message,
+                ..
+            } = gate_err
+            {
+                if is_recoverable_load_error(code) {
+                    let feedback = format_counterexample_feedback(&gate_err, None);
+                    history.push(RewriteIterationRecord {
+                        iteration: iter,
+                        session_id: session_id.clone(),
+                        artifact_path: Some(candidate_path.to_path_buf()),
+                        artifact_bytes_len: Some(raw_len),
+                        artifact_sha256: Some(artifact_sha.to_string()),
+                        outcome: RewriteIterationOutcome::LoadRejected {
+                            code: code.clone(),
+                            message: message.clone(),
+                        },
+                        feedback_sent: Some(feedback.clone()),
+                    });
+                    *prior_feedback = Some(feedback);
+                    return Ok(false);
+                }
+            }
+            Err(RewriteError::Gate(gate_err))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_full_denial(
+    res: Result<GateReport, GateError>,
+    gate: &VerificationGate,
+    cfg: &RewriteConfig,
+    iter: usize,
+    session_id: &Option<String>,
+    candidate_path: &Path,
+    raw_len: usize,
+    artifact_sha: &str,
+    history: &mut Vec<RewriteIterationRecord>,
+    prior_feedback: &mut Option<String>,
+) -> Result<bool, RewriteError> {
+    match res {
+        Ok(_) => Ok(true),
+        Err(GateError::AdmissionDenied {
+            admission: Admission::Reject,
+            report,
+        }) => {
+            let cx_id = first_counterexample_id(&report);
+            let diag = cx_id.as_deref().and_then(|id| {
+                gate.diagnose_counterexample(id, &cfg.store_dir, cfg.shrink_budget, true)
+                    .ok()
+            });
+            let feedback = format_report_feedback(&report, diag.as_ref());
+            history.push(RewriteIterationRecord {
+                iteration: iter,
+                session_id: session_id.clone(),
+                artifact_path: Some(candidate_path.to_path_buf()),
+                artifact_bytes_len: Some(raw_len),
+                artifact_sha256: Some(artifact_sha.to_string()),
+                outcome: RewriteIterationOutcome::Rejected {
+                    reasons: report.reasons.clone(),
+                    counterexample_id: cx_id,
+                },
+                feedback_sent: Some(feedback.clone()),
+            });
+            *prior_feedback = Some(feedback);
+            Ok(false)
+        }
+        Err(GateError::AdmissionDenied {
+            admission: Admission::Hold,
+            report,
+        }) => {
+            if is_non_recoverable_hold(&report) {
+                return Err(RewriteError::NonRecoverableHold {
+                    reasons: report.reasons.clone(),
+                    report,
+                    history: std::mem::take(history),
+                });
+            }
+            let feedback = format_report_feedback(&report, None);
+            history.push(RewriteIterationRecord {
+                iteration: iter,
+                session_id: session_id.clone(),
+                artifact_path: Some(candidate_path.to_path_buf()),
+                artifact_bytes_len: Some(raw_len),
+                artifact_sha256: Some(artifact_sha.to_string()),
+                outcome: RewriteIterationOutcome::HoldRecoverable {
+                    reasons: report.reasons.clone(),
+                },
+                feedback_sent: Some(feedback.clone()),
+            });
+            *prior_feedback = Some(feedback);
+            Ok(false)
+        }
+        Err(gate_err) => Err(RewriteError::Gate(gate_err)),
+    }
+}
+
 fn append_module_target_section(
     prompt: &mut String,
     mod_name: &str,
     target_tuple: &str,
     suite_meta: Option<&SuiteMetadata>,
+    root_contract: Option<&Path>,
 ) {
     let import_addr = resolve_import_table_addr(target_tuple, suite_meta);
     prompt.push_str(&format!(
         "\n\n[Multi-Module Target (mukoz.link/1)]\n\
          - Target module to replace via `--module {mod_name}=<file>`: `{mod_name}`.\n\
+         - Note: the outer `[Target & C-ABI Contract]` describes the root entry; `{mod_name}`'s own ABI registers, inputs, and results are defined by `[Target Module `{mod_name}` Binding]` below.\n\
          - Reuse existing verified sibling modules via `[imports]` at import table `0x{import_addr:x}`; synthesize ONLY `{mod_name}` in raw machine code (strict Option B, zero assembler/compiler).\n\
          - Satisfy all boundary `[monitors]` (`requires`, `ensures`, and callee-saved ABI) across `0x{import_addr:x}`."
     ));
+    append_spec_contexts(prompt, root_contract, None, "Root Contract (contract.toml)", "");
+
+    if let Some(link_path) = suite_meta.and_then(|m| m.link_path.as_deref()) {
+        if let Ok(manifest) = parse_link_manifest(link_path) {
+            if let Some(mod_spec) = manifest.modules.iter().find(|m| m.name == mod_name) {
+                if let Ok(existing) = read_regular_file(&mod_spec.path) {
+                    if !existing.is_empty() && existing.len() <= 4096 {
+                        prompt.push_str(&format!(
+                            "\n\n[Existing `{mod_name}` Binary Hex ({} bytes)]\n{}",
+                            existing.len(),
+                            encode_hex_lower(&existing)
+                        ));
+                    }
+                }
+            }
+            let prefix = format!("{mod_name}.");
+            if let Some((_, mon_suite)) = manifest
+                .monitors
+                .iter()
+                .find(|(sym, _)| sym.starts_with(&prefix))
+            {
+                if let Ok(mon_meta) = parse_suite_metadata(mon_suite) {
+                    if mon_meta.max_bytes.is_some() || mon_meta.sfi_profile.is_some() {
+                        prompt.push_str(&format!("\n\n[Target Module `{mod_name}` Constraints]"));
+                        if let Some(max_bytes) = mon_meta.max_bytes {
+                            prompt.push_str(&format!("\n- Maximum artifact size: {max_bytes} bytes."));
+                        }
+                        if let Some(ref profile) = mon_meta.sfi_profile {
+                            prompt.push_str(&format!("\n- SFI profile: {profile}"));
+                            if profile.starts_with("aarch64-") {
+                                prompt.push_str(
+                                    "\n  * Leaf SFI rules: only leaf allowlisted instructions; NEVER write x18 or x30 (no BL/BLR); final word MUST be `B` or `RET` (c0035fd6).",
+                                );
+                            }
+                        }
+                    }
+                    append_spec_contexts(
+                        prompt,
+                        mon_meta.contract.as_deref(),
+                        mon_meta.binding.as_deref(),
+                        &format!("Target Module `{mod_name}` Contract"),
+                        &format!("Target Module `{mod_name}` Binding"),
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn encode_hex_lower(bytes: &[u8]) -> String {
@@ -2609,6 +2884,155 @@ mod tests {
         assert!(fb1.contains("blame=callee"));
         assert!(fb1.contains("Boundary Blame Hint (callee)"));
         assert!(fb1.contains("return_to=main+0x18"));
+
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn extract_handles_markdown_bullet_and_backtick_artifact_hex() {
+        for raw in [
+            "- KERVEX_ARTIFACT_HEX: `000080d2 c0035fd6`",
+            "* `KERVEX_ARTIFACT_HEX: 000080d2c0035fd6`",
+            "  KERVEX_ARTIFACT_HEX: `00 00 80 d2 c0 03 5f d6`",
+        ] {
+            let resp = make_response(raw, "", None, None);
+            assert_eq!(
+                extract(&resp).unwrap(),
+                vec![0x00, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6],
+                "failed on {raw}"
+            );
+        }
+        let asm = make_response("- KERVEX_ARTIFACT_HEX: `mov x0, #0`", "", None, None);
+        assert!(matches!(extract(&asm), Err(RewriteError::InvalidRawArtifact(_))));
+    }
+
+    #[test]
+    fn run_module_prompt_enriches_specs_and_retries_text_only_response() {
+        use crate::agent::{BackendCapabilities, BackendHealth};
+        use crate::gate::{DriverCheckOutput, DriverCheckRequest, MukozDriver};
+        use std::sync::Mutex;
+
+        struct TextThenHexAgent {
+            prompts: Mutex<Vec<String>>,
+            feedbacks: Mutex<Vec<Option<String>>>,
+        }
+
+        impl AgentBackend for TextThenHexAgent {
+            fn kind(&self) -> BackendKind {
+                BackendKind::Custom("retry-mock".to_string())
+            }
+            fn name(&self) -> &str {
+                "retry-mock"
+            }
+            fn capabilities(&self) -> BackendCapabilities {
+                BackendCapabilities {
+                    supports_streaming: false,
+                    supports_sessions: false,
+                    protocol: "mock".to_string(),
+                }
+            }
+            fn probe(&self) -> BackendHealth {
+                BackendHealth {
+                    available: true,
+                    binary_path: None,
+                    detail: "mock".to_string(),
+                }
+            }
+            fn synthesize(&self, req: &SynthesisRequest) -> Result<SynthesisResponse, AgentError> {
+                let mut prompts = self.prompts.lock().unwrap();
+                prompts.push(req.prompt.clone());
+                let turn = prompts.len();
+                self.feedbacks.lock().unwrap().push(req.prior_feedback.clone());
+                if turn == 1 {
+                    Ok(make_response("Should I edit slots/tty_line_editor directly?", "", None, None))
+                } else {
+                    Ok(make_response(
+                        "KERVEX_ARTIFACT_HEX: c0035fd6",
+                        "",
+                        None,
+                        None,
+                    ))
+                }
+            }
+        }
+
+        struct AcceptModuleDriver;
+        impl MukozDriver for AcceptModuleDriver {
+            fn name(&self) -> &str { "accept-mod" }
+            fn platform_probe(&self, _store: &Path) -> Result<String, GateError> { Ok("{}".into()) }
+            fn platform_qualify(&self, _isa: &str, _store: &Path) -> Result<String, GateError> { Ok("{}".into()) }
+            fn check(&self, req: &DriverCheckRequest) -> Result<DriverCheckOutput, GateError> {
+                let path = req
+                    .modules
+                    .first()
+                    .map(|(_, p)| p.clone())
+                    .or_else(|| req.artifact.clone())
+                    .unwrap();
+                let sha = sha256_hex(&std::fs::read(&path).unwrap());
+                let cd = sha256_hex(b"contract");
+                let bd = sha256_hex(b"binding");
+                let sd = sha256_hex(b"suite");
+                let mods_json = if req.modules.is_empty() {
+                    "[]".to_string()
+                } else {
+                    format!(r#"[{{"name":"cursor","base":"0x8000200000","bytes":4,"digest":"{sha}"}}]"#)
+                };
+                let data_json = format!(
+                    r#"{{"run_id":"r-ok","assessment":{{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"reasons":[],"limitations":[],"scope":{{"contract":"c","binding":"b","contract_digest":"{cd}","binding_digest":"{bd}","suite_digest":"{sd}","evaluator":"emulated","target":"aarch64/raw/apple-arm64/none","artifact":{{"path":"{}","digest":"{sha}","bytes":4}},"modules":{mods_json},"cases_planned":1,"cases_completed":1,"cases_failed":0,"cases_skipped":0}}}},"findings":[]}}"#,
+                    path.display()
+                );
+                Ok(DriverCheckOutput {
+                    exit_code: Some(0),
+                    raw_stdout: data_json.clone(),
+                    data_json,
+                })
+            }
+            fn show(&self, _id: &str, _disasm: bool, _store: &Path) -> Result<String, GateError> { Ok("{}".into()) }
+            fn shrink(&self, _id: &str, _b: Option<usize>, _s: &Path) -> Result<String, GateError> { Ok("{}".into()) }
+            fn replay(&self, _id: &str, _a: Option<&Path>, _s: &Path) -> Result<String, GateError> { Ok("{}".into()) }
+            fn sfi_check(&self, _a: &Path, _p: Option<&str>) -> Result<String, GateError> { Ok("{}".into()) }
+        }
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let suite = root.join("slots/tty_line_editor/suite.aarch64.toml");
+        let mon_suite = root.join("slots/tty_line_editor/cursor/suite.aarch64.toml");
+        let work_dir = std::env::temp_dir().join(format!(
+            "kervex-run-module-retry-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let store_dir = work_dir.join("store");
+
+        let agent = TextThenHexAgent {
+            prompts: Mutex::new(Vec::new()),
+            feedbacks: Mutex::new(Vec::new()),
+        };
+        let gate = VerificationGate::from_driver(AcceptModuleDriver);
+        let cfg = RewriteConfig::new("tty.line_editor", &suite, &store_dir, &work_dir, "Extend cursor")
+            .module_name("cursor")
+            .monitor_suite_path(&mon_suite)
+            .expected_target("aarch64/raw/apple-arm64/none")
+            .max_iterations(2);
+
+        let outcome = SelfRewritingLoop::run_module(&agent, &gate, &cfg).expect("retries and succeeds");
+        assert_eq!(outcome.iterations_used, 2);
+        assert_eq!(outcome.artifact_bytes, vec![0xc0, 0x03, 0x5f, 0xd6]);
+        assert!(matches!(
+            outcome.history[0].outcome,
+            RewriteIterationOutcome::InvalidArtifact { .. }
+        ));
+        let prompts = agent.prompts.lock().unwrap();
+        assert!(prompts[0].contains("[Root Contract (contract.toml)]"));
+        assert!(prompts[0].contains("[Existing `cursor` Binary Hex (212 bytes)]"));
+        assert!(prompts[0].contains("[Target Module `cursor` Contract]"));
+        assert!(prompts[0].contains("[Target Module `cursor` Binding]"));
+        assert!(prompts[0].contains("SFI profile: aarch64-leaf-v1"));
+        let feedbacks = agent.feedbacks.lock().unwrap();
+        assert!(feedbacks[0].is_none());
+        assert!(feedbacks[1]
+            .as_deref()
+            .unwrap()
+            .contains("KERVEX_ARTIFACT_HEX:"));
 
         let _ = std::fs::remove_dir_all(&work_dir);
     }

@@ -17,7 +17,7 @@
 use crate::agent::AgentBackend;
 use crate::core::TrustedCore;
 use crate::gate::{
-    parse_suite_metadata, read_regular_file, read_regular_text, GateRequest, VerificationGate,
+    parse_suite_metadata, read_regular_file, read_regular_text, VerificationGate,
 };
 use crate::journal::sha256_hex;
 use crate::json::{extract_object, parse_json, JsonValue};
@@ -438,7 +438,8 @@ pub fn build_extension_proposal_prompt(
         }
     }
     out.push_str(
-        "\nReturn JSON schema:\n\
+        "\nWhen a target module has its own `[monitors]` contract/suite (e.g. `cursor`), include matching `module_ensures` and `module_suite_values` alongside `root_ensures` and `root_suite_values` so both levels stay synchronized.\n\
+         Return JSON schema:\n\
          KERVEX_EXTEND: {\"module\":\"<optional module>\",\"root_ensures\":[{\"id\":\"...\",\"expr\":\"...\"}],\"module_ensures\":[{\"id\":\"...\",\"expr\":\"...\"}],\"root_suite_values\":{\"src\":[\"<hex>\"]},\"module_suite_values\":{\"op\":[\"9\"]}}\n",
     );
     out
@@ -665,17 +666,12 @@ pub fn execute_slot_extension(
             if let Some(ref bp) = staged_meta.binding {
                 rw_cfg = rw_cfg.binding_path(bp);
             }
+            if let Some(mon_suite) = host_monitored_suite {
+                rw_cfg = rw_cfg.monitor_suite_path(mon_suite);
+            }
 
             let outcome = SelfRewritingLoop::run_module(req.backend, req.gate, &rw_cfg)
                 .map_err(|e| ExtendError::Rewrite(e.to_string()))?;
-
-            if let Some(mon_suite) = host_monitored_suite {
-                let mon_req = GateRequest::new(&mon_suite, req.store_dir)
-                    .artifact(&outcome.artifact_path);
-                req.gate
-                    .verify_candidate(&mon_req)
-                    .map_err(|e| ExtendError::Rewrite(format!("monitored module gate failed: {e}")))?;
-            }
 
             pal::fs::atomic_write(&module_spec.path, &outcome.artifact_bytes)
                 .map_err(|e| ExtendError::Io(format!("failed to update staged module bin: {e}")))?;
