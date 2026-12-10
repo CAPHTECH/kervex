@@ -260,14 +260,15 @@ kervex-supervisor launch \
 
 When a user customizes the Core via `/evolve-core` (with `<home>/evolutions/` configured), Kervex records each verified patch in a generation-bound **Evolution Ledger**:
 
-- **`<home>/evolutions/ledger.json`**: one atomically replaced file containing the sequence counter, explicit Twin state directory, and snapshots of baseline upstream version/source fingerprint (`compute_source_fingerprint`) and ordered entries for Twin's A/B generations. Snapshots no longer referenced by the A/B records are pruned on ledger writes.
+- **`<home>/evolutions/ledger.json`**: one atomically replaced file containing the sequence counter, explicit UTF-8 Twin state directory, operator replay selections, and snapshots of baseline upstream version/source fingerprint (`compute_source_fingerprint`) and ordered entries for Twin's A/B generations. Snapshots no longer referenced by the A/B records are pruned on ledger writes; operator enable/disable intent is stored independently and survives commits and rollback.
 - Entries (`evo-NNNN`) retain `goal`, `summary`, `focus_files`, exact `FileEdit` hunks, verification status, `status` (`active`, `absorbed_by_upstream`, `disabled`), and `rebased_history`. Rebase can revise hunks, summaries, and status; records are not immutable. A successful stacked semantic repair is a single final ordered entry, so replay includes the repair exactly once.
 - Reads select the snapshot matching the committed active Twin record's generation **and SHA-256**. Staging a candidate alone does not apply its ledger changes; failed or superseded candidates do not change the running generation's ledger view. Twin boot commit and rollback determine that view, independently of when a child exits.
-- This is ledger schema **2**. Legacy schema-1 manifests and separate `entries/evo-NNNN.json` files are not migrated or accepted automatically. Preserve an old ledger separately before adopting this format; do not discard it expecting an automatic conversion.
+- Before the first ledger-enabled stage, the old committed view and Twin binding are persisted. If the process stops after publishing a candidate but before recording it, committing that unrepresented candidate makes ledger reads fail closed rather than report an unused empty ledger. Pairing a ledger with another Twin home is rejected before staging, including during upgrade preview. Internal snapshot writes accept only the currently pending, uncommitted standby record, not arbitrary active-generation rewrites.
+- This is ledger schema **3**, including durable operator selection. Schema-1 manifests/separate `entries/evo-NNNN.json` files and the earlier schema-2 snapshot format are not migrated or accepted automatically. Preserve an old ledger separately before adopting this format; do not discard it expecting an automatic conversion.
 
 ### Cumulative Evolution Stacking
 
-Subsequent `/evolve-core` runs snapshot `source_dir` into an isolated scratch directory and **replay the committed generation's selected `active` ledger entries in order before invoking the synthesis agent**. Inspect entries with `kervex evolutions list` or `kervex evolutions show <id>`. `kervex evolutions disable|enable <id>` changes selection for a future evolve/upgrade; it does not rebuild or alter the running core. The change affects the binary only after a subsequent successful build and Twin commit. Dependencies between later entries are not checked, so changing selection can cause replay conflicts.
+Subsequent `/evolve-core` runs snapshot `source_dir` into an isolated scratch directory and **replay the committed generation's selected `active` ledger entries in order before invoking the synthesis agent**. Inspect entries with `kervex evolutions list` or `kervex evolutions show <id>`. `kervex evolutions disable|enable <id>` durably changes selection for a future evolve/upgrade; it does not rebuild or alter the running core or an already-staged candidate. Committing that candidate or rolling back does not discard the operator's selection. The change affects the binary only after a subsequent successful build using that selection and Twin commit. Dependencies between later entries are not checked, so changing selection can cause replay conflicts.
 
 ### Upstream Upgrade Flow (`CoreUpgrader::upgrade` / `kervex upgrade`)
 
@@ -280,6 +281,7 @@ Subsequent `/evolve-core` runs snapshot `source_dir` into an isolated scratch di
                For each active entry (evo-0001..N):
                   1. Absorbed upstream (replacement present; no independent find remains,
                      including find text embedded in an insertion replacement) -> mark absorbed_by_upstream
+                     Mixed absorbed/unabsorbed hunks and unprovable deletions -> conflict, not clean replay
                  2. Clean apply (`find` uniquely matches)               -> apply with zero LLM calls
                  3. Conflict:
                        - `--dry-run`: report ConflictNeedsAi without changing Twin, ledger, or user slots;
@@ -288,14 +290,17 @@ Subsequent `/evolve-core` runs snapshot `source_dir` into an isolated scratch di
                       - AI rebase:   prompt with original `goal`, `summary`, old `edits`, and new file
                                      under `validate_editable_path` (Immutable Boundary Guard)
                -> Verify offline (`cargo test`, `cargo clippy -- -D warnings`, `cargo build`)
+               -> Validate the ledger/Twin binding and persist its initial old view if necessary
                -> Stage candidate into standby Twin Core slot (`self-test` preflight)
                -> Atomically persist pending entries & baseline together after stage passes
                -> Twin's committed active generation selects the applied ledger snapshot
 ```
 
-Every upgrade mode, including preview and the binary fast path, requires an explicit `--new-source` checkout; the old running checkout is never auto-selected. Upgrade slot sync defaults to that checkout's `slots/` (override with `--seed-slots`) and writes user suites only after upgrade validation and Twin preflight/staging succeed. These are separate file operations, not one transaction spanning Twin, ledger, and slot suites; a later I/O failure can leave an already-staged candidate pending.
+Every upgrade mode, including preview and the binary fast path, requires an explicit `--new-source` checkout with a Kervex package, literal semantic version, and nonempty Rust source; workspace-only manifests, inherited/unresolvable versions and empty trees cannot establish the baseline. Matching a separately supplied `--new-bin` to that source remains the operator's responsibility. The old running checkout is never auto-selected. Upgrade slot sync defaults to that checkout's `slots/` (override with `--seed-slots`). Layer configuration and ledger/Twin binding are checked before stage; actual user-suite writes remain after validation and Twin preflight/staging succeed. These are separate file operations, not one transaction spanning Twin, ledger, and slot suites; a later I/O failure can leave an already-staged candidate pending.
 
 Meanwhile, peripheral slots use a matching **Two-Layer Overlay** (`src/overlay.rs`): bundled `slots/` remains read-only (`SlotOrigin::Seed`). `--slots-dir` selects the seed, while run/slots/doctor/import use the default `<home>/slots/` user layer (run/slots/import allow `--user-slots-dir`). Runtime-trap regression writes materialize Copy-on-Write copies in the user layer (`SlotOrigin::UserOverride` + `.kervex-origin.json`); rewrite-only work in work_dir/store does not copy or pin seed slots. CLI and REPL bundle imports install directly in the user layer: new IDs are `User`, and matching seed IDs are `UserOverride` by overlay precedence, without manufacturing seed CoW provenance. `kervex slots status` reports pending additions without applying them; `kervex slots sync` merges non-breaking upstream test additions while preserving private regressions and warning on changed contracts.
+
+Seed and user roots must be physically disjoint: neither may contain the other. Slot write targets and existing import/sync destinations are checked through symlinks to remain inside the user root and outside the seed. Implicit discovery skips the writable root, so populated user slots beside supervised Twin binaries do not replace the distributed seed. An invalid explicit seed (including Twin binary storage) is an error, not seed absence; genuinely seedless operation retains `None` and classifies slots as `User`. Duplicate trap inputs may still materialize unnecessarily until the deferred shared append/equality consolidation (F4); pending-value counts likewise retain the deferred equality limitation.
 
 ---
 

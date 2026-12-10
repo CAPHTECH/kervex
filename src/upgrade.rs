@@ -15,8 +15,8 @@
 use crate::agent::{AgentBackend, SynthesisRequest};
 use crate::evolve::{
     apply_patch_in_scratch, detect_default_developer_dir, parse_core_patch_from_response,
-    read_package_version, restore_backups, run_cargo, snapshot_source_tree, validate_editable_path,
-    CorePatch, EvolveError, DEFAULT_EVOLVE_CARGO_TIMEOUT_MS, DEFAULT_EVOLVE_TURN_TIMEOUT_MS,
+    restore_backups, run_cargo, snapshot_source_tree, validate_editable_path, CorePatch,
+    EvolveError, DEFAULT_EVOLVE_CARGO_TIMEOUT_MS, DEFAULT_EVOLVE_TURN_TIMEOUT_MS,
 };
 use crate::journal::now_unix_ms;
 use crate::ledger::{
@@ -293,15 +293,17 @@ impl CoreUpgrader {
                 "--new-source <dir> is required for every upgrade mode".to_string(),
             )
         })?;
-        if !new_source.join("Cargo.toml").is_file() {
-            return Err(UpgradeError::InvalidConfig(format!(
-                "new_source_dir does not contain Cargo.toml: {}",
-                new_source.display()
-            )));
-        }
-        let new_version = read_package_version(new_source);
+        let new_version = target_package_version(new_source)?;
         let new_fp = compute_source_fingerprint(new_source)?;
         let store = LedgerStore::open_or_create(&cfg.ledger_dir)?;
+        store.validate_binding(&cfg.twin_state_dir)?;
+        if let Some(seed) = cfg.seed_slots_dir.as_deref() {
+            crate::paths::validate_explicit_seed(seed).map_err(UpgradeError::InvalidConfig)?;
+        }
+        if let Some(user) = cfg.user_slots_dir.as_deref() {
+            crate::paths::validate_user_slot_tree(Some(&upgrade_seed(cfg)), user)
+                .map_err(UpgradeError::InvalidConfig)?;
+        }
         let all_entries = store.list_entries()?;
         let active_entries: Vec<_> = all_entries
             .iter()
@@ -336,6 +338,7 @@ impl CoreUpgrader {
             }
 
             let mut sup = TwinSupervisor::open(&cfg.twin_state_dir)?;
+            store.prepare_stage(&cfg.twin_state_dir)?;
             let staged = sup.stage_candidate(
                 new_bin,
                 format!("upstream upgrade ({new_version})"),
@@ -384,7 +387,8 @@ impl CoreUpgrader {
         for entry in &active_entries {
             let mut updated = entry.clone();
 
-            if is_entry_absorbed(&scratch_dir, entry) {
+            let absorption = classify_absorption(&scratch_dir, entry);
+            if absorption == Absorption::All {
                 updated.status = EvolutionStatus::AbsorbedByUpstream;
                 updated.rebased_history.push(RebaseRecord {
                     rebased_at_unix_ms: now_ms,
@@ -407,7 +411,16 @@ impl CoreUpgrader {
                 edits: entry.edits.clone(),
             };
             let mut entry_backups = BTreeMap::new();
-            match apply_patch_in_scratch(&scratch_dir, &patch, &mut entry_backups) {
+            let application = match absorption {
+                Absorption::Conflict => Err(EvolveError::PatchApplyFailed {
+                    path: entry.id.clone(),
+                    detail:
+                        "mixed absorption or ambiguous upstream deletion; explicit rebase required"
+                            .to_string(),
+                }),
+                _ => apply_patch_in_scratch(&scratch_dir, &patch, &mut entry_backups),
+            };
+            match application {
                 Ok(_) => {
                     updated.rebased_history.push(RebaseRecord {
                         rebased_at_unix_ms: now_ms,
@@ -509,6 +522,7 @@ impl CoreUpgrader {
 
         // Stage verified binary into Twin Core standby slot BEFORE committing ledger updates.
         let mut sup = TwinSupervisor::open(&cfg.twin_state_dir)?;
+        store.prepare_stage(&cfg.twin_state_dir)?;
         let active_count = pending_updates
             .iter()
             .filter(|e| e.status == EvolutionStatus::Active)
@@ -542,13 +556,20 @@ impl CoreUpgrader {
                 base_kervex_version: new_version.clone(),
                 base_source_fingerprint: new_fp.clone(),
                 goal: format!("Preserve stacked evolution intents on upstream {new_version}"),
-                summary: patch.summary,
+                summary: patch.summary.clone(),
                 focus_files: patch.edits.iter().map(|e| e.path.clone()).collect(),
                 edits: patch.edits,
                 tests_passed: cfg.run_tests,
                 clippy_passed: !cfg.skip_clippy,
                 resulting_core_sha256: staged.sha256.clone(),
                 twin_generation: staged.generation,
+                rebased_history: vec![RebaseRecord {
+                    rebased_at_unix_ms: now_unix_ms(),
+                    target_kervex_version: new_version.clone(),
+                    target_source_fingerprint: new_fp.clone(),
+                    method: "ai_semantic_repair".to_string(),
+                    summary: patch.summary.clone(),
+                }],
             })
             .collect();
         store.stage_snapshot(
@@ -579,29 +600,111 @@ fn sync_slots(
     let Some(user) = cfg.user_slots_dir.as_deref() else {
         return Ok(Vec::new());
     };
-    let seed = cfg.seed_slots_dir.clone().unwrap_or_else(|| {
+    let seed = upgrade_seed(cfg);
+    inspect_all_user_slots(&seed, user, pal::target_info().pal_id, apply).map_err(UpgradeError::Io)
+}
+
+fn upgrade_seed(cfg: &UpgradeConfig) -> PathBuf {
+    cfg.seed_slots_dir.clone().unwrap_or_else(|| {
         cfg.new_source_dir
             .as_ref()
             .expect("validated source")
             .join("slots")
-    });
-    inspect_all_user_slots(&seed, user, pal::target_info().pal_id, apply).map_err(UpgradeError::Io)
+    })
 }
 
-fn is_entry_absorbed(scratch_dir: &Path, entry: &EvolutionEntry) -> bool {
-    if entry.edits.is_empty() {
-        return false;
+fn target_package_version(source: &Path) -> Result<String, UpgradeError> {
+    let raw = std::fs::read_to_string(source.join("Cargo.toml"))?;
+    let mut package = false;
+    let mut fields = BTreeMap::new();
+    for line in raw.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.starts_with('[') {
+            package = line == "[package]";
+            continue;
+        }
+        if package {
+            if let Some((key, value)) = line.split_once('=') {
+                let value = value.trim();
+                if let Some(literal) = value
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+                {
+                    if fields.insert(key.trim(), literal).is_some() {
+                        return Err(UpgradeError::InvalidConfig(
+                            "duplicate package metadata field".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
     }
+    let version = fields.get("version").copied().unwrap_or("");
+    let valid = fields.get("name") == Some(&"kervex")
+        && valid_package_version(version)
+        && ["src/main.rs", "src/lib.rs"].iter().any(|path| {
+            std::fs::read_to_string(source.join(path)).is_ok_and(|text| !text.trim().is_empty())
+        });
+    if !valid {
+        return Err(UpgradeError::InvalidConfig("--new-source must contain a Kervex package with a literal version and nonempty Rust source".to_string()));
+    }
+    Ok(version.to_string())
+}
+
+fn valid_package_version(version: &str) -> bool {
+    let (version, build) = version
+        .split_once('+')
+        .map_or((version, None), |(version, build)| (version, Some(build)));
+    let (core, pre) = version
+        .split_once('-')
+        .map_or((version, None), |(core, pre)| (core, Some(pre)));
+    let number =
+        |part: &str| part.parse::<u64>().is_ok() && !(part.len() > 1 && part.starts_with('0'));
+    let identifiers = |value: &str, prerelease: bool| {
+        value.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                && (!prerelease || !part.bytes().all(|byte| byte.is_ascii_digit()) || number(part))
+        })
+    };
+    let parts: Vec<_> = core.split('.').collect();
+    parts.len() == 3
+        && parts.iter().all(|part| number(part))
+        && pre.is_none_or(|value| identifiers(value, true))
+        && build.is_none_or(|value| identifiers(value, false))
+}
+
+#[derive(PartialEq, Eq)]
+enum Absorption {
+    None,
+    All,
+    Conflict,
+}
+
+fn classify_absorption(scratch_dir: &Path, entry: &EvolutionEntry) -> Absorption {
+    if entry.edits.is_empty() {
+        return Absorption::None;
+    }
+    let mut absorbed = 0;
     for edit in &entry.edits {
         let Ok(rel) = validate_editable_path(&edit.path) else {
-            return false;
+            return Absorption::None;
         };
         let abs = scratch_dir.join(&rel);
         let Ok(text) = std::fs::read_to_string(&abs) else {
-            return false;
+            return Absorption::None;
         };
+        if edit.replace.is_empty() {
+            if !text.contains(&edit.find) {
+                return Absorption::Conflict;
+            }
+            continue;
+        }
         if !text.contains(&edit.replace) {
-            return false;
+            continue;
         }
         let replacements: Vec<_> = text
             .match_indices(&edit.replace)
@@ -614,10 +717,17 @@ fn is_entry_absorbed(scratch_dir: &Path, entry: &EvolutionEntry) -> bool {
                     .any(|range| range.start <= start && start + edit.find.len() <= range.end)
             })
         {
-            return false;
+            continue;
         }
+        absorbed += 1;
     }
-    true
+    if absorbed == entry.edits.len() {
+        Absorption::All
+    } else if absorbed == 0 {
+        Absorption::None
+    } else {
+        Absorption::Conflict
+    }
 }
 
 fn rebase_entry_with_ai(
@@ -922,12 +1032,12 @@ mod tests {
         };
         std::fs::write(root.join("src/main.rs"), "a(); b();").unwrap();
         assert!(
-            is_entry_absorbed(&root, &entry),
+            classify_absorption(&root, &entry) == Absorption::All,
             "find inside the inserted replacement is already absorbed"
         );
         std::fs::write(root.join("src/main.rs"), "a(); b(); a();").unwrap();
         assert!(
-            !is_entry_absorbed(&root, &entry),
+            classify_absorption(&root, &entry) != Absorption::All,
             "independent find must not be hidden by replacement elsewhere"
         );
         std::fs::remove_dir_all(root).unwrap();

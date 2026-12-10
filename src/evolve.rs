@@ -755,6 +755,9 @@ impl CoreEvolver {
                 cfg.twin_state_dir.display()
             );
             let mut sup = TwinSupervisor::open(&cfg.twin_state_dir)?;
+            if let Some(ref ledger_dir) = cfg.ledger_dir {
+                LedgerStore::open_or_create(ledger_dir)?.prepare_stage(&cfg.twin_state_dir)?;
+            }
             let staged_record =
                 match sup.stage_candidate(&built_bin, &patch.summary, &cfg.preflight) {
                     Ok(rec) => rec,
@@ -799,6 +802,7 @@ impl CoreEvolver {
                         clippy_passed: !cfg.skip_clippy,
                         resulting_core_sha256: staged_record.sha256.clone(),
                         twin_generation: staged_record.generation,
+                        rebased_history: Vec::new(),
                     },
                 )?;
                 Some(entry.id)

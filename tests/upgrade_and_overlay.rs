@@ -1026,6 +1026,7 @@ fn staged_upgrade_baseline_waits_for_commit() {
             clippy_passed: true,
             resulting_core_sha256: record.sha256.clone(),
             twin_generation: record.generation,
+            rebased_history: Vec::new(),
         },
     );
     assert!(rejected.is_err());
@@ -1044,14 +1045,16 @@ fn staged_upgrade_baseline_waits_for_commit() {
 #[test]
 fn legacy_ledger_is_rejected_not_silently_reset() {
     let tmp = TempDirGuard::new("legacy-ledger");
-    std::fs::write(
-        tmp.path().join("ledger.json"),
-        "{\"schema_version\":1,\"entry_ids\":[\"evo-0001\"]}",
-    )
-    .unwrap();
     let store = LedgerStore::open_or_create(tmp.path()).unwrap();
-    assert!(store.list_entries().is_err());
-    assert!(store.load_ledger().is_err());
+    for schema in [1, 2] {
+        std::fs::write(
+            tmp.path().join("ledger.json"),
+            format!("{{\"schema_version\":{schema},\"entry_ids\":[\"evo-0001\"]}}"),
+        )
+        .unwrap();
+        assert!(store.list_entries().is_err());
+        assert!(store.load_ledger().is_err());
+    }
 }
 
 #[test]
@@ -1364,6 +1367,9 @@ fn assert_semantic_repair_replay(absorbed: bool) {
         std::fs::read_to_string(outcome.scratch_dir.unwrap().join("src/main.rs")).unwrap()
     );
     assert_eq!(backend.seen_requests().len(), 1);
+    let repair_entry = store.list_entries().unwrap().pop().unwrap();
+    assert_eq!(repair_entry.rebased_history.len(), 1);
+    assert_eq!(repair_entry.rebased_history[0].method, "ai_semantic_repair");
     let next_patch = "{\"summary\":\"customize b\",\"edits\":[{\"path\":\"src/main.rs\",\"find\":\"\\\"base-b\\\"\",\"replace\":\"\\\"user-b\\\"\"}]}";
     CoreEvolver::evolve(
         &ScriptedBackend::new(vec![mock_patch("next-evolution", next_patch)]),
@@ -1388,4 +1394,925 @@ fn assert_semantic_repair_replay(absorbed: bool) {
         .supervise_launch(&[], 5_000)
         .unwrap();
     assert_eq!(store.active_entries().unwrap().len(), entries.len() + 1);
+}
+
+#[test]
+fn review_rejects_overlapping_slot_roots_in_both_directions() {
+    let tmp = TempDirGuard::new("overlapping-roots");
+    let seed = tmp.path().join("seed");
+    std::fs::create_dir_all(&seed).unwrap();
+    for user in [seed.join("private"), tmp.path().to_path_buf()] {
+        assert!(
+            kervex::paths::validate_slot_layers(Some(&seed), &user).is_err(),
+            "overlapping writable root: {}",
+            user.display()
+        );
+    }
+}
+
+#[test]
+fn review_wrong_ledger_twin_is_rejected_before_stage_and_in_preview() {
+    let tmp = TempDirGuard::new("wrong-ledger-twin");
+    let source = tmp.path().join("source");
+    let bin = write_synthetic_v1(&source, "0.2.0");
+    let twin_a = tmp.path().join("twin-a");
+    let twin_b = tmp.path().join("twin-b");
+    TwinSupervisor::init(&twin_a, &bin, "a").unwrap();
+    TwinSupervisor::init(&twin_b, &bin, "b").unwrap();
+    let ledger = tmp.path().join("ledger");
+    let cfg_a = UpgradeConfig::new(&twin_a, &ledger, tmp.path().join("work"))
+        .new_bin(&bin)
+        .new_source_dir(&source);
+    CoreUpgrader::upgrade(None, &cfg_a).unwrap();
+    let cfg_b = UpgradeConfig::new(&twin_b, &ledger, tmp.path().join("work"))
+        .new_bin(&bin)
+        .new_source_dir(&source);
+    assert_upgrade_binding_rejection(&cfg_b, &twin_b, &ledger);
+    TwinSupervisor::open(&twin_a)
+        .unwrap()
+        .supervise_launch(&[], 5_000)
+        .unwrap();
+    CoreEvolver::evolve(
+        &ScriptedBackend::new(vec![main_patch(&[("\"base-b\"", "\"user-b\"")])]),
+        &CoreEvolveConfig::new(&source, &twin_a, tmp.path().join("evolve"), "custom b")
+            .ledger_dir(&ledger)
+            .skip_clippy(true)
+            .build_release(false),
+    )
+    .unwrap();
+    TwinSupervisor::open(&twin_a)
+        .unwrap()
+        .supervise_launch(&[], 5_000)
+        .unwrap();
+    assert_upgrade_binding_rejection(&cfg_b, &twin_b, &ledger);
+}
+
+fn assert_upgrade_binding_rejection(cfg: &UpgradeConfig, twin: &Path, ledger: &Path) {
+    let before_twin = tree_bytes(twin);
+    let before_ledger = tree_bytes(ledger);
+    for dry in [true, false] {
+        assert!(CoreUpgrader::upgrade(None, &cfg.clone().dry_run(dry)).is_err());
+        assert_eq!(
+            tree_bytes(twin),
+            before_twin,
+            "rejected pairing must not publish a candidate"
+        );
+        assert_eq!(tree_bytes(ledger), before_ledger);
+    }
+}
+
+#[test]
+fn review_rejects_source_without_real_package_metadata() {
+    let tmp = TempDirGuard::new("source-metadata");
+    let bin = write_synthetic_v1(&tmp.path().join("old"), "0.1.0");
+    let twin = tmp.path().join("twin");
+    TwinSupervisor::init(&twin, &bin, "old").unwrap();
+    let source = tmp.path().join("workspace-only");
+    std::fs::create_dir_all(&source).unwrap();
+    let before = std::fs::read(twin.join("twin_state.json")).unwrap();
+    let cfg = UpgradeConfig::new(&twin, tmp.path().join("ledger"), tmp.path().join("work"))
+        .new_bin(&bin)
+        .new_source_dir(&source);
+    std::fs::create_dir_all(source.join("src")).unwrap();
+    for (manifest, rust) in [
+        ("[workspace]\n", "fn main() {}"),
+        (
+            "[package]\nname=\"other\"\nversion=\"0.2.0\"\n",
+            "fn main() {}",
+        ),
+        (
+            "[package]\nname=\"kervex\"\nversion={workspace=true}\n",
+            "fn main() {}",
+        ),
+        (
+            "[package]\nname=\"kervex\"\nversion=\"0.2.0-\"\n",
+            "fn main() {}",
+        ),
+        ("[package]\nname=\"kervex\"\nversion=\"0.2.0\"\n", ""),
+    ] {
+        std::fs::write(source.join("Cargo.toml"), manifest).unwrap();
+        std::fs::write(source.join("src/main.rs"), rust).unwrap();
+        assert!(
+            CoreUpgrader::upgrade(None, &cfg).is_err(),
+            "invalid source cannot establish a baseline: {manifest}"
+        );
+        assert_eq!(std::fs::read(twin.join("twin_state.json")).unwrap(), before);
+        assert!(!tmp.path().join("ledger").exists());
+    }
+}
+
+fn tree_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn visit(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        if !dir.exists() {
+            return;
+        }
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let kind = entry.file_type().unwrap();
+            if kind.is_symlink() {
+                out.insert(
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    std::fs::read_link(&path)
+                        .unwrap()
+                        .to_string_lossy()
+                        .as_bytes()
+                        .to_vec(),
+                );
+            } else if kind.is_dir() {
+                visit(root, &path, out);
+            } else {
+                out.insert(
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    std::fs::read(path).unwrap(),
+                );
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    visit(root, root, &mut out);
+    out
+}
+
+fn main_patch(edits: &[(&str, &str)]) -> SynthesisResponse {
+    let edits: Vec<_> = edits
+        .iter()
+        .map(|(find, replace)| {
+            assert!(
+                find.is_ascii() && replace.is_ascii(),
+                "debug escaping is JSON-compatible for these ASCII fixtures"
+            );
+            format!("{{\"path\":\"src/main.rs\",\"find\":{find:?},\"replace\":{replace:?}}}")
+        })
+        .collect();
+    mock_patch(
+        "review",
+        &format!(
+            "{{\"summary\":\"preserve test intent\",\"edits\":[{}]}}",
+            edits.join(",")
+        ),
+    )
+}
+
+#[test]
+fn review_supervised_discovery_with_populated_user_and_seedless_origin() {
+    let tmp = TempDirGuard::new("supervised-user-discovery");
+    let home = tmp.path().join("home");
+    let user = home.join("slots");
+    copy_dir_all(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots/copy_bounded"),
+        &user.join("copy_bounded"),
+    );
+    let twin = home.join("twin");
+    let sup =
+        TwinSupervisor::init(&twin, Path::new(env!("CARGO_BIN_EXE_kervex")), "real core").unwrap();
+    let cwd = tmp.path().join("outside-project");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let output = Command::new(&sup.status().active_record().unwrap().binary_path)
+        .args(["run", "--home"])
+        .arg(&home)
+        .args(["--backend", "codex", "--once", "/slots"])
+        .current_dir(&cwd)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("origin=user-override"), "{text}");
+    assert!(
+        text.contains("pipeline.double_inc"),
+        "distributed seed must still be discovered: {text}"
+    );
+    let cfg = LoopHostConfig::new(&user, tmp.path().join("store"), tmp.path().join("work"))
+        .with_seed_slots(None)
+        .user_slots_dir(&user);
+    let host = AgentLoopHost::new(
+        TrustedCore::new(tmp.path().join("journal")).unwrap(),
+        VerificationGate::with_cli(CliMukozDriver::from_env_or_default()),
+        cfg,
+    )
+    .unwrap();
+    let slot = host.catalog().get("slot.copy_bounded").unwrap();
+    assert_eq!(slot.origin, SlotOrigin::User);
+    assert!(slot.suite_path.starts_with(&user));
+}
+
+#[test]
+fn review_cli_and_repl_import_reject_nested_and_parent_layers_without_seed_mutation() {
+    use kervex::audit::BundleImportRequest;
+    let tmp = TempDirGuard::new("nested-imports");
+    let seed = tmp.path().join("seed");
+    copy_dir_all(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots/copy_bounded"),
+        &seed.join("copy_bounded"),
+    );
+    let before = tree_bytes(&seed);
+    for user in [seed.join("private"), tmp.path().to_path_buf()] {
+        let req = BundleImportRequest {
+            bundle_dir: tmp.path().join("missing-bundle"),
+            slots_dir: user.clone(),
+            slot_dir_name: Some("seed".to_string()),
+            overwrite: true,
+            verify_gate: None,
+        };
+        assert!(kervex::overlay::import_user_bundle(Some(&seed), &req).is_err());
+        let host = AgentLoopHost::new(
+            TrustedCore::new(tmp.path().join("journal")).unwrap(),
+            VerificationGate::from_driver(ReviewAcceptDriver),
+            LoopHostConfig::new(&seed, tmp.path().join("store"), tmp.path().join("work"))
+                .user_slots_dir(&user),
+        );
+        assert!(
+            host.is_err(),
+            "REPL must reject the overlapping configuration before any import can run"
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_kervex"))
+            .args(["import-bundle", "--bundle"])
+            .arg(&req.bundle_dir)
+            .arg("--slots-dir")
+            .arg(&seed)
+            .arg("--user-slots-dir")
+            .arg(&user)
+            .arg("--overwrite")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert_eq!(tree_bytes(&seed), before);
+        assert!(!seed.join("private").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn review_user_slot_aliases_cannot_write_into_seed() {
+    use std::os::unix::fs::symlink;
+    let tmp = TempDirGuard::new("aliased-user-slots");
+    let seed = tmp.path().join("seed");
+    let seed_slot = seed.join("copy_bounded");
+    copy_dir_all(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots/copy_bounded"),
+        &seed_slot,
+    );
+    let suite = suite_filename_for_host();
+    let before = tree_bytes(&seed);
+    for alias in ["directory", "suite"] {
+        let user = tmp.path().join(alias);
+        std::fs::create_dir_all(&user).unwrap();
+        let dest = user.join("copy_bounded");
+        if alias == "directory" {
+            symlink(&seed_slot, &dest).unwrap();
+        } else {
+            copy_dir_all(&seed_slot, &dest);
+            std::fs::remove_file(dest.join(suite)).unwrap();
+            symlink(seed_slot.join(suite), dest.join(suite)).unwrap();
+        }
+        assert!(inspect_or_sync_user_slot(&seed, &dest, suite, true).is_err());
+        let core = TrustedCore::new(tmp.path().join(format!("journal-{alias}"))).unwrap();
+        core.register_slot("slot.copy_bounded").unwrap();
+        core.stage_and_activate("slot.copy_bounded", &host_ok_code(), "good")
+            .unwrap();
+        core.stage_and_activate("slot.copy_bounded", &host_sigill_code(), "bad")
+            .unwrap();
+        let host = AgentLoopHost::new(
+            core,
+            VerificationGate::with_cli(CliMukozDriver::from_env_or_default()),
+            LoopHostConfig::new(&seed, tmp.path().join("store"), tmp.path().join("work"))
+                .user_slots_dir(&user),
+        );
+        if let Ok(mut host) = host {
+            let result = host.handle_line("/call slot.copy_bounded alias-input");
+            assert!(!result.ok);
+            assert_eq!(
+                host.core()
+                    .slot_status("slot.copy_bounded")
+                    .unwrap()
+                    .active_generation
+                    .as_u64(),
+                1
+            );
+        }
+        assert_eq!(tree_bytes(&seed), before);
+    }
+    let alias = tmp.path().join("root-alias");
+    symlink(&seed, &alias).unwrap();
+    assert!(kervex::paths::validate_slot_layers(Some(&seed), &alias).is_err());
+}
+
+#[test]
+fn review_explicit_binary_storage_is_invalid_for_every_command() {
+    let tmp = TempDirGuard::new("explicit-twin-slots");
+    let twin = tmp.path().join("twin");
+    TwinSupervisor::init(&twin, Path::new(env!("CARGO_BIN_EXE_kervex")), "core").unwrap();
+    let seed = twin.join("slots");
+    let before = tree_bytes(&twin);
+    for command in ["run", "doctor", "slots", "import-bundle"] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kervex"));
+        cmd.arg(command)
+            .arg("--slots-dir")
+            .arg(&seed)
+            .arg("--home")
+            .arg(tmp.path().join("home"));
+        if command == "run" {
+            cmd.args(["--once", "/slots"]);
+        }
+        if command == "import-bundle" {
+            cmd.arg("--bundle").arg(tmp.path().join("missing"));
+        }
+        let output = cmd.output().unwrap();
+        assert!(!output.status.success(), "{command} accepted Twin storage");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("invalid explicit seed"));
+        assert_eq!(tree_bytes(&twin), before);
+    }
+    let source = tmp.path().join("source");
+    std::fs::create_dir_all(source.join("src")).unwrap();
+    std::fs::write(
+        source.join("Cargo.toml"),
+        "[package]\nname=\"kervex\"\nversion=\"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(source.join("src/main.rs"), "fn main() {}\n").unwrap();
+    for explicit in [&seed, &tmp.path().join("missing-seed")] {
+        let cfg = UpgradeConfig::new(&twin, tmp.path().join("ledger"), tmp.path().join("work"))
+            .new_source_dir(&source)
+            .new_bin(env!("CARGO_BIN_EXE_kervex"))
+            .seed_slots_dir(explicit);
+        assert!(
+            CoreUpgrader::upgrade(None, &cfg).is_err(),
+            "an explicit upgrade seed must be valid even when slot sync is disabled"
+        );
+        assert_eq!(tree_bytes(&twin), before);
+        assert!(!tmp.path().join("ledger").exists());
+    }
+}
+
+#[test]
+fn review_cow_validates_only_the_target_before_publication() {
+    let tmp = TempDirGuard::new("single-slot-validation");
+    let seed = tmp.path().join("seed/copy_bounded");
+    copy_dir_all(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots/copy_bounded"),
+        &seed,
+    );
+    let bad_sibling = tmp.path().join("seed/unrelated-broken");
+    std::fs::create_dir_all(&bad_sibling).unwrap();
+    let suite = suite_filename_for_host();
+    std::fs::write(bad_sibling.join(suite), "schema = \"invalid\"\n").unwrap();
+    let user = tmp.path().join("user");
+    let dest =
+        materialize_slot_cow(&seed, &user, suite, Some(&seed.join("contract.toml"))).unwrap();
+    assert!(dest.join(ORIGIN_FILENAME).is_file());
+    let invalid_user = tmp.path().join("invalid-user");
+    assert!(materialize_slot_cow(&bad_sibling, &invalid_user, suite, None).is_err());
+    assert!(!invalid_user.join("unrelated-broken").exists());
+    assert!(
+        std::fs::read_dir(&invalid_user).unwrap().next().is_none(),
+        "failed staging must be cleaned up"
+    );
+    let unnamed = tmp.path().join("seed/basename-identity");
+    std::fs::create_dir_all(&unnamed).unwrap();
+    std::fs::write(unnamed.join(suite), "schema = \"mukoz.suite/1\"\n").unwrap();
+    assert!(
+        materialize_slot_cow(&unnamed, &user, suite, None)
+            .unwrap()
+            .join(ORIGIN_FILENAME)
+            .is_file(),
+        "staging must preserve the logical directory-name identity too"
+    );
+}
+
+#[test]
+fn review_failed_readiness_preserves_the_old_applied_view() {
+    let tmp = TempDirGuard::new("failed-readiness");
+    let old = write_synthetic_v1(&tmp.path().join("old"), "0.1.0");
+    let source = tmp.path().join("new");
+    let bin = build_synthetic_project(&source, "0.2.0", "fn main() { if std::env::args().nth(1).as_deref() == Some(\"self-test\") { return; } std::process::exit(1); }\n");
+    let twin = tmp.path().join("twin");
+    TwinSupervisor::init(&twin, &old, "old").unwrap();
+    let ledger = tmp.path().join("ledger");
+    CoreUpgrader::upgrade(
+        None,
+        &UpgradeConfig::new(&twin, &ledger, tmp.path().join("work"))
+            .new_source_dir(&source)
+            .new_bin(bin),
+    )
+    .unwrap();
+    let store = LedgerStore::open_or_create(&ledger).unwrap();
+    let before = std::fs::read(ledger.join("ledger.json")).unwrap();
+    assert_eq!(store.load_ledger().unwrap().base_kervex_version, "");
+    TwinSupervisor::open(&twin)
+        .unwrap()
+        .supervise_launch(&[], 1_000)
+        .unwrap();
+    assert_eq!(
+        TwinSupervisor::open(&twin)
+            .unwrap()
+            .status()
+            .active_record()
+            .unwrap()
+            .generation,
+        1
+    );
+    assert_eq!(store.load_ledger().unwrap().base_kervex_version, "");
+    assert_eq!(std::fs::read(ledger.join("ledger.json")).unwrap(), before);
+}
+
+#[test]
+fn review_mixed_absorption_conflicts_then_explicit_rebase_replays_once() {
+    let tmp = TempDirGuard::new("mixed-absorption");
+    let source = tmp.path().join("old");
+    let old_bin = write_synthetic_v1(&source, "0.1.0");
+    let twin = tmp.path().join("twin");
+    TwinSupervisor::init(&twin, &old_bin, "old").unwrap();
+    let ledger = tmp.path().join("ledger");
+    let find = "fn main() -> ExitCode {\n";
+    let inserted = "fn main() -> ExitCode {\n    println!(\"inserted\");\n";
+    let backend = ScriptedBackend::new(vec![main_patch(&[
+        (find, inserted),
+        ("\"base-b\"", "\"user-b\""),
+    ])]);
+    CoreEvolver::evolve(
+        &backend,
+        &CoreEvolveConfig::new(
+            &source,
+            &twin,
+            tmp.path().join("evolve"),
+            "insert once and customize b",
+        )
+        .ledger_dir(&ledger)
+        .skip_clippy(true)
+        .build_release(false),
+    )
+    .unwrap();
+    TwinSupervisor::open(&twin)
+        .unwrap()
+        .supervise_launch(&[], 5_000)
+        .unwrap();
+    let target = tmp.path().join("new");
+    write_synthetic_v1(&target, "0.2.0");
+    let upstream = std::fs::read_to_string(target.join("src/main.rs"))
+        .unwrap()
+        .replace(find, inserted);
+    std::fs::write(target.join("src/main.rs"), &upstream).unwrap();
+    let cfg = UpgradeConfig::new(&twin, &ledger, tmp.path().join("upgrade"))
+        .new_source_dir(&target)
+        .allow_ai_rebase(false)
+        .skip_clippy(true)
+        .build_release(false);
+    let before_twin = tree_bytes(&twin);
+    let before_ledger = tree_bytes(&ledger);
+    let preview = CoreUpgrader::upgrade(None, &cfg.clone().dry_run(true)).unwrap();
+    assert!(matches!(
+        preview.entries[0].action,
+        EntryUpgradeAction::ConflictNeedsAi { .. }
+    ));
+    assert!(matches!(
+        CoreUpgrader::upgrade(None, &cfg),
+        Err(UpgradeError::ConflictRequiresAi { .. })
+    ));
+    assert_eq!(tree_bytes(&twin), before_twin);
+    assert_eq!(tree_bytes(&ledger), before_ledger);
+    let backend = ScriptedBackend::new(vec![main_patch(&[("\"base-b\"", "\"user-b\"")])]);
+    let outcome = CoreUpgrader::upgrade(Some(&backend), &cfg.allow_ai_rebase(true)).unwrap();
+    let staged_source =
+        std::fs::read_to_string(outcome.scratch_dir.unwrap().join("src/main.rs")).unwrap();
+    assert_eq!(staged_source.matches("println!(\"inserted\")").count(), 1);
+    TwinSupervisor::open(&twin)
+        .unwrap()
+        .supervise_launch(&[], 5_000)
+        .unwrap();
+    let mut replay = upstream;
+    for entry in LedgerStore::open_or_create(&ledger)
+        .unwrap()
+        .active_entries()
+        .unwrap()
+    {
+        for edit in entry.edits {
+            assert_eq!(replay.matches(&edit.find).count(), 1);
+            replay = replay.replacen(&edit.find, &edit.replace, 1);
+        }
+    }
+    assert_eq!(replay, staged_source);
+}
+
+#[test]
+fn review_absent_deletion_find_is_not_proof_of_absorption() {
+    let tmp = TempDirGuard::new("ambiguous-deletion");
+    let source = tmp.path().join("old");
+    let bin = write_synthetic_v1(&source, "0.1.0");
+    let main = source.join("src/main.rs");
+    std::fs::write(
+        &main,
+        format!(
+            "{}\n// remove this user marker\n",
+            std::fs::read_to_string(&main).unwrap()
+        ),
+    )
+    .unwrap();
+    let twin = tmp.path().join("twin");
+    TwinSupervisor::init(&twin, &bin, "old").unwrap();
+    let ledger = tmp.path().join("ledger");
+    CoreEvolver::evolve(
+        &ScriptedBackend::new(vec![main_patch(&[("// remove this user marker\n", "")])]),
+        &CoreEvolveConfig::new(&source, &twin, tmp.path().join("evolve"), "remove marker")
+            .ledger_dir(&ledger)
+            .skip_clippy(true)
+            .build_release(false),
+    )
+    .unwrap();
+    TwinSupervisor::open(&twin)
+        .unwrap()
+        .supervise_launch(&[], 5_000)
+        .unwrap();
+    let target = tmp.path().join("new");
+    write_synthetic_v1(&target, "0.2.0");
+    let main = target.join("src/main.rs");
+    std::fs::write(
+        &main,
+        format!(
+            "{}\n// upstream rewrote marker\n",
+            std::fs::read_to_string(&main).unwrap()
+        ),
+    )
+    .unwrap();
+    let cfg = UpgradeConfig::new(&twin, &ledger, tmp.path().join("upgrade"))
+        .new_source_dir(&target)
+        .allow_ai_rebase(false);
+    let before = tree_bytes(&twin);
+    let preview = CoreUpgrader::upgrade(None, &cfg.clone().dry_run(true)).unwrap();
+    assert!(matches!(
+        preview.entries[0].action,
+        EntryUpgradeAction::ConflictNeedsAi { .. }
+    ));
+    assert!(matches!(
+        CoreUpgrader::upgrade(None, &cfg),
+        Err(UpgradeError::ConflictRequiresAi { .. })
+    ));
+    assert_eq!(tree_bytes(&twin), before);
+}
+
+struct ReviewAcceptDriver;
+impl kervex::gate::MukozDriver for ReviewAcceptDriver {
+    fn name(&self) -> &str {
+        "review-accept"
+    }
+    fn platform_probe(&self, _: &Path) -> Result<String, kervex::gate::GateError> {
+        Ok("{}".to_string())
+    }
+    fn platform_qualify(&self, _: &str, _: &Path) -> Result<String, kervex::gate::GateError> {
+        Ok("{\"passed\":true}".to_string())
+    }
+    fn check(
+        &self,
+        req: &kervex::gate::DriverCheckRequest,
+    ) -> Result<kervex::gate::DriverCheckOutput, kervex::gate::GateError> {
+        let artifact = match (&req.artifact, req.modules.first()) {
+            (Some(artifact), _) => artifact,
+            (None, Some((_, module))) => module,
+            _ => panic!("fixture requires an artifact or explicit module"),
+        };
+        let bytes = std::fs::read(artifact).unwrap();
+        let digest = sha256_hex(&bytes);
+        let context_digest = sha256_hex(b"review-scope");
+        let target = pal::target_info().mukoz_routine_target;
+        let modules: Vec<_> = req
+            .modules
+            .iter()
+            .map(|(name, path)| {
+                let bytes = std::fs::read(path).unwrap();
+                format!(
+                    r#"{{"name":"{name}","base":"0x8000200000","bytes":{},"digest":"{}"}}"#,
+                    bytes.len(),
+                    sha256_hex(&bytes)
+                )
+            })
+            .collect();
+        let modules = modules.join(",");
+        let data_json = format!(
+            r#"{{"run_id":"review-accept","assessment":{{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"reasons":[],"limitations":[],"scope":{{"contract":"review","binding":"review@host","contract_digest":"{context_digest}","binding_digest":"{context_digest}","suite_digest":"{context_digest}","evaluator":"emulated","target":"{target}","artifact":{{"path":"{}","digest":"{digest}","bytes":{}}},"modules":[{modules}],"cases_planned":1,"cases_completed":1,"cases_failed":0,"cases_skipped":0}}}},"findings":[]}}"#,
+            artifact.display(),
+            bytes.len()
+        );
+        Ok(kervex::gate::DriverCheckOutput {
+            exit_code: Some(0),
+            raw_stdout: data_json.clone(),
+            data_json,
+        })
+    }
+    fn show(&self, _: &str, _: bool, _: &Path) -> Result<String, kervex::gate::GateError> {
+        unreachable!("accept fixture must not request diagnostics")
+    }
+    fn shrink(
+        &self,
+        _: &str,
+        _: Option<usize>,
+        _: &Path,
+    ) -> Result<String, kervex::gate::GateError> {
+        unreachable!("accept fixture must not shrink")
+    }
+    fn replay(
+        &self,
+        _: &str,
+        _: Option<&Path>,
+        _: &Path,
+    ) -> Result<String, kervex::gate::GateError> {
+        unreachable!("accept fixture must not replay")
+    }
+    fn sfi_check(&self, _: &Path, _: Option<&str>) -> Result<String, kervex::gate::GateError> {
+        Ok("{\"allowed\":true}".to_string())
+    }
+}
+
+#[test]
+fn review_successful_rewrites_and_gen_zero_heal_do_not_pin_seed() {
+    let tmp = TempDirGuard::new("successful-no-cow");
+    let seed = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");
+    let before = tree_bytes(&seed);
+    for mode in ["ordinary", "linked", "heal"] {
+        let root = tmp.path().join(mode);
+        let user = root.join("user");
+        let mut artifact = mock_patch("artifact", "unused");
+        artifact.artifact_bytes = Some(host_ok_code());
+        let mut responses = Vec::new();
+        if mode == "heal" {
+            let mut planner = mock_patch("plan", "unused");
+            planner.proposed_summary = "KERVEX_ACTION: {\"action\":\"dispatch\",\"slot_id\":\"slot.copy_bounded\",\"input\":\"hello\",\"auto_heal\":true}".to_string();
+            responses.push(planner);
+        }
+        responses.push(artifact);
+        let core = TrustedCore::with_backend(
+            root.join("journal"),
+            Box::new(ScriptedBackend::new(responses)),
+        )
+        .unwrap();
+        let cfg = LoopHostConfig::new(&seed, root.join("store"), root.join("work"))
+            .user_slots_dir(&user)
+            .max_iterations(1);
+        let mut host =
+            AgentLoopHost::new(core, VerificationGate::from_driver(ReviewAcceptDriver), cfg)
+                .unwrap();
+        let command = match mode {
+            "ordinary" => "/rewrite slot.copy_bounded improve",
+            "linked" => "/rewrite pipeline.double_inc improve",
+            _ => "please copy hello",
+        };
+        let result = host.handle_line(command);
+        assert!(result.ok, "{mode}: {}", result.output);
+        if mode != "linked" {
+            assert_eq!(result.promoted_generation, Some(1));
+        } else {
+            assert!(result.output.contains("HOT-SWAPPED"));
+        }
+        assert!(
+            !user.exists(),
+            "successful {mode} must not materialize a seed"
+        );
+        assert_eq!(tree_bytes(&seed), before);
+    }
+}
+
+#[test]
+#[ignore = "F4 DEFERRED: requires consolidation-track shared append/equality decision before CoW"]
+fn review_duplicate_trap_requires_no_materialization() {
+    let tmp = TempDirGuard::new("duplicate-trap");
+    let seed = tmp.path().join("seed");
+    copy_dir_all(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots/copy_bounded"),
+        &seed.join("copy_bounded"),
+    );
+    append_suite_regression_raw(
+        &seed.join("copy_bounded").join(suite_filename_for_host()),
+        "src",
+        "647570",
+    )
+    .unwrap();
+    let before = tree_bytes(&seed);
+    let user = tmp.path().join("user");
+    let core = TrustedCore::new(tmp.path().join("journal")).unwrap();
+    core.register_slot("slot.copy_bounded").unwrap();
+    core.stage_and_activate("slot.copy_bounded", &host_ok_code(), "good")
+        .unwrap();
+    core.stage_and_activate("slot.copy_bounded", &host_sigill_code(), "bad")
+        .unwrap();
+    let cfg = LoopHostConfig::new(&seed, tmp.path().join("store"), tmp.path().join("work"))
+        .user_slots_dir(&user)
+        .auto_heal(false);
+    let mut host =
+        AgentLoopHost::new(core, VerificationGate::from_driver(ReviewAcceptDriver), cfg).unwrap();
+    let result = host.handle_line("/call slot.copy_bounded dup");
+    assert!(!result.ok);
+    assert_eq!(
+        host.core()
+            .slot_status("slot.copy_bounded")
+            .unwrap()
+            .active_generation
+            .as_u64(),
+        1
+    );
+    assert_eq!(tree_bytes(&seed), before);
+    assert!(
+        !user.exists(),
+        "a duplicate trap is not an actual suite write"
+    );
+}
+
+#[test]
+fn review_evolve_binding_and_upgrade_layer_errors_precede_stage() {
+    let tmp = TempDirGuard::new("early-admission");
+    let source = tmp.path().join("source");
+    let bin = write_synthetic_v1(&source, "0.1.0");
+    let twin_a = tmp.path().join("twin-a");
+    let twin_b = tmp.path().join("twin-b");
+    TwinSupervisor::init(&twin_a, &bin, "a").unwrap();
+    TwinSupervisor::init(&twin_b, &bin, "b").unwrap();
+    let ledger_a = tmp.path().join("ledger-a");
+    CoreUpgrader::upgrade(
+        None,
+        &UpgradeConfig::new(&twin_a, &ledger_a, tmp.path().join("work"))
+            .new_source_dir(&source)
+            .new_bin(&bin),
+    )
+    .unwrap();
+    let before_twin = tree_bytes(&twin_b);
+    let before_ledger = tree_bytes(&ledger_a);
+    let backend = ScriptedBackend::new(vec![main_patch(&[("\"base-b\"", "\"user-b\"")])]);
+    let cfg = CoreEvolveConfig::new(&source, &twin_b, tmp.path().join("evolve"), "custom b")
+        .ledger_dir(&ledger_a)
+        .skip_clippy(true)
+        .build_release(false);
+    assert!(CoreEvolver::evolve(&backend, &cfg).is_err());
+    assert_eq!(tree_bytes(&twin_b), before_twin);
+    assert_eq!(tree_bytes(&ledger_a), before_ledger);
+    let seed = source.join("slots");
+    std::fs::create_dir_all(&seed).unwrap();
+    for user in [seed.clone(), seed.join("nested"), source.clone()] {
+        let ledger = tmp.path().join("unused-ledger");
+        let cfg = UpgradeConfig::new(&twin_b, &ledger, tmp.path().join("upgrade"))
+            .new_source_dir(&source)
+            .new_bin(&bin)
+            .user_slots_dir(&user);
+        for dry in [true, false] {
+            assert!(CoreUpgrader::upgrade(None, &cfg.clone().dry_run(dry)).is_err());
+            assert_eq!(tree_bytes(&twin_b), before_twin);
+            assert!(!ledger.exists());
+        }
+    }
+}
+
+#[test]
+fn review_sync_is_delayed_past_conflict_cargo_and_preflight_failures() {
+    let tmp = TempDirGuard::new("late-upgrade-failures");
+    let source = tmp.path().join("old");
+    let bin = write_synthetic_v1(&source, "0.1.0");
+    let twin = tmp.path().join("twin");
+    TwinSupervisor::init(&twin, &bin, "old").unwrap();
+    let ledger = tmp.path().join("ledger");
+    let find = "pub fn feature_a() -> &'static str {\n    \"base-a\"\n}";
+    let replace = "pub fn feature_a() -> &'static str {\n    \"user-a\"\n}";
+    CoreEvolver::evolve(
+        &ScriptedBackend::new(vec![main_patch(&[(find, replace)])]),
+        &CoreEvolveConfig::new(&source, &twin, tmp.path().join("evolve"), "custom a")
+            .ledger_dir(&ledger)
+            .skip_clippy(true)
+            .build_release(false),
+    )
+    .unwrap();
+    TwinSupervisor::open(&twin)
+        .unwrap()
+        .supervise_launch(&[], 5_000)
+        .unwrap();
+    let target = tmp.path().join("new");
+    write_synthetic_v1(&target, "0.2.0");
+    let target_main = std::fs::read_to_string(target.join("src/main.rs")).unwrap();
+    let seed_slot = target.join("slots/copy_bounded");
+    copy_dir_all(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots/copy_bounded"),
+        &seed_slot,
+    );
+    let user = tmp.path().join("user");
+    let suite = suite_filename_for_host();
+    materialize_slot_cow(
+        &seed_slot,
+        &user,
+        suite,
+        Some(&seed_slot.join("contract.toml")),
+    )
+    .unwrap();
+    append_suite_regression_raw(&seed_slot.join(suite), "src", "ccdd0123").unwrap();
+    let before_user = tree_bytes(&user);
+    let before_ledger = tree_bytes(&ledger);
+    let cfg = UpgradeConfig::new(&twin, &ledger, tmp.path().join("upgrade"))
+        .new_source_dir(&target)
+        .user_slots_dir(&user)
+        .allow_ai_rebase(false)
+        .skip_clippy(true)
+        .build_release(false);
+    for kind in ["conflict", "cargo", "preflight"] {
+        let text = match kind {
+            "conflict" => target_main.replace(
+                find,
+                "pub fn feature_a() -> &'static str {\n    \"refactored-a\"\n}",
+            ),
+            "cargo" => target_main.replace(
+                "assert!(!feature_a().is_empty());",
+                "assert_eq!(feature_a(), \"base-a\");",
+            ),
+            _ => target_main.replace("return ExitCode::SUCCESS;", "return ExitCode::FAILURE;"),
+        };
+        std::fs::write(target.join("src/main.rs"), text).unwrap();
+        let err = CoreUpgrader::upgrade(None, &cfg).unwrap_err();
+        match kind {
+            "conflict" => assert!(
+                matches!(err, UpgradeError::ConflictRequiresAi { .. }),
+                "{err}"
+            ),
+            "cargo" => assert!(matches!(err, UpgradeError::VerificationFailed(_)), "{err}"),
+            _ => assert!(matches!(err, UpgradeError::Twin(_)), "{err}"),
+        }
+        assert_eq!(
+            tree_bytes(&user),
+            before_user,
+            "{kind} must not sync user files"
+        );
+        assert_eq!(
+            tree_bytes(&ledger),
+            before_ledger,
+            "{kind} must not change the recorded ledger"
+        );
+    }
+}
+
+fn wait_until(mut condition: impl FnMut() -> bool, millis: u64) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(millis);
+    while std::time::Instant::now() < deadline {
+        if condition() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    condition()
+}
+
+#[test]
+#[ignore = "MERGE-VERIFIED-PENDING: requires Twin readiness-handshake commit branch"]
+fn review_committed_ledger_is_visible_while_ready_child_is_alive() {
+    let tmp = TempDirGuard::new("live-ready-commit");
+    let old = write_synthetic_v1(&tmp.path().join("old"), "0.1.0");
+    let target = tmp.path().join("new");
+    let bin = build_synthetic_project(
+        &target,
+        "0.2.0",
+        r#"use std::{env,fs,thread,time::Duration,path::PathBuf};
+fn main() {
+    let arg = env::args().nth(1).unwrap_or_default();
+    if arg == "self-test" { return; }
+    let root = PathBuf::from(arg);
+    fs::write(root.join("started"), "").unwrap();
+    while !root.join("allow-ready").exists() { thread::sleep(Duration::from_millis(5)); }
+    fs::write(env::var("KERVEX_TWIN_READY_FILE").unwrap(), format!("{}\n",env::var("KERVEX_TWIN_TOKEN").unwrap())).unwrap();
+    while !root.join("allow-exit").exists() { thread::sleep(Duration::from_millis(5)); }
+}
+"#,
+    );
+    let twin = tmp.path().join("twin");
+    TwinSupervisor::init(&twin, &old, "old").unwrap();
+    let ledger = tmp.path().join("ledger");
+    CoreUpgrader::upgrade(
+        None,
+        &UpgradeConfig::new(&twin, &ledger, tmp.path().join("work"))
+            .new_source_dir(&target)
+            .new_bin(bin),
+    )
+    .unwrap();
+    let control = tmp.path().join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    let twin_child = twin.clone();
+    let control_child = control.clone();
+    let child = std::thread::spawn(move || {
+        TwinSupervisor::open(&twin_child)
+            .unwrap()
+            .supervise_launch(&[control_child.to_str().unwrap().to_string()], 5_000)
+    });
+    let started = wait_until(|| control.join("started").is_file(), 2_000);
+    let store = LedgerStore::open_or_create(&ledger).unwrap();
+    let before_ready = store.load_ledger().unwrap().base_kervex_version;
+    std::fs::write(control.join("allow-ready"), "").unwrap();
+    let committed_while_alive = wait_until(
+        || {
+            store
+                .load_ledger()
+                .is_ok_and(|view| view.base_kervex_version == "0.2.0")
+        },
+        1_000,
+    );
+    std::fs::write(control.join("allow-exit"), "").unwrap();
+    child.join().unwrap().unwrap();
+    assert!(started);
+    assert_eq!(before_ready, "");
+    assert!(
+        committed_while_alive,
+        "ledger must reflect handshake commit before child exit is allowed"
+    );
 }

@@ -47,7 +47,7 @@ fn test_paths_resolution_and_source_detection() {
     assert_eq!(paths.mukoz_store, explicit_home.join("mukoz"));
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let slots = resolve_seed_slots_dir(None);
+    let slots = resolve_seed_slots_dir(None, &paths.user_slots_dir).unwrap();
     assert_eq!(slots, Some(manifest_dir.join("slots")));
 
     let detected_source = detect_source_dir(None);

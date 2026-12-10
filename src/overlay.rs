@@ -186,6 +186,7 @@ pub fn materialize_slot_cow(
         )
     })?;
     let dest = user_slots_dir.join(dir_name);
+    crate::paths::validate_slot_write(seed_slot_dir.parent(), user_slots_dir, &dest)?;
     std::fs::create_dir_all(user_slots_dir).map_err(|e| {
         format!(
             "failed to create user slots dir '{}': {e}",
@@ -225,6 +226,10 @@ pub fn materialize_slot_cow(
             let _ = std::fs::remove_dir_all(&stage);
             return Err(format!("failed to write {}: {err}", origin_path.display()));
         }
+        if let Err(err) = validate_cow_destination(seed_slot_dir, &stage) {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(err);
+        }
         if let Err(err) = std::fs::rename(&stage, &dest) {
             let _ = std::fs::remove_dir_all(&stage);
             if !dest.exists() {
@@ -233,6 +238,8 @@ pub fn materialize_slot_cow(
                     dest.display()
                 ));
             }
+        } else {
+            return Ok(dest);
         }
     }
     validate_cow_destination(seed_slot_dir, &dest)?;
@@ -254,18 +261,15 @@ fn validate_cow_destination(seed: &Path, dest: &Path) -> Result<(), String> {
         ));
     }
     let identity = |dir: &Path| -> Result<String, String> {
-        let catalog = crate::loop_host::SlotCatalog::discover(
-            dir.parent()
-                .ok_or_else(|| "slot has no parent".to_string())?,
+        crate::loop_host::SlotCatalog::read_slot_dir(
+            dir,
             crate::pal::target_info().pal_id,
+            SlotOrigin::User,
+            seed,
         )
-        .map_err(|e| e.to_string())?;
-        let id = catalog
-            .slots()
-            .find(|slot| slot.suite_path.parent() == Some(dir))
-            .map(|slot| slot.slot_id.clone())
-            .ok_or_else(|| format!("slot identity missing in '{}'", dir.display()));
-        id
+        .map_err(|e| e.to_string())?
+        .map(|slot| slot.slot_id)
+        .ok_or_else(|| format!("slot identity missing in '{}'", dir.display()))
     };
     if identity(seed)? != identity(dest)? {
         return Err(format!(
@@ -286,7 +290,7 @@ pub fn preferred_suite(host_pal_id: &str) -> &'static str {
 
 /// Monotonically append any new `[generate.vars.*] values` entries from `seed_suite_path`
 /// into `user_suite_path` without removing or overwriting existing user regressions.
-pub fn merge_seed_suite_regressions(
+fn merge_seed_suite_regressions(
     seed_suite_path: &Path,
     user_suite_path: &Path,
 ) -> Result<Vec<String>, String> {
@@ -317,6 +321,19 @@ pub fn inspect_or_sync_user_slot(
     suite_filename: &str,
     apply_safe_merge: bool,
 ) -> Result<SlotSyncStatus, String> {
+    let user_root = user_slot_dir
+        .parent()
+        .ok_or_else(|| "user slot has no parent".to_string())?;
+    crate::paths::validate_slot_write(
+        Some(seed_slots_dir),
+        user_root,
+        &user_slot_dir.join(suite_filename),
+    )?;
+    crate::paths::validate_slot_write(
+        Some(seed_slots_dir),
+        user_root,
+        &user_slot_dir.join(ORIGIN_FILENAME),
+    )?;
     let origin_path = user_slot_dir.join(ORIGIN_FILENAME);
     if !origin_path.is_file() {
         return Ok(SlotSyncStatus::NotFromSeed);
@@ -391,7 +408,7 @@ pub fn inspect_all_user_slots(
     host_pal_id: &str,
     apply_safe_merge: bool,
 ) -> Result<Vec<(String, SlotSyncStatus)>, String> {
-    crate::paths::validate_slot_layers(Some(seed_slots_dir), user_slots_dir)?;
+    crate::paths::validate_user_slot_tree(Some(seed_slots_dir), user_slots_dir)?;
     if !user_slots_dir.is_dir() {
         return Ok(Vec::new());
     }
@@ -427,6 +444,15 @@ pub fn inspect_all_user_slots(
         results.push((name, status));
     }
     Ok(results)
+}
+
+/// Import only into an isolated, physically contained writable layer.
+pub fn import_user_bundle(
+    seed: Option<&Path>,
+    req: &crate::audit::BundleImportRequest<'_>,
+) -> Result<crate::audit::BundleImportReport, String> {
+    crate::paths::validate_user_slot_tree(seed, &req.slots_dir)?;
+    crate::audit::import_slot_bundle(req).map_err(|e| e.to_string())
 }
 
 fn compute_missing_regressions(

@@ -20,7 +20,7 @@
 
 use kervex::agent::BackendRegistry;
 use kervex::audit::{
-    audit_attestation, audit_journal, export_slot_bundle, import_slot_bundle,
+    audit_attestation, audit_journal, export_slot_bundle,
     replay_audit_counterexamples, verify_slot_bundle, BundleExportRequest, BundleImportRequest,
     BundleImportVerify,
 };
@@ -38,7 +38,7 @@ use kervex::overlay::inspect_all_user_slots;
 use kervex::pal::{self, HostCtx, TrapKind};
 use kervex::paths::{
     auto_detect_backend, detect_source_dir, find_sibling_or_path_binary, resolve_home,
-    resolve_seed_slots_dir, validate_slot_layers, KervexPaths,
+    resolve_seed_slots_dir, KervexPaths,
 };
 use kervex::rewrite::{RewriteConfig, RewriteError, RewriteOutcome, SelfRewritingLoop};
 use kervex::slot::{DispatchError, GenerationId};
@@ -1092,6 +1092,13 @@ fn cmd_start(args: &[String]) -> ExitCode {
     cmd_run(&forwarded)
 }
 
+fn resolve_cli_seed(explicit: Option<&Path>, user: &Path) -> Result<Option<PathBuf>, ExitCode> {
+    resolve_seed_slots_dir(explicit, user).map_err(|err| {
+        eprintln!("Error: {err}");
+        ExitCode::from(2)
+    })
+}
+
 fn cmd_doctor(args: &[String]) -> ExitCode {
     let mut home_opt: Option<PathBuf> = None;
     let mut slots_opt: Option<PathBuf> = None;
@@ -1145,14 +1152,16 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
 
     let target = pal::target_info();
     let paths = KervexPaths::from_home(resolve_home(home_opt.as_deref()));
-    let slots_dir = resolve_seed_slots_dir(slots_opt.as_deref())
-        .unwrap_or_else(|| paths.user_slots_dir.clone());
+    let slots_dir = match resolve_cli_seed(slots_opt.as_deref(), &paths.user_slots_dir) {
+        Ok(seed) => seed,
+        Err(code) => return code,
+    };
     let source_dir = detect_source_dir(source_opt.as_deref());
     let user_slot_count = SlotCatalog::discover(&paths.user_slots_dir, target.pal_id)
         .map(|c| c.len())
         .unwrap_or(0);
     let slot_count = SlotCatalog::discover_layered(
-        Some(&slots_dir),
+        slots_dir.as_deref(),
         Some(&paths.user_slots_dir),
         target.pal_id,
     )
@@ -1191,7 +1200,7 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
 
     println!("Kervex Home:");
     println!("  [OK] Home:       {}", paths.home.display());
-    if slots_dir.is_dir() {
+    if let Some(ref slots_dir) = slots_dir {
         println!(
             "  [OK] Slots:      {} ({} compatible slot(s))",
             slots_dir.display(),
@@ -1199,8 +1208,7 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
         );
     } else {
         println!(
-            "  [WARN] Slots:    {} (not found; pass --slots-dir <dir>)",
-            slots_dir.display()
+            "  [WARN] Slots:    none (pass --slots-dir <dir> to select a seed)"
         );
     }
     println!(
@@ -1442,13 +1450,10 @@ fn cmd_run(args: &[String]) -> ExitCode {
 
     let paths = KervexPaths::from_home(resolve_home(home_opt.as_deref()));
     let user_dir = user_slots_opt.unwrap_or_else(|| paths.user_slots_dir.clone());
-    let seed_dir = resolve_seed_slots_dir(slots_dir_opt.as_deref());
-    if let Err(err) = validate_slot_layers(seed_dir.as_deref(), &user_dir) {
-        eprintln!("[FAIL] {err}");
-        return ExitCode::from(2);
-    }
-    let slots_dir = seed_dir.unwrap_or_else(|| user_dir.clone());
-    let effective_user_slots_dir = Some(user_dir);
+    let slots_dir = match resolve_cli_seed(slots_dir_opt.as_deref(), &user_dir) {
+        Ok(seed) => seed,
+        Err(code) => return code,
+    };
     let store = store_opt.unwrap_or_else(|| paths.mukoz_store.clone());
     let source_dir = detect_source_dir(source_dir_opt.as_deref());
     let (backend, backend_available) = auto_detect_backend(backend_opt.as_deref());
@@ -1498,15 +1503,14 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mukoz_available = driver.resolve_binary().is_ok();
     let gate = VerificationGate::with_cli(driver);
 
-    let mut cfg = LoopHostConfig::new(slots_dir.clone(), store, &work_path)
+    let mut cfg = LoopHostConfig::new(&user_dir, store, &work_path)
+        .with_seed_slots(slots_dir.clone())
+        .user_slots_dir(&user_dir)
         .max_iterations(max_iters)
         .enable_optimize(enable_optimize)
         .auto_load(auto_load)
         .evolve_turn_timeout_ms(evolve_timeout_ms)
         .evolutions_dir(&paths.evolutions_dir);
-    if let Some(ref user_slots) = effective_user_slots_dir {
-        cfg = cfg.user_slots_dir(user_slots);
-    }
     if let Some(src) = source_dir {
         cfg = cfg.source_dir(src);
     }
@@ -1544,7 +1548,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
                     "  Home: {} | Twin Core: {} | Slots: {}",
                     paths.home.display(),
                     twin_label,
-                    slots_dir.display()
+                    slots_dir.as_ref().map(|dir| dir.display().to_string()).unwrap_or_else(|| "none".to_string())
                 );
                 if !backend_available {
                     eprintln!(
@@ -2025,12 +2029,12 @@ fn cmd_import_bundle(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let paths = KervexPaths::from_home(resolve_home(home.as_deref()));
-    let seed = resolve_seed_slots_dir(slots_dir.as_deref());
+    let seed_opt = slots_dir;
     let slots_dir = user_slots.unwrap_or(paths.user_slots_dir);
-    if let Err(err) = validate_slot_layers(seed.as_deref(), &slots_dir) {
-        eprintln!("Error: {err}");
-        return ExitCode::from(2);
-    }
+    let seed = match resolve_cli_seed(seed_opt.as_deref(), &slots_dir) {
+        Ok(seed) => seed,
+        Err(code) => return code,
+    };
 
     let gate_holder = if run_verify {
         Some(make_cli_gate(mukoz_bin.as_deref()))
@@ -2051,7 +2055,7 @@ fn cmd_import_bundle(args: &[String]) -> ExitCode {
         verify_gate,
     };
 
-    match import_slot_bundle(&req) {
+    match kervex::overlay::import_user_bundle(seed.as_deref(), &req) {
         Ok(report) => {
             println!("[OK] Imported slot bundle '{}'", report.slot_id);
             println!("  Installed Dir:  {}", report.installed_dir.display());
@@ -2799,8 +2803,11 @@ fn cmd_slots(args: &[String]) -> ExitCode {
 
     let target = pal::target_info();
     let paths = KervexPaths::from_home(resolve_home(home_opt.as_deref()));
-    let seed_dir = resolve_seed_slots_dir(slots_opt.as_deref());
     let user_dir = user_slots_opt.unwrap_or_else(|| paths.user_slots_dir.clone());
+    let seed_dir = match resolve_cli_seed(slots_opt.as_deref(), &user_dir) {
+        Ok(seed) => seed,
+        Err(code) => return code,
+    };
     let action = positional.first().map(String::as_str).unwrap_or("status");
 
     let apply_sync = match action {

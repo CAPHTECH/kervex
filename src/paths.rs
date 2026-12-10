@@ -92,48 +92,69 @@ pub fn resolve_home(explicit: Option<&Path>) -> PathBuf {
 ///
 /// Checks `explicit`, `./slots`, ancestors of `current_exe()` (`exe_dir`,
 /// `exe_dir/..`, `exe_dir/../..`), and `CARGO_MANIFEST_DIR/slots`.
-pub fn resolve_seed_slots_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+pub fn resolve_seed_slots_dir(
+    explicit: Option<&Path>,
+    user: &Path,
+) -> Result<Option<PathBuf>, String> {
+    discover_seed_slots(
+        explicit,
+        user,
+        env::current_dir().ok().as_deref(),
+        env::current_exe().ok().as_deref(),
+        option_env!("CARGO_MANIFEST_DIR").map(Path::new),
+    )
+}
+
+fn discover_seed_slots(
+    explicit: Option<&Path>,
+    user: &Path,
+    cwd: Option<&Path>,
+    exe: Option<&Path>,
+    manifest: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
     if let Some(dir) = explicit {
-        return (!is_twin_slots(dir)).then(|| dir.to_path_buf());
+        validate_explicit_seed(dir)?;
+        validate_slot_layers(Some(dir), user)?;
+        return Ok(Some(dir.to_path_buf()));
     }
-    if let Ok(cwd) = env::current_dir() {
-        let cwd_slots = cwd.join("slots");
-        if is_seed_candidate(&cwd_slots) {
-            return Some(cwd_slots);
+    validate_slot_layers(None, user)?;
+    let mut candidates = Vec::new();
+    if let Some(cwd) = cwd {
+        candidates.push(cwd.join("slots"));
+    }
+    if let Some(exe_dir) = exe.and_then(Path::parent) {
+        candidates.extend(exe_dir.ancestors().take(3).map(|dir| dir.join("slots")));
+    }
+    if let Some(manifest) = manifest {
+        candidates.push(manifest.join("slots"));
+    }
+    for slots in candidates {
+        if is_seed_candidate(&slots) && resolved_path(&slots)? != resolved_path(user)? {
+            validate_slot_layers(Some(&slots), user)?;
+            return Ok(Some(slots));
         }
     }
-    if let Ok(exe) = env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            for candidate_root in [
-                Some(exe_dir),
-                exe_dir.parent(),
-                exe_dir.parent().and_then(Path::parent),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                let slots = candidate_root.join("slots");
-                if is_seed_candidate(&slots) {
-                    return Some(slots);
-                }
-            }
-        }
+    Ok(None)
+}
+
+pub(crate) fn validate_explicit_seed(dir: &Path) -> Result<(), String> {
+    if !dir.is_dir() || is_twin_slots(dir) {
+        return Err(format!(
+            "invalid explicit seed slots directory: {}",
+            dir.display()
+        ));
     }
-    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
-        let manifest_slots = Path::new(manifest_dir).join("slots");
-        if is_seed_candidate(&manifest_slots) {
-            return Some(manifest_slots);
-        }
-    }
-    None
+    Ok(())
 }
 
 fn is_twin_slots(dir: &Path) -> bool {
-    dir.canonicalize().ok().is_some_and(|dir| {
-        dir.file_name().is_some_and(|name| name == "slots")
-            && dir
-                .parent()
-                .is_some_and(|parent| parent.join("twin_state.json").is_file())
+    resolved_path(dir).is_ok_and(|dir| {
+        dir.ancestors().any(|dir| {
+            dir.file_name().is_some_and(|name| name == "slots")
+                && dir
+                    .parent()
+                    .is_some_and(|parent| parent.join("twin_state.json").is_file())
+        })
     })
 }
 
@@ -141,22 +162,89 @@ fn is_seed_candidate(dir: &Path) -> bool {
     dir.is_dir() && !is_twin_slots(dir)
 }
 
-/// A seed and writable user layer must never name the same directory.
-pub fn validate_slot_layers(seed: Option<&Path>, user: &Path) -> Result<(), String> {
-    if let Some(seed) = seed {
-        let absolute = |path: &Path| -> Result<PathBuf, String> {
-            if let Ok(real) = path.canonicalize() {
-                return Ok(real);
+/// Resolve existing ancestors physically, including symlinks, before appending a new path.
+pub(crate) fn resolved_path(path: &Path) -> Result<PathBuf, String> {
+    fn resolve(path: &Path) -> Result<PathBuf, String> {
+        match path.canonicalize() {
+            Ok(real) => Ok(real),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    && path.symlink_metadata().is_err() =>
+            {
+                let parent = path.parent().ok_or_else(|| err.to_string())?;
+                let name = path
+                    .file_name()
+                    .ok_or_else(|| format!("non-normalized path: {}", path.display()))?;
+                Ok(resolve(parent)?.join(name))
             }
-            std::path::absolute(path).map_err(|e| e.to_string())
-        };
-        if absolute(seed)? == absolute(user)? {
+            Err(err) => Err(format!("cannot resolve '{}': {err}", path.display())),
+        }
+    }
+    resolve(&std::path::absolute(path).map_err(|e| e.to_string())?)
+}
+
+/// Reject overlapping layers, not merely equal lexical root names.
+pub fn validate_slot_layers(seed: Option<&Path>, user: &Path) -> Result<(), String> {
+    let user = resolved_path(user)?;
+    if user.exists() && !user.is_dir() {
+        return Err("writable slot layer is not a directory".to_string());
+    }
+    if is_twin_slots(&user) {
+        return Err("Twin binary storage is not a writable slot layer".to_string());
+    }
+    if let Some(seed) = seed {
+        let seed = resolved_path(seed)?;
+        if seed.exists() && !seed.is_dir() {
+            return Err("seed slot layer is not a directory".to_string());
+        }
+        if is_twin_slots(&seed) {
+            return Err("Twin binary storage is not a seed slot layer".to_string());
+        }
+        if seed.starts_with(&user) || user.starts_with(&seed) {
             return Err(
-                "seed slots and writable user slots must be different directories".to_string(),
+                "seed slots and writable user slots must be disjoint directories".to_string(),
             );
         }
     }
     Ok(())
+}
+
+pub(crate) fn validate_slot_write(
+    seed: Option<&Path>,
+    user: &Path,
+    target: &Path,
+) -> Result<(), String> {
+    validate_slot_layers(seed, user)?;
+    let target = resolved_path(target)?;
+    let seed = seed.map(resolved_path).transpose()?;
+    if !target.starts_with(resolved_path(user)?)
+        || seed.as_ref().is_some_and(|seed| target.starts_with(seed))
+    {
+        return Err(format!(
+            "slot write escapes the user layer: {}",
+            target.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Check every existing import/sync destination, including static symlink aliases.
+pub(crate) fn validate_user_slot_tree(seed: Option<&Path>, user: &Path) -> Result<(), String> {
+    validate_slot_write(seed, user, user)?;
+    fn visit(seed: Option<&Path>, user: &Path, dir: &Path) -> Result<(), String> {
+        if !dir.exists() {
+            return Ok(());
+        }
+        for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            validate_slot_write(seed, user, &entry.path())?;
+            if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                visit(seed, user, &entry.path())?;
+            }
+        }
+        Ok(())
+    }
+    visit(seed, user, user)
 }
 
 /// Returns `true` when `dir` looks like a Kervex Rust source root (`src/lib.rs` + `Cargo.toml`).
@@ -320,9 +408,9 @@ mod tests {
         let explicit_home = PathBuf::from("/tmp/custom-kervex-home");
         assert_eq!(resolve_home(Some(&explicit_home)), explicit_home);
 
-        let explicit_slots = PathBuf::from("/tmp/custom-kervex-slots");
+        let explicit_slots = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");
         assert_eq!(
-            resolve_seed_slots_dir(Some(&explicit_slots)),
+            resolve_seed_slots_dir(Some(&explicit_slots), &explicit_home).unwrap(),
             Some(explicit_slots)
         );
     }
@@ -335,8 +423,50 @@ mod tests {
         assert!(is_seed_candidate(&slots));
         std::fs::write(root.join("twin_state.json"), "{}").unwrap();
         assert!(!is_seed_candidate(&slots));
-        assert_eq!(resolve_seed_slots_dir(Some(&slots)), None);
+        assert!(resolve_seed_slots_dir(Some(&slots), &root.join("user")).is_err());
         assert!(validate_slot_layers(Some(&slots), &slots).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn discovery_skips_populated_user_ancestors_and_preserves_absence() {
+        let root = env::temp_dir().join(format!("kervex-discovery-review-{}", std::process::id()));
+        let user = root.join("home/slots");
+        let twin = root.join("home/twin");
+        let manifest = root.join("distributed");
+        for dir in [&user, &twin.join("slots"), &manifest.join("slots")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(twin.join("twin_state.json"), "{}").unwrap();
+        let exe = twin.join("slots/core-a");
+        assert_eq!(
+            discover_seed_slots(
+                None,
+                &user,
+                Some(&root.join("home")),
+                Some(&exe),
+                Some(&manifest)
+            )
+            .unwrap(),
+            Some(manifest.join("slots"))
+        );
+        assert_eq!(
+            discover_seed_slots(None, &user, Some(&root.join("home")), Some(&exe), None).unwrap(),
+            None
+        );
+        for explicit in [user.clone(), twin.join("slots"), root.join("missing")] {
+            assert!(discover_seed_slots(Some(&explicit), &user, None, None, None).is_err());
+        }
+        assert!(validate_slot_layers(None, &twin.join("slots")).is_err());
+        assert!(validate_slot_layers(None, &twin.join("slots/new-user-layer")).is_err());
+        assert!(discover_seed_slots(
+            None,
+            &manifest.join("slots/nested"),
+            Some(&manifest),
+            None,
+            None
+        )
+        .is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 }
