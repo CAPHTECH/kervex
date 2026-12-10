@@ -964,6 +964,7 @@ pub fn isolated_call(
     }
 
     let effective_out_cap = out_cap.min(cfg.max_output_bytes);
+    let creation = super::lock_process_creation();
     let mut fds = [-1i32; 2];
     if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
         return Err(PalError::OsError {
@@ -974,8 +975,7 @@ pub fn isolated_call(
     let pipe_rd = fds[0];
     let pipe_wr = fds[1];
 
-    // macOS has no pipe2: minimize, but cannot eliminate, the concurrent-spawn
-    // inheritance window between pipe and CLOEXEC. Parent timeout remains bounded.
+    // Cooperating launches are excluded from pipe through CLOEXEC and fork.
     if unsafe { fcntl(pipe_rd, F_SETFD, FD_CLOEXEC) } < 0
         || unsafe { fcntl(pipe_wr, F_SETFD, FD_CLOEXEC) } < 0 {
         let errno = last_errno();
@@ -984,6 +984,9 @@ pub fn isolated_call(
     }
 
     let pid = unsafe { fork() };
+    if pid != 0 {
+        drop(creation);
+    }
     if pid < 0 {
         let errno = last_errno();
         unsafe {

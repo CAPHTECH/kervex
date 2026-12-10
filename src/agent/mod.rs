@@ -650,6 +650,8 @@ pub(crate) mod proc_util {
 
     struct SpawnSignals {
         original: SignalSet,
+        #[cfg(target_os = "macos")]
+        creation: Option<std::sync::MutexGuard<'static, ()>>,
     }
 
     impl SpawnSignals {
@@ -676,8 +678,16 @@ pub(crate) mod proc_util {
                     return Err(io_error(io::Error::from_raw_os_error(error).to_string()));
                 }
             }
+            // On Darwin, block PAL recovery before acquiring the shared
+            // fork/exec lock. Queued callers are not admitted publishers.
+            #[cfg(target_os = "macos")]
+            let creation = Some(crate::pal::lock_process_creation());
             REGISTRY.publishers.fetch_add(1, Ordering::SeqCst);
-            let guard = Self { original };
+            let guard = Self {
+                original,
+                #[cfg(target_os = "macos")]
+                creation,
+            };
             if REGISTRY.termination.load(Ordering::SeqCst) != 0 {
                 return Err(io_error("host is terminating".into()));
             }
@@ -687,6 +697,10 @@ pub(crate) mod proc_util {
 
     impl Drop for SpawnSignals {
         fn drop(&mut self) {
+            // The parent's spawn has completed and its PGID is published (or
+            // the reservation cleared). Never hold the lock across re-raise.
+            #[cfg(target_os = "macos")]
+            drop(self.creation.take());
             if REGISTRY.publishers.fetch_sub(1, Ordering::SeqCst) == 1 {
                 REGISTRY.finish_if_ready(kill_group, reraise_host_signal);
             }
@@ -1314,6 +1328,45 @@ pub(crate) mod proc_util {
                 "fork",
             );
             assert!(wait_for_host(&mut host).success());
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn darwin_backend_spawn_excludes_other_process_creation_until_exec() {
+            const FIXTURE: &str = "KERVEX_TEST_PROCESS_CREATION";
+            if env::var_os(FIXTURE).is_none() {
+                let mut host = spawn_fixture(
+                    "agent::proc_util::tests::darwin_backend_spawn_excludes_other_process_creation_until_exec",
+                    FIXTURE,
+                    "1",
+                );
+                assert!(wait_for_host(&mut host).success());
+                return;
+            }
+
+            let (mut parent, mut child) = UnixStream::pair().unwrap();
+            parent.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let publisher = thread::spawn(move || {
+                let mut cmd = Command::new("/usr/bin/true");
+                // A real child stalls before exec, while the parent's spawn
+                // status pipe must still be private to this launch.
+                unsafe {
+                    cmd.pre_exec(move || {
+                        child.write_all(&[1])?;
+                        child.read_exact(&mut [0])?;
+                        Ok(())
+                    });
+                }
+                ProcessGroup::spawn(&mut cmd, "darwin-launch-exclusion")
+            });
+            let ready = parent.read_exact(&mut [0]);
+            let excluded = crate::pal::process_creation_is_locked();
+            let release = parent.write_all(&[1]);
+            drop(parent);
+            drop(publisher.join().unwrap().unwrap());
+            ready.unwrap();
+            release.unwrap();
+            assert!(excluded, "another launch could inherit the in-flight spawn's status pipe");
         }
 
         #[test]

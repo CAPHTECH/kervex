@@ -32,6 +32,11 @@ compile_error!("Kervex PAL currently supports only macos-aarch64 and linux-x86_6
 mod posix_common;
 
 pub use posix_common::PalChild;
+pub(crate) use posix_common::spawn_command;
+#[cfg(target_os = "macos")]
+pub(crate) use posix_common::lock_process_creation;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use posix_common::process_creation_is_locked;
 pub(crate) use posix_common::hostcall as run_hostcall;
 #[cfg(test)]
 pub(crate) use posix_common::TestHook;

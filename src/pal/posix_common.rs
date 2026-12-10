@@ -431,6 +431,28 @@ fn drain_fd_bounded(
     }
 }
 
+// Darwin std creates launch pipes with pipe() then fcntl(CLOEXEC). No
+// cooperating fork/spawn may copy those descriptors during that window.
+#[cfg(target_os = "macos")]
+static PROCESS_CREATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(target_os = "macos")]
+pub(crate) fn lock_process_creation() -> std::sync::MutexGuard<'static, ()> {
+    // The mutex guards ordering, not mutable data that panic could corrupt.
+    PROCESS_CREATION.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn process_creation_is_locked() -> bool {
+    matches!(PROCESS_CREATION.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
+
+pub(crate) fn spawn_command(cmd: &mut Command) -> io::Result<Child> {
+    #[cfg(target_os = "macos")]
+    let _creation = lock_process_creation();
+    cmd.spawn()
+}
+
 pub fn proc_run(spec: &ProcSpec) -> Result<ProcResult, PalError> {
     if spec.program.is_empty() {
         return Err(PalError::InvalidArgument("empty program name"));
