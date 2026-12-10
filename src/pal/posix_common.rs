@@ -15,7 +15,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Once};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -123,6 +123,118 @@ pub(crate) struct TrapFrame {
     guest_mask: sys::SigSet,
 }
 
+const ALT_STACK_SIZE: usize = 128 * 1024;
+const SIG_DFL: usize = 0;
+const SIG_IGN: usize = 1;
+
+static TRAP_INIT: Once = Once::new();
+static TRAP_TLS_KEY: AtomicUsize = AtomicUsize::new(0);
+/// Dispositions of `FAULT_SIGNALS` replaced at install: `(handler, SA_SIGINFO)`.
+static PREVIOUS_HANDLER: [AtomicUsize; sys::FAULT_SIGNALS.len()] =
+    [const { AtomicUsize::new(SIG_DFL) }; sys::FAULT_SIGNALS.len()];
+static PREVIOUS_SIGINFO: [AtomicBool; sys::FAULT_SIGNALS.len()] =
+    [const { AtomicBool::new(false) }; sys::FAULT_SIGNALS.len()];
+
+fn current_trap_frame() -> *mut TrapFrame {
+    if !TRAP_INIT.is_completed() {
+        return std::ptr::null_mut();
+    }
+    unsafe { sys::pthread_getspecific(TRAP_TLS_KEY.load(Ordering::Acquire) as sys::PthreadKey).cast() }
+}
+
+unsafe fn set_trap_frame(frame: *mut TrapFrame) {
+    let rc = sys::pthread_setspecific(TRAP_TLS_KEY.load(Ordering::Acquire) as sys::PthreadKey, frame.cast());
+    assert_eq!(rc, 0, "pthread_setspecific failed");
+}
+
+struct AltStackGuard(*mut [u8]);
+
+impl AltStackGuard {
+    fn install() -> Self {
+        let stack = Box::into_raw(vec![0u8; ALT_STACK_SIZE].into_boxed_slice());
+        let installed = unsafe { sys::set_alt_stack(Some((stack.cast(), ALT_STACK_SIZE))) };
+        debug_assert!(installed, "sigaltstack install failed");
+        Self(stack)
+    }
+}
+
+impl Drop for AltStackGuard {
+    fn drop(&mut self) {
+        unsafe {
+            sys::set_alt_stack(None);
+            drop(Box::from_raw(self.0));
+        }
+    }
+}
+
+thread_local! {
+    static THREAD_ALT_STACK: AltStackGuard = AltStackGuard::install();
+}
+
+unsafe extern "C" fn trap_signal_handler(sig: i32, info: *const c_void, ucontext: *const c_void) {
+    // Target embedding assumption, not a POSIX guarantee: initialized libpthread
+    // TLS lookup must be usable in a signal handler. See F8 residual in PAL docs.
+    let frame = current_trap_frame();
+    if !frame.is_null()
+        && (*frame).active.compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    {
+        (*frame).trap_kind.store(sys::signal_to_trap_kind(sig) as u32, Ordering::SeqCst);
+        (*frame).fault_addr.store(sys::extract_fault_addr(sig, info), Ordering::SeqCst);
+        (*frame).fault_pc.store(sys::extract_fault_pc(ucontext), Ordering::SeqCst);
+        sys::siglongjmp((*frame).jmp_buf.get(), 1);
+    }
+    // Late or stray watchdog signal after trap_run disarmed: ignore cleanly.
+    if sig == sys::SIGUSR2 {
+        return;
+    }
+    #[cfg(test)]
+    exit_on_host_fault_probe();
+    chain_previous_handler(sig, info, ucontext);
+}
+
+/// A fault outside an armed guest frame belongs to the host: hand it to the
+/// disposition replaced at install (e.g. Rust's stack-overflow reporter) while
+/// Kervex's handler stays installed for later guest calls. A default or ignored
+/// disposition is re-raised under `SIG_DFL`, which terminates for every fault
+/// signal (an ignored hardware fault cannot be resumed).
+unsafe fn chain_previous_handler(sig: i32, info: *const c_void, ucontext: *const c_void) {
+    extern "C" { fn raise(sig: i32) -> i32; }
+    let Some(index) = sys::FAULT_SIGNALS.iter().position(|&s| s == sig) else { return };
+    match PREVIOUS_HANDLER[index].load(Ordering::Acquire) {
+        SIG_DFL | SIG_IGN => {
+            sys::set_handler(sig, SIG_DFL);
+            raise(sig);
+        }
+        handler if PREVIOUS_SIGINFO[index].load(Ordering::Acquire) => std::mem::transmute::<
+            usize,
+            unsafe extern "C" fn(i32, *const c_void, *const c_void),
+        >(handler)(sig, info, ucontext),
+        handler => std::mem::transmute::<usize, unsafe extern "C" fn(i32)>(handler)(sig),
+    }
+}
+
+fn ensure_trap_runtime_initialized() {
+    TRAP_INIT.call_once(|| {
+        let mut key: sys::PthreadKey = 0;
+        let rc = unsafe { sys::pthread_key_create(&mut key, None) };
+        assert_eq!(rc, 0, "pthread_key_create failed");
+        TRAP_TLS_KEY.store(key as usize, Ordering::Release);
+
+        let handler = trap_signal_handler as *const () as usize;
+        for (index, sig) in sys::FAULT_SIGNALS.into_iter().enumerate() {
+            let (previous, siginfo) = unsafe { sys::set_handler(sig, handler) }
+                .unwrap_or_else(|| panic!("sigaction install failed for signal {sig}"));
+            PREVIOUS_HANDLER[index].store(previous, Ordering::Release);
+            PREVIOUS_SIGINFO[index].store(siginfo, Ordering::Release);
+        }
+        let usr2 = unsafe { sys::set_handler(sys::SIGUSR2, handler) };
+        assert!(usr2.is_some(), "sigaction install failed for SIGUSR2");
+    });
+
+    // Ensure current thread has its 128 KiB sigaltstack installed.
+    THREAD_ALT_STACK.with(|_| {});
+}
+
 struct TrapGuard {
     frame: *mut TrapFrame,
     watchdog_state: Arc<(Mutex<bool>, Condvar)>,
@@ -195,7 +307,7 @@ impl Drop for TrapGuard {
         #[cfg(test)]
         BEFORE_DRAIN.with(|hook| hook.run());
         drain_timeout();
-        unsafe { sys::set_trap_frame(std::ptr::null_mut()) };
+        unsafe { set_trap_frame(std::ptr::null_mut()) };
     }
 }
 
@@ -220,7 +332,7 @@ struct Invocation<F, T> { frame: TrapFrame, f: Option<F>, out: MaybeUninit<T> }
 pub unsafe fn trap_run<F: FnOnce() -> T, T>(timeout_ms: u64, f: F) -> Result<T, PalError> {
     // Reject nesting before allocating a frame or spawning/owning resources.
     let mask = block_timeout()?;
-    if !sys::current_trap_frame().is_null() {
+    if !current_trap_frame().is_null() {
         return Err(PalError::InvalidArgument("nested guest recovery is unsupported"));
     }
     if sys::FAULT_SIGNALS.iter().any(|&signal| sys::sigismember(&mask.0, signal) == 1) {
@@ -228,7 +340,7 @@ pub unsafe fn trap_run<F: FnOnce() -> T, T>(timeout_ms: u64, f: F) -> Result<T, 
     }
     let mut guest_mask = mask.0;
     sys::sigdelset(&mut guest_mask, sys::SIGUSR2);
-    sys::ensure_trap_runtime_initialized();
+    ensure_trap_runtime_initialized();
     drain_timeout();
     let mut invocation = Box::new(Invocation {
         frame: TrapFrame {
@@ -249,7 +361,7 @@ pub unsafe fn trap_run<F: FnOnce() -> T, T>(timeout_ms: u64, f: F) -> Result<T, 
         watchdog_state: Arc::new((Mutex::new(false), Condvar::new())),
         watchdog: None,
     };
-    unsafe { sys::set_trap_frame(frame) };
+    unsafe { set_trap_frame(frame) };
         if timeout_ms > 0 {
             let tid = unsafe { sys::pthread_self() };
             let state = Arc::clone(&guard.watchdog_state);
@@ -303,7 +415,7 @@ pub unsafe fn trap_run<F: FnOnce() -> T, T>(timeout_ms: u64, f: F) -> Result<T, 
 /// All callbacks return scalars: no host-owned result/destructor may be skipped
 /// when the expired guest deadline is delivered after host Rust has finished.
 pub(crate) fn hostcall<F: FnOnce() -> T, T: Copy>(f: F) -> T {
-    let frame = sys::current_trap_frame();
+    let frame = current_trap_frame();
     if frame.is_null() || !unsafe { (*frame).active.swap(false, Ordering::SeqCst) } {
         return f();
     }
@@ -1493,7 +1605,7 @@ mod isolation_tests {
         let caller_mask = block_timeout().unwrap();
         assert_eq!(unsafe { trap_run(1_000, || 7) }, Ok(7));
         assert_eq!(WATCHDOG_EXITS.load(Ordering::SeqCst), 1, "sender must actually terminate before return");
-        assert!(sys::current_trap_frame().is_null());
+        assert!(current_trap_frame().is_null());
         assert!(!timeout_pending(), "teardown must consume reserved signal before the next call can drain it");
         drop(caller_mask);
         assert_eq!(unsafe { trap_run(100, || 9) }, Ok(9), "pending old signal must not hit a new frame");

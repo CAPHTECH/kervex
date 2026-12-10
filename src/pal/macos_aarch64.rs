@@ -15,9 +15,7 @@ use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{compiler_fence, AtomicI32, AtomicUsize, Ordering};
-use std::sync::Once;
-use super::posix_common::TrapFrame;
+use std::sync::atomic::{compiler_fence, AtomicI32, Ordering};
 
 #[cfg(not(feature = "macos-hardened-jit"))]
 use super::REGION_FLAG_GUARDED;
@@ -101,7 +99,6 @@ pub(crate) const FAULT_SIGNALS: [i32; 5] = [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIG
 const SA_ONSTACK: i32 = 0x0001;
 const SA_SIGINFO: i32 = 0x0040;
 const SS_DISABLE: i32 = 0x0004;
-const SIG_DFL: usize = 0;
 const ALT_STACK_SIZE: usize = 128 * 1024; // SIGSTKSZ on macOS arm64
 
 // Offsets verified against macOS arm64 SDK:
@@ -115,7 +112,7 @@ const MCONTEXT_SS_PC_OFFSET: usize = 16 + 256;
 
 type MachPort = u32;
 type PthreadT = usize;
-type PthreadKey = usize;
+pub(crate) type PthreadKey = usize;
 pub(crate) type SigSet = u32;
 pub(crate) const SIG_BLOCK: i32 = 1;
 pub(crate) const SIG_UNBLOCK: i32 = 2;
@@ -227,12 +224,12 @@ extern "C" {
 
     pub(crate) fn pthread_self() -> PthreadT;
     pub(crate) fn pthread_kill(thread: PthreadT, sig: i32) -> i32;
-    fn pthread_key_create(
+    pub(crate) fn pthread_key_create(
         key: *mut PthreadKey,
         destructor: Option<unsafe extern "C" fn(*mut c_void)>,
     ) -> i32;
-    fn pthread_setspecific(key: PthreadKey, value: *const c_void) -> i32;
-    fn pthread_getspecific(key: PthreadKey) -> *mut c_void;
+    pub(crate) fn pthread_setspecific(key: PthreadKey, value: *const c_void) -> i32;
+    pub(crate) fn pthread_getspecific(key: PthreadKey) -> *mut c_void;
 }
 
 // Only this native frame returns twice. Rust resource owners stay above it;
@@ -680,59 +677,28 @@ pub unsafe fn abi_call_trampoline(
 // pal_trap
 // ---------------------------------------------------------------------------
 
-static TRAP_INIT: Once = Once::new();
-static TRAP_TLS_KEY: AtomicUsize = AtomicUsize::new(0);
-
-pub(crate) fn current_trap_frame() -> *mut TrapFrame {
-    if !TRAP_INIT.is_completed() { return ptr::null_mut(); }
-    unsafe { pthread_getspecific(TRAP_TLS_KEY.load(Ordering::Acquire) as PthreadKey) as *mut TrapFrame }
+/// Install `handler` (`SA_SIGINFO | SA_ONSTACK`) for `sig`. Returns the previous
+/// disposition as `(handler, uses SA_SIGINFO)`, or `None` if `sigaction` failed.
+pub(crate) unsafe fn set_handler(sig: i32, handler: usize) -> Option<(usize, bool)> {
+    let act = SigAction {
+        sa_sigaction: handler,
+        sa_mask: 0,
+        sa_flags: SA_SIGINFO | SA_ONSTACK,
+    };
+    let mut old = act;
+    (sigaction(sig, &act, &mut old) == 0)
+        .then_some((old.sa_sigaction, old.sa_flags & SA_SIGINFO != 0))
 }
 
-pub(crate) unsafe fn set_trap_frame(frame: *mut TrapFrame) {
-    let rc = pthread_setspecific(TRAP_TLS_KEY.load(Ordering::Acquire) as PthreadKey, frame.cast());
-    assert_eq!(rc, 0, "pthread_setspecific failed");
-}
-
-struct AltStackGuard {
-    buf: *mut u8,
-    len: usize,
-}
-
-impl AltStackGuard {
-    fn install() -> Self {
-        let mut v = vec![0u8; ALT_STACK_SIZE].into_boxed_slice();
-        let ptr = v.as_mut_ptr();
-        let len = v.len();
-        std::mem::forget(v);
-
-        let ss = StackT {
-            ss_sp: ptr as *mut c_void,
-            ss_size: len,
-            ss_flags: 0,
-        };
-        let rc = unsafe { sigaltstack(&ss, ptr::null_mut()) };
-        debug_assert_eq!(rc, 0, "sigaltstack install failed");
-        Self { buf: ptr, len }
-    }
-}
-
-impl Drop for AltStackGuard {
-    fn drop(&mut self) {
-        let ss = StackT {
-            ss_sp: ptr::null_mut(),
-            ss_size: 0,
-            ss_flags: SS_DISABLE,
-        };
-        unsafe {
-            let _ = sigaltstack(&ss, ptr::null_mut());
-            let slice = ptr::slice_from_raw_parts_mut(self.buf, self.len);
-            drop(Box::from_raw(slice));
-        }
-    }
-}
-
-thread_local! {
-    static THREAD_ALT_STACK: AltStackGuard = AltStackGuard::install();
+/// Install (`Some`) or disable (`None`) the calling thread's alternate signal stack.
+pub(crate) unsafe fn set_alt_stack(stack: Option<(*mut u8, usize)>) -> bool {
+    let (sp, size) = stack.unwrap_or((ptr::null_mut(), 0));
+    let ss = StackT {
+        ss_sp: sp.cast(),
+        ss_size: size,
+        ss_flags: if stack.is_some() { 0 } else { SS_DISABLE },
+    };
+    sigaltstack(&ss, ptr::null_mut()) == 0
 }
 
 /// Clear the calling thread's "on alternate stack" flag after leaving a handler by
@@ -759,7 +725,7 @@ pub(crate) fn signal_to_trap_kind(sig: i32) -> TrapKind {
     }
 }
 
-unsafe fn extract_fault_addr(sig: i32, info: *const c_void) -> usize {
+pub(crate) unsafe fn extract_fault_addr(sig: i32, info: *const c_void) -> usize {
     if sig == SIGUSR2 || info.is_null() {
         return 0;
     }
@@ -767,7 +733,7 @@ unsafe fn extract_fault_addr(sig: i32, info: *const c_void) -> usize {
     ptr::read_unaligned(ptr)
 }
 
-unsafe fn extract_fault_pc(ucontext: *const c_void) -> usize {
+pub(crate) unsafe fn extract_fault_pc(ucontext: *const c_void) -> usize {
     if ucontext.is_null() {
         return 0;
     }
@@ -778,73 +744,6 @@ unsafe fn extract_fault_pc(ucontext: *const c_void) -> usize {
     }
     let pc_ptr = mctx.add(MCONTEXT_SS_PC_OFFSET) as *const u64;
     ptr::read_unaligned(pc_ptr) as usize
-}
-
-unsafe extern "C" fn trap_signal_handler(
-    sig: i32,
-    info: *const c_void,
-    ucontext: *const c_void,
-) {
-    let key = TRAP_TLS_KEY.load(Ordering::Acquire) as PthreadKey;
-    // Target embedding assumption, not a POSIX guarantee: initialized libpthread
-    // TLS lookup must be usable in a signal handler. See F8 residual in PAL docs.
-    let frame_ptr = pthread_getspecific(key) as *mut TrapFrame;
-
-    if !frame_ptr.is_null() {
-        let frame = &*frame_ptr;
-        if frame
-            .active
-            .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            let kind = signal_to_trap_kind(sig);
-            let fault_addr = extract_fault_addr(sig, info);
-            let fault_pc = extract_fault_pc(ucontext);
-
-            frame.trap_kind.store(kind as u32, Ordering::SeqCst);
-            frame.fault_addr.store(fault_addr, Ordering::SeqCst);
-            frame.fault_pc.store(fault_pc, Ordering::SeqCst);
-
-            siglongjmp(frame.jmp_buf.get(), 1);
-        }
-    }
-
-    // Late or stray watchdog signal after trap_run disarmed: ignore cleanly.
-    if sig == SIGUSR2 {
-        return;
-    }
-    #[cfg(test)]
-    super::posix_common::exit_on_host_fault_probe();
-
-    // Genuine fault outside trap_run: restore default action and let the OS terminate cleanly.
-    let dfl = SigAction {
-        sa_sigaction: SIG_DFL,
-        sa_mask: 0,
-        sa_flags: 0,
-    };
-    let _ = sigaction(sig, &dfl, ptr::null_mut());
-}
-
-pub(crate) fn ensure_trap_runtime_initialized() {
-    TRAP_INIT.call_once(|| {
-        let mut key: PthreadKey = 0;
-        let kr = unsafe { pthread_key_create(&mut key, None) };
-        assert_eq!(kr, 0, "pthread_key_create failed");
-        TRAP_TLS_KEY.store(key as usize, Ordering::Release);
-
-        let act = SigAction {
-            sa_sigaction: trap_signal_handler as *const () as usize,
-            sa_mask: 0,
-            sa_flags: SA_SIGINFO | SA_ONSTACK,
-        };
-        for sig in FAULT_SIGNALS.into_iter().chain([SIGUSR2]) {
-            let rc = unsafe { sigaction(sig, &act, ptr::null_mut()) };
-            assert_eq!(rc, 0, "sigaction install failed for signal {sig}");
-        }
-    });
-
-    // Ensure current thread has its 128 KiB sigaltstack installed.
-    THREAD_ALT_STACK.with(|_| {});
 }
 
 // ---------------------------------------------------------------------------

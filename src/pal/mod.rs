@@ -1336,6 +1336,37 @@ mod tests {
     }
 
     #[test]
+    fn host_fault_chains_to_previous_handler_and_keeps_guest_recovery() {
+        // Installs process-wide handlers before the trap runtime: run alone.
+        if !probe_child("pal::tests::host_fault_chains_to_previous_handler_and_keeps_guest_recovery", |_| None) {
+            return;
+        }
+        static CHAINED: AtomicU64 = AtomicU64::new(0);
+        extern "C" fn previous(_: i32) {
+            CHAINED.fetch_add(1, Ordering::SeqCst);
+        }
+        extern "C" {
+            fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+            fn raise(sig: i32) -> i32;
+        }
+        const SIGTRAP: i32 = 5;
+        unsafe { signal(SIGTRAP, previous) };
+        assert_eq!(unsafe { trap::trap_run(0, || 1) }, Ok(1), "installs Kervex over `previous`");
+        assert_eq!(unsafe { raise(SIGTRAP) }, 0);
+        assert_eq!(CHAINED.load(Ordering::SeqCst), 1, "a host fault must reach the previous handler");
+        for _ in 0..2 {
+            let trap = trapped(unsafe { trap::trap_run::<_, ()>(0, || {
+                #[cfg(target_arch = "aarch64")]
+                core::arch::asm!("brk #0", options(noreturn));
+                #[cfg(target_arch = "x86_64")]
+                core::arch::asm!("int3", options(noreturn));
+            }) });
+            assert_eq!(trap.kind, TrapKind::Trap, "guest faults must still be contained");
+        }
+        assert_eq!(CHAINED.load(Ordering::SeqCst), 1, "guest faults must not be chained");
+    }
+
+    #[test]
     fn recovered_faults_keep_alt_stack_for_guest_with_corrupt_stack() {
         // A failure kills the process: observe it in a dedicated probe process.
         if !probe_child("pal::tests::recovered_faults_keep_alt_stack_for_guest_with_corrupt_stack", |_| None) {
