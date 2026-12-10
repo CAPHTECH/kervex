@@ -26,7 +26,7 @@ use crate::linked::{
     parse_link_manifest, DEFAULT_LINUX_IMPORT_TABLE_ADDR, DEFAULT_MACOS_IMPORT_TABLE_ADDR,
 };
 use crate::pal;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
@@ -494,10 +494,7 @@ fn read_confined_artifact(root: &File, path: &Path) -> io::Result<Vec<u8>> {
                     "expected a regular file within the artifact size limit",
                 ));
             }
-            let mut bytes = Vec::new();
-            file.take(MAX_RAW_ARTIFACT_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)?;
-            return Ok(bytes);
+            return read_limited_artifact(file);
         }
         parent = Some(file);
     }
@@ -505,6 +502,19 @@ fn read_confined_artifact(root: &File, path: &Path) -> io::Result<Vec<u8>> {
         io::ErrorKind::InvalidInput,
         "empty artifact path",
     ))
+}
+
+fn read_limited_artifact(file: impl Read) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(MAX_RAW_ARTIFACT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_RAW_ARTIFACT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "artifact grew beyond its size limit",
+        ));
+    }
+    Ok(bytes)
 }
 
 fn validate_raw_bytes(bytes: Vec<u8>, source: &str) -> Result<Vec<u8>, RewriteError> {
@@ -1650,40 +1660,120 @@ pub fn build_option_b_prompt(
 struct RewriteSpecs {
     metadata: SuiteMetadata,
     suite: PathBuf,
-    paths: Vec<PathBuf>,
+    policy: Option<PathBuf>,
+    attestation: Option<AttestationRequirement>,
     contract: Option<PathBuf>,
     binding: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SpecKind {
+    Suite,
+    Contract,
+    Binding,
+    Link,
+    Policy,
+    Binary,
+}
+
+impl SpecKind {
+    /// Only layouts with classifiable reference positions may cross the synthesis boundary.
+    fn references(
+        self,
+        path: &Path,
+        bytes: &[u8],
+    ) -> Result<Vec<(SpecKind, PathBuf)>, RewriteError> {
+        use SpecKind::*;
+        if self == Binary {
+            return Ok(Vec::new());
+        }
+        let invalid = |detail: &str| {
+            RewriteError::InvalidConfig(format!(
+                "unsupported verification layout in {}: {detail}",
+                path.display()
+            ))
+        };
+        let text = std::str::from_utf8(bytes).map_err(|_| invalid("expected UTF-8 TOML"))?;
+        let mut seen = BTreeSet::new();
+        let mut refs = Vec::new();
+        for entry in crate::regression::toml_assignments(text).map_err(invalid)? {
+            let parts = entry.path.iter().map(String::as_str).collect::<Vec<_>>();
+            let kind = match (self, parts.as_slice(), entry.array_table) {
+                (Suite, ["contract"], false) => Some(Contract),
+                (Suite, ["binding"], false) => Some(Binding),
+                (Suite, ["policy"], false) => Some(Policy),
+                (Suite, ["artifact", "path" | "base"], false) => Some(Binary),
+                (Binding, ["link"], false) => Some(Link),
+                (Link, ["monitors", _], false) => Some(Suite),
+                (Link, ["modules", "path"], true) => Some(Binary),
+                (Suite, ["id" | "executors"], false)
+                | (Suite, ["artifact", "max_bytes" | "sfi_profile" | "slot"], false)
+                | (Suite, ["artifact", "slot", "offset" | "len"], false)
+                | (Suite, ["generate" | "limits" | "regressions" | "cases", ..], _)
+                | (Binding, ["id" | "contract" | "target"], false)
+                | (
+                    Binding,
+                    ["entry" | "arguments" | "results" | "regions" | "stack" | "completion"
+                    | "patch", ..],
+                    _,
+                )
+                | (Link, ["import_table_addr"], false)
+                | (Link, ["imports", _], false)
+                | (Link, ["modules", "name" | "base" | "exports"], true)
+                | (Link, ["modules", "exports", _], _)
+                | (
+                    Contract,
+                    ["id" | "boundary" | "modifies" | "inputs" | "state" | "results" | "requires"
+                    | "ensures" | "effects" | "termination", ..],
+                    _,
+                )
+                | (
+                    Policy,
+                    ["native_trial_zones", "id"
+                    | "artifact_dir"
+                    | "executors"
+                    | "targets"
+                    | "require_isolation"
+                    | "max_wall_ms_per_case"],
+                    true,
+                ) => None,
+                (_, ["schema"], false) => {
+                    let expected = match self {
+                        Suite => "mukoz.suite/1",
+                        Contract => "mukoz.contract/1",
+                        Binding => "mukoz.binding/1",
+                        Link => "mukoz.link/1",
+                        Policy => "mukoz.policy/1",
+                        Binary => unreachable!(),
+                    };
+                    if crate::regression::decode_toml_string(entry.value).map_err(invalid)?
+                        != expected
+                    {
+                        return Err(invalid("unrecognized schema"));
+                    }
+                    None
+                }
+                _ => return Err(invalid(&format!("unclassified key {}", parts.join(".")))),
+            };
+            if !entry.array_table && !seen.insert(entry.path.clone()) {
+                return Err(invalid("duplicate key"));
+            }
+            if let Some(kind) = kind {
+                let reference =
+                    crate::regression::decode_toml_string(entry.value).map_err(invalid)?;
+                if reference.is_empty() {
+                    return Err(invalid("empty file reference"));
+                }
+                refs.push((kind, path.parent().unwrap_or(Path::new("")).join(reference)));
+            }
+        }
+        Ok(refs)
+    }
 }
 
 impl RewriteSpecs {
     fn load(cfg: &RewriteConfig) -> Result<Self, RewriteError> {
         let metadata = parse_suite_metadata(&cfg.suite_path)?;
-        let mut paths = BTreeSet::new();
-        let mut suites = vec![(cfg.suite_path.clone(), metadata.clone())];
-        let mut seen_suites = BTreeSet::new();
-        while let Some((suite, meta)) = suites.pop() {
-            if !seen_suites
-                .insert(std::fs::canonicalize(&suite).map_err(|e| RewriteError::Io(e.to_string()))?)
-            {
-                continue;
-            }
-            paths.insert(suite);
-            paths.extend([meta.contract, meta.binding].into_iter().flatten());
-            if let Some(link) = meta.link_path {
-                let manifest = parse_link_manifest(&link)
-                    .map_err(|e| RewriteError::InvalidConfig(e.to_string()))?;
-                paths.insert(link);
-                for suite in manifest.monitors.into_values() {
-                    let meta = parse_suite_metadata(&suite)?;
-                    suites.push((suite, meta));
-                }
-            }
-        }
-        paths.extend(
-            [cfg.contract_path.clone(), cfg.binding_path.clone()]
-                .into_iter()
-                .flatten(),
-        );
         Ok(Self {
             contract: cfg
                 .contract_path
@@ -1694,8 +1784,9 @@ impl RewriteSpecs {
                 .clone()
                 .or_else(|| metadata.binding.clone()),
             suite: cfg.suite_path.clone(),
+            policy: cfg.policy_path.clone(),
+            attestation: cfg.attestation.clone(),
             metadata,
-            paths: paths.into_iter().collect(),
         })
     }
 
@@ -1704,27 +1795,74 @@ impl RewriteSpecs {
         backend: &dyn AgentBackend,
         mut request: SynthesisRequest,
     ) -> Result<SynthesisResponse, RewriteError> {
-        let snapshot = self
-            .paths
-            .iter()
-            .map(|path| {
-                std::fs::read_to_string(path).map_err(|e| {
-                    RewriteError::Io(format!("failed to read spec {}: {e}", path.display()))
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut pending = vec![(SpecKind::Suite, self.suite.clone())];
+        pending.extend(
+            [
+                (SpecKind::Contract, &self.contract),
+                (SpecKind::Binding, &self.binding),
+                (SpecKind::Policy, &self.policy),
+            ]
+            .into_iter()
+            .filter_map(|(kind, path)| path.clone().map(|path| (kind, path))),
+        );
+        if let Some(attestation) = &self.attestation {
+            pending.extend(
+                [
+                    &attestation.allowed_signers_path,
+                    &attestation.signature_path,
+                    &attestation.signed_check_json_path,
+                ]
+                .into_iter()
+                .cloned()
+                .map(|path| (SpecKind::Binary, path)),
+            );
+        }
+        let mut snapshot = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        while let Some((kind, path)) = pending.pop() {
+            let io_err =
+                |e| RewriteError::Io(format!("failed to read spec {}: {e}", path.display()));
+            let resolved = std::fs::canonicalize(&path).map_err(io_err)?;
+            if !resolved.is_file() {
+                return Err(RewriteError::InvalidConfig(format!(
+                    "not a regular specification input: {}",
+                    path.display()
+                )));
+            }
+            if let std::collections::btree_map::Entry::Vacant(entry) = snapshot.entry(path.clone())
+            {
+                entry.insert((resolved.clone(), std::fs::read(&resolved).map_err(io_err)?));
+            }
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let parent = std::fs::canonicalize(parent).map_err(io_err)?;
+            if matches!(kind, SpecKind::Suite | SpecKind::Binding | SpecKind::Link)
+                && resolved.parent() != Some(parent.as_path())
+            {
+                return Err(RewriteError::InvalidConfig(format!(
+                    "ambiguous base directory for specification {}",
+                    path.display()
+                )));
+            }
+            if seen.insert((kind, resolved, parent)) {
+                pending.extend(kind.references(&path, &snapshot[&path].1)?);
+            }
+        }
         let context = |path: &Path| {
-            self.paths
-                .iter()
-                .position(|entry| entry == path)
-                .map(|i| snapshot[i].clone())
+            snapshot
+                .get(path)
+                .map(|(_, bytes)| String::from_utf8_lossy(bytes).into_owned())
         };
         request.contract_context = self.contract.as_deref().and_then(context);
         request.binding_context = self.binding.as_deref().and_then(context);
         request.suite_context = context(&self.suite);
         let response = backend.synthesize(&request);
-        for (path, bytes) in self.paths.iter().zip(snapshot) {
-            if !std::fs::read(path).is_ok_and(|actual| actual == bytes.as_bytes()) {
+        for (path, (resolved, bytes)) in snapshot {
+            if !std::fs::canonicalize(&path).is_ok_and(|current| current == resolved)
+                || !std::fs::read(&resolved).is_ok_and(|actual| actual == bytes)
+            {
                 return Err(RewriteError::Io(format!(
                     "verification input {} changed during synthesis",
                     path.display()
@@ -1890,6 +2028,29 @@ mod tests {
         let result = extract_raw_artifact_bytes(&response, &File::open(".").unwrap());
         std::fs::remove_file(outside).unwrap();
         assert!(matches!(result, Err(RewriteError::InvalidRawArtifact(_))));
+    }
+
+    #[test]
+    fn artifact_read_is_bounded_when_file_grows_after_metadata() {
+        use std::io::Seek;
+        let path = temp_file("bin", b"fixture");
+        let mut reader = File::open(&path).unwrap();
+        assert_eq!(reader.metadata().unwrap().len(), 7);
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(MAX_RAW_ARTIFACT_BYTES as u64 + 17)
+            .unwrap();
+        assert_eq!(
+            read_limited_artifact(&mut reader).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            reader.stream_position().unwrap(),
+            MAX_RAW_ARTIFACT_BYTES as u64 + 1
+        );
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

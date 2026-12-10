@@ -19,12 +19,17 @@ pub mod cli;
 pub use attest::{verify_attestation, AttestationReport, AttestationRequirement, AttestationScope};
 pub use cli::{CliMukozConfig, CliMukozDriver};
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use crate::journal::{is_valid_sha256_hex, normalize_sha256_hex, sha256_hex};
 use crate::pal::PalError;
+use crate::regression::{decode_toml_string, toml_assignments};
 
 /// Admission verdict returned by `mukoz check`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -388,29 +393,22 @@ pub fn parse_suite_metadata(suite_path: &Path) -> Result<SuiteMetadata, GateErro
     let mut slot_table_offset: Option<usize> = None;
     let mut slot_table_len: Option<usize> = None;
 
-    let mut section = String::new();
-
-    for (line_idx, raw_line) in text.lines().enumerate() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
+    let assignments = toml_assignments(&text)
+        .map_err(|e| GateError::Protocol(format!("{}: {e}", suite_path.display())))?;
+    for (line_idx, assignment) in assignments.into_iter().enumerate() {
+        if assignment.array_table {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            if line.starts_with("[[") && line.ends_with("]]") {
-                section = line[2..line.len() - 2].trim().to_string();
-            } else {
-                section = line[1..line.len() - 1].trim().to_string();
-            }
-            continue;
-        }
-
-        let Some((raw_key, raw_val)) = line.split_once('=') else {
-            continue;
+        let (key, parent) = assignment.path.split_last().expect("assignment key");
+        let section = match parent {
+            [] => "",
+            [art] if art == "artifact" => "artifact",
+            [art, slot] if art == "artifact" && slot == "slot" => "artifact.slot",
+            _ => continue,
         };
-        let key = raw_key.trim();
-        let val = raw_val.trim();
+        let (key, val) = (key.as_str(), assignment.value);
 
-        match section.as_str() {
+        match section {
             "" => match key {
                 "schema" => {
                     let s = parse_toml_string(val).map_err(|e| {
@@ -583,28 +581,21 @@ fn parse_binding_link_and_entry(
     let mut link_path: Option<PathBuf> = None;
     let mut entry_kind: Option<String> = None;
     let mut entry_symbol: Option<String> = None;
-    let mut section = String::new();
-
-    for (line_idx, raw_line) in text.lines().enumerate() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
+    let assignments = toml_assignments(&text)
+        .map_err(|e| GateError::Protocol(format!("{}: {e}", binding_path.display())))?;
+    for (line_idx, assignment) in assignments.into_iter().enumerate() {
+        if assignment.array_table {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            if line.starts_with("[[") && line.ends_with("]]") {
-                section = line[2..line.len() - 2].trim().to_string();
-            } else {
-                section = line[1..line.len() - 1].trim().to_string();
-            }
-            continue;
-        }
-        let Some((raw_key, raw_val)) = line.split_once('=') else {
-            continue;
+        let (key, parent) = assignment.path.split_last().expect("assignment key");
+        let section = match parent {
+            [] => "",
+            [entry] if entry == "entry" => "entry",
+            _ => continue,
         };
-        let key = raw_key.trim();
-        let val = raw_val.trim();
+        let (key, val) = (key.as_str(), assignment.value);
 
-        match section.as_str() {
+        match section {
             "" if key == "link" => {
                 let s = parse_toml_string(val).map_err(|e| {
                     GateError::Protocol(format!(
@@ -698,61 +689,8 @@ fn resolve_relative_path(base_dir: Option<&Path>, raw: &str) -> PathBuf {
     p
 }
 
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (i, ch) in line.char_indices() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-        } else {
-            match ch {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                '#' => return &line[..i],
-                _ => {}
-            }
-        }
-    }
-    line
-}
-
 fn parse_toml_string(raw: &str) -> Result<String, String> {
-    let s = raw.trim();
-    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
-        return Ok(s[1..s.len() - 1].to_string());
-    }
-    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        let mut out = String::new();
-        let mut chars = s[1..s.len() - 1].chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                match chars.next() {
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some('n') => out.push('\n'),
-                    Some('r') => out.push('\r'),
-                    Some('t') => out.push('\t'),
-                    Some(other) => return Err(format!("unsupported escape `\\{other}`")),
-                    None => return Err("unterminated escape".to_string()),
-                }
-            } else {
-                out.push(ch);
-            }
-        }
-        return Ok(out);
-    }
-    Err(format!("expected quoted TOML string, got `{s}`"))
+    decode_toml_string(raw.trim()).map_err(str::to_owned)
 }
 
 fn parse_toml_usize(raw: &str) -> Result<usize, String> {
@@ -1064,14 +1002,7 @@ impl VerificationGate {
                     "missing linked module provenance".into(),
                 ));
             }
-            let artifact_path = resolve_artifact_path(req, &report.scope.artifact_path)?;
-            let disk_bytes = std::fs::read(&artifact_path).map_err(|e| {
-                GateError::Io(format!(
-                    "failed to read candidate artifact {} for SHA-256 verification: {e}",
-                    artifact_path.display()
-                ))
-            })?;
-            let disk_sha = sha256_hex(&disk_bytes);
+            let disk_sha = open_artifact(req, &report.scope.artifact_path)?.digest()?;
             report.disk_artifact_sha256 = Some(disk_sha.clone());
 
             if !sha256_matches(&disk_sha, &report.scope.artifact_digest) {
@@ -1090,14 +1021,21 @@ impl VerificationGate {
             }
 
             // Every explicitly overridden module must match its reported `scope.modules[]` digest.
+            let mut identities = BTreeMap::new();
+            let mut names = BTreeSet::new();
             for (mod_name, mod_path) in &req.modules {
-                let mod_bytes = std::fs::read(mod_path).map_err(|e| {
-                    GateError::Io(format!(
-                        "failed to read module override `{mod_name}` at {} for SHA-256 verification: {e}",
-                        mod_path.display()
-                    ))
-                })?;
-                let mod_sha = sha256_hex(&mod_bytes);
+                let artifact =
+                    ArtifactFile::open(mod_path).map_err(|e| artifact_error(mod_path, e))?;
+                if !names.insert(mod_name)
+                    || identities
+                        .insert(artifact.identity, mod_name.as_str())
+                        .is_some()
+                {
+                    return Err(GateError::Protocol(
+                        "ambiguous linked module override".into(),
+                    ));
+                }
+                let mod_sha = artifact.digest()?;
                 let expected = module_digest(&report.scope, mod_name)?;
                 if !sha256_matches(&mod_sha, expected) {
                     return Err(GateError::DigestMismatch {
@@ -1112,15 +1050,9 @@ impl VerificationGate {
             // An explicit artifact selects the entry. A reported path can instead
             // name a requested module override, which was already checked above.
             if req.artifact.is_some() || !report.scope.artifact_path.is_empty() {
-                let artifact_path = resolve_artifact_path(req, &report.scope.artifact_path)?;
-                let mut named = req
-                    .modules
-                    .iter()
-                    .filter(|(_, path)| req.artifact.is_none() && *path == artifact_path);
-                let expected = if let Some((name, _)) = named.next() {
-                    if named.next().is_some() {
-                        return Err(GateError::Protocol("ambiguous linked artifact path".into()));
-                    }
+                let artifact = open_artifact(req, &report.scope.artifact_path)?;
+                let named = identities.get(&artifact.identity).copied();
+                let expected = if let Some(name) = named.filter(|_| req.artifact.is_none()) {
                     module_digest(&report.scope, name)?.to_owned()
                 } else {
                     let metadata = parse_suite_metadata(&req.suite)?;
@@ -1132,15 +1064,14 @@ impl VerificationGate {
                         .ok_or_else(|| {
                             GateError::Protocol("linked suite has no qualified entry symbol".into())
                         })?;
+                    if named.is_some_and(|name| name != entry) {
+                        return Err(GateError::Protocol(
+                            "entry artifact aliases a different module override".into(),
+                        ));
+                    }
                     module_digest(&report.scope, entry)?.to_owned()
                 };
-                let disk_bytes = std::fs::read(&artifact_path).map_err(|e| {
-                    GateError::Io(format!(
-                        "failed to read linked artifact {} for SHA-256 verification: {e}",
-                        artifact_path.display()
-                    ))
-                })?;
-                let disk_sha = sha256_hex(&disk_bytes);
+                let disk_sha = artifact.digest()?;
                 report.disk_artifact_sha256 = Some(disk_sha.clone());
 
                 if !sha256_matches(&disk_sha, &expected) {
@@ -1346,26 +1277,90 @@ pub(crate) fn module_digest<'a>(scope: &'a ScopeInfo, name: &str) -> Result<&'a 
 
 /// Resolve the explicit candidate or the verifier-reported artifact path.
 pub fn resolve_artifact_path(req: &GateRequest, scope_path: &str) -> Result<PathBuf, GateError> {
-    if let Some(ref art) = req.artifact {
-        return Ok(art.clone());
-    }
-    if !scope_path.is_empty() {
-        let p = PathBuf::from(scope_path);
-        if p.is_absolute() || p.is_file() {
-            return Ok(p);
+    Ok(open_artifact(req, scope_path)?.path)
+}
+
+struct ArtifactFile {
+    file: File,
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+impl ArtifactFile {
+    fn open(path: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        const NONBLOCK: i32 = 0x4;
+        #[cfg(target_os = "linux")]
+        const NONBLOCK: i32 = 0x800;
+        let file = File::options()
+            .read(true)
+            .custom_flags(NONBLOCK)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected regular file",
+            ));
         }
-        if let Some(suite_dir) = req.suite.parent() {
-            let joined = suite_dir.join(&p);
-            if joined.is_file() {
-                return Ok(joined);
-            }
-        }
-        return Ok(p);
+        Ok(Self {
+            file,
+            path: path.to_owned(),
+            identity: (meta.dev(), meta.ino()),
+        })
     }
-    Err(GateError::Protocol(
-        "cannot verify on-disk artifact SHA-256: neither GateRequest.artifact nor scope.artifact.path is set"
-            .to_string(),
+
+    fn digest(mut self) -> Result<String, GateError> {
+        let mut bytes = Vec::new();
+        self.file
+            .read_to_end(&mut bytes)
+            .map_err(|e| artifact_error(&self.path, e))?;
+        Ok(sha256_hex(&bytes))
+    }
+}
+
+fn artifact_error(path: &Path, err: io::Error) -> GateError {
+    GateError::Io(format!(
+        "failed to read verified artifact {}: {err}",
+        path.display()
     ))
+}
+
+fn open_artifact(req: &GateRequest, scope_path: &str) -> Result<ArtifactFile, GateError> {
+    if let Some(path) = &req.artifact {
+        return ArtifactFile::open(path).map_err(|e| artifact_error(path, e));
+    }
+    if scope_path.is_empty() {
+        return Err(GateError::Protocol("missing artifact path".into()));
+    }
+    let path = Path::new(scope_path);
+    let candidates = std::iter::once(path.to_owned()).chain(
+        req.suite
+            .parent()
+            .filter(|_| path.is_relative())
+            .map(|dir| dir.join(path)),
+    );
+    let mut resolved: Option<ArtifactFile> = None;
+    for candidate in candidates {
+        match ArtifactFile::open(&candidate) {
+            Ok(file)
+                if resolved
+                    .as_ref()
+                    .is_some_and(|first| first.identity != file.identity) =>
+            {
+                return Err(GateError::Protocol(format!(
+                    "ambiguous verifier artifact path `{scope_path}`"
+                )));
+            }
+            Ok(file) => {
+                resolved.get_or_insert(file);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(artifact_error(&candidate, err)),
+        }
+    }
+    resolved.ok_or_else(|| artifact_error(path, io::ErrorKind::NotFound.into()))
 }
 
 /// Parse the admission verdict from a driver's check data object.
@@ -2661,6 +2656,61 @@ slot = { offset = 0x40, len = 0x10 }
         assert_eq!(rep.scope.modules[1].name, "transform");
         assert_eq!(rep.scope.modules[1].digest, xform_sha);
         assert_eq!(rep.disk_artifact_sha256.as_deref(), Some(main_sha.as_str()));
+
+        let gate_reporting = |path: &Path| {
+            let data_json = accept_json.replace(
+                &main_bin.to_string_lossy().to_string(),
+                &path.to_string_lossy(),
+            );
+            VerificationGate::from_driver(MockDriver {
+                check_result: Ok(DriverCheckOutput {
+                    exit_code: Some(0),
+                    raw_stdout: data_json.clone(),
+                    data_json,
+                }),
+                qualify_passed: true,
+            })
+        };
+        let cwd = std::env::current_dir().unwrap();
+        let relative = PathBuf::from("../".repeat(cwd.components().count() - 1))
+            .join(xform_bin.strip_prefix("/").unwrap());
+        let relative_req = GateRequest::new(&req_ok.suite, &dir).module("transform", &relative);
+        assert_eq!(
+            gate_reporting(&xform_bin)
+                .verify_candidate(&relative_req)
+                .unwrap()
+                .disk_artifact_sha256
+                .as_deref(),
+            Some(xform_sha.as_str())
+        );
+        assert_eq!(
+            gate_reporting(Path::new("transform.bin"))
+                .verify_candidate(&req_ok)
+                .unwrap()
+                .disk_artifact_sha256
+                .as_deref(),
+            Some(xform_sha.as_str())
+        );
+        assert!(
+            gate_reporting(&xform_bin)
+                .verify_candidate(&relative_req.clone().module("transform", &xform_bin))
+                .is_err(),
+            "ambiguous duplicate override identity"
+        );
+        let alias = dir.join("alias.bin");
+        std::fs::hard_link(&xform_bin, &alias).unwrap();
+        assert!(gate_reporting(&alias).verify_candidate(&req_ok).is_ok());
+        assert!(matches!(
+            gate_reporting(&alias).verify_candidate(&req_ok.clone().module("main", &alias)),
+            Err(GateError::Protocol(detail)) if detail.contains("ambiguous linked module override")
+        ));
+        // Relative report paths may resolve in cwd or beside the suite, but
+        // two different existing files are never interchangeable, even by SHA.
+        std::fs::copy(cwd.join("Cargo.toml"), dir.join("Cargo.toml")).unwrap();
+        assert!(matches!(
+            gate_reporting(Path::new("Cargo.toml")).verify_candidate(&req_ok),
+            Err(GateError::Protocol(detail)) if detail.contains("ambiguous verifier artifact path")
+        ));
 
         assert!(
             make_gate()

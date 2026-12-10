@@ -270,6 +270,56 @@ impl Array {
 // elsewhere are only skipped. Ambiguous regression layouts fail without writing.
 type Scan<T> = Result<T, &'static str>;
 
+/// Decoded assignment paths with the original value span. Unlike a line scan,
+/// this never treats text inside a value as a table header or a key.
+pub(crate) struct TomlAssignment<'a> {
+    pub path: Vec<String>,
+    pub array_table: bool,
+    pub value: &'a str,
+}
+
+pub(crate) fn toml_assignments(text: &str) -> Scan<Vec<TomlAssignment<'_>>> {
+    let mut scan = Scanner { text, pos: 0 };
+    let (mut table, mut array_table) = (Vec::new(), false);
+    let mut entries = Vec::new();
+    loop {
+        scan.trivia();
+        if scan.peek().is_none() {
+            return Ok(entries);
+        }
+        if scan.eat(b'[') {
+            array_table = scan.eat(b'[');
+            table = scan.key()?;
+            scan.require(b']')?;
+            if array_table {
+                scan.require(b']')?;
+            }
+        } else {
+            let mut path = table.clone();
+            path.extend(scan.key()?);
+            scan.require(b'=')?;
+            scan.horizontal();
+            let start = scan.pos;
+            scan.skip_value()?;
+            entries.push(TomlAssignment {
+                path,
+                array_table,
+                value: text[start..scan.pos].trim_end(),
+            });
+        }
+        scan.line_end()?;
+    }
+}
+
+pub(crate) fn decode_toml_string(text: &str) -> Scan<String> {
+    let mut scan = Scanner { text, pos: 0 };
+    let value = scan.string()?;
+    if scan.peek().is_some() {
+        return Err("trailing tokens after TOML string");
+    }
+    Ok(value)
+}
+
 impl Layout {
     fn scan(text: &str) -> Scan<Self> {
         let mut scan = Scanner { text, pos: 0 };
