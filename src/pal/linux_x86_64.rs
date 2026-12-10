@@ -625,6 +625,9 @@ thread_local! {
     static THREAD_ALT_STACK: AltStackGuard = AltStackGuard::install();
 }
 
+/// Linux derives "on alternate stack" from the stack pointer: nothing to reset.
+pub(crate) fn leave_alt_stack() {}
+
 pub(crate) fn signal_to_trap_kind(sig: i32) -> TrapKind {
     match sig {
         SIGSEGV => TrapKind::Segv,

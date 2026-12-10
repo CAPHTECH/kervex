@@ -283,6 +283,10 @@ pub unsafe fn trap_run<F: FnOnce() -> T, T>(timeout_ms: u64, f: F) -> Result<T, 
     // Do not let libc siglongjmp restore a setup-time mask: the exact caller
     // mask is restored explicitly with pthread_sigmask by TimeoutMask instead.
     let _recovered_mask = block_timeout().unwrap_or_else(|_| std::process::abort());
+    if jumped != 0 {
+        // Recovery left the signal frame without sigreturn.
+        sys::leave_alt_stack();
+    }
     let result = if jumped == 0 {
         Ok((*invocation_ptr).out.assume_init_read())
     } else {

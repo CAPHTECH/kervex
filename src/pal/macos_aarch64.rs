@@ -197,6 +197,7 @@ extern "C" {
     fn close(fd: i32) -> i32;
     fn pipe(fds: *mut i32) -> i32;
     fn _exit(status: i32) -> !;
+    fn syscall(number: i32, ...) -> i32;
     fn getpid() -> i32;
     fn setrlimit(resource: i32, rlp: *const RLimit) -> i32;
     fn proc_pidinfo(
@@ -236,6 +237,8 @@ extern "C" {
 
 // Only this native frame returns twice. Rust resource owners stay above it;
 // callback frames may be abandoned only under trap_run's non-unwinding contract.
+// savemask=0: Darwin's mask-restoring longjmp uses sigprocmask, which XNU applies
+// to every thread of the process; recovery restores the caller mask itself.
 core::arch::global_asm!(
     ".text", ".p2align 2", ".globl _kervex_trap_boundary",
     "_kervex_trap_boundary:",
@@ -730,6 +733,18 @@ impl Drop for AltStackGuard {
 
 thread_local! {
     static THREAD_ALT_STACK: AltStackGuard = AltStackGuard::install();
+}
+
+/// Clear the calling thread's "on alternate stack" flag after leaving a handler by
+/// longjmp. XNU records it per thread and clears it only in sigreturn, so without
+/// this the next guest fault would be delivered on the (possibly corrupt) guest
+/// stack. This is the per-thread call libc longjmp makes (`_sigunaltstack`).
+pub(crate) fn leave_alt_stack() {
+    const SYS_SIGRETURN: i32 = 184;
+    const UC_RESET_ALT_STACK: i32 = 0x8000_0000_u32 as i32;
+    if unsafe { syscall(SYS_SIGRETURN, ptr::null_mut::<c_void>(), UC_RESET_ALT_STACK, 0) } != 0 {
+        std::process::abort(); // later guest faults could no longer be contained
+    }
 }
 
 pub(crate) fn signal_to_trap_kind(sig: i32) -> TrapKind {

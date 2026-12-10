@@ -1336,6 +1336,23 @@ mod tests {
     }
 
     #[test]
+    fn recovered_faults_keep_alt_stack_for_guest_with_corrupt_stack() {
+        // A failure kills the process: observe it in a dedicated probe process.
+        if !probe_child("pal::tests::recovered_faults_keep_alt_stack_for_guest_with_corrupt_stack", |_| None) {
+            return;
+        }
+        for _ in 0..3 {
+            let trap = trapped(unsafe { trap::trap_run::<_, ()>(0, || {
+                #[cfg(target_arch = "aarch64")]
+                core::arch::asm!("mov x9, #0", "mov sp, x9", "udf #0", options(noreturn));
+                #[cfg(target_arch = "x86_64")]
+                core::arch::asm!("xor esp, esp", "ud2", options(noreturn));
+            }) });
+            assert_eq!(trap.kind, TrapKind::Ill);
+        }
+    }
+
+    #[test]
     fn test_pal_tty_raw_mode_guard_on_non_tty_or_tty() {
         // Under cargo test stdin is normally not a TTY; either way enter_raw_mode must
         // succeed cleanly and restore terminal state on drop without panicking.
