@@ -912,6 +912,12 @@ pub mod tty {
     pub fn enter_raw_mode() -> Result<Option<RawModeGuard>, PalError> {
         RawModeGuard::enter_raw_mode()
     }
+
+    /// Columns of the terminal on stdout (`TIOCGWINSZ`), or `None` when stdout is
+    /// not a terminal or reports no size.
+    pub fn terminal_columns() -> Option<usize> {
+        super::posix_common::terminal_columns()
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -9,4 +9,4 @@ Pure, contract-verified `mukoz.link/1` assembly dogfooded by Kervex's interactiv
 
 ## Open-World Extensibility (`/extend`)
 
-Operations `9+` (for example `9=KILL_TO_END`) default to a safe no-op in the seed contract while `main.step` already supports `action = 3` (`TRUNCATE_TO_NEW_LEN`). Using `/extend tty.line_editor --module cursor ...` monotonically appends new `[[ensures]]` and `[generate.vars.*]` cases to `<home>/slots/`, verifies both the leaf and monitored assemblies via `mukoz check --gate`, and hot-swaps `cursor` live without restarting Kervex.
+The seed binaries treat operations `9+` (for example `9=KILL_TO_END`) as a no-op. The seed contracts deliberately leave them unconstrained (only `cursor.plan_in_bounds` applies), so `/extend` can append guarantees for them without contradicting existing clauses, and `main.step` already supports `action = 3` (`TRUNCATE_TO_NEW_LEN`). Using `/extend tty.line_editor --module cursor ...` monotonically appends new `[[ensures]]` and `[generate.vars.*]` cases to `<home>/slots/`, verifies both the leaf and monitored assemblies via `mukoz check --gate`, and hot-swaps `cursor` live without restarting Kervex.

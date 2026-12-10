@@ -71,6 +71,7 @@ const TTY_ISIG: u64 = 0x80;
 const TTY_VMIN: usize = 16;
 const TTY_VTIME: usize = 17;
 const TCSANOW: i32 = 0;
+pub(crate) const TIOCGWINSZ: std::ffi::c_ulong = 0x4008_7468;
 
 const PROT_NONE_ALL: i32 = 0x0;
 

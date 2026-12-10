@@ -26,6 +26,24 @@ use super::{
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Columns of the terminal on stdout, or `None` when stdout is not a terminal
+/// or the terminal reports no size.
+pub(crate) fn terminal_columns() -> Option<usize> {
+    #[repr(C)]
+    struct Winsize {
+        row: u16,
+        col: u16,
+        xpixel: u16,
+        ypixel: u16,
+    }
+    extern "C" {
+        fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
+    }
+    let mut ws = Winsize { row: 0, col: 0, xpixel: 0, ypixel: 0 };
+    let ok = unsafe { ioctl(1, sys::TIOCGWINSZ, &mut ws as *mut Winsize) } == 0;
+    (ok && ws.col > 0).then_some(usize::from(ws.col))
+}
+
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct TestHook(std::cell::RefCell<Option<Box<dyn FnOnce()>>>);

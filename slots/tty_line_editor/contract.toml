@@ -4,10 +4,10 @@ boundary = "routine"
 modifies = ["dst"]
 
 [inputs]
-src = { type = "bytes", max_len = 40 }
+src = { type = "bytes", max_len = 4104 }
 
 [state]
-dst = { type = "bytes", max_len = 44 }
+dst = { type = "bytes", max_len = 4108 }
 
 [results]
 written = "bv64"
@@ -18,7 +18,7 @@ expr = "ite(ult(len(input.src), bv64(8)), result.written == bv64(0xfffffffffffff
 
 [[ensures]]
 id = "op_insert_step"
-expr = "ite(ult(len(input.src), bv64(8)), true, ite((((len(input.src) - bv64(8)) & bv64(3)) != bv64(0)), true, ite(ugt(zext(u16le(input.src, bv64(2)), 64), lshr(len(input.src) - bv64(8), bv64(2))), true, ite(input.src[bv64(0)] != bv8(1), true, ite(ugt(len(input.src) + bv64(4), len(before.dst)), result.written == bv64(0xffffffffffffffff) and after.dst == before.dst, result.written == len(input.src) + bv64(4) and zext(u16le(after.dst, bv64(0)), 64) == zext(u16le(input.src, bv64(2)), 64) + bv64(1) and zext(u16le(after.dst, bv64(2)), 64) == lshr(len(input.src) - bv64(8), bv64(2)) + bv64(1) and after.dst[bv64(4)] == bv8(1) and slice(after.dst, bv64(5), bv64(3)) == hex\"000000\" and slice(after.dst, bv64(8), zext(u16le(input.src, bv64(2)), 64) * bv64(4)) == slice(input.src, bv64(8), zext(u16le(input.src, bv64(2)), 64) * bv64(4)) and slice(after.dst, bv64(8) + zext(u16le(input.src, bv64(2)), 64) * bv64(4), bv64(4)) == slice(input.src, bv64(4), bv64(4)) and slice(after.dst, bv64(12) + zext(u16le(input.src, bv64(2)), 64) * bv64(4), len(input.src) - bv64(8) - zext(u16le(input.src, bv64(2)), 64) * bv64(4)) == slice(input.src, bv64(8) + zext(u16le(input.src, bv64(2)), 64) * bv64(4), len(input.src) - bv64(8) - zext(u16le(input.src, bv64(2)), 64) * bv64(4)) and slice(after.dst, len(input.src) + bv64(4), len(before.dst) - (len(input.src) + bv64(4))) == slice(before.dst, len(input.src) + bv64(4), len(before.dst) - (len(input.src) + bv64(4))))))))"
+expr = "ite(ult(len(input.src), bv64(8)), true, ite((((len(input.src) - bv64(8)) & bv64(3)) != bv64(0)), true, ite(ugt(zext(u16le(input.src, bv64(2)), 64), lshr(len(input.src) - bv64(8), bv64(2))), true, ite(input.src[bv64(0)] != bv8(1), true, ite(ule(bv64(1024), lshr(len(input.src) - bv64(8), bv64(2))), ite(ugt(len(input.src), len(before.dst)), result.written == bv64(0xffffffffffffffff) and after.dst == before.dst, result.written == len(input.src) and zext(u16le(after.dst, bv64(0)), 64) == zext(u16le(input.src, bv64(2)), 64) and zext(u16le(after.dst, bv64(2)), 64) == lshr(len(input.src) - bv64(8), bv64(2)) and after.dst[bv64(4)] == bv8(0) and slice(after.dst, bv64(5), bv64(3)) == hex\"000000\" and slice(after.dst, bv64(8), len(input.src) - bv64(8)) == slice(input.src, bv64(8), len(input.src) - bv64(8)) and slice(after.dst, len(input.src), len(before.dst) - len(input.src)) == slice(before.dst, len(input.src), len(before.dst) - len(input.src))), ite(ugt(len(input.src) + bv64(4), len(before.dst)), result.written == bv64(0xffffffffffffffff) and after.dst == before.dst, result.written == len(input.src) + bv64(4) and zext(u16le(after.dst, bv64(0)), 64) == zext(u16le(input.src, bv64(2)), 64) + bv64(1) and zext(u16le(after.dst, bv64(2)), 64) == lshr(len(input.src) - bv64(8), bv64(2)) + bv64(1) and after.dst[bv64(4)] == bv8(1) and slice(after.dst, bv64(5), bv64(3)) == hex\"000000\" and slice(after.dst, bv64(8), zext(u16le(input.src, bv64(2)), 64) * bv64(4)) == slice(input.src, bv64(8), zext(u16le(input.src, bv64(2)), 64) * bv64(4)) and slice(after.dst, bv64(8) + zext(u16le(input.src, bv64(2)), 64) * bv64(4), bv64(4)) == slice(input.src, bv64(4), bv64(4)) and slice(after.dst, bv64(12) + zext(u16le(input.src, bv64(2)), 64) * bv64(4), len(input.src) - bv64(8) - zext(u16le(input.src, bv64(2)), 64) * bv64(4)) == slice(input.src, bv64(8) + zext(u16le(input.src, bv64(2)), 64) * bv64(4), len(input.src) - bv64(8) - zext(u16le(input.src, bv64(2)), 64) * bv64(4)) and slice(after.dst, len(input.src) + bv64(4), len(before.dst) - (len(input.src) + bv64(4))) == slice(before.dst, len(input.src) + bv64(4), len(before.dst) - (len(input.src) + bv64(4)))))))))"
 
 [[ensures]]
 id = "op_backspace_step"

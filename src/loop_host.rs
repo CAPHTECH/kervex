@@ -39,6 +39,8 @@ use std::path::{Path, PathBuf};
 
 /// Default maximum bytes for dispatch output buffers in the Agent Loop Host.
 pub const DEFAULT_DISPATCH_OUT_CAP: usize = 4096;
+/// Interactive REPL prompt (ASCII, so its byte length is its display width).
+const REPL_PROMPT: &str = "kervex> ";
 /// Default per-dispatch watchdog timeout (ms).
 pub const DEFAULT_DISPATCH_TIMEOUT_MS: u64 = 500;
 
@@ -864,8 +866,9 @@ impl AgentLoopHost {
         if chars.len() <= EDITOR_MAX_LINE_CHARS {
             if let Some(assembly) = self.linked_assemblies.get("tty.line_editor") {
                 let in_buf = encode_line_editor_input(chars, clamped_cursor, op, arg);
-                let min_out = 8 + (chars.len() + 1) * 4;
-                let mut out_buf = vec![0u8; min_out.max(self.config.dispatch_out_cap)];
+                // Exactly one frame of headroom: with at most EDITOR_MAX_LINE_CHARS chars,
+                // src and dst stay inside the contract's verified max_len (4104 / 4108).
+                let mut out_buf = vec![0u8; 8 + (chars.len() + 1) * 4];
                 let mut host_ctx = crate::pal::HostCtx::empty();
                 let res = unsafe {
                     assembly.call_slot_entry(
@@ -1093,7 +1096,7 @@ impl AgentLoopHost {
         )?;
 
         loop {
-            write!(writer, "kervex> ")?;
+            write!(writer, "{REPL_PROMPT}")?;
             writer.flush()?;
             let line = match read_line(self, &mut writer) {
                 Ok(Some(line)) => line,
@@ -1141,7 +1144,14 @@ impl AgentLoopHost {
         let mut reader = stdin.lock();
         self.run_repl_input(stdout.lock(), |host, writer| {
             match crate::pal::tty::RawModeGuard::enter_raw_mode() {
-                Ok(Some(_raw_guard)) => read_tty_line_with_editor(&mut reader, writer, host),
+                Ok(Some(_raw_guard)) => {
+                    let layout = TtyLayout {
+                        prompt_cols: REPL_PROMPT.len(),
+                        // Unknown width: lay the line out as one unbounded row.
+                        term_cols: crate::pal::tty::terminal_columns().unwrap_or(usize::MAX),
+                    };
+                    read_tty_line_with_editor(&mut reader, writer, host, layout)
+                }
                 Ok(None) | Err(_) => read_pipe_line(&mut reader, writer),
             }
         })
@@ -2023,7 +2033,7 @@ impl AgentLoopHost {
             &outcome.gate_report.run_id,
             format!(
                 "linked module '{}' verified and hot-swapped ({} iteration(s))",
-                outcome.module_name, outcome.iterations_used
+                target_module, outcome.iterations_used
             ),
         );
 
@@ -2037,7 +2047,7 @@ impl AgentLoopHost {
                     return LoopTurnReport::err("rewrite", format!("[DENIED] {err}"));
                 }
             };
-            match assembly.hot_swap_module(&outcome.module_name, &outcome.artifact_bytes) {
+            match assembly.hot_swap_module(&target_module, &outcome.artifact_bytes) {
                 Ok(sha) => sha,
                 Err(err) => {
                     if let Some(s) = self.catalog.get_mut(slot_id) {
@@ -2058,7 +2068,7 @@ impl AgentLoopHost {
 
         let mut msg = format!(
             "[HOT-SWAPPED] Linked slot '{slot_id}' module '{}' (sha256={}..) after {} iteration(s).",
-            outcome.module_name,
+            target_module,
             &swapped_sha[..12.min(swapped_sha.len())],
             outcome.iterations_used
         );
@@ -2107,13 +2117,11 @@ impl AgentLoopHost {
             sanitize_filename(slot_id)
         ));
         let host_pal_id = self.core.target().pal_id;
-        let target_triple = self.core.target().mukoz_routine_target;
         let seed_dir = self.config.seed_dir().map(Path::to_path_buf);
 
         let req = crate::extend::ExtendRequest {
             slot: &slot_info,
             host_pal_id,
-            default_target_triple: target_triple,
             backend: self.core.agent(),
             gate: &self.gate,
             store_dir: &self.config.store_dir,
@@ -2128,8 +2136,15 @@ impl AgentLoopHost {
             if let Some(s) = self.catalog.get_mut(slot_id) {
                 s.stats.last_error = Some(err.to_string());
             }
-            err.to_string()
+            format!("[DENIED] {err}")
         })?;
+        // From here on the extension is on disk; failures only affect the live session.
+        let not_live = |e: String| {
+            format!(
+                "[COMMITTED, NOT LIVE] extension committed to {} but live activation failed: {e}",
+                outcome.user_slot_dir.display()
+            )
+        };
 
         let _ = self.core.record_verification(
             slot_id,
@@ -2145,21 +2160,22 @@ impl AgentLoopHost {
             ),
         );
 
-        self.reload_slots().map_err(|e| e.to_string())?;
+        self.reload_slots().map_err(|e| not_live(e.to_string()))?;
         let updated_slot = self
             .catalog
             .get(slot_id)
-            .ok_or_else(|| format!("slot '{slot_id}' missing after extension commit"))?
+            .ok_or_else(|| not_live(format!("slot '{slot_id}' missing after reload")))?
             .clone();
 
         if let Some(ref mod_name) = outcome.module_name {
-            self.hot_swap_linked_module(slot_id, mod_name, &outcome.artifact_bytes)?;
+            self.hot_swap_linked_module(slot_id, mod_name, &outcome.artifact_bytes)
+                .map_err(not_live)?;
         } else if let Some(ref art_path) = updated_slot.default_artifact_path {
             let prom_req = GateRequest::new(&updated_slot.suite_path, &self.config.store_dir)
                 .artifact(art_path);
             self.core
                 .verify_and_promote_slot(slot_id, &self.gate, &prom_req)
-                .map_err(|e| format!("post-extend promotion failed: {e}"))?;
+                .map_err(|e| not_live(format!("promotion failed: {e}")))?;
         }
 
         if let Some(s) = self.catalog.get_mut(slot_id) {
@@ -2231,15 +2247,22 @@ impl AgentLoopHost {
                 return LoopTurnReport::err("extend", format!("[DENIED] {err}"));
             }
         };
-        if spec.module_name.is_none() {
-            spec.module_name = resolved_module;
+        match (requested_module, spec.module_name.as_deref()) {
+            (Some(requested), Some(proposed)) if requested != proposed => {
+                return LoopTurnReport::err(
+                    "extend",
+                    format!(
+                        "[DENIED] proposal targets module '{proposed}' but the operator requested '{requested}'"
+                    ),
+                );
+            }
+            (_, None) => spec.module_name = resolved_module,
+            _ => {}
         }
 
         let outcome = match self.extend_slot_with_spec(slot_id, spec, goal) {
             Ok(out) => out,
-            Err(err) => {
-                return LoopTurnReport::err("extend", format!("[DENIED] {err}"));
-            }
+            Err(err) => return LoopTurnReport::err("extend", err),
         };
 
         let mod_note = outcome
@@ -2684,7 +2707,7 @@ fn binding_declares_regions(binding_path: &Path) -> bool {
     })
 }
 
-fn parse_toml_top_level_string(content: &str, key: &str) -> Option<String> {
+pub(crate) fn parse_toml_top_level_string(content: &str, key: &str) -> Option<String> {
     for raw_line in content.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -3035,7 +3058,8 @@ pub const EDITOR_OP_END: u8 = 7;
 pub const EDITOR_OP_CLEAR_LINE: u8 = 8;
 /// Line-editor opcode reserved for open-world feature growth (`/extend`): kill from cursor to end.
 pub const EDITOR_OP_KILL_TO_END: u8 = 9;
-/// Maximum line length (in Unicode scalar values) accepted by the `tty.line_editor` ABI.
+/// Maximum line length (in Unicode scalar values) sent to `tty.line_editor`; its
+/// contract's `max_len` (src 4104 / dst 4108 bytes) covers frames up to this size.
 pub const EDITOR_MAX_LINE_CHARS: usize = 1024;
 
 /// Encode a `tty.line_editor` `SlotEntryFn` request frame:
@@ -3159,14 +3183,134 @@ pub fn read_tty_line_from_bytes_with_width<R: Read, W: Write, F: FnMut(char) -> 
     width_fn: F,
 ) -> std::io::Result<Option<String>> {
     let mut adapter = WidthAdapter(width_fn);
-    read_tty_line_with_editor(reader, writer, &mut adapter)
+    read_tty_line_with_editor(reader, writer, &mut adapter, TtyLayout::UNWRAPPED)
 }
 
-fn line_display_cols<B: TtyEditBackend>(chars: &[char], end: usize, backend: &mut B) -> usize {
-    chars[..end.min(chars.len())]
-        .iter()
-        .map(|&ch| backend.char_width(ch))
-        .sum()
+/// Where the edited line sits on screen: the columns the prompt already uses
+/// on the first row, and the terminal width (`usize::MAX`: rows never wrap).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TtyLayout {
+    pub prompt_cols: usize,
+    pub term_cols: usize,
+}
+
+impl TtyLayout {
+    /// A single unbounded row with no prompt (byte streams, tests).
+    pub const UNWRAPPED: Self = Self { prompt_cols: 0, term_cols: usize::MAX };
+}
+
+/// Memoizes display widths for one line read: widths are a pure function of the
+/// character, and every redraw would otherwise re-dispatch `tty.char_width` per cell.
+struct WidthCache<'a, B> {
+    inner: &'a mut B,
+    widths: BTreeMap<char, usize>,
+}
+
+impl<B: TtyEditBackend> TtyEditBackend for WidthCache<'_, B> {
+    fn char_width(&mut self, ch: char) -> usize {
+        let inner = &mut self.inner;
+        *self.widths.entry(ch).or_insert_with(|| inner.char_width(ch))
+    }
+
+    fn edit_step(&mut self, chars: &[char], cursor: usize, op: u8, arg: u32) -> (Vec<char>, usize) {
+        self.inner.edit_step(chars, cursor, op, arg)
+    }
+}
+
+/// Screen `(row, col)` of the cursor placed before `chars[end]`, following
+/// terminal autowrap: a character that does not fit on a row starts the next one,
+/// and a row filled exactly leaves the cursor at the start of the next row.
+fn cursor_cell<B: TtyEditBackend>(
+    chars: &[char],
+    end: usize,
+    layout: TtyLayout,
+    backend: &mut B,
+) -> (usize, usize) {
+    let (mut row, mut col) = (0, layout.prompt_cols);
+    for &ch in &chars[..end.min(chars.len())] {
+        let w = backend.char_width(ch);
+        if col + w > layout.term_cols {
+            row += 1;
+            col = 0;
+        }
+        col += w;
+    }
+    if col >= layout.term_cols {
+        (row + 1, 0)
+    } else {
+        (row, col)
+    }
+}
+
+/// Move the terminal cursor between two cells of the edited line.
+fn move_cursor<W: Write>(
+    writer: &mut W,
+    from: (usize, usize),
+    to: (usize, usize),
+) -> std::io::Result<()> {
+    if from.0 != to.0 {
+        if from.0 > to.0 {
+            write!(writer, "\x1b[{}A\r", from.0 - to.0)?;
+        } else {
+            write!(writer, "\x1b[{}B\r", to.0 - from.0)?;
+        }
+        if to.1 > 0 {
+            write!(writer, "\x1b[{}C", to.1)?;
+        }
+    } else if to.1 < from.1 {
+        write_repeat_byte(writer, b'\x08', from.1 - to.1)?;
+    } else if to.1 > from.1 {
+        write!(writer, "\x1b[{}C", to.1 - from.1)?;
+    }
+    Ok(())
+}
+
+/// Write `chars` starting at screen column `col`, blanking the cells a wide
+/// character skips at the right margin so no stale text survives there.
+fn write_line_chars<W: Write, B: TtyEditBackend>(
+    writer: &mut W,
+    chars: &[char],
+    mut col: usize,
+    layout: TtyLayout,
+    backend: &mut B,
+) -> std::io::Result<()> {
+    let mut buf = String::new();
+    for &ch in chars {
+        let w = backend.char_width(ch);
+        if col + w > layout.term_cols {
+            buf.extend(std::iter::repeat_n(' ', layout.term_cols - col));
+            col = 0;
+        }
+        buf.push(ch);
+        col += w;
+        if col >= layout.term_cols {
+            col = 0;
+        }
+    }
+    writer.write_all(buf.as_bytes())
+}
+
+/// Put the cursor after the last character so output that follows the edited
+/// line never lands inside its wrapped rows; returns that end cell.
+fn move_to_line_end<W: Write, B: TtyEditBackend>(
+    writer: &mut W,
+    chars: &[char],
+    cursor: usize,
+    layout: TtyLayout,
+    backend: &mut B,
+) -> std::io::Result<(usize, usize)> {
+    let end = cursor_cell(chars, chars.len(), layout, backend);
+    move_cursor(writer, cursor_cell(chars, cursor, layout, backend), end)?;
+    Ok(end)
+}
+
+/// After text that ends exactly at the right margin the terminal holds a pending
+/// wrap; resolve it so the real cursor matches [`cursor_cell`].
+fn settle_line_end<W: Write>(writer: &mut W, end: (usize, usize)) -> std::io::Result<()> {
+    if end.0 > 0 && end.1 == 0 {
+        writer.write_all(b"\r\n")?;
+    }
+    Ok(())
 }
 
 fn write_repeat_byte<W: Write>(writer: &mut W, byte: u8, count: usize) -> std::io::Result<()> {
@@ -3186,6 +3330,7 @@ fn write_repeat_byte<W: Write>(writer: &mut W, byte: u8, count: usize) -> std::i
 fn render_tty_line_transition<W: Write, B: TtyEditBackend>(
     writer: &mut W,
     backend: &mut B,
+    layout: TtyLayout,
     old_chars: &[char],
     old_cursor: usize,
     new_chars: &[char],
@@ -3196,64 +3341,46 @@ fn render_tty_line_transition<W: Write, B: TtyEditBackend>(
     }
     let old_len = old_chars.len();
     let new_len = new_chars.len();
+    let old_pos = cursor_cell(old_chars, old_cursor, layout, backend);
+    let old_end = cursor_cell(old_chars, old_len, layout, backend);
+    let new_pos = cursor_cell(new_chars, new_cursor, layout, backend);
+    let new_end = cursor_cell(new_chars, new_len, layout, backend);
 
-    // Fast path 1: appending one char at end of line (preserves exact byte-for-byte streaming echo).
+    // Fast path 1: appending one char at end of line (exact streaming echo).
     if old_cursor == old_len
         && new_len == old_len + 1
         && new_cursor == new_len
         && new_chars[..old_len] == *old_chars
     {
-        let mut utf8 = [0u8; 4];
-        let encoded = new_chars[old_len].encode_utf8(&mut utf8);
-        writer.write_all(encoded.as_bytes())?;
+        write_line_chars(writer, &new_chars[old_len..], old_end.1, layout, backend)?;
+        settle_line_end(writer, new_end)?;
         return writer.flush();
     }
 
-    // Fast path 2: single Backspace at end of line (exact 1/2-column erase sequence).
+    // Fast path 2: Backspace or Ctrl-U at end of line within the current row
+    // (exact 1/2-column erase sequence).
     if old_cursor == old_len
-        && new_len + 1 == old_len
         && new_cursor == new_len
+        && new_end.0 == old_end.0
         && *new_chars == old_chars[..new_len]
     {
-        let cols = backend.char_width(old_chars[new_len]);
-        return erase_terminal_columns(writer, cols);
+        return erase_terminal_columns(writer, old_end.1 - new_end.1);
     }
 
-    // Fast path 3: Ctrl-U clear from end of line.
-    if old_cursor == old_len && new_len == 0 && new_cursor == 0 {
-        let total_cols = line_display_cols(old_chars, old_len, backend);
-        return erase_terminal_columns(writer, total_cols);
-    }
-
-    let old_cursor_cols = line_display_cols(old_chars, old_cursor, backend);
-    let new_cursor_cols = line_display_cols(new_chars, new_cursor, backend);
-
-    // Fast path 4: cursor-only movement (Left/Right/Home/End).
+    // Fast path 3: cursor-only movement (Left/Right/Home/End).
     if new_chars == old_chars {
-        if new_cursor_cols < old_cursor_cols {
-            write_repeat_byte(writer, b'\x08', old_cursor_cols - new_cursor_cols)?;
-        } else if new_cursor_cols > old_cursor_cols {
-            write!(writer, "\x1b[{}C", new_cursor_cols - old_cursor_cols)?;
-        }
+        move_cursor(writer, old_pos, new_pos)?;
         return writer.flush();
     }
 
-    // General redraw (mid-line insert, mid-line backspace/delete, kill-to-end, mid-line clear).
-    let old_total_cols = line_display_cols(old_chars, old_len, backend);
-    let new_total_cols = line_display_cols(new_chars, new_len, backend);
-    write_repeat_byte(writer, b'\x08', old_cursor_cols)?;
-    let mut rendered = String::new();
-    for &ch in new_chars {
-        rendered.push(ch);
+    // General redraw from the line start (mid-line edits, kill-to-end, wrapped rows).
+    move_cursor(writer, old_pos, (0, layout.prompt_cols))?;
+    write_line_chars(writer, new_chars, layout.prompt_cols, layout, backend)?;
+    settle_line_end(writer, new_end)?;
+    if old_end > new_end {
+        writer.write_all(b"\x1b[J")?;
     }
-    writer.write_all(rendered.as_bytes())?;
-    if old_total_cols > new_total_cols {
-        let clear_cols = old_total_cols - new_total_cols;
-        write_repeat_byte(writer, b' ', clear_cols)?;
-        write_repeat_byte(writer, b'\x08', clear_cols)?;
-    }
-    let back_cols = new_total_cols.saturating_sub(new_cursor_cols);
-    write_repeat_byte(writer, b'\x08', back_cols)?;
+    move_cursor(writer, new_end, new_pos)?;
     writer.flush()
 }
 
@@ -3325,7 +3452,9 @@ pub fn read_tty_line_with_editor<R: Read, W: Write, B: TtyEditBackend>(
     reader: &mut R,
     writer: &mut W,
     backend: &mut B,
+    layout: TtyLayout,
 ) -> std::io::Result<Option<String>> {
+    let backend = &mut WidthCache { inner: backend, widths: BTreeMap::new() };
     let mut chars: Vec<char> = Vec::new();
     let mut cursor: usize = 0;
     let mut pending: Option<u8> = None;
@@ -3343,10 +3472,18 @@ pub fn read_tty_line_with_editor<R: Read, W: Write, B: TtyEditBackend>(
                         op: u8,
                         arg: u32,
                         writer: &mut W,
-                        backend: &mut B|
+                        backend: &mut WidthCache<'_, B>|
          -> std::io::Result<()> {
             let (next_chars, next_cursor) = backend.edit_step(chars, *cursor, op, arg);
-            render_tty_line_transition(writer, backend, chars, *cursor, &next_chars, next_cursor)?;
+            render_tty_line_transition(
+                writer,
+                backend,
+                layout,
+                chars,
+                *cursor,
+                &next_chars,
+                next_cursor,
+            )?;
             *chars = next_chars;
             *cursor = next_cursor.min(chars.len());
             Ok(())
@@ -3354,7 +3491,10 @@ pub fn read_tty_line_with_editor<R: Read, W: Write, B: TtyEditBackend>(
 
         match first {
             b'\r' | b'\n' => {
-                writer.write_all(b"\n")?;
+                let end = move_to_line_end(writer, &chars, cursor, layout, backend)?;
+                if !(end.0 > 0 && end.1 == 0) {
+                    writer.write_all(b"\n")?;
+                }
                 writer.flush()?;
                 return Ok(Some(chars.into_iter().collect()));
             }
@@ -3369,6 +3509,7 @@ pub fn read_tty_line_with_editor<R: Read, W: Write, B: TtyEditBackend>(
             0x03 => {
                 // PAL must disable ISIG so Ctrl-C reaches this branch. Returning
                 // exits the read scope and restores termios through the guard.
+                move_to_line_end(writer, &chars, cursor, layout, backend)?;
                 writer.write_all(b"^C\n")?;
                 writer.flush()?;
                 return Ok(None);

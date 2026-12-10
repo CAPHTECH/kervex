@@ -7,7 +7,7 @@ executors = ["emulated"]
 [generate]
 seed = "20261210"
 boundary = "product"
-random_cases = 128
+random_cases = 512
 placement = "varied"
 
 [generate.vars.src]
@@ -34,6 +34,15 @@ values = [
   "0600020000000000423000004430000046300000",
   "0700000000000000423000004430000046300000",
   "0800010000000000423000004430000046300000"
+]
+# Random lines up to the runtime limit (1024 chars). The length follows dst so
+# random frames are well-formed and fit; header pieces set op/cursor when drawn
+# first and act as body chars otherwise. Malformed frames come from `values`.
+len = "ite(ult(len(before.dst), bv64(12)), bv64(8), (len(before.dst) - bv64(4)) & bv64(0xfffffffffffffffc))"
+pieces = [
+  "01000000", "01000002", "0100ff03", "02000100", "0200ff01", "03000004", "0300ff01", "04000001",
+  "05000000", "0500ff01", "06000002", "07000000", "08000001", "09000001", "0a000000",
+  "41000000:6", "42300000:6", "00f60100:2"
 ]
 
 [limits]

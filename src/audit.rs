@@ -812,29 +812,8 @@ pub(crate) fn import_slot_bundle_checked(
     }
 
     // Step 4: Atomically move staging_dir -> target_dir.
-    if replace_existing {
-        std::fs::rename(&target_dir, &backup_dir).map_err(|e| {
-            AuditError::Io(format!(
-                "failed to back up existing slot dir '{}': {e}",
-                target_dir.display()
-            ))
-        })?;
-        if let Err(err) = std::fs::rename(&staging_dir, &target_dir) {
-            let _ = std::fs::rename(&backup_dir, &target_dir);
-            return Err(AuditError::Io(format!(
-                "failed to install imported slot into '{}': {err}",
-                target_dir.display()
-            )));
-        }
-        let _ = std::fs::remove_dir_all(&backup_dir);
-    } else {
-        std::fs::rename(&staging_dir, &target_dir).map_err(|e| {
-            AuditError::Io(format!(
-                "failed to install imported slot into '{}': {e}",
-                target_dir.display()
-            ))
-        })?;
-    }
+    crate::overlay::install_staged_dir(&staging_dir, &target_dir, &backup_dir, replace_existing)
+        .map_err(AuditError::Io)?;
 
     staging_guard.disarm();
 

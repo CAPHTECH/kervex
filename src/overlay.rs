@@ -533,6 +533,30 @@ fn compute_missing_regressions(
     Ok(pending)
 }
 
+/// Move the fully built `staging` directory into place at `target`. With
+/// `replace`, the existing `target` is parked at `backup` and restored if the
+/// final rename fails, so `target` is always either the old or the new tree.
+pub(crate) fn install_staged_dir(
+    staging: &Path,
+    target: &Path,
+    backup: &Path,
+    replace: bool,
+) -> Result<(), String> {
+    if !replace {
+        return std::fs::rename(staging, target)
+            .map_err(|e| format!("failed to install slot into '{}': {e}", target.display()));
+    }
+    std::fs::rename(target, backup).map_err(|e| {
+        format!("failed to back up existing slot dir '{}': {e}", target.display())
+    })?;
+    if let Err(err) = std::fs::rename(staging, target) {
+        let _ = std::fs::rename(backup, target);
+        return Err(format!("failed to install slot into '{}': {err}", target.display()));
+    }
+    let _ = std::fs::remove_dir_all(backup);
+    Ok(())
+}
+
 pub(crate) fn copy_slot_dir_exclusive(src: &Path, dst: &Path) -> Result<(), String> {
     std::fs::create_dir(dst).map_err(|e| format!("failed to create '{}': {e}", dst.display()))?;
     let result = copy_slot_contents(src, dst);

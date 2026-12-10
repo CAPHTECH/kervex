@@ -14,7 +14,7 @@ use kervex::journal::sha256_hex;
 use kervex::linked::{parse_link_manifest, LinkedAssembly};
 use kervex::loop_host::{
     decode_line_editor_output, encode_line_editor_input, parse_loop_action,
-    read_tty_line_with_editor, rust_line_editor_step, AgentLoopHost, LoopAction, LoopHostConfig,
+    read_tty_line_with_editor, rust_line_editor_step, AgentLoopHost, LoopAction, LoopHostConfig, TtyLayout,
     EDITOR_OP_BACKSPACE, EDITOR_OP_CLEAR_LINE, EDITOR_OP_DELETE_FORWARD, EDITOR_OP_END,
     EDITOR_OP_HOME, EDITOR_OP_INSERT, EDITOR_OP_KILL_TO_END, EDITOR_OP_MOVE_LEFT,
     EDITOR_OP_MOVE_RIGHT,
@@ -72,21 +72,16 @@ fn host_line_editor_link_path() -> PathBuf {
     }
 }
 
-fn cursor_v2_hex() -> &'static str {
-    #[cfg(target_arch = "aarch64")]
-    {
-        "e90301aaea0302aa0b0080d21f0400f1400200541f0800f1c00200541f0c00f1\
+const CURSOR_V2_AARCH64_HEX: &str = "e90301aaea0302aa0b0080d21f0400f1400200541f0800f1c00200541f0c00f1\
          200300541f1000f1400300541f1400f1800300541f1800f1e00300541f1c00f1\
          e00300541f2000f1e00300541f2400f120040054220000145f0010f102040054\
          290400914a0400912b0080d21c000014610300b4290400d14a0400d14b0080d2\
          17000014c10200b4290400d1140000143f0002eb420200542904009110000014\
          3f0002ebc20100544a0400d14b0080d20b000014090080d209000014e90302aa\
          07000014090080d20a0080d26b0080d2030000146b0080d2ea0301aa20410aaa\
-         00800baac0035fd6"
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        "4989f04989d14531d24883ff010f84550000004883ff020f84690000004883ff\
+         00800baac0035fd6";
+
+const CURSOR_V2_X86_64_HEX: &str = "4989f04989d14531d24883ff010f84550000004883ff020f84690000004883ff\
          030f84790000004883ff040f84800000004883ff050f84870000004883ff060f\
          84940000004883ff070f84920000004883ff080f84900000004883ff090f8497\
          000000e99b0000004881fa000400000f838e00000049ffc049ffc141ba010000\
@@ -94,7 +89,15 @@ fn cursor_v2_hex() -> &'static str {
          4885f60f845a00000049ffc8e9520000004839d60f834900000049ffc0e94100\
          00004839d60f833800000049ffc941ba02000000e92a0000004531c0e9220000\
          004989d0e91a0000004531c04531c941ba03000000e90900000041ba03000000\
-         4989f149c1e11049c1e2204c89c04c09c84c09d0c3"
+         4989f149c1e11049c1e2204c89c04c09c84c09d0c3";
+
+/// Cursor v2 (with op=9 KILL_TO_END) for every ISA, host ISA first — the order
+/// in which `/extend` synthesizes them.
+fn cursor_v2_hexes_host_first() -> [&'static str; 2] {
+    if cfg!(target_arch = "aarch64") {
+        [CURSOR_V2_AARCH64_HEX, CURSOR_V2_X86_64_HEX]
+    } else {
+        [CURSOR_V2_X86_64_HEX, CURSOR_V2_AARCH64_HEX]
     }
 }
 
@@ -335,7 +338,7 @@ fn offline_thin_io_shell_supports_arrows_midline_cjk_home_end_delete_and_fallbac
     seq.extend_from_slice(b"Z\r");
 
     let mut out = Vec::new();
-    let line = read_tty_line_with_editor(&mut Cursor::new(seq), &mut out, &mut host)
+    let line = read_tty_line_with_editor(&mut Cursor::new(seq), &mut out, &mut host, TtyLayout::UNWRAPPED)
         .expect("read edited line")
         .expect("some line");
     assert_eq!(line, "!あXいZ");
@@ -352,7 +355,7 @@ fn offline_thin_io_shell_supports_arrows_midline_cjk_home_end_delete_and_fallbac
     // 2. Ctrl-A + insert + Ctrl-E + mid-line Ctrl-U
     let mut seq2 = b"abc\x01!\x05?\r".to_vec(); // Home '!' End '?' -> "!abc?"
     let mut out2 = Vec::new();
-    let line2 = read_tty_line_with_editor(&mut Cursor::new(&mut seq2), &mut out2, &mut host)
+    let line2 = read_tty_line_with_editor(&mut Cursor::new(&mut seq2), &mut out2, &mut host, TtyLayout::UNWRAPPED)
         .expect("ctrl-a ctrl-e")
         .expect("some line2");
     assert_eq!(line2, "!abc?");
@@ -367,7 +370,7 @@ fn offline_thin_io_shell_supports_arrows_midline_cjk_home_end_delete_and_fallbac
     fallback_in.extend_from_slice(b"\x1b[D\x7f!\r"); // Left 1 (before '語') -> BS deletes '本' -> insert '!' -> "日!語"
     let mut fallback_out = Vec::new();
     let line3 =
-        read_tty_line_with_editor(&mut Cursor::new(fallback_in), &mut fallback_out, &mut fallback_host)
+        read_tty_line_with_editor(&mut Cursor::new(fallback_in), &mut fallback_out, &mut fallback_host, TtyLayout::UNWRAPPED)
             .expect("fallback line")
             .expect("some line3");
     assert_eq!(line3, "日!語");
@@ -487,6 +490,38 @@ kind = \"must_return\"\n";
 }
 
 #[test]
+fn offline_extend_rejects_proposals_it_cannot_apply_as_requested() {
+    let dir = TempDirGuard::new("extend-reject");
+    let user_slots_dir = dir.path().join("user_slots");
+    std::fs::create_dir_all(&user_slots_dir).unwrap();
+    let backend = ScriptedExtendBackend::new(vec![
+        // Operator pins `cursor`; the proposal must not retarget `main`.
+        r#"KERVEX_EXTEND: {"module":"main","ensures":[{"id":"x","expr":"true"}]}"#.to_string(),
+        // Standalone slot: module-level clauses would have nowhere to go.
+        r#"KERVEX_EXTEND: {"module":"m","ensures":[{"id":"x","expr":"true"}]}"#.to_string(),
+    ]);
+    let core = TrustedCore::with_backend(dir.path().join("state"), Box::new(backend)).unwrap();
+    let mut host = AgentLoopHost::new(
+        core,
+        VerificationGate::from_driver(MockShaDriver),
+        LoopHostConfig::new(&user_slots_dir, dir.path().join("store"), dir.path().join("work"))
+            .with_seed_slots(Some(repo_root().join("slots")))
+            .user_slots_dir(&user_slots_dir),
+    )
+    .expect("init host");
+
+    let rep = host.handle_line("/extend tty.line_editor --module cursor add Ctrl-K");
+    assert!(!rep.ok);
+    assert!(rep.output.contains("operator requested 'cursor'"), "{}", rep.output);
+
+    let rep = host.handle_line("/extend slot.copy_bounded grow");
+    assert!(!rep.ok);
+    assert!(rep.output.contains("require a linked slot"), "{}", rep.output);
+
+    assert_eq!(std::fs::read_dir(&user_slots_dir).unwrap().count(), 0);
+}
+
+#[test]
 fn live_mukoz_tty_line_editor_verifies_both_isas_and_extends_ctrl_k_live() {
     let _guard = LIVE_LOCK.lock().unwrap();
     let mukoz = find_live_mukoz_bin().expect("configured MUKOZ_BIN must resolve");
@@ -584,7 +619,8 @@ fn live_mukoz_tty_line_editor_verifies_both_isas_and_extends_ctrl_k_live() {
     //    Confirm Ctrl-K is a no-op BEFORE /extend, then run /extend, then Ctrl-K works LIVE!
     let pass_backend = ScriptedExtendBackend::new(vec![
         extend_proposal.to_string(),
-        format!("KERVEX_ARTIFACT_HEX: {}", cursor_v2_hex()),
+        format!("KERVEX_ARTIFACT_HEX: {}", cursor_v2_hexes_host_first()[0]),
+        format!("KERVEX_ARTIFACT_HEX: {}", cursor_v2_hexes_host_first()[1]),
     ]);
     let core =
         TrustedCore::with_backend(dir.path().join("state"), Box::new(pass_backend)).expect("core");
@@ -604,7 +640,7 @@ fn live_mukoz_tty_line_editor_verifies_both_isas_and_extends_ctrl_k_live() {
     before_in.extend_from_slice(b"\x1b[D\x1b[D\x0b\r"); // Left x2 (between X and Y) + Ctrl-K + Enter
     let mut out_before = Vec::new();
     let line_before =
-        read_tty_line_with_editor(&mut Cursor::new(before_in), &mut out_before, &mut host)
+        read_tty_line_with_editor(&mut Cursor::new(before_in), &mut out_before, &mut host, TtyLayout::UNWRAPPED)
             .expect("before extend")
             .expect("some line before");
     assert_eq!(line_before, "あいXYZ", "seed op=9 must be no-op before extend");
@@ -619,12 +655,35 @@ fn live_mukoz_tty_line_editor_verifies_both_isas_and_extends_ctrl_k_live() {
         SlotOrigin::UserOverride
     );
 
+    // The contracts are shared across ISAs, so every ISA build in the committed
+    // slot must carry the new cursor and pass its own suites under real mukoz.
+    let user_slot = user_slots_dir.join("tty_line_editor");
+    for (bin, hex) in [
+        ("bindings/macos-aarch64/cursor.bin", CURSOR_V2_AARCH64_HEX),
+        ("bindings/linux-x86_64/cursor.bin", CURSOR_V2_X86_64_HEX),
+    ] {
+        let bytes = std::fs::read(user_slot.join(bin)).unwrap();
+        let actual: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(actual, hex, "{bin} must be the verified v2 cursor");
+    }
+    for rel in [
+        "cursor/suite.aarch64.toml",
+        "cursor/suite.x86_64.toml",
+        "suite.aarch64.toml",
+        "suite.x86_64.toml",
+    ] {
+        let rep = gate
+            .verify_candidate(&GateRequest::new(user_slot.join(rel), &store_dir))
+            .unwrap_or_else(|e| panic!("extended user-layer suite {rel} must pass mukoz: {e}"));
+        assert_eq!(rep.scope.cases_skipped, 0, "{rel} skipped cases");
+    }
+
     // Zero restart! Feed exact same "あいXYZ" + Left x2 + Ctrl-K + Return into the SAME host.
     let mut after_in = "あいXYZ".as_bytes().to_vec();
     after_in.extend_from_slice(b"\x1b[D\x1b[D\x0b\r");
     let mut out_after = Vec::new();
     let line_after =
-        read_tty_line_with_editor(&mut Cursor::new(after_in), &mut out_after, &mut host)
+        read_tty_line_with_editor(&mut Cursor::new(after_in), &mut out_after, &mut host, TtyLayout::UNWRAPPED)
             .expect("after extend")
             .expect("some line after");
     assert_eq!(

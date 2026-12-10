@@ -30,7 +30,8 @@ use kervex::gate::{
 use kervex::journal::{hex_encode, sha256_hex};
 use kervex::loop_host::{
     char_display_width, decode_line_bytes_utf8_safe, parse_loop_action, read_tty_line_from_bytes,
-    try_parse_loop_action, AgentLoopHost, LinkedEntryAbi, LoopAction, LoopHostConfig, SlotCatalog,
+    read_tty_line_with_editor, rust_line_editor_step, try_parse_loop_action, AgentLoopHost,
+    LinkedEntryAbi, LoopAction, LoopHostConfig, SlotCatalog, TtyEditBackend, TtyLayout,
 };
 use kervex::pal;
 use kervex::slot::GenerationId;
@@ -1286,4 +1287,169 @@ fn live_mukoz_loop_host_natural_language_auto_heal_slot_surgery() {
     assert_eq!(report.promoted_generation, Some(1));
     assert_eq!(report.dispatch_status, Some(6));
     assert_eq!(report.dispatch_output.as_deref(), Some(b"dj}yjw".as_slice()));
+}
+
+/// Rust line editor whose width calls are counted.
+struct CountingEditor {
+    width_calls: usize,
+}
+
+impl TtyEditBackend for CountingEditor {
+    fn char_width(&mut self, ch: char) -> usize {
+        self.width_calls += 1;
+        char_display_width(ch)
+    }
+
+    fn edit_step(&mut self, chars: &[char], cursor: usize, op: u8, arg: u32) -> (Vec<char>, usize) {
+        rust_line_editor_step(chars, cursor, op, arg)
+    }
+}
+
+/// Minimal VT100 screen: autowrap with pending wrap, wide chars that do not fit
+/// wrap to the next row, BS, CR, LF, CUU/CUD/CUF and ED (erase below).
+struct VirtualTerminal {
+    cols: usize,
+    rows: Vec<Vec<Option<char>>>,
+    row: usize,
+    col: usize,
+    pending_wrap: bool,
+}
+
+impl VirtualTerminal {
+    fn new(cols: usize, prompt: &str) -> Self {
+        let mut vt = Self { cols, rows: vec![vec![None; cols]], row: 0, col: 0, pending_wrap: false };
+        for ch in prompt.chars() {
+            vt.put(ch);
+        }
+        vt
+    }
+
+    fn ensure_row(&mut self) {
+        while self.rows.len() <= self.row {
+            self.rows.push(vec![None; self.cols]);
+        }
+    }
+
+    fn put(&mut self, ch: char) {
+        let w = char_display_width(ch);
+        if w == 0 {
+            return;
+        }
+        if self.pending_wrap || self.col + w > self.cols {
+            self.row += 1;
+            self.col = 0;
+            self.pending_wrap = false;
+        }
+        self.ensure_row();
+        self.rows[self.row][self.col] = Some(ch);
+        if w == 2 {
+            self.rows[self.row][self.col + 1] = Some('\0');
+        }
+        self.col += w;
+        if self.col == self.cols {
+            self.col = self.cols - 1;
+            self.pending_wrap = true;
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        let mut it = text.chars().peekable();
+        while let Some(ch) = it.next() {
+            match ch {
+                '\r' => {
+                    self.col = 0;
+                    self.pending_wrap = false;
+                }
+                '\n' => {
+                    self.row += 1;
+                    self.col = 0;
+                    self.pending_wrap = false;
+                    self.ensure_row();
+                }
+                '\x08' => {
+                    self.pending_wrap = false;
+                    self.col = self.col.saturating_sub(1);
+                }
+                '\x1b' => {
+                    assert_eq!(it.next(), Some('['));
+                    let mut n = String::new();
+                    while it.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        n.push(it.next().unwrap());
+                    }
+                    let n: usize = n.parse().unwrap_or(1);
+                    self.pending_wrap = false;
+                    match it.next().unwrap() {
+                        'A' => self.row -= n,
+                        'B' => self.row += n,
+                        'C' => self.col = (self.col + n).min(self.cols - 1),
+                        'J' => {
+                            for c in self.col..self.cols {
+                                self.rows[self.row][c] = None;
+                            }
+                            self.rows.truncate(self.row + 1);
+                        }
+                        other => panic!("unexpected CSI {other}"),
+                    }
+                }
+                c => self.put(c),
+            }
+        }
+    }
+
+    /// Text after the prompt, read row by row (blank and erased cells skipped).
+    fn line_text(&self, prompt_cols: usize) -> String {
+        let mut out = String::new();
+        for (r, row) in self.rows.iter().enumerate() {
+            let start = if r == 0 { prompt_cols } else { 0 };
+            out.extend(row[start..].iter().flatten().filter(|c| **c != '\0' && **c != ' '));
+        }
+        out
+    }
+}
+
+#[test]
+fn offline_editor_redraw_keeps_wrapped_lines_and_cursor_consistent() {
+    const PROMPT: &str = "kervex> ";
+    let keys: [&[u8]; 10] = [
+        b"a", b"b", "あ".as_bytes(), b"\x1b[D", b"\x1b[C", b"\x01", b"\x05", b"\x7f", b"\x1b[3~", b"\x15",
+    ];
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    for cols in [10usize, 11, 13] {
+        for _ in 0..300 {
+            let mut input = Vec::new();
+            for _ in 0..24 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                // Bias towards typing so lines regularly span several rows.
+                let k = (seed % 16) as usize;
+                input.extend_from_slice(keys[if k >= keys.len() { k % 3 } else { k }]);
+            }
+            // A marker typed last lands at the cursor, so screen == line also
+            // proves the real cursor matched the logical one.
+            input.extend_from_slice(b"Z");
+            let layout = TtyLayout { prompt_cols: PROMPT.len(), term_cols: cols };
+            let mut out = Vec::new();
+            let mut editor = CountingEditor { width_calls: 0 };
+            let line = read_tty_line_with_editor(&mut Cursor::new(&input), &mut out, &mut editor, layout)
+                .unwrap()
+                .unwrap();
+            let mut vt = VirtualTerminal::new(cols, PROMPT);
+            vt.feed(&out);
+            assert_eq!(vt.line_text(PROMPT.len()), line, "cols={cols} input={:?} out={:?}", String::from_utf8_lossy(&input), String::from_utf8_lossy(&out));
+            // Widths are memoized per line read: one call per distinct character.
+            assert!(editor.width_calls <= 4, "width calls {}", editor.width_calls);
+
+            // Enter leaves the cursor below the whole wrapped line.
+            let mut enter = input.clone();
+            enter.push(b'\r');
+            let mut out = Vec::new();
+            read_tty_line_with_editor(&mut Cursor::new(&enter), &mut out, &mut CountingEditor { width_calls: 0 }, layout)
+                .unwrap();
+            let mut vt = VirtualTerminal::new(cols, PROMPT);
+            vt.feed(&out);
+            assert_eq!((vt.row, vt.col), (vt.rows.len() - 1, 0), "cols={cols} input={enter:?}");
+        }
+    }
 }

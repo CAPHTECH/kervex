@@ -913,7 +913,7 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
     }
 
     signal_twin_ready_if_supervised();
-    let code = if module_name.is_some() {
+    let code = if let Some(ref m) = module_name {
         match SelfRewritingLoop::run_module(core.agent(), &gate, &cfg) {
             Ok(outcome) => {
                 let _ = core.record_verification(
@@ -923,13 +923,13 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
                     &outcome.gate_report.run_id,
                     format!(
                         "module '{}' verified via kervex rewrite --module ({} iteration(s))",
-                        outcome.module_name, outcome.iterations_used
+                        m, outcome.iterations_used
                     ),
                 );
                 println!(
                     "[VERIFIED MODULE] Slot '{}' module '{}' after {} iteration(s) via {}",
                     slot_id,
-                    outcome.module_name,
+                    m,
                     outcome.iterations_used,
                     core.agent().name()
                 );
@@ -1358,8 +1358,19 @@ fn cmd_extend(args: &[String]) -> ExitCode {
     let Some(goal) = goal_opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
         return argument_error(format_args!("Error: --goal is required\n{USAGE}"));
     };
+    let module = module_opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    // The flags are re-joined into one `/extend` command line, so they must
+    // survive that command's whitespace split unchanged.
+    if slot_id.contains(char::is_whitespace)
+        || module.as_deref().is_some_and(|m| m.contains(char::is_whitespace))
+        || (module.is_none() && goal.starts_with("--module"))
+    {
+        return argument_error(format_args!(
+            "Error: --slot/--module must not contain whitespace, and --goal must not start with --module\n{USAGE}"
+        ));
+    }
     let mut cmd = format!("/extend {slot_id} ");
-    if let Some(m) = module_opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+    if let Some(m) = module {
         cmd.push_str(&format!("--module {m} "));
     }
     cmd.push_str(&goal);

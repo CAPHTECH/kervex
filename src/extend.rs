@@ -8,26 +8,28 @@
 //! 2. Monotonically appending new `[[ensures]]` clauses to `contract.toml` and new
 //!    boundary test cases to `suite.*.toml` while strictly preserving existing
 //!    bytes as a prefix (never removing or weakening prior guarantees).
-//! 3. Synthesizing updated raw machine code via the active `AgentBackend` and
-//!    running fail-closed `mukoz check --gate` verification on BOTH the linked
-//!    assembly (`[monitors]`) and any standalone leaf suite (`sfi_profile`).
+//! 3. Synthesizing updated raw machine code via the active `AgentBackend` for
+//!    every ISA suite of the slot and running fail-closed `mukoz check --gate`
+//!    verification on each linked assembly (plus its `[monitors]` leaf suite)
+//!    or standalone artifact.
 //! 4. Copy-on-Write materializing the Seed slot into `<home>/slots/` (preserving
-//!    Seed `slots/` unchanged) and atomically committing verified changes.
+//!    Seed `slots/` unchanged) and swapping in the verified slot directory with a
+//!    single rename.
 
 use crate::agent::AgentBackend;
-use crate::core::TrustedCore;
 use crate::gate::{
-    parse_suite_metadata, read_regular_file, read_regular_text, VerificationGate,
+    parse_suite_metadata, read_regular_file, read_regular_text, SuiteMetadata, VerificationGate,
 };
-use crate::journal::sha256_hex;
 use crate::json::{extract_object, parse_json, JsonValue};
 use crate::linked::parse_link_manifest;
-use crate::loop_host::CatalogSlot;
-use crate::overlay::{copy_slot_dir_exclusive, materialize_slot_cow, preferred_suite, SlotOrigin};
+use crate::loop_host::{parse_toml_top_level_string, CatalogSlot};
+use crate::overlay::{
+    copy_slot_dir_exclusive, install_staged_dir, materialize_slot_cow, preferred_suite, SlotOrigin,
+};
 use crate::pal;
 use crate::paths::validate_slot_write;
 use crate::regression::edit_suite_regression;
-use crate::rewrite::{RewriteConfig, RewriteOutcome, SelfRewritingLoop};
+use crate::rewrite::{RewriteConfig, SelfRewritingLoop};
 use crate::toml::{decode_toml_string, is_key_byte, toml_assignments};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -113,7 +115,6 @@ pub struct ExtendOutcome {
 pub struct ExtendRequest<'a> {
     pub slot: &'a CatalogSlot,
     pub host_pal_id: &'a str,
-    pub default_target_triple: &'a str,
     pub backend: &'a dyn AgentBackend,
     pub gate: &'a VerificationGate,
     pub store_dir: &'a Path,
@@ -503,10 +504,203 @@ fn append_values_to_matching_suites(
     Ok(added)
 }
 
+/// One ISA build of the slot: its staged suite, target tuple, the staged file the
+/// verified bytes replace, and the `[monitors]` suite guarding the target module.
+struct IsaBuild {
+    suite: PathBuf,
+    meta: SuiteMetadata,
+    target: String,
+    artifact_dest: PathBuf,
+    monitor_suite: Option<PathBuf>,
+}
+
+/// Staged ISA suites of the slot, host suite first (its bytes are the ones that go live).
+fn staged_isa_suites(stage_slot: &Path, host_pal_id: &str) -> Result<Vec<PathBuf>, ExtendError> {
+    let host = [preferred_suite(host_pal_id), "suite.toml"]
+        .into_iter()
+        .map(|name| stage_slot.join(name))
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            ExtendError::Io(format!("no host suite in staged slot '{}'", stage_slot.display()))
+        })?;
+    let mut suites = vec![host.clone()];
+    suites.extend(
+        host_suite_filenames()
+            .into_iter()
+            .map(|name| stage_slot.join(name))
+            .filter(|p| p.is_file() && *p != host),
+    );
+    Ok(suites)
+}
+
+fn binding_target(meta: &SuiteMetadata, suite: &Path) -> Result<String, ExtendError> {
+    let binding = meta.binding.as_deref().ok_or_else(|| {
+        ExtendError::InvalidProposal(format!("suite '{}' declares no binding", suite.display()))
+    })?;
+    let text = read_regular_text(binding)
+        .map_err(|e| ExtendError::Io(format!("failed to read {}: {e}", binding.display())))?;
+    parse_toml_top_level_string(&text, "target").ok_or_else(|| {
+        ExtendError::InvalidProposal(format!("binding '{}' declares no target", binding.display()))
+    })
+}
+
+fn default_module(link_path: &Path) -> Result<String, ExtendError> {
+    let manifest = parse_link_manifest(link_path)
+        .map_err(|e| ExtendError::Io(format!("failed to parse staged link.toml: {e}")))?;
+    manifest
+        .modules
+        .iter()
+        .rev()
+        .find(|m| !m.name.eq_ignore_ascii_case("main"))
+        .or_else(|| manifest.modules.first())
+        .map(|m| m.name.clone())
+        .ok_or_else(|| ExtendError::InvalidProposal("linked manifest declares no modules".into()))
+}
+
+/// Resolve where one ISA's verified bytes go, failing before any synthesis if
+/// the proposal cannot be applied to this ISA.
+fn plan_isa_build(
+    stage_slot: &Path,
+    suite: PathBuf,
+    module: Option<&str>,
+    has_module_edits: bool,
+) -> Result<IsaBuild, ExtendError> {
+    let meta = parse_suite_metadata(&suite)
+        .map_err(|e| ExtendError::Io(format!("failed to parse staged suite: {e}")))?;
+    let target = binding_target(&meta, &suite)?;
+    let (artifact_dest, monitor_suite) = match (module, meta.link_path.as_deref()) {
+        (Some(module), Some(link_path)) => {
+            let manifest = parse_link_manifest(link_path)
+                .map_err(|e| ExtendError::Io(format!("failed to parse staged link.toml: {e}")))?;
+            let module_spec = manifest.modules.iter().find(|m| m.name == module).ok_or_else(|| {
+                ExtendError::InvalidProposal(format!(
+                    "unknown module '{module}' in '{}'",
+                    link_path.display()
+                ))
+            })?;
+            let prefix = format!("{module}.");
+            let monitor = manifest
+                .monitors
+                .iter()
+                .find(|(sym, _)| sym.starts_with(&prefix))
+                .map(|(_, path)| path.clone());
+            if has_module_edits && monitor.is_none() {
+                return Err(ExtendError::InvalidProposal(format!(
+                    "module '{module}' has no [monitors] suite for module-level extension"
+                )));
+            }
+            (module_spec.path.clone(), monitor)
+        }
+        (None, None) => {
+            if has_module_edits {
+                return Err(ExtendError::InvalidProposal(
+                    "module_ensures/module_suite_values require a linked slot".into(),
+                ));
+            }
+            let dest = meta.artifact_path.clone().ok_or_else(|| {
+                ExtendError::InvalidProposal(format!(
+                    "suite '{}' declares no [artifact] path to commit the verified binary to",
+                    suite.display()
+                ))
+            })?;
+            (dest, None)
+        }
+        _ => {
+            return Err(ExtendError::InvalidProposal(format!(
+                "suite '{}' does not match the slot's linked/standalone layout",
+                suite.display()
+            )))
+        }
+    };
+    ensure_within_dir(stage_slot, &artifact_dest)?;
+    if let Some(ref mon) = monitor_suite {
+        ensure_within_dir(stage_slot, mon)?;
+    }
+    Ok(IsaBuild { suite, meta, target, artifact_dest, monitor_suite })
+}
+
+/// Append `ensures` once to each distinct contract (contracts are shared across ISAs).
+fn append_to_contracts(
+    stage_slot: &Path,
+    contracts: BTreeSet<PathBuf>,
+    ensures: &[ContractEnsureSpec],
+    modified: &mut Vec<PathBuf>,
+) -> Result<usize, ExtendError> {
+    let mut added = 0;
+    for contract in contracts {
+        ensure_within_dir(stage_slot, &contract)?;
+        added += append_contract_ensures(&contract, ensures)?;
+        modified.push(rel_inside(stage_slot, &contract)?);
+    }
+    Ok(added)
+}
+
+/// Swap the committed slot directory for a fully built copy in one rename, so
+/// the User Layer never holds a contract without its matching binaries.
+fn commit_staged_slot(
+    req: &ExtendRequest<'_>,
+    src_slot_dir: &Path,
+    dir_name: &std::ffi::OsStr,
+    stage_slot: &Path,
+    modified_rel_paths: Vec<PathBuf>,
+) -> Result<PathBuf, ExtendError> {
+    let dest = req.writable_slots_dir.join(dir_name);
+    validate_slot_write(req.seed_dir, req.writable_slots_dir, &dest).map_err(ExtendError::Overlay)?;
+    if req.seed_dir.is_some() && req.slot.origin == SlotOrigin::Seed && !dest.exists() {
+        materialize_slot_cow(
+            src_slot_dir,
+            req.writable_slots_dir,
+            preferred_suite(req.host_pal_id),
+            req.slot.contract_path.as_deref(),
+        )
+        .map_err(ExtendError::Overlay)?;
+    }
+    std::fs::create_dir_all(req.writable_slots_dir).map_err(|e| {
+        ExtendError::Io(format!(
+            "failed to create writable slots dir '{}': {e}",
+            req.writable_slots_dir.display()
+        ))
+    })?;
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tag = format!("{}-{}-{nonce}", dir_name.to_string_lossy(), std::process::id());
+    let staging = req.writable_slots_dir.join(format!(".kervex-extend-{tag}"));
+    let backup = req.writable_slots_dir.join(format!(".kervex-extend-bak-{tag}"));
+    let replace = dest.exists();
+    copy_slot_dir_exclusive(if replace { &dest } else { stage_slot }, &staging)
+        .map_err(ExtendError::Overlay)?;
+
+    let result = (|| {
+        let mut seen = BTreeSet::new();
+        for rel in modified_rel_paths {
+            if !seen.insert(rel.clone()) {
+                continue;
+            }
+            let src_file = stage_slot.join(&rel);
+            let dst_file = staging.join(&rel);
+            let data = read_regular_file(&src_file).map_err(|e| {
+                ExtendError::Io(format!("failed to read staged '{}': {e}", src_file.display()))
+            })?;
+            pal::fs::atomic_write(&dst_file, &data).map_err(|e| {
+                ExtendError::Io(format!("failed to stage '{}': {e}", dst_file.display()))
+            })?;
+        }
+        install_staged_dir(&staging, &dest, &backup, replace).map_err(ExtendError::Overlay)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    result.map(|()| dest)
+}
+
 /// Execute an isolated, monotonic, fail-closed feature extension against `req.slot`:
-/// stages in `work_dir`, applies append-only edits, synthesizes raw machine code,
-/// verifies via `mukoz check --gate`, and only on `ACCEPT_WITHIN_SCOPE` commits
-/// Copy-on-Write into `req.writable_slots_dir`.
+/// stages in `work_dir`, applies append-only edits, synthesizes raw machine code for
+/// every ISA suite of the slot (contracts are shared, so every binding must satisfy
+/// them), verifies each via `mukoz check --gate`, and only when all reach
+/// `ACCEPT_WITHIN_SCOPE` swaps the result into `req.writable_slots_dir`.
 pub fn execute_slot_extension(
     req: &ExtendRequest<'_>,
     spec: &FeatureExtensionSpec,
@@ -543,29 +737,42 @@ pub fn execute_slot_extension(
     let stage_slot = stage_parent.join(dir_name);
     copy_slot_dir_exclusive(src_slot_dir, &stage_slot).map_err(ExtendError::Io)?;
 
-    let staged_suite_name = preferred_suite(req.host_pal_id);
-    let staged_suite_path = if stage_slot.join(staged_suite_name).is_file() {
-        stage_slot.join(staged_suite_name)
-    } else {
-        stage_slot.join("suite.toml")
-    };
-    let staged_meta = parse_suite_metadata(&staged_suite_path)
+    // Plan every ISA build before editing or synthesizing anything.
+    let suites = staged_isa_suites(&stage_slot, req.host_pal_id)?;
+    let host_meta = parse_suite_metadata(&suites[0])
         .map_err(|e| ExtendError::Io(format!("failed to parse staged suite: {e}")))?;
+    let module = match host_meta.link_path.as_deref() {
+        Some(link_path) => Some(match spec.module_name.clone() {
+            Some(m) => m,
+            None => default_module(link_path)?,
+        }),
+        None => None,
+    };
+    let has_module_edits =
+        !spec.module_ensures.is_empty() || !spec.module_suite_values.values().all(Vec::is_empty);
+    let builds = suites
+        .into_iter()
+        .map(|suite| plan_isa_build(&stage_slot, suite, module.as_deref(), has_module_edits))
+        .collect::<Result<Vec<_>, _>>()?;
 
+    // Append-only edits to every contract and suite the builds are verified against.
     let mut modified_rel_paths: Vec<PathBuf> = Vec::new();
     let mut added_ensures = 0usize;
     let mut added_values = 0usize;
-
     if !spec.root_ensures.is_empty() {
-        let Some(ref root_contract) = staged_meta.contract else {
-            return Err(ExtendError::InvalidProposal(format!(
-                "slot '{}' has no root contract.toml",
-                req.slot.slot_id
-            )));
-        };
-        ensure_within_dir(&stage_slot, root_contract)?;
-        added_ensures += append_contract_ensures(root_contract, &spec.root_ensures)?;
-        modified_rel_paths.push(rel_inside(&stage_slot, root_contract)?);
+        let contracts = builds
+            .iter()
+            .map(|b| {
+                b.meta.contract.clone().ok_or_else(|| {
+                    ExtendError::InvalidProposal(format!(
+                        "suite '{}' has no contract.toml",
+                        b.suite.display()
+                    ))
+                })
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        added_ensures +=
+            append_to_contracts(&stage_slot, contracts, &spec.root_ensures, &mut modified_rel_paths)?;
     }
     added_values += append_values_to_matching_suites(
         &stage_slot,
@@ -573,217 +780,85 @@ pub fn execute_slot_extension(
         &mut modified_rel_paths,
         &stage_slot,
     )?;
-
-    let (target_module, artifact_bytes, artifact_sha256, iterations_used, artifact_rel_dest) =
-        if let Some(ref stage_link_path) = staged_meta.link_path {
-            let manifest = parse_link_manifest(stage_link_path)
-                .map_err(|e| ExtendError::Io(format!("failed to parse staged link.toml: {e}")))?;
-            let chosen_module = spec
-                .module_name
-                .clone()
-                .or_else(|| {
-                    manifest
-                        .modules
-                        .iter()
-                        .rev()
-                        .find(|m| !m.name.eq_ignore_ascii_case("main"))
-                        .map(|m| m.name.clone())
-                })
-                .or_else(|| manifest.modules.first().map(|m| m.name.clone()))
-                .ok_or_else(|| {
-                    ExtendError::InvalidProposal("linked manifest declares no modules".into())
-                })?;
-
-            let module_spec = manifest
-                .modules
-                .iter()
-                .find(|m| m.name == chosen_module)
-                .ok_or_else(|| {
-                    ExtendError::InvalidProposal(format!(
-                        "unknown module '{chosen_module}' in linked slot '{}'",
-                        req.slot.slot_id
-                    ))
-                })?;
-            ensure_within_dir(&stage_slot, &module_spec.path)?;
-            let mod_artifact_rel = rel_inside(&stage_slot, &module_spec.path)?;
-
-            let prefix = format!("{chosen_module}.");
-            let monitor_suite = manifest
-                .monitors
-                .iter()
-                .find(|(sym, _)| sym.starts_with(&prefix))
-                .map(|(_, path)| path.clone());
-
-            if (!spec.module_ensures.is_empty()
-                || !spec.module_suite_values.values().all(Vec::is_empty))
-                && monitor_suite.is_none()
-            {
-                return Err(ExtendError::InvalidProposal(format!(
-                    "module '{chosen_module}' has no [monitors] suite for module-level extension"
-                )));
-            }
-
-            let mut host_monitored_suite: Option<PathBuf> = None;
-            if let Some(ref mon_suite_path) = monitor_suite {
-                ensure_within_dir(&stage_slot, mon_suite_path)?;
-                let mon_dir = mon_suite_path.parent().unwrap_or(&stage_slot);
-                let mon_meta = parse_suite_metadata(mon_suite_path).map_err(|e| {
-                    ExtendError::Io(format!("failed to parse monitor suite: {e}"))
-                })?;
-                if !spec.module_ensures.is_empty() {
-                    let Some(ref mon_contract) = mon_meta.contract else {
-                        return Err(ExtendError::InvalidProposal(format!(
-                            "monitor suite for '{chosen_module}' has no contract.toml"
-                        )));
-                    };
-                    ensure_within_dir(&stage_slot, mon_contract)?;
-                    added_ensures += append_contract_ensures(mon_contract, &spec.module_ensures)?;
-                    modified_rel_paths.push(rel_inside(&stage_slot, mon_contract)?);
-                }
-                added_values += append_values_to_matching_suites(
-                    mon_dir,
-                    &spec.module_suite_values,
-                    &mut modified_rel_paths,
-                    &stage_slot,
-                )?;
-                host_monitored_suite = Some(mon_suite_path.clone());
-            }
-
-            let rw_work = req.work_dir.join("extend_rw");
-            let mut rw_cfg = RewriteConfig::new(
-                &req.slot.slot_id,
-                &staged_suite_path,
-                req.store_dir,
-                &rw_work,
-                req.objective,
-            )
-            .module_name(&chosen_module)
-            .max_iterations(req.max_iterations)
-            .enable_optimize(false);
-            if let Some(ref cp) = staged_meta.contract {
-                rw_cfg = rw_cfg.contract_path(cp);
-            }
-            if let Some(ref bp) = staged_meta.binding {
-                rw_cfg = rw_cfg.binding_path(bp);
-            }
-            if let Some(mon_suite) = host_monitored_suite {
-                rw_cfg = rw_cfg.monitor_suite_path(mon_suite);
-            }
-
-            let outcome = SelfRewritingLoop::run_module(req.backend, req.gate, &rw_cfg)
-                .map_err(|e| ExtendError::Rewrite(e.to_string()))?;
-
-            pal::fs::atomic_write(&module_spec.path, &outcome.artifact_bytes)
-                .map_err(|e| ExtendError::Io(format!("failed to update staged module bin: {e}")))?;
-
-            (
-                Some(chosen_module),
-                outcome.artifact_bytes,
-                outcome.artifact_sha256,
-                outcome.iterations_used,
-                Some(mod_artifact_rel),
-            )
-        } else {
-            let scratch_dir = req.work_dir.join("extend_scratch_core");
-            if scratch_dir.exists() {
-                let _ = std::fs::remove_dir_all(&scratch_dir);
-            }
-            let scratch_core = TrustedCore::new(&scratch_dir)
-                .map_err(|e| ExtendError::Io(format!("failed to create scratch core: {e}")))?;
-            scratch_core
-                .register_slot(&req.slot.slot_id)
-                .map_err(|e| ExtendError::Io(format!("failed to register scratch slot: {e}")))?;
-
-            let rw_work = req.work_dir.join("extend_rw");
-            let mut rw_cfg = RewriteConfig::new(
-                &req.slot.slot_id,
-                &staged_suite_path,
-                req.store_dir,
-                &rw_work,
-                req.objective,
-            )
-            .max_iterations(req.max_iterations)
-            .expected_target(req.default_target_triple)
-            .enable_optimize(false);
-            if let Some(ref cp) = staged_meta.contract {
-                rw_cfg = rw_cfg.contract_path(cp);
-            }
-            if let Some(ref bp) = staged_meta.binding {
-                rw_cfg = rw_cfg.binding_path(bp);
-            }
-
-            let RewriteOutcome::Promoted {
-                iterations_used,
-                artifact_path,
-                ..
-            } = SelfRewritingLoop::run(&scratch_core, req.backend, req.gate, &rw_cfg)
-                .map_err(|e| ExtendError::Rewrite(e.to_string()))?;
-
-            let bytes = read_regular_file(&artifact_path)
-                .map_err(|e| ExtendError::Io(format!("failed to read verified artifact: {e}")))?;
-            let sha = sha256_hex(&bytes);
-            let rel_art = match staged_meta.artifact_path {
-                Some(ref dest_art) if ensure_within_dir(&stage_slot, dest_art).is_ok() => {
-                    pal::fs::atomic_write(dest_art, &bytes).map_err(|e| {
-                        ExtendError::Io(format!("failed to stage artifact bytes: {e}"))
-                    })?;
-                    Some(rel_inside(&stage_slot, dest_art)?)
-                }
-                _ => None,
-            };
-            (None, bytes, sha, iterations_used, rel_art)
-        };
-
-    // Gate succeeded! Materialize User Layer (if Seed) and commit atomically.
-    let dest_slot_dir = req.writable_slots_dir.join(dir_name);
-    validate_slot_write(req.seed_dir, req.writable_slots_dir, &dest_slot_dir)
-        .map_err(ExtendError::Overlay)?;
-
-    if req.seed_dir.is_some()
-        && req.slot.origin == SlotOrigin::Seed
-        && !dest_slot_dir.exists()
-    {
-        materialize_slot_cow(
-            src_slot_dir,
-            req.writable_slots_dir,
-            preferred_suite(req.host_pal_id),
-            req.slot.contract_path.as_deref(),
-        )
-        .map_err(ExtendError::Overlay)?;
-    } else if !dest_slot_dir.exists() {
-        std::fs::create_dir_all(req.writable_slots_dir).map_err(|e| {
-            ExtendError::Io(format!(
-                "failed to create writable slots dir '{}': {e}",
-                req.writable_slots_dir.display()
-            ))
-        })?;
-        copy_slot_dir_exclusive(&stage_slot, &dest_slot_dir).map_err(ExtendError::Overlay)?;
-    }
-
-    if let Some(rel) = artifact_rel_dest {
-        modified_rel_paths.push(rel);
-    }
-    let mut seen_rel = BTreeSet::new();
-    for rel in modified_rel_paths {
-        if !seen_rel.insert(rel.clone()) {
-            continue;
-        }
-        let src_file = stage_slot.join(&rel);
-        let dst_file = dest_slot_dir.join(&rel);
-        if let Some(parent) = dst_file.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                ExtendError::Io(format!("failed to create '{}': {e}", parent.display()))
+    if has_module_edits {
+        let monitors: BTreeSet<PathBuf> =
+            builds.iter().filter_map(|b| b.monitor_suite.clone()).collect();
+        let mut contracts = BTreeSet::new();
+        let mut mon_dirs = BTreeSet::new();
+        for mon in &monitors {
+            let mon_meta = parse_suite_metadata(mon)
+                .map_err(|e| ExtendError::Io(format!("failed to parse monitor suite: {e}")))?;
+            let contract = mon_meta.contract.ok_or_else(|| {
+                ExtendError::InvalidProposal(format!(
+                    "monitor suite '{}' has no contract.toml",
+                    mon.display()
+                ))
             })?;
+            contracts.insert(contract);
+            mon_dirs.insert(mon.parent().unwrap_or(&stage_slot).to_path_buf());
         }
-        let data = read_regular_file(&src_file)
-            .map_err(|e| ExtendError::Io(format!("failed to read staged '{}': {e}", src_file.display())))?;
-        pal::fs::atomic_write(&dst_file, &data)
-            .map_err(|e| ExtendError::Io(format!("failed to commit '{}': {e}", dst_file.display())))?;
+        if !spec.module_ensures.is_empty() {
+            added_ensures += append_to_contracts(
+                &stage_slot,
+                contracts,
+                &spec.module_ensures,
+                &mut modified_rel_paths,
+            )?;
+        }
+        for mon_dir in mon_dirs {
+            added_values += append_values_to_matching_suites(
+                &mon_dir,
+                &spec.module_suite_values,
+                &mut modified_rel_paths,
+                &stage_slot,
+            )?;
+        }
     }
+
+    // Synthesize and verify every ISA; the host build goes first and goes live.
+    let mut iterations_used = 0usize;
+    let mut host_artifact: Option<(Vec<u8>, String)> = None;
+    for (idx, build) in builds.iter().enumerate() {
+        let mut rw_cfg = RewriteConfig::new(
+            &req.slot.slot_id,
+            &build.suite,
+            req.store_dir,
+            req.work_dir.join(format!("extend_rw_{idx}")),
+            req.objective,
+        )
+        .max_iterations(req.max_iterations)
+        .expected_target(&build.target)
+        .enable_optimize(false);
+        if let Some(ref m) = module {
+            rw_cfg = rw_cfg.module_name(m);
+        }
+        if let Some(ref cp) = build.meta.contract {
+            rw_cfg = rw_cfg.contract_path(cp);
+        }
+        if let Some(ref bp) = build.meta.binding {
+            rw_cfg = rw_cfg.binding_path(bp);
+        }
+        if let Some(ref mon) = build.monitor_suite {
+            rw_cfg = rw_cfg.monitor_suite_path(mon);
+        }
+
+        let outcome = SelfRewritingLoop::run_module(req.backend, req.gate, &rw_cfg)
+            .map_err(|e| ExtendError::Rewrite(format!("{}: {e}", build.target)))?;
+        pal::fs::atomic_write(&build.artifact_dest, &outcome.artifact_bytes)
+            .map_err(|e| ExtendError::Io(format!("failed to stage verified binary: {e}")))?;
+        modified_rel_paths.push(rel_inside(&stage_slot, &build.artifact_dest)?);
+        iterations_used += outcome.iterations_used;
+        host_artifact.get_or_insert((outcome.artifact_bytes, outcome.artifact_sha256));
+    }
+    let (artifact_bytes, artifact_sha256) =
+        host_artifact.ok_or_else(|| ExtendError::Io("slot has no ISA suites".into()))?;
+
+    let dest_slot_dir =
+        commit_staged_slot(req, src_slot_dir, dir_name, &stage_slot, modified_rel_paths)?;
 
     Ok(ExtendOutcome {
         slot_id: req.slot.slot_id.clone(),
-        module_name: target_module,
+        module_name: module,
         added_ensures,
         added_suite_values: added_values,
         artifact_sha256,

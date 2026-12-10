@@ -292,7 +292,7 @@ pub enum RewriteOutcome {
 /// `mukoz.link/1` multi-module peripheral slot.
 #[derive(Debug, Clone)]
 pub struct ModuleRewriteOutcome {
-    pub module_name: String,
+    pub module_name: Option<String>,
     pub artifact_path: PathBuf,
     pub artifact_bytes: Vec<u8>,
     pub artifact_sha256: String,
@@ -1198,17 +1198,18 @@ impl SelfRewritingLoop {
         })
     }
 
-    /// Runs the autonomous Option B raw-binary repair loop scoped to a single
-    /// `mukoz.link/1` module (`cfg.module_name` MUST be `Some`), returning the
-    /// verified raw module bytes and full [`GateReport`] ready for live
-    /// [`crate::linked::LinkedAssembly::hot_swap_module`] promotion.
+    /// Runs the autonomous Option B raw-binary repair loop without promoting,
+    /// returning the verified raw bytes and full [`GateReport`]. With
+    /// `cfg.module_name = Some(m)` the candidate replaces `mukoz.link/1` module
+    /// `m` (ready for [`crate::linked::LinkedAssembly::hot_swap_module`]); with
+    /// `None` it replaces the suite's standalone artifact (any target ISA).
     ///
     /// Unlike [`SelfRewritingLoop::run`], this method does not promote into a
     /// single-binary [`TrustedCore`] slot; instead, it runs `--fail-fast`
     /// diagnosis (`show --disasm` + `shrink` + caller/callee boundary blame)
     /// followed by full [`VerificationGate::verify_candidate`] (NO `--fail-fast`),
-    /// and verifies that `report.scope.modules` contains `module_name` matching
-    /// the candidate's on-disk SHA-256 before returning.
+    /// and verifies that the reported module (or artifact) digest matches the
+    /// candidate's on-disk SHA-256 before returning.
     pub fn run_module(
         backend: &dyn AgentBackend,
         gate: &VerificationGate,
@@ -1234,12 +1235,7 @@ impl SelfRewritingLoop {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                RewriteError::InvalidConfig(
-                    "module_name must be set for SelfRewritingLoop::run_module".to_string(),
-                )
-            })?
-            .to_string();
+            .map(str::to_string);
 
         std::fs::create_dir_all(&cfg.work_dir).map_err(|e| {
             RewriteError::Io(format!(
@@ -1259,13 +1255,15 @@ impl SelfRewritingLoop {
 
         let mut base_prompt =
             build_option_b_prompt(&cfg.objective, &target_tuple, Some(&specs.metadata));
-        append_module_target_section(
-            &mut base_prompt,
-            &module_name,
-            &target_tuple,
-            Some(&specs.metadata),
-            specs.contract.as_deref(),
-        );
+        if let Some(ref m) = module_name {
+            append_module_target_section(
+                &mut base_prompt,
+                m,
+                &target_tuple,
+                Some(&specs.metadata),
+                specs.contract.as_deref(),
+            );
+        }
 
         let started = Instant::now();
         let mut session_id: Option<String> = None;
@@ -1385,10 +1383,13 @@ impl SelfRewritingLoop {
                         ))
                     })?;
                     let disk_sha = sha256_hex(&disk_bytes);
-                    let reported_mod_digest = module_digest(&report.scope, &module_name)?;
+                    let (field, reported_mod_digest) = match module_name.as_deref() {
+                        Some(m) => ("module", module_digest(&report.scope, m)?),
+                        None => ("artifact", report.scope.artifact_digest.as_str()),
+                    };
                     if !sha256_matches(reported_mod_digest, &disk_sha) {
                         return Err(RewriteError::Gate(GateError::DigestMismatch {
-                            field: "module",
+                            field,
                             expected: reported_mod_digest.to_string(),
                             actual: disk_sha,
                             report: Box::new(report),
@@ -2656,7 +2657,7 @@ mod tests {
     }
 
     #[test]
-    fn run_module_requires_module_name_and_repairs_until_verified() {
+    fn run_module_repairs_until_verified() {
         use crate::agent::{BackendCapabilities, BackendHealth};
         use crate::gate::{DriverCheckOutput, DriverCheckRequest, MukozDriver};
         use std::sync::Mutex;
@@ -2844,24 +2845,19 @@ mod tests {
             seen_modules: Mutex::new(Vec::new()),
         });
 
-        // Missing module_name must fail closed with InvalidConfig.
-        let cfg_missing = RewriteConfig::new(
+        // Scoped module rewrite repairs on turn 2 and verifies module digest.
+        let cfg = RewriteConfig::new(
             "pipeline.double_inc",
             &suite,
             &store_dir,
             &work_dir,
             "Implement transform.apply = x * 2",
         )
-        .expected_target("aarch64/raw/apple-arm64/none");
-        assert!(matches!(
-            SelfRewritingLoop::run_module(&agent, &gate, &cfg_missing),
-            Err(RewriteError::InvalidConfig(_))
-        ));
-
-        // Scoped module rewrite repairs on turn 2 and verifies module digest.
-        let cfg = cfg_missing.module_name("transform").max_iterations(3);
+        .expected_target("aarch64/raw/apple-arm64/none")
+        .module_name("transform")
+        .max_iterations(3);
         let outcome = SelfRewritingLoop::run_module(&agent, &gate, &cfg).expect("run_module ok");
-        assert_eq!(outcome.module_name, "transform");
+        assert_eq!(outcome.module_name.as_deref(), Some("transform"));
         assert_eq!(outcome.iterations_used, 2);
         assert_eq!(outcome.session_id.as_deref(), Some("sess_mod_1"));
         assert_eq!(
