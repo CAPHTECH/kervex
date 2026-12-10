@@ -17,7 +17,7 @@
 //!    `TwinSupervisor::stage_candidate` (running `<candidate> self-test` +
 //!    optional `ssh-keygen` attestation).
 
-use crate::json::{extract_object, parse_json, JsonValue, write_string as write_json_str};
+use crate::json::{extract_objects, parse_json, JsonValue, write_string as write_json_str};
 use crate::agent::{AgentBackend, AgentError, SynthesisRequest, SynthesisResponse};
 use crate::journal::{open_regular, PrivateDir};
 use crate::ledger::{
@@ -81,6 +81,12 @@ mod environment_tests {
         for escape in [r"\uD83D", r"\uDE00", r"\uD83D\u0041", r"\u+041"] {
             assert!(parse(&patch("1", escape)).is_err(), "{escape}");
         }
+        let noisy = r#"I will emit KERVEX_CORE_PATCH: {...} in a moment.
+```json
+{"id":1,"result":{"ok":true}}
+```
+KERVEX_CORE_PATCH: {"summary":"prose placeholder fixed","edits":[{"path":"src/example.rs","find":"old","replace":"new"}]}"#;
+        assert_eq!(parse(noisy).unwrap().unwrap().summary, "prose placeholder fixed");
     }
 
     #[test]
@@ -387,27 +393,37 @@ pub struct CorePatch {
 /// Attempt to parse a structured `KERVEX_CORE_PATCH` from `raw`, returning `None`
 /// if no patch JSON object is present (e.g. raw JSON-RPC protocol frames).
 pub fn try_parse_core_patch(raw: &str) -> Result<Option<CorePatch>, EvolveError> {
-    let Some(json_slice) = extract_object(raw, "KERVEX_CORE_PATCH:") else {
-        return Ok(None);
-    };
-    let val = match parse_json(json_slice, 64) {
-        Ok(v) => v,
-        Err(detail) => {
-            if raw.contains("KERVEX_CORE_PATCH:") {
-                return Err(EvolveError::InvalidPatch(format!(
-                    "malformed KERVEX_CORE_PATCH JSON: {detail}"
-                )));
+    let mut parse_err: Option<String> = None;
+    for json_slice in extract_objects(raw, "KERVEX_CORE_PATCH:") {
+        let val = match parse_json(json_slice, 64) {
+            Ok(v) => v,
+            Err(detail) => {
+                if parse_err.is_none() {
+                    parse_err = Some(detail);
+                }
+                continue;
             }
-            return Ok(None);
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        // Distinguish a real CorePatch object from unrelated JSON-RPC frames (`{"id":1,"result":...}`).
+        if obj.get("edits").is_none() {
+            continue;
         }
-    };
-    let Some(obj) = val.as_object() else {
-        return Ok(None);
-    };
-    // Distinguish a real CorePatch object from unrelated JSON-RPC frames (`{"id":1,"result":...}`).
-    if obj.get("edits").is_none() {
-        return Ok(None);
+        return parse_core_patch_object(obj).map(Some);
     }
+    if let Some(detail) = parse_err {
+        if raw.contains("KERVEX_CORE_PATCH:") {
+            return Err(EvolveError::InvalidPatch(format!(
+                "malformed KERVEX_CORE_PATCH JSON: {detail}"
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn parse_core_patch_object(obj: &BTreeMap<String, JsonValue>) -> Result<CorePatch, EvolveError> {
 
     let summary = obj
         .get("summary")
@@ -463,7 +479,7 @@ pub fn try_parse_core_patch(raw: &str) -> Result<Option<CorePatch>, EvolveError>
         });
     }
 
-    Ok(Some(CorePatch { summary, edits }))
+    Ok(CorePatch { summary, edits })
 }
 
 /// Parse a structured [`CorePatch`] from raw text (failing if absent or invalid).

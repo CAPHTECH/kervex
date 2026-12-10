@@ -441,14 +441,25 @@ impl<'a> Parser<'a> {
     }
 }
 
-pub(crate) fn extract_object<'a>(raw: &'a str, marker: &str) -> Option<&'a str> {
-    if let Some(pos) = raw.find(marker) {
-        let after = &raw[pos + marker.len()..];
-        if let Some(obj) = extract_balanced_json_object(after) {
-            return Some(obj);
+pub(crate) fn extract_objects<'a>(raw: &'a str, marker: &str) -> Vec<&'a str> {
+    fn push_unique<'a>(out: &mut Vec<&'a str>, obj: &'a str) {
+        if !out
+            .iter()
+            .any(|existing| existing.as_ptr() == obj.as_ptr() && existing.len() == obj.len())
+        {
+            out.push(obj);
         }
     }
 
+    let mut out = Vec::new();
+    for (pos, _) in raw.rmatch_indices(marker) {
+        let after = &raw[pos + marker.len()..];
+        if let Some(obj) = extract_balanced_json_object(after) {
+            push_unique(&mut out, obj);
+        }
+    }
+
+    let mut fenced = Vec::new();
     let mut search = raw;
     while let Some(fence_start) = search.find("```") {
         let after = &search[fence_start + 3..];
@@ -463,17 +474,22 @@ pub(crate) fn extract_object<'a>(raw: &'a str, marker: &str) -> Option<&'a str> 
         let inner = body[..fence_end].trim();
         if (lang.is_empty() || lang == "json") && inner.starts_with('{') {
             if let Some(obj) = extract_balanced_json_object(inner) {
-                return Some(obj);
+                fenced.push(obj);
             }
         }
         search = &body[fence_end + 3..];
     }
+    for obj in fenced.into_iter().rev() {
+        push_unique(&mut out, obj);
+    }
 
     let trimmed = raw.trim();
     if trimmed.starts_with('{') {
-        return extract_balanced_json_object(trimmed);
+        if let Some(obj) = extract_balanced_json_object(trimmed) {
+            push_unique(&mut out, obj);
+        }
     }
-    None
+    out
 }
 
 fn extract_balanced_json_object(s: &str) -> Option<&str> {

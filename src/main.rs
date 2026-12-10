@@ -30,7 +30,7 @@ use kervex::gate::{
     parse_suite_metadata, Admission, AttestationRequirement, CliMukozDriver, GateError, GateReport, GateRequest,
     VerificationGate,
 };
-use kervex::journal::{AuditJournal, JournalEvent};
+use kervex::journal::{sha256_hex, AuditJournal, JournalEvent};
 use kervex::ledger::{EvolutionStatus, LedgerStore};
 use kervex::linked::{parse_link_manifest, LinkManifest, LinkedAssembly};
 use kervex::loop_host::{AgentLoopHost, LoopHostConfig, SlotCatalog};
@@ -1011,6 +1011,7 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
 
 fn cmd_start(args: &[String]) -> ExitCode {
     let mut no_supervisor = false;
+    let mut sync_core = false;
     let mut home_opt: Option<PathBuf> = None;
     let mut forwarded: Vec<String> = Vec::with_capacity(args.len());
 
@@ -1019,7 +1020,7 @@ fn cmd_start(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "USAGE: kervex [start] [--no-supervisor] [--home <dir>] [--backend <auto|codex|claude|agy>] [--slots-dir <dir>] [--store <dir>] [--journal <dir>] [--work-dir <dir>] [--source-dir <dir>] [--mukoz <bin>] [--ephemeral] [--optimize] [--auto-load] [--once \"<instruction>\"]\n\
+                    "USAGE: kervex [start] [--no-supervisor] [--sync-core] [--home <dir>] [--backend <auto|codex|claude|agy>] [--slots-dir <dir>] [--store <dir>] [--journal <dir>] [--work-dir <dir>] [--source-dir <dir>] [--mukoz <bin>] [--ephemeral] [--optimize] [--auto-load] [--once \"<instruction>\"]\n\
                      \n\
                      By default, `kervex` locates `kervex-supervisor`, initializes Twin Core A/B state under your Kervex home if needed, and starts the interactive App Seed with crash recovery and live core handoffs enabled."
                 );
@@ -1027,6 +1028,9 @@ fn cmd_start(args: &[String]) -> ExitCode {
             }
             "--no-supervisor" => {
                 no_supervisor = true;
+            }
+            "--sync-core" => {
+                sync_core = true;
             }
             "--home" => {
                 forwarded.push(args[i].clone());
@@ -1058,6 +1062,9 @@ fn cmd_start(args: &[String]) -> ExitCode {
             cmd.arg("start");
             if let Some(ref home) = home_opt {
                 cmd.arg("--home").arg(home);
+            }
+            if sync_core {
+                cmd.arg("--sync-core");
             }
             cmd.arg("--core-bin")
                 .arg(&self_exe)
@@ -1580,12 +1587,20 @@ fn cmd_run(args: &[String]) -> ExitCode {
                     "Kervex App Seed v{} — Verified Self-Growing Kernel (Kernel + Verify + Extend)",
                     env!("CARGO_PKG_VERSION")
                 );
+                let exe_sha = env::current_exe()
+                    .ok()
+                    .and_then(|p| kervex::gate::read_regular_file(&p).ok())
+                    .map(|bytes| {
+                        let hex = sha256_hex(&bytes);
+                        hex[..12.min(hex.len())].to_string()
+                    })
+                    .unwrap_or_else(|| "unknown".to_string());
                 let twin_label = match (
                     env::var(ENV_TWIN_SLOT).ok().filter(|s| !s.is_empty()),
                     env::var(ENV_TWIN_GENERATION).ok().filter(|s| !s.is_empty()),
                 ) {
-                    (Some(slot), Some(gen)) => format!("Slot {slot} (gen {gen})"),
-                    _ => "unsupervised".to_string(),
+                    (Some(slot), Some(gen)) => format!("Slot {slot} (gen {gen}, sha {exe_sha})"),
+                    _ => format!("unsupervised (sha {exe_sha})"),
                 };
                 println!(
                     "  Home: {} | Twin Core: {} | Slots: {}",

@@ -20,7 +20,7 @@ use crate::agent::AgentBackend;
 use crate::gate::{
     parse_suite_metadata, read_regular_file, read_regular_text, SuiteMetadata, VerificationGate,
 };
-use crate::json::{extract_object, parse_json, JsonValue};
+use crate::json::{extract_objects, parse_json, JsonValue};
 use crate::linked::parse_link_manifest;
 use crate::loop_host::{parse_toml_top_level_string, CatalogSlot};
 use crate::overlay::{
@@ -333,11 +333,7 @@ fn merge_suite_values(
     }
 }
 
-/// Parse a `KERVEX_EXTEND: { ... }` (or fenced JSON) extension proposal returned
-/// by an [`AgentBackend`].
-pub fn parse_feature_extension_spec(raw: &str) -> Result<FeatureExtensionSpec, ExtendError> {
-    let slice = extract_object(raw, "KERVEX_EXTEND:")
-        .ok_or_else(|| ExtendError::InvalidProposal("missing KERVEX_EXTEND JSON object".into()))?;
+fn parse_extension_candidate(slice: &str) -> Result<FeatureExtensionSpec, ExtendError> {
     let val = parse_json(slice, 64)
         .map_err(|e| ExtendError::InvalidProposal(format!("malformed KERVEX_EXTEND JSON: {e}")))?;
     let obj = val
@@ -388,6 +384,39 @@ pub fn parse_feature_extension_spec(raw: &str) -> Result<FeatureExtensionSpec, E
     Ok(spec)
 }
 
+fn extension_error_rank(err: &ExtendError) -> u8 {
+    match err {
+        ExtendError::InvalidEnsure(_) | ExtendError::DuplicateEnsureId(_) => 3,
+        ExtendError::EmptyProposal => 2,
+        ExtendError::InvalidProposal(msg) if !msg.starts_with("malformed KERVEX_EXTEND JSON:") => 2,
+        _ => 1,
+    }
+}
+
+/// Parse a `KERVEX_EXTEND: { ... }` (or fenced JSON) extension proposal returned
+/// by an [`AgentBackend`], scanning all candidate blocks so an earlier prose
+/// placeholder does not shadow the actual JSON payload.
+pub fn parse_feature_extension_spec(raw: &str) -> Result<FeatureExtensionSpec, ExtendError> {
+    let candidates = extract_objects(raw, "KERVEX_EXTEND:");
+    let mut best_err: Option<ExtendError> = None;
+    for slice in candidates {
+        match parse_extension_candidate(slice) {
+            Ok(spec) => return Ok(spec),
+            Err(err) => {
+                if best_err
+                    .as_ref()
+                    .is_none_or(|prev| extension_error_rank(&err) > extension_error_rank(prev))
+                {
+                    best_err = Some(err);
+                }
+            }
+        }
+    }
+    Err(best_err.unwrap_or_else(|| {
+        ExtendError::InvalidProposal("missing KERVEX_EXTEND JSON object".into())
+    }))
+}
+
 /// Build an isolated prompt asking an [`AgentBackend`] to propose append-only
 /// contract guarantees and test inputs (`KERVEX_EXTEND: { ... }`) for `goal`.
 pub fn build_extension_proposal_prompt(
@@ -400,7 +429,7 @@ pub fn build_extension_proposal_prompt(
         "Propose a STRICTLY MONOTONIC, APPEND-ONLY feature extension for a Kervex peripheral slot.\n\
          Existing [[ensures]] clauses and suite test vectors MUST NOT be edited or deleted.\n\
          All required contract and suite files are already inlined below; do NOT run tools to scan the repository—emit the KERVEX_EXTEND JSON object directly.\n\
-         Respond with a single KERVEX_EXTEND JSON object containing ONLY new clauses/vectors.\n\n",
+         Output ONLY a single line starting with `KERVEX_EXTEND: ` followed by one valid RFC 8259 JSON object—no prose preamble, no placeholder braces, and no markdown fences.\n\n",
     );
     out.push_str(&format!("Slot: {}\nGoal: {}\n", slot.slot_id, goal));
     if let Some(m) = module_name {
@@ -843,6 +872,14 @@ pub fn execute_slot_extension(
             rw_cfg = rw_cfg.monitor_suite_path(mon);
         }
 
+        eprintln!(
+            "[extend] [{}/{}] synthesizing & verifying {} for '{}' (max {} iter(s))...",
+            idx + 1,
+            builds.len(),
+            build.target,
+            req.slot.slot_id,
+            req.max_iterations
+        );
         let outcome = SelfRewritingLoop::run_module(req.backend, req.gate, &rw_cfg)
             .map_err(|e| ExtendError::Rewrite(format!("{}: {e}", build.target)))?;
         pal::fs::atomic_write(&build.artifact_dest, &outcome.artifact_bytes)

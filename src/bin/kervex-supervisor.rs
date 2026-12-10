@@ -28,7 +28,7 @@ USAGE:
   kervex-supervisor start [--home <dir>] [--state-dir <dir>] [--core-bin <path>]
                           [--boot-timeout-ms <ms>] [--max-handoffs <n>] [--max-restarts <n>]
                           [--no-interactive] [--no-follow-handoff] [--no-auto-recover]
-                          [--] [core-args...]
+                          [--sync-core] [--] [core-args...]
   kervex-supervisor init [--state-dir <dir>] [--core-bin <path>] [--desc <text>]
   kervex-supervisor status [--state-dir <dir>]
   kervex-supervisor stage [--state-dir <dir>] --candidate <path> [--desc <text>]
@@ -97,6 +97,7 @@ fn cmd_start(args: &[String]) -> Result<u8, String> {
     let mut interactive = true;
     let mut follow_handoff = true;
     let mut auto_recover = true;
+    let mut sync_core = false;
     let mut core_args: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -126,6 +127,7 @@ fn cmd_start(args: &[String]) -> Result<u8, String> {
             "--no-interactive" => interactive = false,
             "--no-follow-handoff" => follow_handoff = false,
             "--no-auto-recover" => auto_recover = false,
+            "--sync-core" => sync_core = true,
             "--" => {
                 core_args.extend_from_slice(&args[i + 1..]);
                 break;
@@ -174,14 +176,32 @@ fn cmd_start(args: &[String]) -> Result<u8, String> {
         {
             let current_sha = sha256_hex(&bytes);
             if current_sha != active_rec.sha256 {
-                eprintln!(
-                    "[kervex-supervisor] note: {} differs from active slot {} (gen {}); run `kervex-supervisor stage --state-dir {} --candidate {}` to upgrade.",
-                    core_bin.display(),
-                    active_rec.slot,
-                    active_rec.generation,
-                    state_dir.display(),
-                    core_bin.display(),
-                );
+                let active_short = &active_rec.sha256[..12.min(active_rec.sha256.len())];
+                let current_short = &current_sha[..12.min(current_sha.len())];
+                if sync_core {
+                    let rec = sup
+                        .stage_candidate(
+                            &core_bin,
+                            "sync-core from launcher binary",
+                            &PreflightPolicy::default(),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    eprintln!(
+                        "[kervex-supervisor] staged updated core binary {} (sha {current_short}) into slot {} (gen {}) for A/B promotion.",
+                        core_bin.display(),
+                        rec.slot,
+                        rec.generation,
+                    );
+                } else {
+                    eprintln!(
+                        "[kervex-supervisor] WARNING: {} (sha {current_short}) differs from active Twin slot {} (gen {}, sha {active_short}). Running OLD active slot; pass `kervex --sync-core` or run `kervex-supervisor stage --state-dir {} --candidate {}` to upgrade.",
+                        core_bin.display(),
+                        active_rec.slot,
+                        active_rec.generation,
+                        state_dir.display(),
+                        core_bin.display(),
+                    );
+                }
             }
         }
     }

@@ -2425,3 +2425,213 @@ fn supervised_boot_snapshot_can_write_into_home_slots() {
         .join(suite_name)
         .is_file());
 }
+
+#[test]
+fn supervised_boot_snapshot_executes_extend_cow_and_persists_user_layer() {
+    let tmp = TempDirGuard::new("boot-extend-cow");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let seed_slots = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");
+    let aarch64_bytes =
+        std::fs::read(seed_slots.join("copy_bounded/bindings/macos-aarch64/copy_bounded.bin"))
+            .unwrap();
+    let x86_64_bytes =
+        std::fs::read(seed_slots.join("copy_bounded/bindings/linux-x86_64/copy_bounded.bin"))
+            .unwrap();
+    let to_hex = |bytes: &[u8]| -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    };
+    let (host_hex, other_hex) = if cfg!(target_arch = "aarch64") {
+        (to_hex(&aarch64_bytes), to_hex(&x86_64_bytes))
+    } else {
+        (to_hex(&x86_64_bytes), to_hex(&aarch64_bytes))
+    };
+
+    // Mock `claude` CLI: emit a noisy placeholder first on proposal turn (testing P0 recovery)
+    // and emit verified copy_bounded machine code hex for both ISAs on rewrite turns.
+    let counter_file = tmp.path().join("claude_call_count");
+    let mock_claude = write_exec_script(
+        tmp.path(),
+        "mock-claude",
+        &format!(
+            r#"#!/bin/sh
+cat > /dev/null
+n=0
+if [ -f "{counter}" ]; then
+  n=$(cat "{counter}")
+fi
+n=$((n + 1))
+printf '%s' "$n" > "{counter}"
+if [ "$n" = "1" ]; then
+  cat <<'EOF'
+{{"type":"result","subtype":"success","is_error":false,"session_id":"mock-s1","result":"I will emit KERVEX_EXTEND: {{...}} cleanly.\nKERVEX_EXTEND: {{\"ensures\":[{{\"id\":\"smoke_prop\",\"expr\":\"true\"}}],\"suite_values\":{{\"src\":[\"4142\"]}}}}"}}
+EOF
+elif [ "$n" = "2" ]; then
+  printf '{{"type":"result","subtype":"success","is_error":false,"result":"KERVEX_ARTIFACT_HEX: {host_hex}"}}\n'
+else
+  printf '{{"type":"result","subtype":"success","is_error":false,"result":"KERVEX_ARTIFACT_HEX: {other_hex}"}}\n'
+fi
+"#,
+            counter = counter_file.display(),
+            host_hex = host_hex,
+            other_hex = other_hex,
+        ),
+    );
+
+    // Mock `mukoz` CLI matching CliMukozDriver (`api_version: "mukoz/1"`).
+    let mock_mukoz = write_exec_script(
+        tmp.path(),
+        "mock-mukoz",
+        r#"#!/bin/sh
+cmd="$1"
+shift
+if [ "$cmd" = "platform" ]; then
+  sub="$1"
+  if [ "$sub" = "probe" ]; then
+    printf '{"api_version":"mukoz/1","ok":true,"data":{"host":"mock"}}\n'
+    exit 0
+  fi
+  if [ "$sub" = "qualify" ]; then
+    printf '{"api_version":"mukoz/1","ok":true,"data":{"isa":"mock","passed":true}}\n'
+    exit 0
+  fi
+fi
+if [ "$cmd" = "check" ]; then
+  suite="$1"
+  shift
+  art=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --artifact) art="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  target="aarch64/raw/apple-arm64/none"
+  case "$suite" in
+    *x86_64*) target="x86_64/raw/sysv-x86_64/none" ;;
+  esac
+  if command -v shasum >/dev/null 2>&1; then
+    digest=$(shasum -a 256 "$art" | awk '{print $1}')
+  else
+    digest=$(sha256sum "$art" | awk '{print $1}')
+  fi
+  bytes=$(wc -c < "$art" | tr -d ' ')
+  cd="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  bd="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  sd="cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  printf '{"api_version":"mukoz/1","ok":true,"data":{"run_id":"mock-sup-extend","assessment":{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"reasons":[],"limitations":[],"scope":{"contract":"slot.copy_bounded","binding":"slot.copy_bounded@host","contract_digest":"%s","binding_digest":"%s","suite_digest":"%s","evaluator":"emulated","target":"%s","artifact":{"path":"%s","digest":"%s","bytes":%s},"cases_planned":64,"cases_completed":64,"cases_failed":0,"cases_skipped":0}},"findings":[]}}\n' \
+    "$cd" "$bd" "$sd" "$target" "$art" "$digest" "$bytes"
+  exit 0
+fi
+exit 2
+"#,
+    );
+
+    let supervisor_bin = PathBuf::from(env!("CARGO_BIN_EXE_kervex-supervisor"));
+    let kervex_bin = PathBuf::from(env!("CARGO_BIN_EXE_kervex"));
+    let out = Command::new(&supervisor_bin)
+        .env("KERVEX_CLAUDE_BIN", &mock_claude)
+        .args([
+            "start",
+            "--no-interactive",
+            "--home",
+            home.to_str().unwrap(),
+            "--core-bin",
+            kervex_bin.to_str().unwrap(),
+            "--",
+            "--slots-dir",
+            seed_slots.to_str().unwrap(),
+            "--backend",
+            "claude",
+            "--mukoz",
+            mock_mukoz.to_str().unwrap(),
+            "--once",
+            "/extend slot.copy_bounded append smoke_prop",
+        ])
+        .output_guarded()
+        .expect("run supervised /extend");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "supervised /extend failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status
+    );
+    assert!(stdout.contains("[EXTENDED]"), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        home.join("slots/copy_bounded/.kervex-origin.json").is_file(),
+        "CoW provenance missing"
+    );
+    let extended_contract = std::fs::read_to_string(home.join("slots/copy_bounded/contract.toml")).unwrap();
+    assert!(extended_contract.contains("smoke_prop"), "{extended_contract}");
+}
+
+#[test]
+fn supervisor_start_sync_core_stages_and_promotes_newer_binary() {
+    let tmp = TempDirGuard::new("sync-core");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let v1 = make_healthy_core_script(tmp.path(), "core_v1.sh", "v1");
+    let v2 = make_healthy_core_script(tmp.path(), "core_v2.sh", "v2");
+    let supervisor_bin = PathBuf::from(env!("CARGO_BIN_EXE_kervex-supervisor"));
+
+    // Boot 1 initializes Slot A = v1.
+    let out1 = Command::new(&supervisor_bin)
+        .args([
+            "start",
+            "--no-interactive",
+            "--home",
+            home.to_str().unwrap(),
+            "--core-bin",
+            v1.to_str().unwrap(),
+            "--",
+            "boot1",
+        ])
+        .output_guarded()
+        .expect("boot 1");
+    assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
+
+    // Boot 2 without --sync-core warns and keeps v1 active.
+    let out2 = Command::new(&supervisor_bin)
+        .args([
+            "start",
+            "--no-interactive",
+            "--home",
+            home.to_str().unwrap(),
+            "--core-bin",
+            v2.to_str().unwrap(),
+            "--",
+            "boot2",
+        ])
+        .output_guarded()
+        .expect("boot 2");
+    assert!(out2.status.success());
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(stderr2.contains("WARNING:"), "expected stale warning: {stderr2}");
+    assert!(stderr2.contains("--sync-core"), "expected --sync-core hint: {stderr2}");
+    assert!(stdout2.contains("label=v1"), "must keep v1 without --sync-core: {stdout2}");
+
+    // Boot 3 with --sync-core stages v2 into Slot B and promotes it cleanly.
+    let out3 = Command::new(&supervisor_bin)
+        .args([
+            "start",
+            "--no-interactive",
+            "--home",
+            home.to_str().unwrap(),
+            "--core-bin",
+            v2.to_str().unwrap(),
+            "--sync-core",
+            "--",
+            "boot3",
+        ])
+        .output_guarded()
+        .expect("boot 3");
+    assert!(out3.status.success(), "{}", String::from_utf8_lossy(&out3.stderr));
+    let stdout3 = String::from_utf8_lossy(&out3.stdout);
+    assert!(stdout3.contains("label=v2"), "expected v2 after --sync-core: {stdout3}");
+
+    let sup = TwinSupervisor::open(home.join("twin")).unwrap();
+    assert_eq!(sup.status().active_slot, CoreSlot::B);
+    assert_eq!(sup.status().total_promotions, 1);
+}

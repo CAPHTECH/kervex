@@ -135,7 +135,13 @@ impl MukozDriver for MockShaDriver {
         let path_str = art_path.display().to_string();
         let sha = sha256_hex(&bytes);
         let len = bytes.len();
-        let target = pal::target_info().mukoz_routine_target;
+        let target = if req.suite.to_string_lossy().contains("x86_64") {
+            "x86_64/raw/sysv-x86_64/none"
+        } else if req.suite.to_string_lossy().contains("aarch64") {
+            "aarch64/raw/apple-arm64/none"
+        } else {
+            pal::target_info().mukoz_routine_target
+        };
         let cd = sha256_hex(b"mock-contract");
         let bd = sha256_hex(b"mock-binding");
         let sd = sha256_hex(b"mock-suite");
@@ -718,5 +724,206 @@ fn live_mukoz_tty_line_editor_verifies_both_isas_and_extends_ctrl_k_live() {
     assert_eq!(
         sha256_hex(&std::fs::read(seed_slots.join("tty_line_editor/contract.toml")).unwrap()),
         seed_root_contract_sha
+    );
+}
+
+#[test]
+fn chaos_extension_spec_parser_recovers_past_placeholders_and_noise() {
+    let prose_then_valid = r#"Sure, I'll respond with KERVEX_EXTEND: {...} using the schema below.
+```json
+{"not_valid_extend_payload": true}
+```
+KERVEX_EXTEND: {"module":"cursor","module_ensures":[{"id":"op_kill_to_end","expr":"true"}],"module_suite_values":{"op":["9"]}}"#;
+    let parsed = parse_feature_extension_spec(prose_then_valid)
+        .expect("must skip prose placeholder and pick valid KERVEX_EXTEND");
+    assert_eq!(parsed.module_name.as_deref(), Some("cursor"));
+    assert_eq!(parsed.module_ensures.len(), 1);
+    assert_eq!(parsed.module_ensures[0].id, "op_kill_to_end");
+
+    let fenced_second = "```json\n{bad json\n```\n```json\n{\"module\":\"cursor\",\"ensures\":[{\"id\":\"op_new\",\"expr\":\"true\"}]}\n```";
+    let parsed_fence = parse_feature_extension_spec(fenced_second)
+        .expect("must recover valid later fenced JSON block");
+    assert_eq!(parsed_fence.module_ensures[0].id, "op_new");
+
+    let placeholder_only = "See KERVEX_EXTEND: {...} for details.";
+    assert!(matches!(
+        parse_feature_extension_spec(placeholder_only),
+        Err(ExtendError::InvalidProposal(ref m)) if m.contains("malformed KERVEX_EXTEND JSON")
+    ));
+}
+
+type ScriptedTurnQueue = Arc<Mutex<Vec<(Option<String>, String)>>>;
+
+struct RecordingExtendBackend {
+    responses: ScriptedTurnQueue,
+    seen_requests: Arc<Mutex<Vec<SynthesisRequest>>>,
+}
+
+impl AgentBackend for RecordingExtendBackend {
+    fn kind(&self) -> BackendKind {
+        BackendKind::CodexAppServer
+    }
+
+    fn name(&self) -> &'static str {
+        "recording-extend"
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            supports_streaming: false,
+            supports_sessions: true,
+            protocol: "mock".to_string(),
+        }
+    }
+
+    fn probe(&self) -> BackendHealth {
+        BackendHealth {
+            available: true,
+            binary_path: None,
+            detail: "mock".to_string(),
+        }
+    }
+
+    fn synthesize(&self, req: &SynthesisRequest) -> Result<SynthesisResponse, AgentError> {
+        self.seen_requests.lock().unwrap().push(req.clone());
+        let mut q = self.responses.lock().unwrap();
+        let (sid, text) = if q.is_empty() {
+            (None, "empty".to_string())
+        } else {
+            q.remove(0)
+        };
+        Ok(SynthesisResponse {
+            backend_kind: BackendKind::CodexAppServer,
+            session_id: sid,
+            proposed_summary: text.clone(),
+            artifact_bytes: None,
+            artifact_path: None,
+            raw_output: text,
+            metadata: BTreeMap::new(),
+        })
+    }
+}
+
+#[test]
+fn offline_extend_retries_malformed_proposal_and_records_failure_trace() {
+    let dir = TempDirGuard::new("extend-retry-trace");
+    let work_ok = dir.path().join("work_ok");
+    let user_ok = dir.path().join("user_ok");
+    std::fs::create_dir_all(&user_ok).unwrap();
+
+    // Case A: proposal fails turn 1 with `{...}` placeholder, recovers on turn 2 with prior_feedback.
+    let to_hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+    let aarch64_bytes =
+        std::fs::read(repo_root().join("slots/copy_bounded/bindings/macos-aarch64/copy_bounded.bin"))
+            .unwrap();
+    let x86_64_bytes =
+        std::fs::read(repo_root().join("slots/copy_bounded/bindings/linux-x86_64/copy_bounded.bin"))
+            .unwrap();
+    let (host_hex, other_hex) = if cfg!(target_arch = "aarch64") {
+        (to_hex(&aarch64_bytes), to_hex(&x86_64_bytes))
+    } else {
+        (to_hex(&x86_64_bytes), to_hex(&aarch64_bytes))
+    };
+    let valid_spec = r#"KERVEX_EXTEND: {"ensures":[{"id":"retry_prop","expr":"true"}],"suite_values":{"src":["4142"]}}"#.to_string();
+    let seen_a = Arc::new(Mutex::new(Vec::new()));
+    let backend_a = RecordingExtendBackend {
+        responses: Arc::new(Mutex::new(vec![
+            (Some("sess_retry_1".into()), "KERVEX_EXTEND: {...}".into()),
+            (Some("sess_retry_1".into()), valid_spec),
+            (None, format!("KERVEX_ARTIFACT_HEX: {host_hex}")),
+            (None, format!("KERVEX_ARTIFACT_HEX: {other_hex}")),
+        ])),
+        seen_requests: Arc::clone(&seen_a),
+    };
+    let core_a = TrustedCore::with_backend(dir.path().join("state_ok"), Box::new(backend_a)).unwrap();
+    let mut host_a = AgentLoopHost::new(
+        core_a,
+        VerificationGate::from_driver(MockShaDriver),
+        LoopHostConfig::new(&user_ok, dir.path().join("store_ok"), &work_ok)
+            .with_seed_slots(Some(repo_root().join("slots")))
+            .user_slots_dir(&user_ok),
+    )
+    .expect("init host A");
+    let rep_a = host_a.handle_line("/extend slot.copy_bounded add retry_prop");
+    assert!(rep_a.ok, "retry should recover proposal failure: {rep_a:?}");
+    let reqs_a = seen_a.lock().unwrap();
+    assert_eq!(reqs_a.len(), 4);
+    assert_eq!(reqs_a[1].session_id.as_deref(), Some("sess_retry_1"));
+    assert!(
+        reqs_a[1]
+            .prior_feedback
+            .as_deref()
+            .is_some_and(|f| f.contains("malformed KERVEX_EXTEND JSON")),
+        "turn 2 must carry exact KERVEX_EXTEND parse feedback: {:?}",
+        reqs_a[1].prior_feedback
+    );
+
+    // Case B: persistent malformed proposals exhaust 3 attempts and persist last_failure.log.
+    let work_fail = dir.path().join("work_fail");
+    let user_fail = dir.path().join("user_fail");
+    std::fs::create_dir_all(&user_fail).unwrap();
+    let seen_b = Arc::new(Mutex::new(Vec::new()));
+    let backend_b = RecordingExtendBackend {
+        responses: Arc::new(Mutex::new(vec![
+            (Some("s1".into()), "KERVEX_EXTEND: {...}".into()),
+            (Some("s1".into()), "still broken 2".into()),
+            (Some("s1".into()), "KERVEX_EXTEND: {bad3}".into()),
+        ])),
+        seen_requests: Arc::clone(&seen_b),
+    };
+    let core_b = TrustedCore::with_backend(dir.path().join("state_fail"), Box::new(backend_b)).unwrap();
+    let mut host_b = AgentLoopHost::new(
+        core_b,
+        VerificationGate::from_driver(MockShaDriver),
+        LoopHostConfig::new(&user_fail, dir.path().join("store_fail"), &work_fail)
+            .with_seed_slots(Some(repo_root().join("slots")))
+            .user_slots_dir(&user_fail),
+    )
+    .expect("init host B");
+    let rep_b = host_b.handle_line("/extend tty.line_editor --module cursor add Ctrl-K");
+    assert!(!rep_b.ok);
+    assert_eq!(seen_b.lock().unwrap().len(), 3, "must attempt exactly 3 times");
+    assert!(rep_b.output.contains("last_failure.log"), "{}", rep_b.output);
+    let trace_body = std::fs::read_to_string(work_fail.join("last_failure.log"))
+        .expect("last_failure.log must be written");
+    assert!(trace_body.contains("phase: extend.propose"), "{trace_body}");
+    assert!(trace_body.contains("KERVEX_EXTEND: {bad3}"), "{trace_body}");
+}
+
+#[test]
+#[ignore = "requires live AI backend + mukoz; run with KERVEX_LIVE_AGENT=1 cargo test --test feature_growth live_agent_extend_smoke -- --ignored --nocapture"]
+fn live_agent_extend_smoke() {
+    if std::env::var("KERVEX_LIVE_AGENT").as_deref() != Ok("1") {
+        return;
+    }
+    let mukoz = find_live_mukoz_bin().expect("live mukoz binary required");
+    let dir = TempDirGuard::new("live-agent-smoke");
+    let backend = std::env::var("KERVEX_LIVE_BACKEND").unwrap_or_else(|_| "auto".to_string());
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_kervex"));
+    let out = std::process::Command::new(&bin)
+        .current_dir(repo_root())
+        .args([
+            "extend",
+            "--slot",
+            "tty.line_editor",
+            "--module",
+            "cursor",
+            "--goal",
+            "Add op=9 Ctrl-K kill-to-end",
+            "--home",
+            dir.path().to_str().unwrap(),
+            "--backend",
+            &backend,
+            "--mukoz",
+            mukoz.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn kervex extend");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("[EXTENDED]"),
+        "live extend smoke failed (status={}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status
     );
 }

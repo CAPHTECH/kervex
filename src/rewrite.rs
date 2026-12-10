@@ -945,6 +945,14 @@ impl SelfRewritingLoop {
 
             let remaining_ms = remaining_budget_ms(started, cfg.total_timeout_ms);
             let turn_timeout = cfg.per_turn_timeout_ms.min(remaining_ms).max(1);
+            eprintln!(
+                "[rewrite] {} ({}) iter {iter}/{}: invoking {} (timeout {}s)...",
+                cfg.slot_id,
+                target_tuple,
+                cfg.max_iterations,
+                backend.name(),
+                turn_timeout / 1000
+            );
 
             let mut synth_req = SynthesisRequest::new(&cfg.slot_id, &target_tuple, &base_prompt);
             synth_req.prior_feedback = prior_feedback.clone();
@@ -1281,6 +1289,14 @@ impl SelfRewritingLoop {
 
             let remaining_ms = remaining_budget_ms(started, cfg.total_timeout_ms);
             let turn_timeout = cfg.per_turn_timeout_ms.min(remaining_ms).max(1);
+            eprintln!(
+                "[rewrite] {} ({}) iter {iter}/{}: invoking {} (timeout {}s)...",
+                cfg.slot_id,
+                target_tuple,
+                cfg.max_iterations,
+                backend.name(),
+                turn_timeout / 1000
+            );
 
             let mut synth_req = SynthesisRequest::new(&cfg.slot_id, &target_tuple, &base_prompt);
             synth_req.prior_feedback = prior_feedback.clone();

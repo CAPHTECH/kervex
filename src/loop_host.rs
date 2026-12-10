@@ -14,7 +14,7 @@
 //!   retries only after an actual rollback and successful regression capture.
 //!   Both repairs use `SelfRewritingLoop` and the `mukoz` verification gate.
 
-use crate::json::{extract_object, parse_json, JsonValue};
+use crate::json::{extract_objects, parse_json, JsonValue};
 use crate::agent::proc_util::decode_hex as decode_hex_bytes;
 use crate::agent::SynthesisRequest;
 use crate::audit::{BundleImportRequest, BundleImportVerify};
@@ -380,9 +380,15 @@ pub enum LoopAction {
 /// **only** when a valid `KERVEX_ACTION` / JSON action object is recognized.
 /// Non-action JSON objects (such as raw JSON-RPC protocol frames) return `None`.
 pub fn try_parse_loop_action(raw: &str) -> Option<LoopAction> {
-    let json_slice = extract_object(raw, "KERVEX_ACTION:")?;
-    let val = parse_json(json_slice, 64).ok()?;
-    interpret_action_value(&val)
+    for json_slice in extract_objects(raw, "KERVEX_ACTION:") {
+        if let Some(action) = parse_json(json_slice, 64)
+            .ok()
+            .and_then(|val| interpret_action_value(&val))
+        {
+            return Some(action);
+        }
+    }
+    None
 }
 
 /// Fail-closed parser extracting a structured [`LoopAction`] from agent output.
@@ -1286,9 +1292,19 @@ impl AgentLoopHost {
         let resp = match self.core.agent().synthesize(&req) {
             Ok(r) => r,
             Err(err) => {
+                let err_msg = format!("Agent backend error: {err}");
+                let trace = write_failure_trace(
+                    &self.config.work_dir,
+                    "loop.planner",
+                    "loop.planner",
+                    self.core.agent().name(),
+                    &err_msg,
+                    "",
+                    "",
+                );
                 return LoopTurnReport::err(
                     "planner_error",
-                    format!("Agent backend error: {err}"),
+                    format_denied_with_trace(err_msg, "", trace.as_deref()),
                 );
             }
         };
@@ -2142,7 +2158,17 @@ impl AgentLoopHost {
             if let Some(s) = self.catalog.get_mut(slot_id) {
                 s.stats.last_error = Some(err.to_string());
             }
-            format!("[DENIED] {err}")
+            let err_msg = format!("[DENIED] {err}");
+            let trace = write_failure_trace(
+                &self.config.work_dir,
+                "extend.execute",
+                slot_id,
+                self.core.agent().name(),
+                &err_msg,
+                "",
+                "",
+            );
+            format_denied_with_trace(err_msg, "", trace.as_deref())
         })?;
         // From here on the extension is on disk; failures only affect the live session.
         let not_live = |e: String| {
@@ -2226,6 +2252,7 @@ impl AgentLoopHost {
             None
         };
 
+        const MAX_EXTEND_PROPOSAL_ATTEMPTS: usize = 3;
         let prompt = crate::extend::build_extension_proposal_prompt(
             &slot_info,
             resolved_module.as_deref(),
@@ -2238,19 +2265,92 @@ impl AgentLoopHost {
         );
         req.timeout_ms = self.config.planner_timeout_ms;
 
-        let resp = match self.core.agent().synthesize(&req) {
-            Ok(r) => r,
-            Err(err) => {
-                return LoopTurnReport::err("extend", format!("[DENIED] Agent error: {err}"));
-            }
-        };
+        let mut last_resp_summary = String::new();
+        let mut last_resp_raw = String::new();
+        let mut parsed_spec = None;
+        let mut last_err = None;
+        let backend_name = self.core.agent().name().to_string();
 
-        let mut spec = match crate::extend::parse_feature_extension_spec(&resp.proposed_summary)
-            .or_else(|_| crate::extend::parse_feature_extension_spec(&resp.raw_output))
-        {
-            Ok(s) => s,
-            Err(err) => {
-                return LoopTurnReport::err("extend", format!("[DENIED] {err}"));
+        for attempt in 1..=MAX_EXTEND_PROPOSAL_ATTEMPTS {
+            eprintln!(
+                "[extend] proposing contract/suite extension for '{slot_id}' via {backend_name} (attempt {attempt}/{MAX_EXTEND_PROPOSAL_ATTEMPTS})..."
+            );
+            let resp = match self.core.agent().synthesize(&req) {
+                Ok(r) => r,
+                Err(err) => {
+                    let err_msg = format!("[DENIED] Agent error: {err}");
+                    let trace = write_failure_trace(
+                        &self.config.work_dir,
+                        "extend.propose",
+                        slot_id,
+                        &backend_name,
+                        &err_msg,
+                        &last_resp_summary,
+                        &last_resp_raw,
+                    );
+                    return LoopTurnReport::err(
+                        "extend",
+                        format_denied_with_trace(err_msg, "", trace.as_deref()),
+                    );
+                }
+            };
+            if let Some(ref sid) = resp.session_id {
+                if !sid.is_empty() {
+                    req.session_id = Some(sid.clone());
+                }
+            }
+            last_resp_summary = resp.proposed_summary.clone();
+            last_resp_raw = resp.raw_output.clone();
+
+            match parse_extend_spec_from_response(&resp) {
+                Ok(spec) => {
+                    parsed_spec = Some(spec);
+                    break;
+                }
+                Err(err) => {
+                    let retryable = matches!(
+                        err,
+                        crate::extend::ExtendError::InvalidProposal(_)
+                            | crate::extend::ExtendError::EmptyProposal
+                    );
+                    if retryable && attempt < MAX_EXTEND_PROPOSAL_ATTEMPTS {
+                        req.prior_feedback = Some(format!(
+                            "Your previous response failed KERVEX_EXTEND parsing ({err}). Do NOT write prose or placeholder braces; output ONLY a single line starting with `KERVEX_EXTEND: ` followed by one valid RFC 8259 JSON object."
+                        ));
+                    }
+                    last_err = Some(err);
+                    if !retryable {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut spec = match parsed_spec {
+            Some(s) => s,
+            None => {
+                let err_msg = match last_err {
+                    Some(err) => format!("[DENIED] {err}"),
+                    None => "[DENIED] extension proposal produced no specification".to_string(),
+                };
+                let trace = write_failure_trace(
+                    &self.config.work_dir,
+                    "extend.propose",
+                    slot_id,
+                    &backend_name,
+                    &err_msg,
+                    &last_resp_summary,
+                    &last_resp_raw,
+                );
+                let excerpt_src = if !last_resp_summary.trim().is_empty() {
+                    last_resp_summary.as_str()
+                } else {
+                    last_resp_raw.as_str()
+                };
+                return LoopTurnReport::err(
+                    "extend",
+                    format_denied_with_trace(err_msg, excerpt_src, trace.as_deref()),
+                );
             }
         };
         match (requested_module, spec.module_name.as_deref()) {
@@ -2701,6 +2801,67 @@ fn truncate_preview(s: &str, max_chars: usize) -> String {
         out.push_str("...");
         out
     }
+}
+
+fn parse_extend_spec_from_response(
+    resp: &crate::agent::SynthesisResponse,
+) -> Result<crate::extend::FeatureExtensionSpec, crate::extend::ExtendError> {
+    if resp.proposed_summary.trim().is_empty() {
+        return crate::extend::parse_feature_extension_spec(&resp.raw_output);
+    }
+    match crate::extend::parse_feature_extension_spec(&resp.proposed_summary) {
+        Ok(spec) => Ok(spec),
+        Err(crate::extend::ExtendError::InvalidProposal(ref msg))
+            if msg == "missing KERVEX_EXTEND JSON object" && !resp.raw_output.trim().is_empty() =>
+        {
+            crate::extend::parse_feature_extension_spec(&resp.raw_output)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn write_failure_trace(
+    work_dir: &Path,
+    phase: &str,
+    slot_id: &str,
+    backend: &str,
+    error: &str,
+    summary: &str,
+    raw_output: &str,
+) -> Option<PathBuf> {
+    std::fs::create_dir_all(work_dir).ok()?;
+    let path = work_dir.join("last_failure.log");
+    let mut body = format!(
+        "phase: {phase}\nslot: {slot_id}\nbackend: {backend}\nerror: {}\n",
+        sanitize_untrusted_text(error, 1024)
+    );
+    if !summary.trim().is_empty() {
+        body.push_str("\n[proposed_summary]\n");
+        body.push_str(&sanitize_untrusted_text(summary, 4096));
+        body.push('\n');
+    }
+    if !raw_output.trim().is_empty() {
+        body.push_str("\n[raw_output]\n");
+        body.push_str(&sanitize_untrusted_text(raw_output, 4096));
+        body.push('\n');
+    }
+    crate::pal::fs::atomic_write(&path, body.as_bytes()).ok()?;
+    Some(path)
+}
+
+fn format_denied_with_trace(
+    mut err_msg: String,
+    response_excerpt_src: &str,
+    trace_path: Option<&Path>,
+) -> String {
+    let excerpt = sanitize_untrusted_text(response_excerpt_src.trim(), 160);
+    if !excerpt.is_empty() {
+        err_msg.push_str(&format!(" | response: {excerpt}"));
+    }
+    if let Some(path) = trace_path {
+        err_msg.push_str(&format!(" (details saved to {})", path.display()));
+    }
+    err_msg
 }
 
 fn binding_declares_regions(binding_path: &Path) -> bool {
@@ -3711,5 +3872,9 @@ mod tests {
             parse_loop_action("Just plain conversational text."),
             LoopAction::Respond { ref message } if message == "Just plain conversational text."
         ));
+
+        let noisy_action = "I will return KERVEX_ACTION: {...} shortly.\n\
+            KERVEX_ACTION: {\"action\":\"status\"}";
+        assert_eq!(try_parse_loop_action(noisy_action), Some(LoopAction::Status));
     }
 }
