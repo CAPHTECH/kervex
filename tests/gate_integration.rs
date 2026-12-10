@@ -570,6 +570,37 @@ fn admission_rejects_excluded_or_limited_regressions() {
 }
 
 #[test]
+fn admission_rejects_skipped_cases() {
+    let dir = TempDirGuard::new("skipped-cases");
+    let artifact = dir.path().join("candidate.bin");
+    let bytes = b"fixture";
+    std::fs::write(&artifact, bytes).unwrap();
+    let req = GateRequest::new(dir.path().join("suite.toml"), dir.path()).artifact(&artifact);
+    let accept = |limitations: &[&str]| {
+        mock_check_data_json(
+            "ACCEPT_WITHIN_SCOPE",
+            &artifact,
+            &sha256_hex(bytes),
+            pal::target_info().mukoz_routine_target,
+            &[],
+            &[],
+            limitations,
+        )
+    };
+    let skipped = accept(&[]).replace("\"cases_skipped\":0", "\"cases_skipped\":3");
+    assert!(skipped.contains("\"cases_skipped\":3"));
+    for data in [skipped, accept(&["fail_fast_skipped_5_cases"])] {
+        let gate = VerificationGate::from_driver(MockDriver::from_data_json(0, data));
+        assert!(matches!(
+            gate.verify_candidate(&req),
+            Err(GateError::FailFastDisallowedForAdmission)
+        ));
+    }
+    let gate = VerificationGate::from_driver(MockDriver::from_data_json(0, accept(&[])));
+    assert!(gate.verify_candidate(&req).is_ok(), "control must admit");
+}
+
+#[test]
 fn offline_real_ssh_keygen_attestation_passes_and_detects_tamper() {
     let dir = TempDirGuard::new("offline-attest");
     let state_dir = dir.path().join("state");
@@ -752,12 +783,7 @@ fn host_suite_name() -> &'static str {
 
 #[test]
 fn live_mukoz_copy_bounded_e2e_promote_deny_and_diagnose() {
-    let Some(mukoz_bin) = find_live_mukoz_bin() else {
-        eprintln!(
-            "[skip] live mukoz binary not accessible in this environment; skipping live copy_bounded E2E test"
-        );
-        return;
-    };
+    let mukoz_bin = find_live_mukoz_bin().expect("live mukoz binary required; set MUKOZ_BIN");
     let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let slot_dir = workspace.join("slots/copy_bounded");
     let suite = slot_dir.join(host_suite_name());
@@ -888,12 +914,7 @@ fn live_mukoz_copy_bounded_e2e_promote_deny_and_diagnose() {
 
 #[test]
 fn live_mukoz_slot_surgery_e2e_promote_and_slot_mismatch() {
-    let Some(mukoz_bin) = find_live_mukoz_bin() else {
-        eprintln!(
-            "[skip] live mukoz binary not accessible in this environment; skipping live slot_surgery E2E test"
-        );
-        return;
-    };
+    let mukoz_bin = find_live_mukoz_bin().expect("live mukoz binary required; set MUKOZ_BIN");
     let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let slot_dir = workspace.join("slots/slot_surgery");
     let suite = slot_dir.join(host_suite_name());

@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 
-pub(crate) const GATE_DEPTH: usize = usize::MAX;
+/// Bounded so hostile nesting fails closed instead of overflowing the recursive parser.
+pub(crate) const GATE_DEPTH: usize = 128;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum JsonValue {
