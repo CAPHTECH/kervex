@@ -7,7 +7,7 @@ Kervex's **Verified Self-Growing App Seed** crystallizes peripheral capabilities
 However, growing or upgrading the **Seed Core process itself** (`kervex`) introduces two distinct challenges that in-process slot swaps cannot solve:
 
 1. **Brick Resilience (A/B Core Handoff):** If a candidate Core binary crashes at startup, panics during initialization, deadlocks before serving traffic, or fails integrity checks, an in-place replacement leaves the agent dead. Maintaining two symmetric Core slots (**Core Slot A** and **Core Slot B**) lets a standby candidate boot and prove readiness while the previously committed slot remains untouched on disk for immediate deterministic fallback.
-2. **The Verification-Gutting Threat ("Trusting Trust" / Checker Independence):** If Core A and Core B could directly rewrite and promote each other with no immutable layer beneath them, a compromised or buggy Core B could strip out the `mukoz` Verification Gate, weaken `pal_trap` containment, or disable rollback before writing Core A'. Separating a **minimal, agent-immutable Micro-Supervisor (`kervex-supervisor`)** below both Core slots preserves an uncorruptible trust root that enforces preflight checks, cryptographic attestation, TOCTOU SHA-256 verification, boot watchdogs, and automatic rollback.
+2. **Checker Independence:** A separately installed `kervex-supervisor` enforces preflight checks, optional cryptographic attestation, verified execution snapshots, startup readiness deadlines, and rollback independently of the running Core. Core evolution rebuilds only `kervex`, not the installed supervisor. The operator must protect that supervisor and its trusted directories using host permissions; source-edit restrictions and environment redirection are not a security sandbox for malicious same-UID native code.
 
 ---
 
@@ -32,12 +32,12 @@ However, growing or upgrading the **Seed Core process itself** (`kervex`) introd
                     v                                       ^
 ===========================================================================
  Layer 0.5: Immutable Micro-Supervisor (`kervex-supervisor`)
-   - Tiny, zero-LLM, zero-external-dep, agent-immutable supervisor binary
-   - Owns ONLY:
+    - Separate executable linking the kervex library (no external crates today)
+    - Coordinates:
        * Atomic A/B manifest (<state_dir>/twin_state.json)
-       * Append-only audit log (<state_dir>/twin_journal.jsonl)
+        * Advisory JSONL event log (<state_dir>/twin_journal.jsonl)
        * Preflight gate (<staged> self-test + optional ssh-keygen -Y verify)
-       * Pre-exec TOCTOU SHA-256 verification
+        * SHA-256-bound private executable snapshots
        * Boot readiness watchdog (boot_timeout_ms) & atomic A/B commit
        * Automatic fallback relaunch of last-known-good active slot
 ===========================================================================
@@ -52,10 +52,16 @@ However, growing or upgrading the **Seed Core process itself** (`kervex`) introd
 
 | Component | Mutability | Integrity Control |
 | :--- | :--- | :--- |
-| **`kervex-supervisor` (Layer 0.5)** | Human/host-owner immutable (never writable by AI agent or Core) | Minimal auditable pure-`std` binary, zero LLM/network dependencies |
-| **`twin_state.json` & `twin_journal.jsonl`** | Written exclusively by `kervex-supervisor` via `pal::fs::atomic_write` / `append_sync` | Crash-safe atomic rename + `F_FULLFSYNC`/`fsync` + parent dir sync |
-| **Active Core Slot (`core-a` or `core-b`)** | Read-only while active; never overwritten by `stage` | SHA-256 verified before every launch and before fallback relaunch |
-| **Standby Core Slot** | Staged by `kervex-supervisor stage` | Preflight `self-test` + optional `ssh-keygen -Y verify -n kervex-core-attestation` + pre-exec TOCTOU SHA-256 check |
+| **`kervex-supervisor` (Layer 0.5)** | Installed executable must be protected by the host owner | Links the kervex Rust library and its PAL OS primitives; currently zero external crate dependencies, not a separately isolated pure-`std` trust base |
+| **`twin_state.json` & `twin_journal.jsonl`** | Written by CLI supervisor and cooperating Core code using `TwinSupervisor` in-process | Manifest uses atomic rename and durable sync; state mutations reload under an exclusive lock. Twin JSONL is advisory, unauthenticated, and has no sequence/hash chain |
+| **Active Core Slot (`core-a` or `core-b`)** | Installed `0o555`; never overwritten by `stage` | Fixed slot path; every launch/fallback executes a private copy of the digest-verified bytes. The same owner can still chmod or replace files |
+| **Standby Core Slot** | Staged by supervisor CLI or Core evolution | Preflight `self-test` + optional `ssh-keygen -Y verify -n kervex-core-attestation`; slot rename directory-synced before manifest publication |
+
+`supervisor.lock` excludes a second supervisor for the entire launch/handoff/recovery loop, with a clear error instead of a second child. A separate short `state.lock` serializes reload/modify/save transactions, allowing child staging while the supervisor is running. Lock files are persistent and must not be removed to bypass a live lock. Pending boots cannot be restaged until readiness commits them; a premature competing stage fails rather than overwriting the running slot.
+
+**Rollout precondition:** both installed Core slots and all staging writers must implement this post-initialization readiness/locking protocol. An older Core signals at main entry using the same wire token and is not compatible with the new readiness guarantee. Install the new protocol in both slots; no compatibility shim or migration for old Cores is provided.
+
+**Trust limits:** cwd-local home auto-detection remains enabled. Manifest `binary_path` must agree with the derived `<state_dir>/slots/core-{a,b}` path; slot/slots-directory symlink redirection is rejected. This is confinement, **not authentication**: a repository can still ship a binary at that fixed slot path and a manifest containing its matching digest. Protect the installation/state source or require operator-controlled attestation where authenticity is needed. Private directories protect against other UIDs and shared-temp collisions, not malicious code already running as the same UID or replacement of trusted directory ancestors.
 
 ---
 
@@ -70,8 +76,8 @@ However, growing or upgrading the **Seed Core process itself** (`kervex`) introd
                                               FAIL |           launch |
                                                    v                  v
                                             [PreflightFailed] +------------------+
-                                            (active stays A)  | Pre-exec TOCTOU  |
-                                                              | SHA-256 check    |
+                                            (active stays A)  | Verify SHA-256   |
+                                                              | & private copy   |
                                                               +--------+---------+
                                                                        |
                                                     +------------------+------------------+
@@ -83,10 +89,9 @@ However, growing or upgrading the **Seed Core process itself** (`kervex`) introd
                                            | relaunch active  |                  | + per-boot TOKEN |
                                            +------------------+                  +--------+---------+
                                                     ^                                     |
-                                                    | Crash / Non-zero exit /             |
-                                                    | Wrong token / Timeout               | Valid token within
-                                                    +-------------------------------------+ boot_timeout_ms &
-                                                                                          | clean execution
+                                                    | Pre-ready crash /                   |
+                                                    | Bad token / Timeout                 | Valid token within
+                                                    +-------------------------------------+ boot_timeout_ms
                                                                                           v
                                                                                  +------------------+
                                                                                  |  BootCommitted   |
@@ -97,23 +102,33 @@ However, growing or upgrading the **Seed Core process itself** (`kervex`) introd
 
 ### Step-by-Step Semantics
 
-1. **`init`**: Copies the initial Core binary into `<state_dir>/slots/core-a` (`0o755`), computes its SHA-256 digest, atomically writes `twin_state.json` (`active_slot = A`, `pending_slot = null`), and appends `Initialized` to `twin_journal.jsonl`.
-2. **`stage`**: Copies a candidate Core binary strictly into the **standby** slot (`core-b` when `A` is active, `core-a` when `B` is active), sets `0o755`, records its SHA-256 digest, and runs configured preflight gates:
+1. **`init`**: Copies the initial Core binary into `<state_dir>/slots/core-a` (`0o555`), computes its SHA-256 digest, atomically writes `twin_state.json` (`active_slot = A`, `pending_slot = null`), and appends `Initialized` to `twin_journal.jsonl`.
+2. **`stage`**: Copies a candidate Core binary into a temporary file, sets `0o555`, records its SHA-256 digest, and runs configured preflight gates before replacing the **standby** slot (`core-b` when `A` is active, `core-a` when `B` is active):
    - **Self-test preflight (default on):** executes `<staged_bin> self-test` under `self_test_timeout_ms`, confirming `W^X` loading, trap containment, and rollback work before marking the slot pending.
    - **Optional cryptographic attestation:** verifies an operator signature over the candidate binary bytes via `ssh-keygen -Y verify -n kervex-core-attestation`.
-   - On pass, atomically sets `pending_slot = Some(standby)` and logs `CandidateStaged` + `PreflightPassed`. On failure, logs `PreflightFailed` and leaves `active_slot` untouched.
+   - On pass, reloads state under the mutation lock, renames into the current standby, syncs the slots directory, sets `pending_slot = Some(standby)`, and logs `CandidateStaged` + `PreflightPassed`. On preflight failure, logs `PreflightFailed` and leaves `active_slot` untouched. Preflight runs outside the state lock and uses a private temporary HOME/TMPDIR.
 3. **`launch` (Supervised Boot & Automatic Rollback)**:
    - Targets `pending_slot` if present, otherwise `active_slot`.
-   - **TOCTOU SHA-256 guard before `exec`:** recomputes the target binary's on-disk SHA-256 digest and checks it against `CoreSlotRecord.sha256`. If a pending candidate was tampered with after staging, `kervex-supervisor` refuses to execute it, clears `pending_slot`, logs `BootRolledBack`, and falls back to the verified `active_slot`.
-   - **Ready handshake:** generates a unique per-boot token and temp ready path, then spawns the Core with:
+   - **Verified execution snapshot:** reads the fixed slot without following a final symlink, checks the bytes against `CoreSlotRecord.sha256`, and writes those exact bytes to an exclusively created read-only executable in a fresh private `0700` boot directory. It executes that copy, never re-resolving the slot for exec. If a pending candidate fails integrity verification, it is not executed: the supervisor clears pending, logs `BootRolledBack`, and relaunches a verified copy of active. With auto-recovery enabled, active digest mismatch can instead select a verified previously committed standby; if none exists, integrity failure is returned.
+   - **Ready handshake:** uses OS randomness for an unpredictable per-boot token and private boot directory under state_dir; the ready file lives inside that directory. Boot resources are removed on normal exit and handled failure paths. The Core receives:
      - `KERVEX_TWIN_SLOT` (`A` or `B`)
      - `KERVEX_TWIN_GENERATION`
      - `KERVEX_TWIN_READY_FILE`
      - `KERVEX_TWIN_TOKEN`
      - `KERVEX_TWIN_STATE` (`<state_dir>`)
-   - On startup, `kervex` (`signal_twin_ready_if_supervised`) atomically writes `KERVEX_TWIN_TOKEN` to `KERVEX_TWIN_READY_FILE`.
-   - **Commit vs. Automatic Rollback:** If the child writes the exact token within `boot_timeout_ms` and completes cleanly (`exit_code == 0`), a pending slot is atomically promoted (`active_slot = pending`, `pending_slot = None`, `total_promotions += 1`, `BootCommitted`). If the candidate crashes, exits non-zero, writes an invalid token, or hangs past `boot_timeout_ms`, the supervisor kills the child, clears `pending_slot`, increments `total_rollbacks`, logs `BootRolledBack`, verifies the intact `active_slot`'s SHA-256, and **immediately relaunches `active_slot`**.
-4. **`rollback` (Manual Rollback)**: Verifies the previously committed standby slot's on-disk SHA-256 digest, flips `active_slot` back to it atomically, clears any `pending_slot`, and appends `ManualRollback`.
+   - `kervex run` signals only after `TrustedCore` and `AgentLoopHost` initialization succeed, immediately before serving the REPL or `--once` instruction. Finite commands signal after argument admission and initialization, before potentially long qualification, verification, rewriting, evolution, upgrade, bundle or self-test work. Audit admits nonblank signer and complete attestation/replay options before verifying evidence. Evolution admits requested focus files and parses the selected ledger before snapshotting or beginning work. Upgrade checks the binary or source required by the ledger-selected mode before syncing or staging. Short probes/help may signal on successful completion. Readiness does not promise that a signature will verify, a patch will apply, or later work will succeed.
+   - **Readiness-bound commit:** the exact token within `boot_timeout_ms` atomically promotes pending immediately (`active_slot = pending`, `pending_slot = None`, `total_promotions += 1`, `BootCommitted`), while the child may continue serving. It does not wait for the REPL lifetime to end. The now-active B can stage A, allowing repeated A→B→A handoffs without overwriting itself or saving stale manifests.
+   - **Startup rollback:** pre-ready signal death, Rust panic exit101, missing readiness on a clean exit, invalid token, or readiness timeout rejects pending, logs `BootRolledBack`, and immediately relaunches verified active. A pending ordinary nonzero exit is returned as-is without promotion or recovery and can be discarded by the operator.
+   - **Runtime policy:** after readiness, only actual signal deaths and exit101 (Rust panic exit) are crashes for `--auto-recover`; other nonzero exits are returned without switching versions. Numeric exit139 is not proof of signal death. A later ordinary command error does not undo an already valid readiness commit. Exit75 remains the explicit handoff request, bounded by `--max-handoffs`.
+   - **Supervisor errors are not child crashes:** only a digest mismatch, a confirmed absent slot file, a loader-format error (`ENOEXEC`, or Darwin `EBADARCH`/`EBADMACHO`), or a spawn failure whose verified script names a confirmed missing interpreter is attributed to the executable. Ambiguous `ENOENT`, `EACCES` (including `noexec` mounts), resource errors, and other open/read/spawn failures propagate without discarding or switching a slot. The existing watchdog and observed child failures are separate from I/O attribution; a missing token alone cannot tell the supervisor whether the child could not write its token. If readiness promotion is durable but its event append fails, the ready child stays supervised and the logging error is returned after exit, without inventing a rollback.
+   - **Recovery target selection:** select a committed eligible standby once under the mutation lock; integrity failure without one returns the integrity error. For a crash with no eligible standby, restart the selected committed active record directly. A staged uncommitted pending record remains dormant during recovery instead of being implicitly launched by pending-first dispatch. Execution independently verifies the selected record's snapshot again.
+   - **Bounded capture:** stdout/stderr capture uses nonblocking, capped drains; observing/rejecting a direct child's pre-ready exit never waits for inherited pipes to reach EOF in descendants. After readiness, interactive launches inherit stdio and block on the direct child's exit instead of polling. This is not a watchdog for post-ready service work.
+   - **No post-ready liveness guarantee:** the watchdog covers startup only. A process that deadlocks after honestly declaring readiness is not timed out. Readiness is a cooperating Core's assertion, not an independent proof of future service correctness.
+4. **`rollback` (Manual Rollback)**: With pending present, discards it and retains the current active slot, recording `BootRolledBack`. Without pending, verifies the previously committed standby digest, flips active back to it, and appends `ManualRollback`. A live supervisor lease must end before manual rollback/discard.
+
+`twin_journal.jsonl` is an advisory event log. `journal` returns its nonempty lines, not a verified sequence or hash chain. The optional audit command checks JSON syntax and current slot digests, not history authenticity/completeness. Both journals reject final symlink/hard-link and non-regular-file redirection before mutable append; AuditJournal also rejects a symlinked journal directory. Runtime repair validates and truncates the very same safely opened descriptor and appends through that descriptor, never reopening the validated pathname for truncation.
+
+`AuditJournal` (`audit_journal.jsonl`) checks schema, digest formatting, and contiguous sequence allocation under an append lock. Runtime startup (`open`) and append validate all complete lines, truncate only a final unterminated segment, sync file/directory state, and report file/offset/discarded bytes to stderr. **Inspection (`reload`, audit, source-journal bundle export) is read-only:** no directory or lock-file creation, no writable open, and no repair; it reports an unterminated snapshot tail instead of modifying evidence. Complete corruption remains fatal and is reported as possible tampering. No new recovery event schema is introduced.
 
 ---
 
@@ -162,22 +177,24 @@ kervex-supervisor launch \
   --state-dir /tmp/kervex-twin \
   --boot-timeout-ms 5000 \
   [--interactive] \
-  [--follow-handoff] \
-  [--max-handoffs 4] \
-  [--auto-recover] \
-  [--max-restarts 3] \
+  [--follow-handoff [--max-handoffs 4]] \
+  [--auto-recover [--max-restarts 3]] \
   -- twin-status
 
-# Manually flip active slot back to the previously committed standby slot
+# Discard pending if present; otherwise flip to the previously committed standby
 kervex-supervisor rollback --state-dir /tmp/kervex-twin
 
-# Inspect the append-only Twin Core audit journal
+# Inspect the advisory Twin Core event log (not cryptographically verified)
 kervex-supervisor journal --state-dir /tmp/kervex-twin --limit 20
 ```
 
 ### `kervex twin-status` (Core Introspection)
 
 Inside a supervised Core process, `kervex twin-status` prints the active Twin Core metadata inherited from the Micro-Supervisor (`KERVEX_TWIN_SLOT`, `KERVEX_TWIN_GENERATION`, `KERVEX_TWIN_STATE`), or reports `unsupervised` when invoked directly outside `kervex-supervisor`.
+
+The Core rejects inapplicable explicit options before it signals readiness. For example, `audit` replay settings require `--counterexample`, and `--counterexample` requires `--replay-store`. Import `--store`/`--mukoz` require explicit `--verify`; they do not enable verification on their own. `run-linked` requires every override name to identify a declared module and rejects duplicate overrides. The supervisor likewise rejects handoff/restart budgets for disabled modes and stage settings for disabled or incomplete preflight groups.
+
+`gate-check --fail-fast` sends `--fail-fast` to the verifier and reports a diagnostic verdict, not an admission decision. Evolution and upgrade require a direct `[package]` version key whose value is a single-line basic TOML string, then validate it with offline Cargo metadata before signaling readiness. Ambiguous or multiline constructs before or inside that stanza are rejected rather than interpreted as package metadata. An explicitly declared `0.0.0` is not an omitted version. An upgrade with no supplied source uses no source metadata on the binary path; a source rebase requires `--new-source`. An explicitly empty CLI path is invalid; omit the option for its default or use `.` to deliberately select the current directory.
 
 ---
 
@@ -195,7 +212,7 @@ Beyond operator-driven binary upgrades, Twin Core supports **supervised Core sel
         v
   Synthesis loop (1..=max_iters, session_id preserved):
     1. AgentBackend emits KERVEX_CORE_PATCH: { summary, edits: [{ path, find, replace }] }
-    2. Immutable Boundary Guard (`validate_editable_path`) rejects forbidden paths
+    2. Source Boundary Guard (`validate_editable_path`) rejects forbidden paths
     3. Apply exact search/replace hunks in scratch snapshot
     4. Offline verify in scratch: `cargo test --offline --all-targets`,
        `cargo clippy --offline --all-targets -- -D warnings`,
@@ -212,19 +229,23 @@ Beyond operator-driven binary upgrades, Twin Core supports **supervised Core sel
         v
   kervex-supervisor (--follow-handoff, up to --max-handoffs 4):
     reloads twin_state.json -> verifies Slot B SHA-256 -> spawns Slot B under watchdog
-      |-- Ready handshake + clean boot -> BootCommitted (active = B)
+      |-- Post-init ready handshake    -> BootCommitted immediately (active = B)
       '-- Crash / Hang / Tamper        -> BootRolledBack + relaunches intact Slot A
 ```
 
 ### Safety Invariants
 
 - **Direct Slash Command Bypass:** `/evolve-core <goal>` is handled directly in `AgentLoopHost::handle_slash_command`, completely bypassing the natural-language LLM planner/router. Even if a prior Core regression broke natural-language routing, an operator can still trigger self-repair directly.
-- **Immutable Boundary Guard (`validate_editable_path`):** Fail-closed allowlist permitting only existing `.rs` files under `src/` and `tests/` inside the scratch snapshot. All trust-root, supervisor, dependency, and contract files are strictly forbidden:
-  - `src/bin/kervex-supervisor.rs`, `src/twin.rs` (Layer 0.5 Micro-Supervisor & A/B state machine)
-  - `Cargo.toml`, `Cargo.lock`, `build.rs` (zero-dependency TCB & build scripts)
-  - `LICENSE`, `.gitignore`, `.git/**`, `slots/**`, `crates/**`, `docs/**`
-  - Absolute paths, `..` traversal, backslashes, or NUL bytes
-- **Handoff Guard (`TWIN_HANDOFF_EXIT_CODE = 75`):** If a Core exits with `75` when no `pending_slot` is staged in `twin_state.json`, `supervise_with_handoff` does **not** loop and exits cleanly.
+- **Source Boundary Guard (`validate_editable_path`):** Structured patches may touch only existing `.rs` files under `src/` and `tests/` in the scratch snapshot. Protected paths include:
+   - `src/bin/kervex-supervisor.rs`, `src/twin.rs` (Layer 0.5 Micro-Supervisor & A/B state machine)
+   - `src/evolve.rs` (the guard itself), `src/journal.rs` (hashing/journal/locks), `src/pal/**` (process/persistence primitives), `src/lib.rs` (module wiring), `src/paths.rs` (state-path discovery)
+   - `Cargo.toml`, `Cargo.lock`, `build.rs` (dependency manifests & build scripts)
+   - `LICENSE`, `.gitignore`, `.git/**`, `.github/**`, `slots/**`, `crates/**`, `docs/**`
+   - Absolute paths, `..` traversal, backslashes, or NUL bytes
+   - Protected names are rejected case-insensitively; applying/restoring a patch additionally requires exact enumerated on-disk component spelling and a singly linked regular file, with no source symlink components. This prevents case-insensitive filesystem aliases from editing a protected file. Read/replace uses that same admitted descriptor.
+   - `--file` focus paths use the same path policy and must name existing, readable UTF-8 workspace files included in the snapshot. Missing, excluded, and redirected paths are rejected before readiness; the prompt uses only the admitted relative paths in the stacked scratch tree.
+- **Verification environment:** the shared Cargo runner uses a fresh private throwaway HOME, KERVEX_HOME, KERVEX_TWIN_STATE, and TMPDIR for each invocation, and confines CARGO_TARGET_DIR to the scratch snapshot. It strips ambient Twin credentials, keeps explicitly resolved toolchain/cache access for offline Rust, and removes the temporary home on completion. Agent-written tests are still unsandboxed native code: absolute-path writes, same-UID access, and toolchain/cache modification are not prevented. Other allowed application source (including main) remains editable. This guard is a cooperating patch-policy check, not proof that a malicious candidate preserves every checker or readiness assertion. Building `--bin kervex` leaves the installed supervisor unchanged; host permissions must protect that binary independently.
+- **Handoff Guard (`TWIN_HANDOFF_EXIT_CODE = 75`):** Follow a staged slot only when it differs from the process that just exited. Exit75 with no pending slot, or from an unready candidate whose own slot remains pending, is returned without relaunching that same candidate.
 
 ### Evolution CLI Reference
 
@@ -300,4 +321,4 @@ Twin Core completes Kervex's defense-in-depth containment stack so neither perip
 | :--- | :--- | :--- | :--- |
 | **Layer 2 (Periphery)** | `pal::trap::trap_run` / `isolated_call` (`Seatbelt` / `SECCOMP_MODE_STRICT`) | Hardware faults (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, `Timeout`) inside native peripheral slots | Atomic `SlotRegistry` rollback to last-known-good generation + monotonic `suite.toml` regression append |
 | **Layer 1 (Core Turn)** | `AgentLoopHost::handle_line_guarded` (`catch_unwind` + recoverable read loop) | Unexpected Rust panics or `InvalidData`/`Interrupted` input errors during a REPL turn | Keeps session alive, prints `[RECOVERED PANIC]`, and exposes `last_panic` to the planner so the user can trigger self-repair (`/evolve-core` or natural-language `evolve_core`) |
-| **Layer 0.5 (Micro-Supervisor)** | `kervex-supervisor launch --auto-recover --max-restarts 3` (`supervise_loop`) | Uncatchable post-boot Core crashes (`SIGSEGV`, `SIGABRT`, non-zero exit) after a slot has already committed | Verifies standby slot SHA-256, flips active slot back (`RuntimeCrashRolledBack`), and restarts automatically (bounded by `--max-restarts`, or logs `RuntimeCrashRestarted` when no prior standby exists) |
+| **Layer 0.5 (Micro-Supervisor)** | `kervex-supervisor launch --auto-recover --max-restarts 3` (`supervise_loop`) | Actual signal deaths (e.g. `SIGSEGV`, `SIGABRT`) and exit101 (Rust panic); ordinary nonzero exits are not crashes. Also recovers active digest mismatch only when verified committed standby exists | Verifies standby slot SHA-256, flips active slot back (`RuntimeCrashRolledBack`), and restarts automatically (bounded by `--max-restarts`, or logs `RuntimeCrashRestarted` for a crash when no prior standby exists). No post-ready hang detection |

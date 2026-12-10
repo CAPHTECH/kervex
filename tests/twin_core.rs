@@ -82,7 +82,7 @@ fn make_crashing_core_script(dir: &Path, name: &str) -> PathBuf {
           exit 0\n\
         fi\n\
         echo \"simulated crash before ready\" >&2\n\
-        exit 42\n";
+        kill -KILL $$\n";
     write_exec_script(dir, name, body)
 }
 
@@ -245,7 +245,9 @@ fn test_3_crashing_candidate_rolls_back_and_relaunches_active_slot() {
 
     let events = sup.journal_events().unwrap();
     assert!(
-        events.iter().any(|e| e.contains("\"kind\":\"BootRolledBack\"")),
+        events
+            .iter()
+            .any(|e| e.contains("\"kind\":\"BootRolledBack\"")),
         "journal must record BootRolledBack: {events:?}"
     );
 }
@@ -318,11 +320,10 @@ fn test_5_toctou_tampered_candidate_refused_before_exec() {
         .unwrap();
 
     // Tamper with the staged Slot B binary on disk AFTER stage_candidate!
-    let evil_script = format!(
-        "#!/bin/sh\ntouch {}\nexit 0\n",
-        marker_file.display()
-    );
-    std::fs::write(&staged.binary_path, evil_script).unwrap();
+    let evil_script = format!("#!/bin/sh\ntouch {}\nexit 0\n", marker_file.display());
+    // Slots are read-only; an owner-level attacker can still replace their directory entry.
+    std::fs::remove_file(&staged.binary_path).unwrap();
+    write_exec_script(staged.binary_path.parent().unwrap(), "core-b", &evil_script);
 
     let outcome = sup
         .supervise_launch(&["safe".to_string()], 3_000)
@@ -369,7 +370,10 @@ fn test_6_manual_rollback_flips_b_to_a_with_sha256_check() {
 
     let mut sup = TwinSupervisor::init(&state_dir, &core_v1, "v1").unwrap();
     // Before promoting B, manual_rollback fails cleanly with NoStandbySlot
-    assert!(matches!(sup.manual_rollback(), Err(TwinError::NoStandbySlot)));
+    assert!(matches!(
+        sup.manual_rollback(),
+        Err(TwinError::NoStandbySlot)
+    ));
 
     sup.stage_candidate(&core_v2, "v2", &PreflightPolicy::default())
         .unwrap();
@@ -382,7 +386,9 @@ fn test_6_manual_rollback_flips_b_to_a_with_sha256_check() {
     assert_eq!(sup.status().active_slot, CoreSlot::A);
     assert_eq!(sup.status().total_rollbacks, 1);
 
-    let run = sup.supervise_launch(&["after-rb".to_string()], 3_000).unwrap();
+    let run = sup
+        .supervise_launch(&["after-rb".to_string()], 3_000)
+        .unwrap();
     assert!(matches!(
         run,
         SuperviseOutcome::ActiveRan { slot: CoreSlot::A, generation: 1, exit_code: 0, ref stdout, .. }
@@ -403,13 +409,25 @@ fn test_7_real_ssh_keygen_core_attestation_preflight() {
     let allowed_signers = tmp.path().join("allowed_signers");
 
     let st = Command::new("ssh-keygen")
-        .args(["-t", "ed25519", "-N", "", "-q", "-f", key_path.to_str().unwrap()])
+        .args([
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-q",
+            "-f",
+            key_path.to_str().unwrap(),
+        ])
         .status()
         .expect("run ssh-keygen");
     assert!(st.success(), "ssh-keygen failed");
 
     let pub_key = std::fs::read_to_string(&pub_path).unwrap();
-    std::fs::write(&allowed_signers, format!("core-owner@kervex {}\n", pub_key.trim())).unwrap();
+    std::fs::write(
+        &allowed_signers,
+        format!("core-owner@kervex {}\n", pub_key.trim()),
+    )
+    .unwrap();
 
     let core_v1 = make_healthy_core_script(tmp.path(), "core_v1.sh", "core-v1");
     let core_v2 = make_healthy_core_script(tmp.path(), "core_v2.sh", "core-v2");
@@ -498,7 +516,11 @@ fn test_8_real_compiled_kervex_binary_supervised_a_to_b() {
 
     // 3. Stage real `kervex` binary into Slot B with live `self-test` preflight
     let staged_b = sup
-        .stage_candidate(&kervex_bin, "kervex real slot B", &PreflightPolicy::default())
+        .stage_candidate(
+            &kervex_bin,
+            "kervex real slot B",
+            &PreflightPolicy::default(),
+        )
         .expect("stage real kervex into Slot B");
     assert_eq!(staged_b.slot, CoreSlot::B);
     assert_eq!(staged_b.generation, 2);
@@ -536,15 +558,18 @@ fn test_9_interactive_mode_promotes_and_forwards_stdin() {
 
     let sup_bin = PathBuf::from(env!("CARGO_BIN_EXE_kervex-supervisor"));
     let kervex_bin = PathBuf::from(env!("CARGO_BIN_EXE_kervex"));
-    assert!(sup_bin.is_file(), "compiled kervex-supervisor binary missing");
+    assert!(
+        sup_bin.is_file(),
+        "compiled kervex-supervisor binary missing"
+    );
     assert!(kervex_bin.is_file(), "compiled kervex binary missing");
 
     let tmp = TempDirGuard::new("t9-interactive");
     let state_dir = tmp.path().join("twin_state");
 
     // 1. Initialize Slot A and stage Slot B with real compiled `kervex` binary
-    let mut sup = TwinSupervisor::init(&state_dir, &kervex_bin, "interactive slot A")
-        .expect("init slot A");
+    let mut sup =
+        TwinSupervisor::init(&state_dir, &kervex_bin, "interactive slot A").expect("init slot A");
     sup.stage_candidate(
         &kervex_bin,
         "interactive slot B",
@@ -724,7 +749,7 @@ fn test_11_auto_recover_respects_max_restarts_cap() {
     let state_dir = tmp.path().join("twin_state");
     let run_log = tmp.path().join("invocations.log");
 
-    // Slot A persistently crashes post-boot with exit 101; no standby Slot B exists.
+    // Slot A persistently dies from a real signal; keep test 10's exit-101 panic fixture.
     let crashing_core = write_exec_script(
         tmp.path(),
         "core_always_crash.sh",
@@ -735,7 +760,7 @@ fn test_11_auto_recover_respects_max_restarts_cap() {
              fi\n\
              echo run >> '{}'\n\
              echo \"persistent crash\" >&2\n\
-             exit 101\n",
+              kill -KILL $$\n",
             run_log.display()
         ),
     );
@@ -755,7 +780,7 @@ fn test_11_auto_recover_respects_max_restarts_cap() {
             slot, exit_code, ..
         } => {
             assert_eq!(slot, CoreSlot::A);
-            assert_eq!(exit_code, 101);
+            assert_eq!(exit_code, -1);
         }
         other => panic!("expected ActiveRan(A, exit 101) when cap exhausted, got {other:?}"),
     }
@@ -788,4 +813,1470 @@ fn test_11_auto_recover_respects_max_restarts_cap() {
             .any(|e| e.contains("\"kind\":\"RuntimeCrashRolledBack\"")),
         "should not roll back when no standby slot exists: {events:?}"
     );
+}
+
+#[test]
+fn manifest_paths_are_confined_on_open_and_reload() {
+    let tmp = TempDirGuard::new("confined");
+    let dir = tmp.path().join("state");
+    let binary = make_healthy_core_script(tmp.path(), "outside.sh", "outside");
+    let mut sup = TwinSupervisor::init(&dir, &binary, "initial").unwrap();
+    let path = dir.join("twin_state.json");
+    let json = std::fs::read_to_string(&path).unwrap().replace(
+        sup.status()
+            .active_record()
+            .unwrap()
+            .binary_path
+            .to_str()
+            .unwrap(),
+        binary.to_str().unwrap(),
+    );
+    std::fs::write(path, json).unwrap();
+    assert!(matches!(
+        TwinSupervisor::open(&dir),
+        Err(TwinError::StateCorrupt(_))
+    ));
+    assert!(matches!(
+        sup.reload_state(),
+        Err(TwinError::StateCorrupt(_))
+    ));
+}
+
+#[test]
+fn independent_stagers_use_latest_manifest() {
+    let tmp = TempDirGuard::new("stagers");
+    let dir = tmp.path().join("state");
+    let binary = make_healthy_core_script(tmp.path(), "core.sh", "good");
+    let mut first = TwinSupervisor::init(&dir, &binary, "initial").unwrap();
+    let mut second = TwinSupervisor::open(&dir).unwrap();
+    let policy = PreflightPolicy::default().run_self_test(false);
+    assert_eq!(
+        first
+            .stage_candidate(&binary, "second", &policy)
+            .unwrap()
+            .generation,
+        2
+    );
+    assert_eq!(
+        second
+            .stage_candidate(&binary, "third", &policy)
+            .unwrap()
+            .generation,
+        3
+    );
+}
+
+#[test]
+fn rollback_discards_uncommitted_pending() {
+    let tmp = TempDirGuard::new("discard");
+    let dir = tmp.path().join("state");
+    let binary = make_healthy_core_script(tmp.path(), "core.sh", "good");
+    let mut sup = TwinSupervisor::init(&dir, &binary, "initial").unwrap();
+    sup.stage_candidate(&binary, "pending", &PreflightPolicy::default())
+        .unwrap();
+    sup.manual_rollback()
+        .expect("discard pending without committed standby");
+    assert_eq!(sup.status().active_slot, CoreSlot::A);
+    assert_eq!(sup.status().pending_slot, None);
+}
+
+#[test]
+fn installed_slots_are_read_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDirGuard::new("readonly");
+    let binary = make_healthy_core_script(tmp.path(), "core.sh", "good");
+    let mut sup = TwinSupervisor::init(tmp.path().join("state"), &binary, "initial").unwrap();
+    let before = sup.status().active_record().unwrap().clone();
+    let staged = sup
+        .stage_candidate(&binary, "pending", &PreflightPolicy::default())
+        .unwrap();
+    for record in [before, staged] {
+        assert_eq!(
+            std::fs::metadata(&record.binary_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
+        assert_eq!(
+            sha256_hex(&std::fs::read(&record.binary_path).unwrap()),
+            record.sha256
+        );
+    }
+}
+
+#[test]
+fn ordinary_exit_does_not_recover_or_switch_slots() {
+    let tmp = TempDirGuard::new("ordinary");
+    let good = make_healthy_core_script(tmp.path(), "good.sh", "good");
+    let bad = write_exec_script(tmp.path(), "error.sh", "#!/bin/sh\nif [ \"$1\" != pre-ready ]; then printf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"; fi\nif [ \"$1\" = boot ]; then exit 0; fi\nexit 2\n");
+    let mut sup = TwinSupervisor::init(tmp.path().join("state"), &good, "initial").unwrap();
+    sup.stage_candidate(
+        &bad,
+        "error",
+        &PreflightPolicy::default().run_self_test(false),
+    )
+    .unwrap();
+    sup.supervise_launch(&["boot".into()], 3000).unwrap();
+    let opts = SuperviseLoopOptions::default().auto_recover(true);
+    for arg in ["post-ready", "pre-ready"] {
+        let out = sup
+            .supervise_loop(&[arg.into()], &opts)
+            .expect("return ordinary exit as-is");
+        assert!(matches!(
+            out,
+            SuperviseOutcome::ActiveRan {
+                slot: CoreSlot::B,
+                exit_code: 2,
+                ..
+            }
+        ));
+        assert_eq!(sup.status().active_slot, CoreSlot::B);
+        assert_eq!(sup.status().total_rollbacks, 0);
+    }
+}
+
+#[test]
+fn active_digest_mismatch_recovers_verified_committed_standby() {
+    let tmp = TempDirGuard::new("active-tamper");
+    let good = make_healthy_core_script(tmp.path(), "good.sh", "good");
+    let mut sup = TwinSupervisor::init(tmp.path().join("state"), &good, "initial").unwrap();
+    let staged = sup
+        .stage_candidate(&good, "second", &PreflightPolicy::default())
+        .unwrap();
+    sup.supervise_launch(&[], 3000).unwrap();
+    std::fs::remove_file(&staged.binary_path).unwrap();
+    std::fs::copy(&good, &staged.binary_path).unwrap();
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&staged.binary_path)
+        .unwrap()
+        .write_all(b"\n# tampered\n")
+        .unwrap();
+    let out = sup
+        .supervise_loop(&[], &SuperviseLoopOptions::default().auto_recover(true))
+        .expect("recover verified A");
+    assert!(matches!(
+        out,
+        SuperviseOutcome::ActiveRan {
+            slot: CoreSlot::A,
+            exit_code: 0,
+            ..
+        }
+    ));
+    assert_eq!(sup.status().total_rollbacks, 1);
+}
+
+#[test]
+fn trusted_core_init_failure_never_signals_ready() {
+    let tmp = TempDirGuard::new("init-readiness");
+    let journal = tmp.path().join("journal");
+    std::fs::create_dir(&journal).unwrap();
+    std::fs::write(
+        journal.join("audit_journal.jsonl"),
+        b"corrupt complete record\n",
+    )
+    .unwrap();
+    let ready = tmp.path().join("ready");
+    let output = Command::new(env!("CARGO_BIN_EXE_kervex"))
+        .args([
+            "run",
+            "--journal",
+            journal.to_str().unwrap(),
+            "--once",
+            "/slots",
+        ])
+        .env("KERVEX_TWIN_READY_FILE", &ready)
+        .env("KERVEX_TWIN_TOKEN", "test-token")
+        .env("KERVEX_HOME", tmp.path().join("home"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        !ready.exists(),
+        "initialization failure must not signal readiness"
+    );
+}
+
+#[test]
+fn chained_interactive_handoffs_preserve_slots_and_digests() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let tmp = TempDirGuard::new("chain");
+    let supervisor = env!("CARGO_BIN_EXE_kervex-supervisor");
+    let dir = tmp.path().join("state");
+    let final_core = make_healthy_core_script(tmp.path(), "final.sh", "final");
+    let make_stager = |name: &str, next: &Path| {
+        write_exec_script(tmp.path(), name, &format!(
+            "#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\nread instruction\n[ \"$instruction\" = go ] || exit 9\ni=0\nwhile [ $i -lt 100 ]; do\n  status=$('{supervisor}' status --state-dir \"$KERVEX_TWIN_STATE\") || exit 8\n  if printf '%s' \"$status\" | grep -q \"active_slot:      $KERVEX_TWIN_SLOT\"; then break; fi\n  i=$((i+1)); sleep 0.01\ndone\n[ $i -lt 100 ] || exit 7\n'{supervisor}' stage --state-dir \"$KERVEX_TWIN_STATE\" --candidate '{}' --skip-self-test || exit 6\nexit 75\n", next.display()))
+    };
+    let second = make_stager("second.sh", &final_core);
+    let first = make_stager("first.sh", &second);
+    TwinSupervisor::init(&dir, &first, "initial").unwrap();
+    let mut child = Command::new(supervisor)
+        .args([
+            "launch",
+            "--state-dir",
+            dir.to_str().unwrap(),
+            "--interactive",
+            "--follow-handoff",
+            "--max-handoffs",
+            "4",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"go\ngo\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let state = TwinSupervisor::open(&dir).unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(state.status().total_promotions, 2);
+    assert_eq!(state.status().total_rollbacks, 0);
+    assert_eq!(state.status().active_slot, CoreSlot::A);
+    assert_eq!(state.status().pending_slot, None);
+    assert_eq!(state.status().active_record().unwrap().generation, 3);
+    for slot in [CoreSlot::A, CoreSlot::B] {
+        let rec = state.status().slot_record(slot).unwrap();
+        assert_eq!(
+            rec.sha256,
+            sha256_hex(&std::fs::read(&rec.binary_path).unwrap())
+        );
+    }
+}
+
+struct ChildGuard(std::process::Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn wait_file(path: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "waiting for {}",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn ready_pending_commits_and_second_supervisor_fails() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    let tmp = TempDirGuard::new("lease-ready");
+    let dir = tmp.path().join("state");
+    let info = tmp.path().join("info");
+    let core = write_exec_script(tmp.path(), "core.sh", &format!("#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\nprintf '%s\\n%s\\n' \"$KERVEX_TWIN_READY_FILE\" \"$KERVEX_TWIN_TOKEN\" > '{}'\nread instruction\nexit 0\n", info.display()));
+    let mut sup = TwinSupervisor::init(&dir, &core, "initial").unwrap();
+    sup.stage_candidate(
+        &core,
+        "pending",
+        &PreflightPolicy::default().run_self_test(false),
+    )
+    .unwrap();
+    let supervisor = env!("CARGO_BIN_EXE_kervex-supervisor");
+    let mut child = ChildGuard(
+        Command::new(supervisor)
+            .args([
+                "launch",
+                "--state-dir",
+                dir.to_str().unwrap(),
+                "--interactive",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_file(&info);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while TwinSupervisor::open(&dir)
+        .unwrap()
+        .status()
+        .pending_slot
+        .is_some()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        TwinSupervisor::open(&dir).unwrap().status().active_slot,
+        CoreSlot::B,
+        "commit before child exits"
+    );
+    let second = Command::new(supervisor)
+        .args(["launch", "--state-dir", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!second.status.success(), "second supervisor must fail");
+    assert!(String::from_utf8_lossy(&second.stderr).contains("already supervising"));
+    let content = std::fs::read_to_string(&info).unwrap();
+    let ready = PathBuf::from(content.lines().next().unwrap());
+    assert_eq!(
+        std::fs::metadata(ready.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert!(!content.lines().nth(1).unwrap().starts_with("kervex-ready-"));
+    child.0.stdin.take().unwrap().write_all(b"quit\n").unwrap();
+    assert!(child.0.wait().unwrap().success());
+    assert!(
+        !ready.parent().unwrap().exists(),
+        "private boot directory cleaned up"
+    );
+    let relaunched = Command::new(supervisor)
+        .args(["launch", "--state-dir", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        relaunched.status.success(),
+        "lease released after first child exits"
+    );
+    let fresh = std::fs::read_to_string(&info).unwrap();
+    assert_ne!(fresh.lines().next(), content.lines().next());
+    assert_ne!(fresh.lines().nth(1), content.lines().nth(1));
+    assert_eq!(fresh.lines().nth(1).unwrap().len(), 64);
+}
+
+#[test]
+fn manifest_rejects_slot_symlinks_and_relative_cli_state_works() {
+    let tmp = TempDirGuard::new("relative-symlink");
+    let binary = make_healthy_core_script(tmp.path(), "good.sh", "good");
+    let output = Command::new(env!("CARGO_BIN_EXE_kervex-supervisor"))
+        .current_dir(tmp.path())
+        .args([
+            "init",
+            "--state-dir",
+            "state",
+            "--core-bin",
+            binary.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let dir = tmp.path().join("state");
+    let mut sup = TwinSupervisor::open(&dir).unwrap();
+    sup.stage_candidate(&binary, "pending", &PreflightPolicy::default())
+        .unwrap();
+    for slot in [CoreSlot::A, CoreSlot::B] {
+        let record = sup.status().slot_record(slot).unwrap();
+        let saved = std::fs::read(&record.binary_path).unwrap();
+        std::fs::remove_file(&record.binary_path).unwrap();
+        std::os::unix::fs::symlink(&binary, &record.binary_path).unwrap();
+        assert!(matches!(
+            TwinSupervisor::open(&dir),
+            Err(TwinError::StateCorrupt(_))
+        ));
+        std::fs::remove_file(&record.binary_path).unwrap();
+        write_exec_script(
+            record.binary_path.parent().unwrap(),
+            slot.binary_filename(),
+            std::str::from_utf8(&saved).unwrap(),
+        );
+    }
+    let status = Command::new(env!("CARGO_BIN_EXE_kervex-supervisor"))
+        .current_dir(tmp.path())
+        .args(["status", "--state-dir", "state"])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+}
+
+#[test]
+fn ordinary_pending_failure_is_returned_without_promotion() {
+    let tmp = TempDirGuard::new("ordinary-pending");
+    let binary = make_healthy_core_script(tmp.path(), "good.sh", "good");
+    let failing = write_exec_script(tmp.path(), "failure.sh", "#!/bin/sh\nexit 42\n");
+    let mut sup = TwinSupervisor::init(tmp.path().join("state"), &binary, "initial").unwrap();
+    sup.stage_candidate(
+        &failing,
+        "ordinary failure",
+        &PreflightPolicy::default().run_self_test(false),
+    )
+    .unwrap();
+    let out = sup
+        .supervise_loop(&[], &SuperviseLoopOptions::default().auto_recover(true))
+        .unwrap();
+    assert!(matches!(
+        out,
+        SuperviseOutcome::ActiveRan {
+            slot: CoreSlot::B,
+            exit_code: 42,
+            ..
+        }
+    ));
+    assert_eq!(sup.status().active_slot, CoreSlot::A);
+    assert_eq!(sup.status().total_promotions, 0);
+    assert_eq!(sup.status().total_rollbacks, 0);
+}
+
+#[test]
+fn tampered_active_without_healthy_standby_is_not_retried() {
+    let tmp = TempDirGuard::new("no-healthy-standby");
+    let marker = tmp.path().join("executed");
+    let binary = make_healthy_core_script(tmp.path(), "good.sh", "good");
+    let mut sup = TwinSupervisor::init(tmp.path().join("state"), &binary, "initial").unwrap();
+    let path = sup.status().active_record().unwrap().binary_path.clone();
+    std::fs::remove_file(&path).unwrap();
+    write_exec_script(
+        path.parent().unwrap(),
+        "core-a",
+        &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+    );
+    assert!(matches!(
+        sup.supervise_loop(&[], &SuperviseLoopOptions::default().auto_recover(true)),
+        Err(TwinError::DigestMismatch { .. })
+    ));
+    assert!(!marker.exists());
+    assert_eq!(sup.status().total_rollbacks, 0);
+}
+
+#[test]
+fn ready_candidate_ordinary_error_keeps_readiness_commit() {
+    let tmp = TempDirGuard::new("ready-error");
+    let binary = make_healthy_core_script(tmp.path(), "good.sh", "good");
+    let candidate = write_exec_script(
+        tmp.path(),
+        "error.sh",
+        "#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\nexit 139\n",
+    );
+    let mut sup = TwinSupervisor::init(tmp.path().join("state"), &binary, "initial").unwrap();
+    sup.stage_candidate(
+        &candidate,
+        "ordinary exit139",
+        &PreflightPolicy::default().run_self_test(false),
+    )
+    .unwrap();
+    let out = sup
+        .supervise_loop(&[], &SuperviseLoopOptions::default().auto_recover(true))
+        .unwrap();
+    assert!(matches!(
+        out,
+        SuperviseOutcome::Promoted {
+            slot: CoreSlot::B,
+            exit_code: 139,
+            ..
+        }
+    ));
+    assert_eq!(sup.status().active_slot, CoreSlot::B);
+    assert_eq!(sup.status().total_promotions, 1);
+    assert_eq!(sup.status().total_rollbacks, 0);
+}
+
+#[test]
+fn unready_handoff_does_not_relaunch_its_own_pending_slot() {
+    let tmp = TempDirGuard::new("unready-handoff");
+    let log = tmp.path().join("runs");
+    let good = make_healthy_core_script(tmp.path(), "good.sh", "good");
+    let candidate = write_exec_script(
+        tmp.path(),
+        "unready.sh",
+        &format!("#!/bin/sh\necho run >> '{}'\nexit 75\n", log.display()),
+    );
+    let mut sup = TwinSupervisor::init(tmp.path().join("state"), &good, "initial").unwrap();
+    sup.stage_candidate(
+        &candidate,
+        "unready",
+        &PreflightPolicy::default().run_self_test(false),
+    )
+    .unwrap();
+    let out = sup.supervise_with_handoff(&[], 3000, 4).unwrap();
+    assert!(matches!(
+        out,
+        SuperviseOutcome::ActiveRan { exit_code: 75, .. }
+    ));
+    assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn init_rejects_symlinked_slots_directory() {
+    let tmp = TempDirGuard::new("init-symlink");
+    let dir = tmp.path().join("state");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("slots")).unwrap();
+    let binary = make_healthy_core_script(tmp.path(), "good.sh", "good");
+    assert!(matches!(
+        TwinSupervisor::init(&dir, &binary, "initial"),
+        Err(TwinError::StateCorrupt(_))
+    ));
+    assert!(!outside.join("core-a").exists());
+}
+
+#[test]
+fn active_clean_exit_without_readiness_is_not_healthy_boot() {
+    let tmp = TempDirGuard::new("unready-active");
+    let binary = write_exec_script(tmp.path(), "unready.sh", "#!/bin/sh\nexit 0\n");
+    let mut sup = TwinSupervisor::init(tmp.path().join("state"), &binary, "initial").unwrap();
+    assert!(matches!(
+        sup.supervise_launch(&[], 3000),
+        Err(TwinError::FallbackFailed(_))
+    ));
+}
+
+#[test]
+fn fallback_clean_exit_without_readiness_is_not_healthy_boot() {
+    let tmp = TempDirGuard::new("unready-fallback");
+    let binary = write_exec_script(tmp.path(), "unready.sh", "#!/bin/sh\nexit 0\n");
+    let mut sup = TwinSupervisor::init(tmp.path().join("state"), &binary, "initial").unwrap();
+    sup.stage_candidate(
+        &binary,
+        "unready pending",
+        &PreflightPolicy::default().run_self_test(false),
+    )
+    .unwrap();
+    assert!(matches!(
+        sup.supervise_launch(&[], 3000),
+        Err(TwinError::FallbackFailed(_))
+    ));
+}
+
+#[test]
+fn committed_manifest_log_failure_is_not_a_rejected_boot() {
+    for recovery in [None, Some(false), Some(true)] {
+        let tmp = TempDirGuard::new("commit-log-failure");
+        let state = tmp.path().join("state");
+        let completed = tmp.path().join("completed");
+        let good = make_healthy_core_script(tmp.path(), "good.sh", "good");
+        let candidate = write_exec_script(tmp.path(), "candidate.sh", &format!("#!/bin/sh\nrm \"$KERVEX_TWIN_STATE/twin_journal.jsonl\"\nmkdir \"$KERVEX_TWIN_STATE/twin_journal.jsonl\"\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\nsleep 0.15\ntouch '{}'\nexit 0\n", completed.display()));
+        let mut sup = TwinSupervisor::init(&state, &good, "initial").unwrap();
+        sup.stage_candidate(
+            &candidate,
+            "candidate",
+            &PreflightPolicy::default().run_self_test(false),
+        )
+        .unwrap();
+        let result = match recovery {
+            None => sup.supervise_launch(&[], 1000),
+            Some(enabled) => {
+                sup.supervise_loop(&[], &SuperviseLoopOptions::default().auto_recover(enabled))
+            }
+        };
+        assert!(result.is_err());
+        let disk = TwinSupervisor::open(&state).unwrap();
+        assert_eq!(disk.status().active_slot, CoreSlot::B);
+        assert_eq!(disk.status().total_promotions, 1);
+        assert_eq!(
+            disk.status().total_rollbacks,
+            0,
+            "supervisor I/O failure must not cause boot rollback"
+        );
+        assert!(
+            completed.exists(),
+            "durably committed ready child must keep serving despite advisory log error"
+        );
+    }
+}
+
+#[test]
+fn pre_ready_termination_does_not_wait_for_inherited_capture_pipes() {
+    let mut slow = Vec::new();
+    for pending in [false, true] {
+        for exit in ["exit 0", "exit 2", "exit 101", "kill -KILL $$"] {
+            let tmp = TempDirGuard::new("descendant-pipe");
+            let release = tmp.path().join("release");
+            let done = tmp.path().join("helper-done");
+            let candidate = write_exec_script(
+                tmp.path(),
+                "candidate.sh",
+                &format!(
+                    "#!/bin/sh\n(while [ ! -f '{}' ]; do sleep 0.02; done; touch '{}') &\n{exit}\n",
+                    release.display(),
+                    done.display()
+                ),
+            );
+            let good = make_healthy_core_script(tmp.path(), "good.sh", "fallback");
+            let mut sup = TwinSupervisor::init(
+                tmp.path().join("state"),
+                if pending { &good } else { &candidate },
+                "initial",
+            )
+            .unwrap();
+            if pending {
+                sup.stage_candidate(
+                    &candidate,
+                    "pending",
+                    &PreflightPolicy::default().run_self_test(false),
+                )
+                .unwrap();
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let result = sup.supervise_launch(&[], 2000);
+                let _ = tx.send(result.clone());
+                result
+            });
+            let early = rx.recv_timeout(std::time::Duration::from_secs(2));
+            std::fs::write(&release, b"release descendant pipes").unwrap();
+            let late = worker.join().unwrap();
+            wait_file(&done);
+            let result = match early {
+                Ok(result) => result,
+                Err(_) => {
+                    slow.push((pending, exit));
+                    late
+                }
+            };
+            if pending && exit != "exit 2" {
+                assert!(
+                    matches!(
+                        result,
+                        Ok(SuperviseOutcome::RolledBackToActive {
+                            fallback_exit_code: 0,
+                            active_slot: CoreSlot::A,
+                            ..
+                        })
+                    ),
+                    "{result:?}"
+                );
+                continue;
+            }
+            match exit {
+                "exit 0" => assert!(matches!(result, Err(TwinError::FallbackFailed(_)))),
+                "exit 2" => assert!(
+                    matches!(result, Ok(SuperviseOutcome::ActiveRan { exit_code: 2, .. })),
+                    "{result:?}"
+                ),
+                "exit 101" => assert!(matches!(
+                    result,
+                    Ok(SuperviseOutcome::ActiveRan { exit_code: 101, .. })
+                )),
+                _ => assert!(matches!(
+                    result,
+                    Ok(SuperviseOutcome::ActiveRan { exit_code: -1, .. })
+                )),
+            }
+        }
+    }
+    assert!(
+        slow.is_empty(),
+        "pre-ready outcomes blocked on descendants: {slow:?}"
+    );
+}
+
+#[test]
+fn crash_recovery_never_dispatches_an_uncommitted_pending_generation() {
+    for tamper in [false, true] {
+        let tmp = TempDirGuard::new("recovery-selection");
+        let state = tmp.path().join("state");
+        let first_run = tmp.path().join("first-run");
+        let marker = tmp.path().join("pending-executed");
+        let good = make_healthy_core_script(tmp.path(), "good.sh", "good");
+        let pending = write_exec_script(tmp.path(), "pending.sh", &format!("#!/bin/sh\ntouch '{}'\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\nexit 0\n", marker.display()));
+        let supervisor = env!("CARGO_BIN_EXE_kervex-supervisor");
+        let tamper_command = if tamper {
+            "printf '\\n# changed' >> \"$KERVEX_TWIN_STATE/slots/core-b\""
+        } else {
+            ":"
+        };
+        let candidate = write_exec_script(tmp.path(), "candidate.sh", &format!("#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\n[ \"$1\" = boot ] && exit 0\nif [ ! -f '{first}' ]; then\ntouch '{first}'\n'{supervisor}' stage --state-dir \"$KERVEX_TWIN_STATE\" --candidate '{}' --skip-self-test || exit 9\nchmod u+w \"$KERVEX_TWIN_STATE/slots/core-b\"\n{tamper_command}\nkill -KILL $$\nfi\necho RESTARTED_B\nexit 0\n", pending.display(), first = first_run.display()));
+        let mut sup = TwinSupervisor::init(&state, &good, "initial").unwrap();
+        sup.stage_candidate(
+            &candidate,
+            "candidate",
+            &PreflightPolicy::default().run_self_test(false),
+        )
+        .unwrap();
+        sup.supervise_launch(&["boot".into()], 1000).unwrap();
+        let out = sup.supervise_loop(
+            &["crash".into()],
+            &SuperviseLoopOptions::default()
+                .auto_recover(true)
+                .max_restarts(3),
+        );
+        assert!(
+            !marker.exists(),
+            "recovery executed an uncommitted pending slot"
+        );
+        if tamper {
+            assert!(
+                matches!(out, Err(TwinError::DigestMismatch { .. })),
+                "{out:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    out,
+                    Ok(SuperviseOutcome::ActiveRan {
+                        slot: CoreSlot::B,
+                        exit_code: 0,
+                        ..
+                    })
+                ),
+                "{out:?}"
+            );
+        }
+        let disk = TwinSupervisor::open(&state).unwrap();
+        assert_eq!(disk.status().active_slot, CoreSlot::B);
+        assert_eq!(disk.status().pending_slot, Some(CoreSlot::A));
+        assert_eq!(disk.status().total_rollbacks, 0);
+        assert!(disk
+            .journal_events()
+            .unwrap()
+            .iter()
+            .any(|e| e.contains("RuntimeCrashRestarted") && e.contains("\"slot\":\"B\"")));
+    }
+}
+
+#[test]
+fn healthy_finite_command_outlives_only_the_boot_budget() {
+    let tmp = TempDirGuard::new("finite-ready");
+    let driver = write_exec_script(
+        tmp.path(),
+        "mukoz.sh",
+        "#!/bin/sh\nsleep 0.7\nprintf '%s\\n' '{\"ok\":true,\"data\":{\"passed\":true}}'\n",
+    );
+    let mut sup = TwinSupervisor::init(
+        tmp.path().join("state"),
+        &PathBuf::from(env!("CARGO_BIN_EXE_kervex")),
+        "initial",
+    )
+    .unwrap();
+    sup.stage_candidate(
+        &PathBuf::from(env!("CARGO_BIN_EXE_kervex")),
+        "pending",
+        &PreflightPolicy::default().run_self_test(false),
+    )
+    .unwrap();
+    let out = sup
+        .supervise_launch(
+            &[
+                "qualify".into(),
+                "--mukoz".into(),
+                driver.to_string_lossy().into_owned(),
+                "--store".into(),
+                tmp.path().join("store").to_string_lossy().into_owned(),
+            ],
+            750,
+        )
+        .expect("initialized finite command must not use the boot deadline for work");
+    assert!(
+        matches!(
+            out,
+            SuperviseOutcome::Promoted {
+                slot: CoreSlot::B,
+                exit_code: 0,
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+    assert_eq!(sup.status().total_rollbacks, 0);
+}
+
+#[test]
+fn invalid_audit_option_combinations_never_signal_or_promote() {
+    let tmp = TempDirGuard::new("audit-invalid-ready");
+    let journal = tmp.path().join("journal");
+    kervex::journal::AuditJournal::open(&journal).unwrap();
+    let core = PathBuf::from(env!("CARGO_BIN_EXE_kervex"));
+    let dir = tmp.path().join("state");
+    let mut sup = TwinSupervisor::init(&dir, &core, "initial").unwrap();
+    sup.stage_candidate(
+        &core,
+        "pending",
+        &PreflightPolicy::default().run_self_test(false),
+    )
+    .unwrap();
+    let manifest = dir.join("twin_state.json");
+    let before = std::fs::read(&manifest).unwrap();
+    let ready = tmp.path().join("ready");
+    let digest = "a".repeat(64);
+    let mut failures = Vec::new();
+    for opts in [
+        &["--counterexample", "fixture"][..],
+        &["--attest-sig", "fixture.sig"],
+        &[
+            "--attest-sig",
+            "fixture.sig",
+            "--allowed-signers",
+            "signers",
+            "--signer",
+            "fixture",
+        ],
+        &[
+            "--attest-sig", "fixture.sig", "--allowed-signers", "signers",
+            "--signer", "  ", "--expected-digest", &digest,
+        ],
+    ] {
+        let mut args = vec![
+            "audit".into(),
+            "--journal".into(),
+            journal.to_str().unwrap().into(),
+        ];
+        args.extend(opts.iter().map(|s| (*s).to_owned()));
+        let direct = Command::new(&core)
+            .args(&args)
+            .env("KERVEX_TWIN_READY_FILE", &ready)
+            .env("KERVEX_TWIN_TOKEN", "test-token")
+            .output()
+            .unwrap();
+        let direct_code = direct.status.code();
+        let signalled = ready.exists();
+        if signalled {
+            std::fs::remove_file(&ready).unwrap();
+        }
+        let outcome = sup
+            .supervise_loop(&args, &SuperviseLoopOptions::default().auto_recover(true))
+            .unwrap();
+        if direct_code != Some(2) || signalled
+            || std::fs::read(&manifest).unwrap() != before
+            || !matches!(
+                outcome,
+                SuperviseOutcome::ActiveRan {
+                    slot: CoreSlot::B,
+                    exit_code: 2,
+                    ..
+                }
+            )
+        {
+            failures.push((opts.to_vec(), direct_code, signalled, outcome));
+        }
+        // Reset only the isolated fixture state so every invalid combination starts pending.
+        std::fs::write(&manifest, &before).unwrap();
+    }
+    assert!(
+        failures.is_empty(),
+        "invalid audit arguments signalled or promoted: {failures:?}"
+    );
+}
+
+#[test]
+fn inadmissible_evolution_inputs_never_signal_or_create_scratch() {
+    let tmp = TempDirGuard::new("evolve-admission");
+    let source = tmp.path().join("source");
+    let state = tmp.path().join("state");
+    let work = tmp.path().join("work");
+    let ledger = tmp.path().join("ledger");
+    let token = tmp.path().join("ready");
+    let sentinel = tmp.path().join("sentinel.rs");
+    let core = env!("CARGO_BIN_EXE_kervex");
+    std::fs::create_dir_all(source.join("src")).unwrap();
+    std::fs::create_dir(&ledger).unwrap();
+    std::fs::write(source.join("Cargo.toml"), "[package]\nname='test'\nversion='0.1.0'\n[workspace]\n").unwrap();
+    std::fs::write(source.join("src/example.rs"), "// valid focus\n").unwrap();
+    std::fs::write(&sentinel, "// harmless sentinel\n").unwrap();
+    std::os::unix::fs::symlink(&sentinel, source.join("src/alias.rs")).unwrap();
+    TwinSupervisor::init(&state, Path::new(core), "initial").unwrap();
+    let invoke = |args: &[&str]| {
+        let out = Command::new(core).current_dir(tmp.path()).args(args)
+            .env("KERVEX_TWIN_READY_FILE", &token).env("KERVEX_TWIN_TOKEN", "test-token")
+            .env("KERVEX_CODEX_BIN", "/usr/bin/false").output().unwrap();
+        if token.exists() { std::fs::remove_file(&token).unwrap(); (out, true) }
+        else { (out, false) }
+    };
+    let evolve = ["evolve-core", "--source-dir", source.to_str().unwrap(), "--twin-state", state.to_str().unwrap(), "--work-dir", work.to_str().unwrap(), "--goal", "test admission", "--max-iters", "1", "--backend", "codex"];
+    let mut failures = Vec::new();
+    for focus in [sentinel.to_str().unwrap(), "../sentinel.rs", "src/missing.rs", "src/alias.rs"] {
+        let (out, signalled) = invoke(&[&evolve[..], &["--file", focus]].concat());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.success() || signalled || !stderr.contains("focus file") || work.exists() {
+            failures.push((focus, signalled, stderr.into_owned()));
+        }
+        if work.exists() { std::fs::remove_dir_all(&work).unwrap(); }
+    }
+    for (bytes, diagnostic) in [("{", "ledger parse error"), (r#"{"entry_ids":["evo-0001"]}"#, "entry not found")] {
+        std::fs::write(ledger.join("ledger.json"), bytes).unwrap();
+        for args in [&evolve[..], &["evolutions", "list"][..]] {
+            let (out, signalled) = invoke(&[args, &["--ledger", ledger.to_str().unwrap()]].concat());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if out.status.success() || signalled || !stderr.contains(diagnostic) || work.exists() {
+                failures.push((args[0], signalled, stderr.into_owned()));
+            }
+            if work.exists() { std::fs::remove_dir_all(&work).unwrap(); }
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "// harmless sentinel\n");
+    assert!(failures.is_empty(), "invalid evolution input signalled or started work: {failures:?}");
+}
+
+#[test]
+fn unused_verification_options_and_unknown_modules_are_not_admitted() {
+    use kervex::audit::{export_slot_bundle, BundleExportRequest};
+    use kervex::journal::AuditJournal;
+
+    let tmp = TempDirGuard::new("orphan-options");
+    let core = PathBuf::from(env!("CARGO_BIN_EXE_kervex"));
+    let journal = tmp.path().join("journal");
+    AuditJournal::open(&journal).unwrap();
+    let state = tmp.path().join("state");
+    let mut sup = TwinSupervisor::init(&state, &core, "active").unwrap();
+    sup.stage_candidate(&core, "pending", &PreflightPolicy::default().run_self_test(false)).unwrap();
+    let manifest = state.join("twin_state.json");
+    let pending = std::fs::read(&manifest).unwrap();
+    let ready = tmp.path().join("ready");
+    let store = tmp.path().join("store");
+    let destination = tmp.path().join("imported");
+    let bundle = tmp.path().join("bundle");
+    let suite = tmp.path().join("suite.toml");
+    let artifact = tmp.path().join("artifact.bin");
+    std::fs::write(&suite, "schema = \"mukoz.suite/1\"\n").unwrap();
+    std::fs::write(&artifact, b"fixture bytes").unwrap();
+    export_slot_bundle(&BundleExportRequest {
+        slot_id: "slot.fixture".into(), suite_path: suite, artifact_path: artifact.clone(),
+        journal_dir: journal.clone(), out_dir: bundle.clone(),
+    }).unwrap();
+
+    let linked = Path::new(env!("CARGO_MANIFEST_DIR")).join("slots/linked_pipeline");
+    let arch = if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" };
+    let link_path = linked.join(format!("link.{arch}.toml"));
+    let linked_suite = linked.join(format!("suite.{arch}.toml"));
+    let link = kervex::linked::parse_link_manifest(&link_path).unwrap();
+    let transform = link.modules.iter().find(|m| m.name == "transform").unwrap();
+    let unknown = format!("typo={}", transform.path.display());
+    let known = format!("transform={}", transform.path.display());
+    let journal = journal.to_str().unwrap();
+    let store = store.to_str().unwrap();
+    let audit = ["audit", "--journal", journal];
+    let import = ["import-bundle", "--bundle", bundle.to_str().unwrap(), "--slots-dir", destination.to_str().unwrap()];
+    let run = ["run-linked", "--link", link_path.to_str().unwrap(), "--entry", "main.run", "--arg-u64", "20"];
+    let rewrite = ["rewrite", "--slot", "slot.fixture", "--suite", linked_suite.to_str().unwrap(), "--backend", "codex", "--max-iters", "1"];
+    let gate = ["gate-check", "--suite", linked_suite.to_str().unwrap(), "--mukoz", "/usr/bin/false", "--fail-fast"];
+    let digest = "a".repeat(64);
+    let spec_digests = ["--expected-contract-digest", "--expected-binding-digest", "--expected-suite-digest"];
+    let cli = |args: &[&str]| {
+        Command::new(&core).args(args).current_dir(tmp.path())
+            .env("KERVEX_HOME", tmp.path().join("home"))
+            .env("KERVEX_CODEX_BIN", "/usr/bin/false")
+            .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test")
+            .output().unwrap()
+    };
+    let cases: &[(&[&str], &[&str], &str)] = &[
+        (&audit, &["--replay-store", store, "--artifact", artifact.to_str().unwrap()], "require --counterexample"),
+        (&audit, &["--replay-store", store], "require --counterexample"),
+        (&audit, &["--artifact", artifact.to_str().unwrap()], "require --counterexample"),
+        (&audit, &["--mukoz", "/usr/bin/false"], "require --counterexample"),
+        (&audit, &["--counterexample", " ", "--replay-store", store, "--mukoz", "/usr/bin/false"], "--counterexample must not be blank"),
+        (&audit, &["--attest-sig", "input.sig", "--allowed-signers", "signers", "--signer", "fixture", "--expected-digest", &digest, "--expected-target", " "], "--expected-target must not be blank"),
+        (&import, &["--store", store, "--mukoz", "/usr/bin/false"], "require --verify"),
+        (&import, &["--store", store], "require --verify"),
+        (&import, &["--mukoz", "/usr/bin/false"], "require --verify"),
+        (&run, &["--module", &unknown], "unknown module"),
+        (&run, &["--module", &known, "--module", &known], "duplicate module override"),
+        // Do not launch a real synthesis backend in a red test.
+        (&rewrite, &["--module", "typo"], "unknown module"),
+        (&rewrite, &["--module", "transform", "--optimize"], "--optimize"),
+        (&rewrite, &["--contract", "missing"], "--contract must name a file"),
+        (&rewrite, &["--binding", "missing"], "--binding must name a file"),
+        (&gate, &["--attest-sig", "input.sig", "--allowed-signers", "signers", "--signer", "fixture"], "--fail-fast"),
+        (&["upgrade", "--dry-run", "--home", "."], &["--backend", "codex"], "require AI rebase"),
+        (&["upgrade", "--dry-run", "--home", "."], &["--max-iters", "3"], "require AI rebase"),
+        (&["upgrade", "--dry-run", "--home", "."], &["--evolve-timeout-ms", "600000"], "require AI rebase"),
+    ];
+    let mut cases = cases.iter().map(|(base, flags, diagnostic)| {
+        ([*base, *flags].concat(), (*diagnostic).to_owned())
+    }).collect::<Vec<_>>();
+    let signed_audit = [&audit, &[
+        "--attest-sig", "input.sig", "--allowed-signers", "signers", "--signer", "fixture", "--expected-digest", &digest,
+    ][..]].concat();
+    for flag in spec_digests {
+        cases.push(([&audit[..], &[flag, &digest]].concat(), format!("{flag} requires attestation options")));
+        for value in [None, Some(""), Some("bad-digest")] {
+            let mut args = signed_audit.clone();
+            for other in spec_digests {
+                let digest_value = if flag == other { value } else { Some(digest.as_str()) };
+                if let Some(digest_value) = digest_value {
+                    args.extend([other, digest_value]);
+                }
+            }
+            cases.push((args, format!("{flag} <sha256> is required")));
+        }
+    }
+    let mut failures = Vec::new();
+    for (args, diagnostic) in cases {
+        let direct = cli(&args);
+        let signalled = ready.exists();
+        if signalled { std::fs::remove_file(&ready).unwrap(); }
+        let installed = destination.exists();
+        if installed { std::fs::remove_dir_all(&destination).unwrap(); }
+        let outcome = if matches!(args[0], "audit" | "import-bundle" | "run-linked") {
+            let supervised: Vec<_> = args.iter().map(|s| (*s).to_owned()).collect();
+            Some(sup.supervise_launch(&supervised, 5000).unwrap())
+        } else { None };
+        let stderr = String::from_utf8_lossy(&direct.stderr);
+        if direct.status.code() != Some(2) || !stderr.contains(&diagnostic) || signalled
+            || !direct.stdout.is_empty() || installed || destination.exists()
+            || std::fs::read(&manifest).unwrap() != pending
+            || outcome.as_ref().is_some_and(|r| !matches!(r, SuperviseOutcome::ActiveRan { slot: CoreSlot::B, exit_code: 2, stdout, .. } if stdout.is_empty()))
+        {
+            failures.push((args, direct.status.code(), signalled, installed, outcome, stderr.into_owned()));
+        }
+        if destination.exists() { std::fs::remove_dir_all(&destination).unwrap(); }
+        std::fs::write(&manifest, &pending).unwrap();
+    }
+    for args in [&audit[..], &import, &[&run[..], &["--module", &known]].concat()] {
+        let out = cli(args);
+        assert!(out.status.success(), "{args:?}: {:?}", out.stderr);
+        assert!(ready.exists(), "{args:?} should retain ordinary readiness");
+        std::fs::remove_file(&ready).unwrap();
+    }
+    assert!(destination.is_dir(), "ordinary import must still install the bundle");
+    assert!(failures.is_empty(), "invalid CLI request admitted: {failures:?}");
+}
+
+#[test]
+fn upgrade_consumes_explicit_source_metadata_in_apply_and_preview() {
+    let tmp = TempDirGuard::new("upgrade-source-admission");
+    let state = tmp.path().join("state");
+    let ledger = tmp.path().join("ledger");
+    let ready = tmp.path().join("ready");
+    let preflight = tmp.path().join("preflight-ran");
+    let core = write_exec_script(tmp.path(), "candidate.sh", &format!("#!/bin/sh\ntouch '{}'\n", preflight.display()));
+    TwinSupervisor::init(&state, &core, "initial").unwrap();
+    let manifest = state.join("twin_state.json");
+    let before = std::fs::read(&manifest).unwrap();
+    let seed_slots = tmp.path().join("seed");
+    let user_slots = tmp.path().join("user");
+    std::fs::create_dir(&seed_slots).unwrap();
+    std::fs::create_dir(&user_slots).unwrap();
+    let source = tmp.path().join("source");
+    std::fs::create_dir_all(source.join("src")).unwrap();
+    std::fs::write(source.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let cargo = source.join("Cargo.toml");
+    let invoke = |preview: bool, explicit: Option<&Path>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kervex"));
+        cmd.current_dir(&source)
+            .arg("upgrade").arg("--no-ai").arg("--ledger").arg(&ledger)
+            .arg("--seed-slots").arg(&seed_slots).arg("--user-slots").arg(&user_slots)
+            .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test");
+        if preview { cmd.arg("--dry-run"); }
+        else { cmd.arg("--twin-state").arg(&state).arg("--new-bin").arg(&core); }
+        if let Some(explicit) = explicit { cmd.arg("--new-source").arg(explicit); }
+        cmd.output().unwrap()
+    };
+    let mut failures = Vec::new();
+    for (explicit, contents) in [
+        (&tmp.path().join("missing-source"), ""),
+        (&source, "[package]\nname = \"fixture\"\n[workspace]\n"),
+        (&source, "[package]\nname = \"fixture\"\nversion = \"not-semver\"\n[workspace]\n"),
+        (&source, "[package]\nname = \"fixture\"\ndescription = \"\"\"\nversion = \"8.9.1\"\n\"\"\"\n[workspace]\n"),
+        (&source, "[package]\nname = \"fixture\"\nversion = \"8.9.1\"\ndescription = '''\nambiguous after a real version\n'''\n[workspace]\n"),
+        (&source, "[package]\nname = \"fixture\"\nversion = \"8.9.1\"\nmetadata = {\nkey = \"value\"\n}\n[workspace]\n"),
+        (&PathBuf::new(), "[package]\nname = \"fixture\"\nversion = \"8.9.1\"\n[workspace]\n"),
+    ] {
+        std::fs::write(&cargo, contents).unwrap();
+        for preview in [false, true] {
+            let out = invoke(preview, Some(explicit));
+            let diagnostic = String::from_utf8_lossy(&out.stderr);
+            let expected_error = if explicit.as_os_str().is_empty() { "--new-source path must not be empty" } else { "Cargo.toml" };
+            if out.status.success() || !diagnostic.contains(expected_error) || ready.exists()
+                || preflight.exists() || ledger.exists() || std::fs::read(&manifest).unwrap() != before
+                || std::fs::read_dir(&user_slots).unwrap().next().is_some()
+            {
+                failures.push((explicit.display().to_string(), preview, out.status.code(), ready.exists(), preflight.exists(), diagnostic.into_owned()));
+            }
+            if ready.exists() { std::fs::remove_file(&ready).unwrap(); }
+            if preflight.exists() { std::fs::remove_file(&preflight).unwrap(); }
+            if ledger.exists() { std::fs::remove_dir_all(&ledger).unwrap(); }
+            std::fs::write(&manifest, &before).unwrap();
+        }
+    }
+    for (preview, explicit, expected, version) in [
+        (true, None, "binary", "version = \"8.9.1\""),
+        (false, None, "binary", "version = \"8.9.1\""),
+        (true, Some(Path::new(".")), "0.0.0", "version = \"0.0.0\""),
+        (false, Some(Path::new(".")), "0.0.0", "version = \"0.0.0\""),
+        (true, Some(Path::new(".")), "8.9.1", "\"version\" = \"8.9.1\" # project version"),
+        (false, Some(Path::new(".")), "8.9.1", "\"version\" = \"8.9.1\" # project version"),
+    ] {
+        std::fs::write(&cargo, format!("[package]\nname = \"fixture\"\n{version}\n[workspace]\n")).unwrap();
+        let out = invoke(preview, explicit);
+        let text = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() || !ready.exists() || !text.contains(&format!("Target Version: {expected}\n")) {
+            failures.push((format!("positive: {expected}"), preview, out.status.code(), ready.exists(), preflight.exists(), text.into_owned()));
+        }
+        if ready.exists() { std::fs::remove_file(&ready).unwrap(); }
+    }
+    assert!(failures.is_empty(), "upgrade substituted or discarded source input: {failures:?}");
+    assert!(preflight.exists());
+    assert_eq!(TwinSupervisor::open(&state).unwrap().status().pending_slot, Some(CoreSlot::B));
+    assert_eq!(kervex::ledger::LedgerStore::open_or_create(&ledger).unwrap().load_ledger().unwrap().base_kervex_version, "8.9.1");
+}
+
+#[test]
+fn every_cli_path_option_rejects_explicit_empty_before_ready() {
+    let tmp = TempDirGuard::new("empty-cli-paths");
+    let ready = tmp.path().join("ready");
+    let cases: &[(&str, &[&str])] = &[
+        ("start", &["--home"]),
+        ("doctor", &["--home", "--slots-dir", "--source-dir", "--mukoz"]),
+        ("qualify", &["--store", "--mukoz"]),
+        ("gate-check", &["--suite", "--artifact", "--store", "--mukoz", "--policy", "--attest-sig", "--allowed-signers", "--signed-json"]),
+        ("promote", &["--suite", "--artifact", "--store", "--journal", "--mukoz", "--attest-sig", "--allowed-signers", "--signed-json"]),
+        ("rewrite", &["--suite", "--contract", "--binding", "--store", "--journal", "--work-dir", "--mukoz", "--policy"]),
+        ("run", &["--home", "--slots-dir", "--user-slots-dir", "--store", "--journal", "--work-dir", "--mukoz", "--source-dir", "--twin-state"]),
+        ("audit", &["--journal", "--twin-state", "--replay-store", "--artifact", "--mukoz", "--attest-sig", "--allowed-signers", "--signed-json"]),
+        ("export-bundle", &["--suite", "--artifact", "--journal", "--out"]),
+        ("verify-bundle", &["--bundle"]),
+        ("import-bundle", &["--bundle", "--slots-dir", "--name", "--store", "--mukoz"]),
+        ("run-linked", &["--link"]),
+        ("evolve-core", &["--source-dir", "--twin-state", "--work-dir", "--ledger", "--file"]),
+        ("upgrade", &["--home", "--twin-state", "--ledger", "--work-dir", "--new-bin", "--new-source", "--seed-slots", "--user-slots"]),
+        ("evolutions", &["--home", "--ledger"]),
+        ("slots", &["--home", "--slots-dir", "--user-slots-dir"]),
+    ];
+    let supervisor_cases: &[(&str, &[&str])] = &[
+        ("start", &["--home", "--state-dir", "--core-bin"]),
+        ("init", &["--state-dir", "--core-bin"]),
+        ("status", &["--state-dir"]),
+        ("stage", &["--state-dir", "--candidate", "--attest-sig", "--allowed-signers"]),
+        ("launch", &["--state-dir"]),
+        ("rollback", &["--state-dir"]),
+        ("journal", &["--state-dir"]),
+    ];
+    let mut failures = Vec::new();
+    for (binary, cases) in [(env!("CARGO_BIN_EXE_kervex"), cases), (env!("CARGO_BIN_EXE_kervex-supervisor"), supervisor_cases)] {
+        for (command, options) in cases {
+            for option in *options {
+                let mut cmd = Command::new(binary);
+                cmd.current_dir(tmp.path()).arg(command).arg(option).arg("")
+                    .env("KERVEX_HOME", tmp.path().join("home"))
+                    .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test");
+                if binary == env!("CARGO_BIN_EXE_kervex") && *command == "start" {
+                    cmd.arg("--no-supervisor");
+                }
+                // Keeps the pre-fix run nonmutating; must not mask the earlier empty path.
+                let out = cmd.arg("--round7-invalid-tail").output().unwrap();
+                let diagnostic = String::from_utf8_lossy(&out.stderr);
+                if out.status.code() != Some(2) || ready.exists() || !diagnostic.contains(&format!("{option} path must not be empty")) {
+                    failures.push((*command, *option, diagnostic.into_owned()));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "unvalidated path arguments: {failures:?}");
+    for value in ["", "transform="] {
+        let out = Command::new(env!("CARGO_BIN_EXE_kervex"))
+            .current_dir(tmp.path())
+            .args(["run-linked", "--module", value, "--round7-invalid-tail"])
+            .env("KERVEX_TWIN_READY_FILE", &ready)
+            .env("KERVEX_TWIN_TOKEN", "test")
+            .output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--module expects <name>=<file>"));
+        assert!(!ready.exists());
+    }
+}
+
+#[test]
+fn gate_check_sends_fail_fast_only_in_diagnostic_mode() {
+    let tmp = TempDirGuard::new("gate-check-argv");
+    let argv = tmp.path().join("argv");
+    let suite = tmp.path().join("suite.toml");
+    let policy = tmp.path().join("policy.toml");
+    let fixture = write_exec_script(tmp.path(), "verifier.sh", &format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s\\n' '{{\"api_version\":\"mukoz/1\",\"command\":\"check\",\"ok\":true,\"data\":{{\"run_id\":\"test-run\",\"assessment\":{{\"admission\":\"REJECT\",\"scope\":{{}}}}}}}}'\nexit 11\n",
+        argv.display()
+    ));
+    std::fs::write(&suite, "schema = \"mukoz.suite/1\"\n").unwrap();
+    std::fs::write(&policy, "# argv fixture\n").unwrap();
+    for fast in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kervex"));
+        cmd.arg("gate-check").arg("--suite").arg(&suite).arg("--policy").arg(&policy)
+            .arg("--mukoz").arg(&fixture).arg("--store").arg(tmp.path().join("store"));
+        if fast { cmd.arg("--fail-fast"); }
+        let out = cmd.output().unwrap();
+        let recorded = std::fs::read_to_string(&argv).unwrap();
+        assert_eq!(recorded.lines().filter(|&arg| arg == "--fail-fast").count(), usize::from(fast), "{recorded}");
+        assert!(recorded.contains(&format!("--policy\n{}\n", policy.display())));
+        assert_eq!(out.status.code(), Some(11), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("test-run"), "{:?}", out);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).contains("[DIAGNOSTIC --fail-fast]"), fast);
+    }
+}
+
+#[test]
+fn upgrade_rejects_options_unused_by_the_resolved_mode() {
+    let tmp = TempDirGuard::new("upgrade-option-mode");
+    let ready = tmp.path().join("ready");
+    let mut failures = Vec::new();
+    for (options, diagnostic) in [
+        (&["--work-dir", "unused"][..], "--work-dir requires"),
+        (&["--new-bin", "unused"][..], "--new-bin requires"),
+        (&["--twin-state", "unused"][..], "--twin-state requires"),
+        (&["--debug-build"][..], "rebase build options require"),
+        (&["--skip-clippy"][..], "rebase build options require"),
+        (&["--no-tests"][..], "rebase build options require"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_kervex"))
+            .current_dir(tmp.path())
+            .args(["upgrade", "--dry-run", "--home", "."])
+            .args(options)
+            .env("KERVEX_TWIN_READY_FILE", &ready)
+            .env("KERVEX_TWIN_TOKEN", "test")
+            .output().unwrap();
+        let signalled = ready.exists();
+        if signalled { std::fs::remove_file(&ready).unwrap(); }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.success() || signalled || !stderr.contains(diagnostic) {
+            failures.push((options, out.status.code(), signalled, stderr.into_owned()));
+        }
+    }
+    assert!(failures.is_empty(), "inapplicable upgrade options passed: {failures:?}");
+}
+
+#[test]
+fn supervisor_rejects_budget_and_stage_options_without_their_modes() {
+    let tmp = TempDirGuard::new("supervisor-option-mode");
+    let performed = tmp.path().join("launched");
+    let core = write_exec_script(tmp.path(), "core", &format!(
+        "#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\ntouch '{}'\n", performed.display()
+    ));
+    let mut failures = Vec::new();
+    for (idx, (subcommand, flags, diagnostic)) in [
+        ("stage", &["--skip-self-test", "--attest-namespace", "namespace"][..], "attestation requires"),
+        ("stage", &["--skip-self-test", "--self-test-timeout-ms", "5000"], "requires self-test"),
+        ("launch", &["--max-handoffs", "10"], "--max-handoffs requires"),
+        ("launch", &["--max-restarts", "5"], "--max-restarts requires"),
+        ("start", &["--no-follow-handoff", "--max-handoffs", "10"], "--max-handoffs requires"),
+        ("start", &["--no-auto-recover", "--max-restarts", "5"], "--max-restarts requires"),
+    ].iter().enumerate() {
+        let state = tmp.path().join(format!("state-{idx}"));
+        TwinSupervisor::init(&state, &core, "active").unwrap();
+        let manifest = state.join("twin_state.json");
+        let before = std::fs::read(&manifest).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kervex-supervisor"));
+        cmd.args([*subcommand, "--state-dir", state.to_str().unwrap()]).args(*flags);
+        match *subcommand {
+            "stage" => { cmd.arg("--candidate").arg(&core); }
+            "start" => { cmd.arg("--core-bin").arg(&core); }
+            _ => {}
+        }
+        let out = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() != Some(2) || !stderr.contains(diagnostic) || performed.exists()
+            || std::fs::read(&manifest).unwrap() != before
+            || std::fs::read_to_string(state.join("twin_journal.jsonl")).unwrap().contains("BootStarted")
+        {
+            failures.push((*subcommand, flags.to_vec(), out.status.code(), stderr.into_owned()));
+        }
+        if performed.exists() { std::fs::remove_file(&performed).unwrap(); }
+    }
+    assert!(failures.is_empty(), "orphaned supervisor options passed: {failures:?}");
+}
+
+#[test]
+fn invalid_arguments_in_other_cli_families_do_not_signal() {
+    let tmp = TempDirGuard::new("finite-arguments");
+    let ready = tmp.path().join("ready");
+    let ledger = tmp.path().join("ledger");
+    let ledger = ledger.to_str().unwrap();
+    let rewrite_journal = tmp.path().join("rejected-rewrite-journal");
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["qualify", "--isa", "invalid", "--mukoz", "/invalid-mukoz"],
+            "--isa must",
+        ),
+        (
+            &["gate-check", "--attest-sig", "s.sig", "--suite", "missing"],
+            "--allowed-signers",
+        ),
+        (&["promote", "--slot", "slot.fixture"], "--suite"),
+        (
+            &[
+                "rewrite",
+                "--slot",
+                "slot.fixture",
+                "--suite",
+                    "missing",
+                    "--module",
+                    "",
+                    "--journal",
+                    rewrite_journal.to_str().unwrap(),
+            ],
+            "must not be empty",
+        ),
+        (&["doctor", "--slots-dir"], "missing value"),
+        (&["run", "--max-iters", "0"], "--max-iters"),
+        (&["run", "--backend", " ", "--ephemeral", "--once", "/slots"], "--backend must not be blank"),
+        (&["export-bundle", "--out", "unused"], "are all required"),
+        (&["verify-bundle"], "--bundle"),
+        (
+            &[
+                "import-bundle",
+                "--bundle",
+                "missing",
+                "--slots-dir",
+                "slots",
+                "--name",
+                "../invalid",
+            ],
+            "unsafe target slot directory name",
+        ),
+        (
+            &["run-linked", "--link", "link.toml", "--module", "bad"],
+            "--module expects",
+        ),
+        (
+            &[
+                "evolve-core",
+                "--source-dir",
+                ".",
+                "--twin-state",
+                "state",
+                "--work-dir",
+                "work",
+                "--goal",
+                "",
+            ],
+            "goal must not be empty",
+        ),
+        (
+            &["upgrade", "--no-ai", "--ledger", ledger],
+            "requires `--new-bin",
+        ),
+        (
+            &["evolutions", "--ledger", ledger, "show", "../invalid"],
+            "invalid entry id",
+        ),
+        (
+            &["evolutions", "--ledger", ledger, "enable", "../invalid"],
+            "invalid entry id",
+        ),
+        (
+            &["evolutions", "--ledger", ledger, "disable", "../invalid"],
+            "invalid entry id",
+        ),
+        (
+            &["evolutions", "--ledger", ledger, "list", "extra"],
+            "unexpected positional arguments",
+        ),
+        (
+            &["slots", "sync", "extra"],
+            "unexpected positional arguments",
+        ),
+        (&["start", "--no-supervisor", "--unknown"], "Unknown option"),
+        (&["status", "--unknown"], "takes no arguments"),
+        (&["twin-status", "--unknown"], "takes no arguments"),
+        (&["backends", "--unknown"], "takes no arguments"),
+        (&["self-test", "--unknown"], "takes no arguments"),
+        (&["--version", "--unknown"], "takes no arguments"),
+        (&["help", "--unknown"], "takes no arguments"),
+    ];
+    for (args, diagnostic) in cases {
+        let out = Command::new(env!("CARGO_BIN_EXE_kervex"))
+            .current_dir(tmp.path())
+            .args(*args)
+            .env("KERVEX_HOME", tmp.path().join("home"))
+            .env("KERVEX_TWIN_READY_FILE", &ready)
+            .env("KERVEX_TWIN_TOKEN", "test-token")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains(diagnostic),
+            "{args:?}: {stderr}"
+        );
+        assert!(
+            !ready.exists(),
+            "{args:?} wrote the ready signal before admission"
+        );
+    }
+    assert!(!rewrite_journal.exists(), "invalid module initialized a journal");
+}
+
+#[test]
+fn twin_journal_append_rejects_redirection_without_changing_sentinel() {
+    for hard_link in [false, true] {
+        let tmp = TempDirGuard::new("twin-log-alias");
+        let binary = make_healthy_core_script(tmp.path(), "good.sh", "good");
+        let state = tmp.path().join("state");
+        let mut sup = TwinSupervisor::init(&state, &binary, "initial").unwrap();
+        let log = state.join("twin_journal.jsonl");
+        let sentinel = tmp.path().join("sentinel");
+        std::fs::write(&sentinel, b"unrelated").unwrap();
+        std::fs::remove_file(&log).unwrap();
+        if hard_link {
+            std::fs::hard_link(&sentinel, &log).unwrap();
+        } else {
+            std::os::unix::fs::symlink(&sentinel, &log).unwrap();
+        }
+        assert!(sup.supervise_launch(&[], 1000).is_err());
+        assert_eq!(std::fs::read(sentinel).unwrap(), b"unrelated");
+    }
+}
+
+#[test]
+fn unusable_pending_binary_is_rejected_not_a_supervisor_persistence_failure() {
+    for missing in [false, true] {
+        let tmp = TempDirGuard::new("pending-admission-error");
+        let good = make_healthy_core_script(tmp.path(), "good.sh", "fallback");
+        let bad = write_exec_script(
+            tmp.path(),
+            "bad",
+            "#!/definitely-missing-kervex-interpreter\n",
+        );
+        let mut sup = TwinSupervisor::init(tmp.path().join("state"), &good, "initial").unwrap();
+        let rec = sup
+            .stage_candidate(
+                &bad,
+                "bad",
+                &PreflightPolicy::default().run_self_test(false),
+            )
+            .unwrap();
+        if missing {
+            std::fs::remove_file(rec.binary_path).unwrap();
+        }
+        let out = sup
+            .supervise_launch(&[], 1000)
+            .expect("reject bad candidate and keep the verified active");
+        assert!(matches!(
+            out,
+            SuperviseOutcome::RolledBackToActive {
+                active_slot: CoreSlot::A,
+                fallback_exit_code: 0,
+                ..
+            }
+        ));
+        assert_eq!(sup.status().total_promotions, 0);
+        assert_eq!(sup.status().total_rollbacks, 1);
+    }
+}
+
+#[test]
+fn bounded_ready_read_never_accepts_a_truncated_valid_prefix() {
+    let tmp = TempDirGuard::new("oversized-ready");
+    let good = make_healthy_core_script(tmp.path(), "good.sh", "good");
+    let candidate = write_exec_script(tmp.path(), "candidate.sh", "#!/bin/sh\nprintf '%s%200sBAD' \"$KERVEX_TWIN_TOKEN\" '' > \"$KERVEX_TWIN_READY_FILE\"\nexit 0\n");
+    let mut sup = TwinSupervisor::init(tmp.path().join("state"), &good, "initial").unwrap();
+    sup.stage_candidate(
+        &candidate,
+        "oversized ready",
+        &PreflightPolicy::default().run_self_test(false),
+    )
+    .unwrap();
+    let out = sup.supervise_launch(&[], 1000).unwrap();
+    assert!(
+        matches!(
+            out,
+            SuperviseOutcome::RolledBackToActive {
+                active_slot: CoreSlot::A,
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+    assert_eq!(sup.status().total_promotions, 0);
 }

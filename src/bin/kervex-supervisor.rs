@@ -1,7 +1,9 @@
 //! Immutable Micro-Supervisor CLI for the Kervex Verified Self-Growing App Seed
 //! (Twin Core A/B Handoff).
 //!
-//! Deliberately minimal, zero-LLM-dependency binary owning ONLY Twin Core A/B state,
+//! Separate executable linking the kervex library and sharing Twin Core A/B state
+//! operations with cooperating Core writers. Host permissions must protect this binary.
+//! Coordinates
 //! preflight gating (`self-test` + optional `ssh-keygen -Y verify`), pre-exec TOCTOU
 //! SHA-256 verification, boot readiness watchdogs, atomic promotion, and deterministic
 //! rollback to the last-known-good Core slot.
@@ -14,7 +16,7 @@ use std::process::ExitCode;
 use kervex::journal::sha256_hex;
 use kervex::paths::{find_sibling_or_path_binary, resolve_home, KervexPaths};
 use kervex::twin::{
-    CoreAttestationSpec, CoreSlotRecord, PreflightPolicy, SuperviseLoopOptions, SuperviseOutcome,
+    next_cli_path, CoreAttestationSpec, CoreSlotRecord, PreflightPolicy, SuperviseLoopOptions, SuperviseOutcome,
     TwinCoreState, TwinSupervisor, DEFAULT_BOOT_TIMEOUT_MS, DEFAULT_CORE_ATTESTATION_NAMESPACE,
     DEFAULT_MAX_HANDOFFS, DEFAULT_MAX_RESTARTS, DEFAULT_SELF_TEST_TIMEOUT_MS,
 };
@@ -34,8 +36,8 @@ USAGE:
                           [--attest-sig <sig> --allowed-signers <file> --signer <id>
                            [--attest-namespace <ns>]]
   kervex-supervisor launch [--state-dir <dir>] [--boot-timeout-ms <ms>]
-                           [--interactive] [--follow-handoff] [--max-handoffs <n>]
-                           [--auto-recover] [--max-restarts <n>]
+                           [--interactive] [--follow-handoff [--max-handoffs <n>]]
+                           [--auto-recover [--max-restarts <n>]]
                            [--] [core-args...]
   kervex-supervisor rollback [--state-dir <dir>]
   kervex-supervisor journal [--state-dir <dir>] [--limit <n>]
@@ -90,8 +92,8 @@ fn cmd_start(args: &[String]) -> Result<u8, String> {
     let mut state_dir: Option<PathBuf> = None;
     let mut core_bin: Option<PathBuf> = None;
     let mut boot_timeout_ms = DEFAULT_BOOT_TIMEOUT_MS;
-    let mut max_handoffs = DEFAULT_MAX_HANDOFFS;
-    let mut max_restarts = DEFAULT_MAX_RESTARTS;
+    let mut max_handoffs = None;
+    let mut max_restarts = None;
     let mut interactive = true;
     let mut follow_handoff = true;
     let mut auto_recover = true;
@@ -104,22 +106,22 @@ fn cmd_start(args: &[String]) -> Result<u8, String> {
                 println!("{USAGE}");
                 return Ok(0);
             }
-            "--home" => home_opt = Some(PathBuf::from(next_value(args, &mut i, "--home")?)),
+            "--home" => home_opt = Some(PathBuf::from(next_cli_path(args, &mut i, "--home")?)),
             "--state-dir" => {
-                state_dir = Some(PathBuf::from(next_value(args, &mut i, "--state-dir")?))
+                state_dir = Some(PathBuf::from(next_cli_path(args, &mut i, "--state-dir")?))
             }
-            "--core-bin" => core_bin = Some(PathBuf::from(next_value(args, &mut i, "--core-bin")?)),
+            "--core-bin" => core_bin = Some(PathBuf::from(next_cli_path(args, &mut i, "--core-bin")?)),
             "--boot-timeout-ms" => {
                 let raw = next_value(args, &mut i, "--boot-timeout-ms")?;
                 boot_timeout_ms = parse_u64(raw, "--boot-timeout-ms")?;
             }
             "--max-handoffs" => {
                 let raw = next_value(args, &mut i, "--max-handoffs")?;
-                max_handoffs = parse_usize(raw, "--max-handoffs")?;
+                max_handoffs = Some(parse_usize(raw, "--max-handoffs")?);
             }
             "--max-restarts" => {
                 let raw = next_value(args, &mut i, "--max-restarts")?;
-                max_restarts = parse_usize(raw, "--max-restarts")?;
+                max_restarts = Some(parse_usize(raw, "--max-restarts")?);
             }
             "--no-interactive" => interactive = false,
             "--no-follow-handoff" => follow_handoff = false,
@@ -155,6 +157,7 @@ fn cmd_start(args: &[String]) -> Result<u8, String> {
         }
     }
 
+    let (max_handoffs, max_restarts) = admit_budgets(follow_handoff, max_handoffs, auto_recover, max_restarts)?;
     let state_dir = state_dir.unwrap_or_else(|| default_state_dir(home_opt.as_deref()));
     let core_bin = match core_bin {
         Some(p) => p,
@@ -213,6 +216,21 @@ fn parse_usize(raw: &str, flag: &str) -> Result<usize, String> {
         .map_err(|_| format!("{flag} expects a non-negative integer, got `{raw}`"))
 }
 
+fn admit_budgets(
+    follow: bool,
+    handoffs: Option<usize>,
+    recover: bool,
+    restarts: Option<usize>,
+) -> Result<(usize, usize), String> {
+    if !follow && handoffs.is_some() {
+        return Err("--max-handoffs requires handoff following".into());
+    }
+    if !recover && restarts.is_some() {
+        return Err("--max-restarts requires auto-recovery".into());
+    }
+    Ok((handoffs.unwrap_or(DEFAULT_MAX_HANDOFFS), restarts.unwrap_or(DEFAULT_MAX_RESTARTS)))
+}
+
 fn cmd_init(args: &[String]) -> Result<u8, String> {
     let mut state_dir: Option<PathBuf> = None;
     let mut core_bin: Option<PathBuf> = None;
@@ -225,8 +243,8 @@ fn cmd_init(args: &[String]) -> Result<u8, String> {
                 println!("{USAGE}");
                 return Ok(0);
             }
-            "--state-dir" => state_dir = Some(PathBuf::from(next_value(args, &mut i, "--state-dir")?)),
-            "--core-bin" => core_bin = Some(PathBuf::from(next_value(args, &mut i, "--core-bin")?)),
+            "--state-dir" => state_dir = Some(PathBuf::from(next_cli_path(args, &mut i, "--state-dir")?)),
+            "--core-bin" => core_bin = Some(PathBuf::from(next_cli_path(args, &mut i, "--core-bin")?)),
             "--desc" => desc = next_value(args, &mut i, "--desc")?.to_string(),
             other => return Err(format!("unknown option for init: `{other}`")),
         }
@@ -265,7 +283,7 @@ fn cmd_status(args: &[String]) -> Result<u8, String> {
                 println!("{USAGE}");
                 return Ok(0);
             }
-            "--state-dir" => state_dir = Some(PathBuf::from(next_value(args, &mut i, "--state-dir")?)),
+            "--state-dir" => state_dir = Some(PathBuf::from(next_cli_path(args, &mut i, "--state-dir")?)),
             other => return Err(format!("unknown option for status: `{other}`")),
         }
         i += 1;
@@ -319,11 +337,11 @@ fn cmd_stage(args: &[String]) -> Result<u8, String> {
     let mut candidate: Option<PathBuf> = None;
     let mut desc = "staged candidate".to_string();
     let mut skip_self_test = false;
-    let mut self_test_timeout_ms = DEFAULT_SELF_TEST_TIMEOUT_MS;
+    let mut self_test_timeout_ms = None;
     let mut attest_sig: Option<PathBuf> = None;
     let mut allowed_signers: Option<PathBuf> = None;
     let mut signer: Option<String> = None;
-    let mut attest_namespace = DEFAULT_CORE_ATTESTATION_NAMESPACE.to_string();
+    let mut attest_namespace = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -332,19 +350,19 @@ fn cmd_stage(args: &[String]) -> Result<u8, String> {
                 println!("{USAGE}");
                 return Ok(0);
             }
-            "--state-dir" => state_dir = Some(PathBuf::from(next_value(args, &mut i, "--state-dir")?)),
-            "--candidate" => candidate = Some(PathBuf::from(next_value(args, &mut i, "--candidate")?)),
+            "--state-dir" => state_dir = Some(PathBuf::from(next_cli_path(args, &mut i, "--state-dir")?)),
+            "--candidate" => candidate = Some(PathBuf::from(next_cli_path(args, &mut i, "--candidate")?)),
             "--desc" => desc = next_value(args, &mut i, "--desc")?.to_string(),
             "--skip-self-test" => skip_self_test = true,
             "--self-test-timeout-ms" => {
                 let raw = next_value(args, &mut i, "--self-test-timeout-ms")?;
-                self_test_timeout_ms = parse_u64(raw, "--self-test-timeout-ms")?;
+                self_test_timeout_ms = Some(parse_u64(raw, "--self-test-timeout-ms")?);
             }
             "--attest-sig" => {
-                attest_sig = Some(PathBuf::from(next_value(args, &mut i, "--attest-sig")?));
+                attest_sig = Some(PathBuf::from(next_cli_path(args, &mut i, "--attest-sig")?));
             }
             "--allowed-signers" => {
-                allowed_signers = Some(PathBuf::from(next_value(
+                allowed_signers = Some(PathBuf::from(next_cli_path(
                     args,
                     &mut i,
                     "--allowed-signers",
@@ -352,7 +370,7 @@ fn cmd_stage(args: &[String]) -> Result<u8, String> {
             }
             "--signer" => signer = Some(next_value(args, &mut i, "--signer")?.to_string()),
             "--attest-namespace" => {
-                attest_namespace = next_value(args, &mut i, "--attest-namespace")?.to_string();
+                attest_namespace = Some(next_value(args, &mut i, "--attest-namespace")?);
             }
             other => return Err(format!("unknown option for stage: `{other}`")),
         }
@@ -362,10 +380,17 @@ fn cmd_stage(args: &[String]) -> Result<u8, String> {
     let state_dir = state_dir.unwrap_or_else(|| default_state_dir(None));
     let candidate = candidate.ok_or("stage requires --candidate <path>")?;
 
+    if skip_self_test && self_test_timeout_ms.is_some() {
+        return Err("--self-test-timeout-ms requires self-test (no --skip-self-test)".into());
+    }
     let attestation = match (attest_sig, allowed_signers, signer) {
-        (None, None, None) => None,
+        (None, None, None) if attest_namespace.is_none() => None,
         (Some(sig), Some(allowed), Some(id)) => {
-            Some(CoreAttestationSpec::new(sig, allowed, id).namespace(attest_namespace))
+            let namespace = attest_namespace.unwrap_or(DEFAULT_CORE_ATTESTATION_NAMESPACE);
+            if id.trim().is_empty() || namespace.trim().is_empty() {
+                return Err("--signer and --attest-namespace must not be blank".into());
+            }
+            Some(CoreAttestationSpec::new(sig, allowed, id).namespace(namespace))
         }
         _ => {
             return Err(
@@ -377,7 +402,7 @@ fn cmd_stage(args: &[String]) -> Result<u8, String> {
 
     let mut policy = PreflightPolicy::default()
         .run_self_test(!skip_self_test)
-        .self_test_timeout_ms(self_test_timeout_ms);
+        .self_test_timeout_ms(self_test_timeout_ms.unwrap_or(DEFAULT_SELF_TEST_TIMEOUT_MS));
     if let Some(att) = attestation {
         policy = policy.attestation(att);
     }
@@ -401,9 +426,9 @@ fn cmd_launch(args: &[String]) -> Result<u8, String> {
     let mut boot_timeout_ms = DEFAULT_BOOT_TIMEOUT_MS;
     let mut interactive = false;
     let mut follow_handoff = false;
-    let mut max_handoffs = DEFAULT_MAX_HANDOFFS;
+    let mut max_handoffs = None;
     let mut auto_recover = false;
-    let mut max_restarts = DEFAULT_MAX_RESTARTS;
+    let mut max_restarts = None;
     let mut core_args: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -413,7 +438,7 @@ fn cmd_launch(args: &[String]) -> Result<u8, String> {
                 println!("{USAGE}");
                 return Ok(0);
             }
-            "--state-dir" => state_dir = Some(PathBuf::from(next_value(args, &mut i, "--state-dir")?)),
+            "--state-dir" => state_dir = Some(PathBuf::from(next_cli_path(args, &mut i, "--state-dir")?)),
             "--boot-timeout-ms" => {
                 let raw = next_value(args, &mut i, "--boot-timeout-ms")?;
                 boot_timeout_ms = parse_u64(raw, "--boot-timeout-ms")?;
@@ -422,12 +447,12 @@ fn cmd_launch(args: &[String]) -> Result<u8, String> {
             "--follow-handoff" => follow_handoff = true,
             "--max-handoffs" => {
                 let raw = next_value(args, &mut i, "--max-handoffs")?;
-                max_handoffs = parse_usize(raw, "--max-handoffs")?;
+                max_handoffs = Some(parse_usize(raw, "--max-handoffs")?);
             }
             "--auto-recover" => auto_recover = true,
             "--max-restarts" => {
                 let raw = next_value(args, &mut i, "--max-restarts")?;
-                max_restarts = parse_usize(raw, "--max-restarts")?;
+                max_restarts = Some(parse_usize(raw, "--max-restarts")?);
             }
             "--" => {
                 core_args.extend_from_slice(&args[i + 1..]);
@@ -446,6 +471,7 @@ fn cmd_launch(args: &[String]) -> Result<u8, String> {
         i += 1;
     }
 
+    let (max_handoffs, max_restarts) = admit_budgets(follow_handoff, max_handoffs, auto_recover, max_restarts)?;
     let state_dir = state_dir.unwrap_or_else(|| default_state_dir(None));
     let mut sup = TwinSupervisor::open(&state_dir).map_err(|e| e.to_string())?;
     let opts = SuperviseLoopOptions::default()
@@ -536,7 +562,7 @@ fn cmd_rollback(args: &[String]) -> Result<u8, String> {
                 println!("{USAGE}");
                 return Ok(0);
             }
-            "--state-dir" => state_dir = Some(PathBuf::from(next_value(args, &mut i, "--state-dir")?)),
+            "--state-dir" => state_dir = Some(PathBuf::from(next_cli_path(args, &mut i, "--state-dir")?)),
             other => return Err(format!("unknown option for rollback: `{other}`")),
         }
         i += 1;
@@ -546,7 +572,7 @@ fn cmd_rollback(args: &[String]) -> Result<u8, String> {
     let mut sup = TwinSupervisor::open(&state_dir).map_err(|e| e.to_string())?;
     let rec = sup.manual_rollback().map_err(|e| e.to_string())?;
 
-    println!("Twin Core rolled back:");
+    println!("Twin Core rollback: {}", sup.status().last_event);
     println!("  active:     slot {} (gen {})", rec.slot, rec.generation);
     println!("  binary:     {}", rec.binary_path.display());
     println!("  sha256:     {}", rec.sha256);
@@ -565,7 +591,7 @@ fn cmd_journal(args: &[String]) -> Result<u8, String> {
                 println!("{USAGE}");
                 return Ok(0);
             }
-            "--state-dir" => state_dir = Some(PathBuf::from(next_value(args, &mut i, "--state-dir")?)),
+            "--state-dir" => state_dir = Some(PathBuf::from(next_cli_path(args, &mut i, "--state-dir")?)),
             "--limit" => {
                 let raw = next_value(args, &mut i, "--limit")?;
                 limit = Some(parse_usize(raw, "--limit")?);

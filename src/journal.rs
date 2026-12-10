@@ -4,7 +4,7 @@
 //! - Pure-Rust FIPS 180-4 SHA-256 hashing and hex formatting (zero external deps).
 //! - Structured JSONL records for slot staging, activation, hardware traps,
 //!   deterministic rollbacks, and `mukoz` verification verdicts.
-//! - Durable append persistence via `pal::fs::append_sync` and atomic slot
+//! - Confined descriptor-based durable append and atomic slot
 //!   manifest snapshots via `pal::fs::atomic_write`.
 //! - Startup reload and integrity validation (schema, monotonic sequence numbers,
 //!   and SHA-256 hex digest formatting).
@@ -12,12 +12,111 @@
 use crate::pal::{self, PalError};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const JOURNAL_FILENAME: &str = "audit_journal.jsonl";
 const MANIFEST_FILENAME: &str = "slot_manifest.json";
+
+#[cfg(target_os = "macos")]
+pub(crate) const NOFOLLOW: i32 = 0x100;
+#[cfg(target_os = "linux")]
+pub(crate) const NOFOLLOW: i32 = 0x20000;
+#[cfg(target_os = "macos")]
+pub(crate) const NONBLOCK: i32 = 0x4;
+#[cfg(target_os = "linux")]
+pub(crate) const NONBLOCK: i32 = 0x800;
+
+/// Open the object once, without following a final link or blocking on a FIFO.
+/// Shared mutable state must be a singly linked regular file, not an alias elsewhere.
+pub(crate) fn open_regular(path: &Path, writable: bool, create: bool) -> io::Result<File> {
+    open_regular_options(path, writable, create, false)
+}
+
+pub(crate) fn open_append(path: &Path) -> io::Result<File> {
+    open_regular_options(path, true, true, true)
+}
+
+fn open_regular_options(
+    path: &Path,
+    writable: bool,
+    create: bool,
+    append: bool,
+) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(writable)
+        .append(append)
+        .create(create)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(NOFOLLOW | NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} must be a singly linked regular file", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+/// Sync an admitted O_APPEND descriptor without reopening the validated pathname.
+pub(crate) fn append_sync_file(file: &mut File, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    if let Some(parent) = path.parent() {
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Advisory process lock. Keep the file descriptor alive for the entire transaction.
+/// Lock files are never unlinked: doing so would create independent lock domains.
+pub(crate) struct FileLock {
+    _file: File,
+}
+
+impl FileLock {
+    pub(crate) fn acquire(path: &Path, wait: bool) -> io::Result<Self> {
+        let file = open_regular(path, true, true)?;
+        if wait {
+            file.lock()?;
+        } else {
+            file.try_lock().map_err(|err| match err {
+                std::fs::TryLockError::WouldBlock => io::Error::from(io::ErrorKind::WouldBlock),
+                std::fs::TryLockError::Error(err) => err,
+            })?;
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+pub(crate) fn random_hex() -> io::Result<String> {
+    let mut bytes = [0u8; 32];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(hex_encode(&bytes))
+}
+
+/// Private, unpredictable temporary storage, shared by boot and verification paths.
+pub(crate) struct PrivateDir(pub(crate) PathBuf);
+impl PrivateDir {
+    pub(crate) fn new(parent: &Path, prefix: &str) -> io::Result<Self> {
+        let path = parent.join(format!(".{prefix}-{}", random_hex()?));
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self(path))
+    }
+}
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Pure-Rust SHA-256 (FIPS 180-4)
@@ -171,6 +270,9 @@ pub fn now_unix_ms() -> u64 {
 pub enum JournalError {
     Pal(PalError),
     Io(String),
+    UnterminatedTail {
+        line: usize,
+    },
     InvalidFormat {
         line: usize,
         detail: String,
@@ -192,8 +294,9 @@ impl fmt::Display for JournalError {
         match self {
             JournalError::Pal(err) => write!(f, "PAL error: {err}"),
             JournalError::Io(msg) => write!(f, "journal I/O error: {msg}"),
+            JournalError::UnterminatedTail { line } => write!(f, "unterminated journal tail at line {line}; read-only inspection did not repair it"),
             JournalError::InvalidFormat { line, detail } => {
-                write!(f, "invalid journal record at line {line}: {detail}")
+                write!(f, "corrupt complete journal record at line {line} (possible tampering): {detail}")
             }
             JournalError::SequenceMismatch {
                 line,
@@ -201,11 +304,11 @@ impl fmt::Display for JournalError {
                 found,
             } => write!(
                 f,
-                "journal sequence mismatch at line {line}: expected {expected}, found {found}"
+                "corrupt complete journal sequence at line {line} (possible tampering): expected {expected}, found {found}"
             ),
             JournalError::InvalidDigest { line, field, value } => write!(
                 f,
-                "invalid SHA-256 digest for '{field}' at line {line}: '{value}'"
+                "corrupt complete journal digest for '{field}' at line {line} (possible tampering): '{value}'"
             ),
         }
     }
@@ -464,10 +567,12 @@ impl JournalRecord {
             line: line_no,
             detail,
         })?;
-        let obj = value.as_object().ok_or_else(|| JournalError::InvalidFormat {
-            line: line_no,
-            detail: "record must be a JSON object".to_string(),
-        })?;
+        let obj = value
+            .as_object()
+            .ok_or_else(|| JournalError::InvalidFormat {
+                line: line_no,
+                detail: "record must be a JSON object".to_string(),
+            })?;
 
         let seq = req_u64(obj, "seq", line_no)?;
         let timestamp_ms = req_u64(obj, "timestamp_ms", line_no)?;
@@ -589,10 +694,8 @@ impl SlotManifestSnapshot {
     }
 
     pub fn from_json_str(input: &str) -> Result<Self, JournalError> {
-        let val = parse_json(input).map_err(|detail| JournalError::InvalidFormat {
-            line: 1,
-            detail,
-        })?;
+        let val =
+            parse_json(input).map_err(|detail| JournalError::InvalidFormat { line: 1, detail })?;
         let obj = val.as_object().ok_or_else(|| JournalError::InvalidFormat {
             line: 1,
             detail: "manifest must be a JSON object".to_string(),
@@ -611,10 +714,12 @@ impl SlotManifestSnapshot {
         let mut slots = Vec::with_capacity(slots_arr.len());
         for (idx, item) in slots_arr.iter().enumerate() {
             let line = idx + 1;
-            let entry = item.as_object().ok_or_else(|| JournalError::InvalidFormat {
-                line,
-                detail: "slot manifest entry must be a JSON object".to_string(),
-            })?;
+            let entry = item
+                .as_object()
+                .ok_or_else(|| JournalError::InvalidFormat {
+                    line,
+                    detail: "slot manifest entry must be a JSON object".to_string(),
+                })?;
             let active_sha256 = req_str(entry, "active_sha256", line)?.to_string();
             if !is_valid_sha256_hex(&active_sha256) {
                 return Err(JournalError::InvalidDigest {
@@ -658,6 +763,63 @@ struct JournalState {
     next_seq: u64,
 }
 
+fn journal_directory(path: &Path, create: bool) -> io::Result<()> {
+    if create {
+        std::fs::create_dir_all(path)?;
+    }
+    let spelling: PathBuf = path.components().collect();
+    if !std::fs::symlink_metadata(spelling)?.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "journal directory must not be redirected through a symlink",
+        ));
+    }
+    Ok(())
+}
+
+/// Runtime caller holds audit.lock; inspection validates a read-only snapshot without repair.
+fn load_journal(file: &mut File, path: &Path, repair: bool) -> Result<JournalState, JournalError> {
+    let mut records = Vec::new();
+    let mut next_seq = 1;
+    {
+        file.seek(SeekFrom::Start(0))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let content =
+            std::str::from_utf8(&bytes[..end]).map_err(|e| JournalError::InvalidFormat {
+                line: 1,
+                detail: e.to_string(),
+            })?;
+        for (idx, line) in content.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let record = JournalRecord::from_json_line(idx + 1, line.trim())?;
+            if record.seq != next_seq {
+                return Err(JournalError::SequenceMismatch {
+                    line: idx + 1,
+                    expected: next_seq,
+                    found: record.seq,
+                });
+            }
+            next_seq = next_seq.saturating_add(1);
+            records.push(record);
+        }
+        if end != bytes.len() {
+            if !repair {
+                return Err(JournalError::UnterminatedTail {
+                    line: content.lines().count() + 1,
+                });
+            }
+            file.set_len(end as u64)?;
+            file.sync_all()?;
+            eprintln!("[kervex-journal] recovered torn final line in {}: truncated at byte {end}, discarded {} bytes", path.display(), bytes.len() - end);
+        }
+    }
+    Ok(JournalState { records, next_seq })
+}
+
 /// Crash-safe, thread-safe append-only Audit & Rollback Journal.
 pub struct AuditJournal {
     state_dir: PathBuf,
@@ -671,49 +833,37 @@ impl AuditJournal {
     /// any existing JSONL records from disk.
     pub fn open(state_dir: impl AsRef<Path>) -> Result<Self, JournalError> {
         let state_dir = state_dir.as_ref().to_path_buf();
-        std::fs::create_dir_all(&state_dir)?;
+        journal_directory(&state_dir, true)?;
 
         let journal_path = state_dir.join(JOURNAL_FILENAME);
         let manifest_path = state_dir.join(MANIFEST_FILENAME);
 
-        let mut records = Vec::new();
-        let mut expected_seq: u64 = 1;
-
-        if journal_path.exists() {
-            let content = std::fs::read_to_string(&journal_path)?;
-            for (idx, raw_line) in content.lines().enumerate() {
-                let line_no = idx + 1;
-                let trimmed = raw_line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let record = JournalRecord::from_json_line(line_no, trimmed)?;
-                if record.seq != expected_seq {
-                    return Err(JournalError::SequenceMismatch {
-                        line: line_no,
-                        expected: expected_seq,
-                        found: record.seq,
-                    });
-                }
-                expected_seq = expected_seq.saturating_add(1);
-                records.push(record);
-            }
-        }
+        let _lock = FileLock::acquire(&state_dir.join("audit.lock"), true)?;
+        let mut file = open_append(&journal_path)?;
+        let state = load_journal(&mut file, &journal_path, true)?;
+        File::open(&state_dir)?.sync_all()?;
 
         Ok(Self {
             state_dir,
             journal_path,
             manifest_path,
-            state: Mutex::new(JournalState {
-                records,
-                next_seq: expected_seq,
-            }),
+            state: Mutex::new(state),
         })
     }
 
-    /// Reload and re-validate a journal from `state_dir`.
+    /// Read-only evidence snapshot: no lock creation, directory creation or repair.
     pub fn reload(state_dir: impl AsRef<Path>) -> Result<Self, JournalError> {
-        Self::open(state_dir)
+        let state_dir = state_dir.as_ref().to_path_buf();
+        journal_directory(&state_dir, false)?;
+        let journal_path = state_dir.join(JOURNAL_FILENAME);
+        let mut file = open_regular(&journal_path, false, false)?;
+        let state = load_journal(&mut file, &journal_path, false)?;
+        Ok(Self {
+            manifest_path: state_dir.join(MANIFEST_FILENAME),
+            state_dir,
+            journal_path,
+            state: Mutex::new(state),
+        })
     }
 
     pub fn state_dir(&self) -> &Path {
@@ -728,11 +878,24 @@ impl AuditJournal {
         &self.manifest_path
     }
 
-    /// Append a structured event to the journal using `pal::fs::append_sync`.
+    /// Validate, repair and append through the same locked, confined descriptor.
     pub fn append(&self, event: JournalEvent) -> Result<JournalRecord, JournalError> {
+        self.append_at_allocation(event, |_| {})
+    }
+
+    fn append_at_allocation(
+        &self,
+        event: JournalEvent,
+        allocated: impl FnOnce(u64),
+    ) -> Result<JournalRecord, JournalError> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        journal_directory(&self.state_dir, false)?;
+        let _lock = FileLock::acquire(&self.state_dir.join("audit.lock"), true)?;
+        let mut file = open_append(&self.journal_path)?;
+        *guard = load_journal(&mut file, &self.journal_path, true)?;
         let seq = guard.next_seq;
         event.validate_digests(seq as usize)?;
+        allocated(seq);
 
         let record = JournalRecord {
             seq,
@@ -742,7 +905,7 @@ impl AuditJournal {
         let mut line = record.to_json_line();
         line.push('\n');
 
-        pal::fs::append_sync(&self.journal_path, line.as_bytes())?;
+        append_sync_file(&mut file, &self.journal_path, line.as_bytes())?;
 
         guard.next_seq = seq.saturating_add(1);
         guard.records.push(record.clone());
@@ -782,6 +945,7 @@ impl AuditJournal {
 
     /// Atomically persist a manifest snapshot via `pal::fs::atomic_write`.
     pub fn save_manifest(&self, snapshot: &SlotManifestSnapshot) -> Result<(), JournalError> {
+        journal_directory(&self.state_dir, false)?;
         for slot in &snapshot.slots {
             if !is_valid_sha256_hex(&slot.active_sha256) {
                 return Err(JournalError::InvalidDigest {
@@ -798,10 +962,12 @@ impl AuditJournal {
 
     /// Load and validate the persisted manifest snapshot, if present.
     pub fn load_manifest(&self) -> Result<Option<SlotManifestSnapshot>, JournalError> {
+        journal_directory(&self.state_dir, false)?;
         if !self.manifest_path.exists() {
             return Ok(None);
         }
-        let content = std::fs::read_to_string(&self.manifest_path)?;
+        let mut content = String::new();
+        open_regular(&self.manifest_path, false, false)?.read_to_string(&mut content)?;
         SlotManifestSnapshot::from_json_str(&content).map(Some)
     }
 }
@@ -865,11 +1031,7 @@ fn req_str<'a>(
         })
 }
 
-fn req_u64(
-    obj: &BTreeMap<String, JsonValue>,
-    key: &str,
-    line: usize,
-) -> Result<u64, JournalError> {
+fn req_u64(obj: &BTreeMap<String, JsonValue>, key: &str, line: usize) -> Result<u64, JournalError> {
     obj.get(key)
         .and_then(JsonValue::as_u64)
         .ok_or_else(|| JournalError::InvalidFormat {
@@ -902,13 +1064,14 @@ fn opt_str(
 ) -> Result<Option<String>, JournalError> {
     match obj.get(key) {
         None | Some(JsonValue::Null) => Ok(None),
-        Some(v) => v
-            .as_str()
-            .map(|s| Some(s.to_string()))
-            .ok_or_else(|| JournalError::InvalidFormat {
-                line,
-                detail: format!("field '{key}' must be string or null"),
-            }),
+        Some(v) => {
+            v.as_str()
+                .map(|s| Some(s.to_string()))
+                .ok_or_else(|| JournalError::InvalidFormat {
+                    line,
+                    detail: format!("field '{key}' must be string or null"),
+                })
+        }
     }
 }
 
@@ -1039,7 +1202,10 @@ impl<'a> JsonParser<'a> {
             Some(b'f') => self.parse_literal(b"false", JsonValue::Bool(false)),
             Some(b'n') => self.parse_literal(b"null", JsonValue::Null),
             Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            Some(b) => Err(format!("unexpected byte '{}' at offset {}", b as char, self.pos)),
+            Some(b) => Err(format!(
+                "unexpected byte '{}' at offset {}",
+                b as char, self.pos
+            )),
             None => Err("unexpected EOF".to_string()),
         }
     }
@@ -1382,5 +1548,47 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn tail_repair_uses_validated_descriptor_after_path_replacement() {
+        let dir = temp_dir("descriptor-repair");
+        let path = dir.join(JOURNAL_FILENAME);
+        let moved = dir.join("original");
+        let sentinel = dir.join("sentinel");
+        let journal = AuditJournal::open(&dir).unwrap();
+        journal
+            .append(JournalEvent::SlotRolledBack {
+                slot_id: "s".into(),
+                from_generation: 2,
+                to_generation: 1,
+                reason: "test".into(),
+            })
+            .unwrap();
+        let prefix = std::fs::read(&path).unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"torn")
+            .unwrap();
+        let mut file = open_regular(&path, true, false).unwrap();
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::write(&sentinel, b"unrelated").unwrap();
+        std::os::unix::fs::symlink(&sentinel, &path).unwrap();
+        load_journal(&mut file, &path, true).unwrap();
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"unrelated");
+        assert_eq!(std::fs::read(&moved).unwrap(), prefix);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sequence_allocation_holds_the_process_lock() {
+        let dir = temp_dir("allocation-lock");
+        let journal = AuditJournal::open(&dir).unwrap();
+        journal.append_at_allocation(JournalEvent::SlotRolledBack { slot_id: "s".into(), from_generation: 2, to_generation: 1, reason: "test".into() }, |seq| {
+            assert_eq!(seq, 1);
+            assert!(matches!(FileLock::acquire(&dir.join("audit.lock"), false), Err(err) if err.kind() == io::ErrorKind::WouldBlock), "allocation must exclude an independent appender");
+        }).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

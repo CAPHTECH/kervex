@@ -5,19 +5,20 @@
 //! working tree or weakening the immutable Layer 0.5 Micro-Supervisor boundary:
 //! 1. Snapshots `source_dir` into an isolated scratch directory.
 //! 2. Enforces a fail-closed Immutable Boundary Guard (`validate_editable_path`)
-//!    rejecting edits to `src/bin/kervex-supervisor.rs`, `src/twin.rs`,
-//!    `Cargo.toml`, `Cargo.lock`, `build.rs`, `slots/**`, `crates/**`, and
-//!    path traversals.
+//!    protecting itself, supervisor/state/hash/PAL/module/path implementation,
+//!    manifests, contracts, and path traversals. It is not a same-UID sandbox.
 //! 3. Parses structured `KERVEX_CORE_PATCH` search-and-replace hunks from the
 //!    active `AgentBackend` (preferring `proposed_summary` over `raw_output`).
 //! 4. Runs `cargo test --offline`, `cargo clippy --offline -- -D warnings`, and
 //!    `cargo build` inside the scratch snapshot, feeding compiler/test errors
-//!    back to the agent across turns with session preservation.
+//!    back to the agent across turns with session preservation. Cargo uses a private
+//!    throwaway runtime HOME/env; native tests still have same-UID filesystem access.
 //! 5. Stages the verified binary into the standby Twin Core slot via
 //!    `TwinSupervisor::stage_candidate` (running `<candidate> self-test` +
 //!    optional `ssh-keygen` attestation).
 
 use crate::agent::{AgentBackend, AgentError, SynthesisRequest, SynthesisResponse};
+use crate::journal::{open_regular, PrivateDir};
 use crate::ledger::{compute_source_fingerprint, LedgerError, LedgerStore, NewEvolutionRecord};
 use crate::pal::fs::atomic_write;
 use crate::pal::proc::{proc_run, ProcSpec};
@@ -25,6 +26,7 @@ use crate::rewrite::sanitize_untrusted_text;
 use crate::twin::{CoreSlot, CoreSlotRecord, PreflightPolicy, TwinError, TwinSupervisor};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -41,6 +43,10 @@ static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(1);
 const FORBIDDEN_EXACT_PATHS: &[&str] = &[
     "src/bin/kervex-supervisor.rs",
     "src/twin.rs",
+    "src/evolve.rs",
+    "src/journal.rs",
+    "src/lib.rs",
+    "src/paths.rs",
     "Cargo.toml",
     "Cargo.lock",
     "build.rs",
@@ -48,8 +54,113 @@ const FORBIDDEN_EXACT_PATHS: &[&str] = &[
     ".gitignore",
 ];
 
+#[cfg(test)]
+mod environment_tests {
+    use super::*;
+
+    #[test]
+    fn protected_case_aliases_cannot_modify_scratch_files() {
+        let scratch = std::env::temp_dir().join(format!("guard-alias-{}", std::process::id()));
+        std::fs::create_dir_all(scratch.join("src/pal")).unwrap();
+        std::fs::write(scratch.join("src/evolve.rs"), "guard").unwrap();
+        std::fs::write(scratch.join("src/allowed.rs"), "before").unwrap();
+        let alias = "src/Evolve.rs";
+        println!(
+            "case-insensitive scratch volume: {}",
+            scratch.join(alias).exists()
+        );
+        let patch = |path: &str, find: &str| CorePatch {
+            summary: "test".into(),
+            edits: vec![FileEdit {
+                path: path.into(),
+                find: find.into(),
+                replace: "after".into(),
+            }],
+        };
+        let mut backups = BTreeMap::new();
+        let rejected =
+            apply_patch_in_scratch(&scratch, &patch(alias, "guard"), &mut backups).is_err();
+        let unchanged = std::fs::read_to_string(scratch.join("src/evolve.rs")).unwrap() == "guard";
+        apply_patch_in_scratch(
+            &scratch,
+            &patch("src/allowed.rs", "before"),
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(scratch.join("src/allowed.rs")).unwrap(),
+            "after"
+        );
+        std::fs::remove_dir_all(scratch).unwrap();
+        assert!(rejected && unchanged, "case alias edited protected bytes");
+    }
+
+    #[test]
+    fn every_protected_rust_path_rejects_case_variants() {
+        let aliases: Vec<_> = FORBIDDEN_EXACT_PATHS
+            .iter()
+            .filter(|p| p.ends_with(".rs"))
+            .map(|p| {
+                let (parent, name) = p.rsplit_once('/').unwrap_or(("", p));
+                let name = format!("{}{}", name[..1].to_ascii_uppercase(), &name[1..]);
+                if parent.is_empty() { name } else { format!("{parent}/{name}") }
+            })
+            .chain(["src/Pal/mod.rs".into(), "src/PAL/posix_common.rs".into()])
+            .collect();
+        let accepted: Vec<_> = aliases
+            .iter()
+            .filter(|p| validate_editable_path(p).is_ok())
+            .collect();
+        assert!(
+            accepted.is_empty(),
+            "accepted protected aliases: {accepted:?}"
+        );
+    }
+
+    #[test]
+    fn candidate_cargo_uses_throwaway_runtime_home() {
+        let scratch = std::env::temp_dir().join(format!("cargo-env-{}", std::process::id()));
+        std::fs::create_dir_all(scratch.join("src")).unwrap();
+        std::fs::write(
+            scratch.join("Cargo.toml"),
+            "[package]\nname=\"env-probe\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[workspace]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            scratch.join("src/lib.rs"),
+            r#"
+#[test]
+fn isolated_home() {
+    let cwd = std::env::current_dir().unwrap();
+    for name in ["HOME", "KERVEX_HOME", "KERVEX_TWIN_STATE", "TMPDIR"] {
+        let path = std::path::PathBuf::from(std::env::var(name).unwrap());
+        assert!(path.starts_with(&cwd), "{name} must stay in scratch: {}", path.display());
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("probe"), name).unwrap();
+    }
+    assert!(std::env::var("KERVEX_TWIN_TOKEN").is_err());
+    assert!(std::env::var("KERVEX_TWIN_READY_FILE").is_err());
+    std::fs::write(cwd.join("environment-checked"), "ok").unwrap();
+}
+"#,
+        )
+        .unwrap();
+        let result = run_cargo(&scratch, &["test", "--offline"], 60_000, None);
+        assert!(result.is_ok(), "{result:?}");
+        assert!(scratch.join("environment-checked").exists());
+        assert!(!std::fs::read_dir(&scratch).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".verify-home-")));
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+}
+
 /// Forbidden top-level directories (contracts, companion crates, Git metadata).
-const FORBIDDEN_PREFIXES: &[&str] = &[".git/", "slots/", "crates/", "docs/", ".github/"];
+const FORBIDDEN_PREFIXES: &[&str] = &[
+    ".git/", "slots/", "crates/", "docs/", ".github/", "src/pal/",
+];
 
 /// Errors returned by [`CoreEvolver`], [`validate_editable_path`], or [`parse_core_patch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,14 +290,15 @@ pub fn validate_editable_path(rel_path: &str) -> Result<PathBuf, EvolveError> {
     }
 
     let norm_str = normalized.to_string_lossy().into_owned();
-    if FORBIDDEN_EXACT_PATHS.contains(&norm_str.as_str()) {
+    let folded = norm_str.to_ascii_lowercase();
+    if FORBIDDEN_EXACT_PATHS.contains(&folded.as_str()) {
         return Err(EvolveError::ForbiddenPath {
             path: norm_str,
             reason: "protected immutable TCB/supervisor/manifest file".to_string(),
         });
     }
     for prefix in FORBIDDEN_PREFIXES {
-        if norm_str.starts_with(prefix) {
+        if folded.starts_with(prefix) {
             return Err(EvolveError::ForbiddenPath {
                 path: norm_str,
                 reason: format!("directory '{prefix}' is immutable during core evolution"),
@@ -536,6 +648,15 @@ impl CoreEvolver {
         backend: &dyn AgentBackend,
         cfg: &CoreEvolveConfig,
     ) -> Result<CoreEvolveOutcome, EvolveError> {
+        Self::evolve_with_ready(backend, cfg, || {})
+    }
+
+    /// Notify a supervisor after configuration and Twin state admission, before work.
+    pub fn evolve_with_ready(
+        backend: &dyn AgentBackend,
+        cfg: &CoreEvolveConfig,
+        ready: impl FnOnce(),
+    ) -> Result<CoreEvolveOutcome, EvolveError> {
         if cfg.goal.trim().is_empty() {
             return Err(EvolveError::InvalidConfig(
                 "evolution goal must not be empty".to_string(),
@@ -546,15 +667,25 @@ impl CoreEvolver {
                 "max_iterations must be >= 1".to_string(),
             ));
         }
-        if !cfg.source_dir.join("Cargo.toml").is_file() {
-            return Err(EvolveError::InvalidConfig(format!(
-                "source_dir does not contain Cargo.toml: {}",
-                cfg.source_dir.display()
-            )));
-        }
-
+        require_source_path(&cfg.source_dir)?;
         // Fail fast if Twin Core state is not initialized.
         let _ = TwinSupervisor::open(&cfg.twin_state_dir)?;
+        let prior_entries = cfg.ledger_dir.as_ref()
+            .map(|dir| LedgerStore::open_or_create(dir)?.active_entries())
+            .transpose()?
+            .unwrap_or_default();
+        let focus_paths = cfg.focus_files.iter().map(|path| {
+            let rel = validate_editable_path(path.to_str().ok_or_else(|| {
+                EvolveError::InvalidConfig(format!("focus file {} is not UTF-8", path.display()))
+            })?).map_err(|err| EvolveError::InvalidConfig(format!("focus file {}: {err}", path.display())))?;
+            if rel.components().any(|part| ignored_snapshot_entry(part.as_os_str())) {
+                return Err(EvolveError::InvalidConfig(format!("focus file {} is excluded from the scratch snapshot", rel.display())));
+            }
+            read_focus_file(&cfg.source_dir, &rel)?;
+            Ok::<_, EvolveError>(rel)
+        }).collect::<Result<Vec<_>, _>>()?;
+        let base_version = read_package_version(&cfg.source_dir)?;
+        ready();
 
         // Snapshot source_dir into an isolated scratch directory (NEVER mutates source_dir).
         std::fs::create_dir_all(&cfg.work_dir)?;
@@ -575,9 +706,7 @@ impl CoreEvolver {
         // scratch snapshot (using a separate backup map so iteration retries
         // preserve stacked prior evolutions).
         let mut stacked_summaries: Vec<String> = Vec::new();
-        if let Some(ref ledger_dir) = cfg.ledger_dir {
-            let store = LedgerStore::open_or_create(ledger_dir)?;
-            let prior_entries = store.active_entries()?;
+        if !prior_entries.is_empty() {
             let mut prior_backups = BTreeMap::new();
             for entry in prior_entries {
                 let patch = CorePatch {
@@ -604,6 +733,12 @@ impl CoreEvolver {
             }
         }
 
+        // Read the admitted paths in the stacked scratch snapshot, not arbitrary
+        // CLI paths. This is fixed across turns, which restore that same baseline.
+        let focus_files = focus_paths.iter().map(|rel| {
+            Ok((rel, read_focus_file(&scratch_dir, rel)?))
+        }).collect::<Result<Vec<_>, EvolveError>>()?;
+
         let mut session_id: Option<String> = None;
         let mut prior_feedback: Option<String> = None;
         let mut last_feedback = String::from("no iterations executed");
@@ -613,7 +748,7 @@ impl CoreEvolver {
             // Reset any edits from a failed previous iteration back to the pristine (base + stacked) snapshot.
             restore_backups(&scratch_dir, &mut modified_backups)?;
 
-            let prompt = build_evolve_prompt(&scratch_dir, cfg, &stacked_summaries);
+            let prompt = build_evolve_prompt(&scratch_dir, cfg, &stacked_summaries, &focus_files);
             let mut req = SynthesisRequest::new(
                 "core.evolve",
                 crate::pal::target_info().mukoz_routine_target,
@@ -779,7 +914,6 @@ impl CoreEvolver {
 
             let ledger_entry_id = if let Some(ref ledger_dir) = cfg.ledger_dir {
                 let store = LedgerStore::open_or_create(ledger_dir)?;
-                let base_version = read_package_version(&cfg.source_dir);
                 let base_fp = compute_source_fingerprint(&cfg.source_dir)?;
                 let focus_strs: Vec<String> = cfg
                     .focus_files
@@ -838,31 +972,115 @@ pub(crate) fn detect_default_developer_dir() -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn read_package_version(source_dir: &Path) -> String {
-    let cargo_toml = source_dir.join("Cargo.toml");
-    let Ok(raw) = std::fs::read_to_string(cargo_toml) else {
-        return env!("CARGO_PKG_VERSION").to_string();
-    };
-    let mut in_pkg = false;
+pub(crate) fn read_package_version(source_dir: &Path) -> Result<String, EvolveError> {
+    use crate::gate::json::{parse_json, JsonValue};
+
+    require_source_path(source_dir)?;
+    let path = source_dir.join("Cargo.toml");
+    let invalid = |message: &str| EvolveError::InvalidConfig(format!("{}: {message}", path.display()));
+    let mut raw = String::new();
+    open_regular(&path, false, false)
+        .and_then(|mut file| file.read_to_string(&mut raw))
+        .map_err(|e| invalid(&e.to_string()))?;
+    require_package_version_declaration(&raw).map_err(invalid)?;
+
+    let canonical = path.canonicalize().map_err(|e| invalid(&e.to_string()))?;
+    let manifest = canonical.to_str().ok_or_else(|| invalid("manifest path is not UTF-8"))?;
+    let spec = ProcSpec::new("cargo")
+        .args(["metadata", "--offline", "--no-deps", "--format-version=1", "--manifest-path", manifest])
+        .env_allowlist(["PATH", "HOME", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"])
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .timeout_ms(DEFAULT_EVOLVE_CARGO_TIMEOUT_MS);
+    let result = proc_run(&spec).map_err(|e| invalid(&e.to_string()))?;
+    if result.timed_out || result.exit_code != Some(0) {
+        let detail = sanitize_untrusted_text(&String::from_utf8_lossy(&result.stderr), MAX_FEEDBACK_CHARS);
+        return Err(invalid(&format!("cargo metadata failed (exit={:?}, timeout={}): {detail}", result.exit_code, result.timed_out)));
+    }
+    let json = parse_json(std::str::from_utf8(&result.stdout).map_err(|e| invalid(&e.to_string()))?)
+        .map_err(|e| invalid(&e))?;
+    json.get("packages")
+        .and_then(JsonValue::as_array)
+        .and_then(|packages| packages.iter().find(|pkg| pkg.get("manifest_path").and_then(JsonValue::as_str) == Some(manifest)))
+        .and_then(|pkg| pkg.get("version"))
+        .and_then(JsonValue::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| invalid("Cargo did not report a package version for this manifest"))
+}
+
+fn require_source_path(path: &Path) -> Result<(), EvolveError> {
+    if path.as_os_str().is_empty() {
+        return Err(EvolveError::InvalidConfig("source path must not be empty".into()));
+    }
+    Ok(())
+}
+
+// Admit only a direct version declaration in an unambiguous, single-line package
+// stanza. Cargo still validates the manifest and the version's TOML/SemVer syntax.
+fn require_package_version_declaration(raw: &str) -> Result<(), &'static str> {
+    const AMBIGUOUS: &str = "ambiguous TOML before or inside [package]; only understood single-line declarations are accepted";
+    let mut package = false;
+    let mut has_version = false;
     for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_pkg = trimmed == "[package]";
+        let line = single_line_toml(line).ok_or(AMBIGUOUS)?.trim();
+        if line.is_empty() {
             continue;
         }
-        if in_pkg {
-            if let Some(rest) = trimmed.strip_prefix("version") {
-                let rest = rest.trim_start();
-                if let Some(val_part) = rest.strip_prefix('=') {
-                    let v = val_part.trim().trim_matches('"');
-                    if !v.is_empty() {
-                        return v.to_string();
-                    }
+        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if package {
+                break;
+            }
+            package = matches!(section.trim(), "package" | "\"package\"" | "'package'");
+        } else if package {
+            let (key, value) = line.split_once('=').ok_or(AMBIGUOUS)?;
+            let key = key.trim();
+            let key = ['"', '\''].into_iter()
+                .find_map(|q| key.strip_prefix(q).and_then(|s| s.strip_suffix(q)))
+                .unwrap_or(key);
+            if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+                return Err(AMBIGUOUS);
+            }
+            if key == "version" {
+                let value = value.trim();
+                if has_version || value.len() < 2 || !value.starts_with('"') || !value.ends_with('"') {
+                    return Err("[package] version must be a single direct basic string");
                 }
+                has_version = true;
             }
         }
     }
-    env!("CARGO_PKG_VERSION").to_string()
+    has_version.then_some(()).ok_or("an explicit [package] version is required")
+}
+
+// Reject rather than continue if a line could consume tokens on subsequent
+// lines, including before [package] where one could hide a fake table header.
+fn single_line_toml(line: &str) -> Option<&str> {
+    let mut chars = line.char_indices();
+    let mut quote = None;
+    let mut closing = Vec::new();
+    while let Some((i, ch)) = chars.next() {
+        if let Some(q) = quote {
+            if ch == '\\' && q == '"' {
+                chars.next()?;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '#' => return closing.is_empty().then_some(&line[..i]),
+            '"' | '\'' => {
+                if line[i + 1..].starts_with(if ch == '"' { "\"\"" } else { "''" }) {
+                    return None;
+                }
+                quote = Some(ch);
+            }
+            '[' => closing.push(']'),
+            '{' => closing.push('}'),
+            ']' | '}' if closing.pop() != Some(ch) => return None,
+            _ => {}
+        }
+    }
+    (quote.is_none() && closing.is_empty()).then_some(line)
 }
 
 pub(crate) fn snapshot_source_tree(source_dir: &Path, scratch_dir: &Path) -> Result<(), EvolveError> {
@@ -888,7 +1106,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), EvolveError> {
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name == ".mukoz" || name == "target" || name == ".git" {
+        if ignored_snapshot_entry(&name) {
             continue;
         }
         let ty = entry.file_type()?;
@@ -902,15 +1120,61 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), EvolveError> {
     Ok(())
 }
 
+fn ignored_snapshot_entry(name: &std::ffi::OsStr) -> bool {
+    name == ".mukoz" || name == "target" || name == ".git"
+}
+
 pub(crate) fn restore_backups(
     scratch_dir: &Path,
     backups: &mut BTreeMap<PathBuf, Vec<u8>>,
 ) -> Result<(), EvolveError> {
     for (rel, bytes) in backups.iter() {
-        std::fs::write(scratch_dir.join(rel), bytes)?;
+        let mut file = editable_file(scratch_dir, rel)?;
+        replace_contents(&mut file, bytes)?;
     }
     backups.clear();
     Ok(())
+}
+
+fn editable_file(root: &Path, rel: &Path) -> Result<std::fs::File, EvolveError> {
+    validate_editable_path(&rel.to_string_lossy())?;
+    Ok(open_regular(&workspace_member(root, rel)?, true, false)?)
+}
+
+fn workspace_member(root: &Path, rel: &Path) -> Result<PathBuf, EvolveError> {
+    let mut path = root.to_path_buf();
+    for component in rel.components() {
+        let name = component.as_os_str();
+        if !std::fs::read_dir(&path)?.any(|entry| entry.is_ok_and(|e| e.file_name() == name)) {
+            return Err(EvolveError::ForbiddenPath {
+                path: rel.display().to_string(),
+                reason: "path must use exact enumerated on-disk spelling".into(),
+            });
+        }
+        path.push(name);
+        if std::fs::symlink_metadata(&path)?.file_type().is_symlink() {
+            return Err(EvolveError::ForbiddenPath {
+                path: rel.display().to_string(),
+                reason: "source symlink redirection is forbidden".into(),
+            });
+        }
+    }
+    Ok(path)
+}
+
+fn read_focus_file(root: &Path, rel: &Path) -> Result<String, EvolveError> {
+    let read = || -> Result<String, EvolveError> {
+        let mut content = String::new();
+        open_regular(&workspace_member(root, rel)?, false, false)?.read_to_string(&mut content)?;
+        Ok(content)
+    };
+    read().map_err(|err| EvolveError::InvalidConfig(format!("focus file {}: {err}", rel.display())))
+}
+
+fn replace_contents(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(bytes)?;
+    file.set_len(bytes.len() as u64)
 }
 
 pub(crate) fn apply_patch_in_scratch(
@@ -930,7 +1194,9 @@ pub(crate) fn apply_patch_in_scratch(
             });
         }
 
-        let original_bytes = std::fs::read(&abs)?;
+        let mut file = editable_file(scratch_dir, &rel)?;
+        let mut original_bytes = Vec::new();
+        file.read_to_end(&mut original_bytes)?;
         backups
             .entry(rel.clone())
             .or_insert_with(|| original_bytes.clone());
@@ -957,7 +1223,7 @@ pub(crate) fn apply_patch_in_scratch(
         }
 
         let updated = text.replacen(&edit.find, &edit.replace, 1);
-        std::fs::write(&abs, updated.as_bytes())?;
+        replace_contents(&mut file, updated.as_bytes())?;
         edited.insert(rel);
     }
 
@@ -970,23 +1236,41 @@ pub(crate) fn run_cargo(
     timeout_ms: u64,
     developer_dir: Option<&Path>,
 ) -> Result<(), String> {
+    let scratch_dir = std::fs::canonicalize(scratch_dir).map_err(|e| e.to_string())?;
+    let home = PrivateDir::new(&scratch_dir, "verify-home").map_err(|e| e.to_string())?;
+    let original_home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut tool_homes = Vec::new();
+    for (key, default) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
+        if let Some(path) = std::env::var_os(key)
+            .map(PathBuf::from)
+            .or_else(|| original_home.as_ref().map(|h| h.join(default)))
+        {
+            tool_homes.push((key, path));
+        }
+    }
     let mut spec = ProcSpec::new("cargo")
         .args(args.iter().copied())
-        .working_dir(scratch_dir)
-        .env_allowlist([
-            "PATH",
-            "HOME",
-            "USER",
-            "TMPDIR",
-            "RUSTUP_HOME",
-            "CARGO_HOME",
-            "DEVELOPER_DIR",
-            "SDKROOT",
+        .working_dir(&scratch_dir)
+        .env_allowlist(["PATH", "USER", "DEVELOPER_DIR", "SDKROOT"])
+        .env("HOME", home.0.to_string_lossy())
+        .env("KERVEX_HOME", home.0.join("kervex").to_string_lossy())
+        .env(
+            "KERVEX_TWIN_STATE",
+            home.0.join("kervex/twin").to_string_lossy(),
+        )
+        .env("TMPDIR", home.0.to_string_lossy())
+        .env(
             "CARGO_TARGET_DIR",
-        ])
+            scratch_dir.join("target").to_string_lossy(),
+        )
+        .env("CARGO_NET_OFFLINE", "true")
         .timeout_ms(timeout_ms)
         .max_stdout_bytes(2 * 1024 * 1024)
         .max_stderr_bytes(2 * 1024 * 1024);
+
+    for (key, path) in tool_homes {
+        spec = spec.env(key, path.to_string_lossy());
+    }
 
     if let Some(dev_dir) = developer_dir {
         spec = spec.env("DEVELOPER_DIR", dev_dir.to_string_lossy().into_owned());
@@ -1052,6 +1336,7 @@ fn build_evolve_prompt(
     scratch_dir: &Path,
     cfg: &CoreEvolveConfig,
     stacked_summaries: &[String],
+    focus_files: &[(&PathBuf, String)],
 ) -> String {
     let mut out = String::new();
     out.push_str("You are evolving the Kervex Trusted Core Rust codebase inside an isolated Twin Core scratch workspace.\n\n");
@@ -1065,7 +1350,10 @@ fn build_evolve_prompt(
     }
     out.push_str("\n\n[Immutable Boundary Rules]\n");
     out.push_str("- You may ONLY edit existing `.rs` files under `src/` or `tests/`.\n");
-    out.push_str("- NEVER edit `src/bin/kervex-supervisor.rs`, `src/twin.rs`, `Cargo.toml`, `Cargo.lock`, `build.rs`, `slots/**`, or `crates/**`.\n");
+    out.push_str(&format!(
+        "- NEVER edit protected files: {}; protected directories: {}.\n",
+        FORBIDDEN_EXACT_PATHS.join(", "), FORBIDDEN_PREFIXES.join(", ")
+    ));
     out.push_str("- Keep zero external crate dependencies (`std` only) and zero `clippy -D warnings` issues.\n\n");
     out.push_str("[Execution Guidance]\n");
     out.push_str("- Your working directory (`cwd`) is the isolated scratch copy of the repository.\n");
@@ -1084,21 +1372,18 @@ fn build_evolve_prompt(
     out.push_str("Respond with a single `KERVEX_CORE_PATCH:` JSON object containing exact unique search-and-replace hunks:\n");
     out.push_str("KERVEX_CORE_PATCH: {\"summary\":\"short description\",\"edits\":[{\"path\":\"src/example.rs\",\"find\":\"exact existing lines\",\"replace\":\"updated lines\"}]}\n");
 
-    if !cfg.focus_files.is_empty() {
+    if !focus_files.is_empty() {
         out.push_str("\n[Focus Files]\n");
-        for rel in &cfg.focus_files {
-            let abs = scratch_dir.join(rel);
-            if let Ok(content) = std::fs::read_to_string(&abs) {
-                out.push_str(&format!("\n--- {} ---\n", rel.display()));
-                if content.chars().count() > MAX_FOCUS_FILE_CHARS {
-                    let snippet: String = content.chars().take(MAX_FOCUS_FILE_CHARS).collect();
-                    out.push_str(&snippet);
-                    out.push_str("\n...[truncated]...\n");
-                } else {
-                    out.push_str(&content);
-                    if !content.ends_with('\n') {
-                        out.push('\n');
-                    }
+        for (rel, content) in focus_files {
+            out.push_str(&format!("\n--- {} ---\n", rel.display()));
+            if content.chars().count() > MAX_FOCUS_FILE_CHARS {
+                let snippet: String = content.chars().take(MAX_FOCUS_FILE_CHARS).collect();
+                out.push_str(&snippet);
+                out.push_str("\n...[truncated]...\n");
+            } else {
+                out.push_str(content);
+                if !content.ends_with('\n') {
+                    out.push('\n');
                 }
             }
         }

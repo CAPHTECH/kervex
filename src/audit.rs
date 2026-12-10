@@ -625,6 +625,22 @@ impl Drop for TempDirCleanup {
 ///    leaves `slots_dir` untouched.
 /// 4. Atomically renames the staging directory into `<slots_dir>/<dir_name>`.
 pub fn import_slot_bundle(req: &BundleImportRequest<'_>) -> Result<BundleImportReport, AuditError> {
+    import_slot_bundle_with_ready(req, || {})
+}
+
+/// Notify a supervisor after checking the explicit destination name, before bundle work.
+pub fn import_slot_bundle_with_ready(
+    req: &BundleImportRequest<'_>,
+    ready: impl FnOnce(),
+) -> Result<BundleImportReport, AuditError> {
+    let custom_name = req.slot_dir_name.as_deref().map(str::trim);
+    if let Some(custom) = custom_name.filter(|name| !is_safe_bundle_filename(name)) {
+        return Err(AuditError::BundleInvalid(format!(
+            "unsafe target slot directory name '{custom}'"
+        )));
+    }
+    ready();
+
     // Step 1: Fail-closed integrity check BEFORE touching `slots_dir`.
     let verify_rep = verify_slot_bundle(&req.bundle_dir)?;
     if !verify_rep.ok {
@@ -655,18 +671,8 @@ pub fn import_slot_bundle(req: &BundleImportRequest<'_>) -> Result<BundleImportR
         ));
     }
 
-    let dir_name = match req.slot_dir_name.as_deref() {
-        Some(custom) => {
-            let trimmed = custom.trim();
-            if !is_safe_bundle_filename(trimmed) {
-                return Err(AuditError::BundleInvalid(format!(
-                    "unsafe target slot directory name '{custom}'"
-                )));
-            }
-            trimmed.to_string()
-        }
-        None => sanitize_slot_dir_name(&manifest.slot_id),
-    };
+    let dir_name =
+        custom_name.map_or_else(|| sanitize_slot_dir_name(&manifest.slot_id), str::to_owned);
 
     let target_dir = req.slots_dir.join(&dir_name);
     if target_dir.exists() && !req.overwrite {
