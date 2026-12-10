@@ -697,7 +697,11 @@ pub(crate) fn import_slot_bundle_checked(
         ".kervex-import-bak-{dir_name}-{pid}-{nonce}"
     ));
     for path in [&target_dir, &staging_dir].into_iter().chain(replace_existing.then_some(&backup_dir)) {
+        crate::paths::validate_twin_replacement(path).map_err(AuditError::BundleInvalid)?;
         check_destination(path).map_err(AuditError::BundleInvalid)?;
+    }
+    if let Some(verify) = &req.verify_gate {
+        crate::paths::validate_outside_twin(verify.store_dir).map_err(AuditError::BundleInvalid)?;
     }
     // Step 2: Stage into a sibling temp directory inside `slots_dir`.
     std::fs::create_dir_all(&req.slots_dir)?;

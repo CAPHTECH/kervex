@@ -177,6 +177,7 @@ impl fmt::Display for UpgradeMode {
 pub enum EntryUpgradeAction {
     CleanApplied,
     AbsorbedByUpstream,
+    DeferredReplay,
     AiRebased { iterations: usize, summary: String },
     ConflictNeedsAi { detail: String },
 }
@@ -186,6 +187,9 @@ impl fmt::Display for EntryUpgradeAction {
         match self {
             EntryUpgradeAction::CleanApplied => f.write_str("clean-applied"),
             EntryUpgradeAction::AbsorbedByUpstream => f.write_str("absorbed-by-upstream"),
+            EntryUpgradeAction::DeferredReplay => {
+                f.write_str("needs-rebase (not replayed on target baseline)")
+            }
             EntryUpgradeAction::AiRebased {
                 iterations,
                 summary,
@@ -310,13 +314,36 @@ impl CoreUpgrader {
             }
             .map_err(UpgradeError::InvalidConfig)?;
         }
-        let (all_entries, active_entries) = store.upgrade_entries()?;
+        let (mut all_entries, active_entries) = store.upgrade_entries()?;
+        let now_ms = now_unix_ms();
+        let mut entry_results = Vec::with_capacity(all_entries.len());
+        for entry in &mut all_entries {
+            // Even unselected entries need a new applicability decision. Only
+            // upstream itself can prove absorption without replaying this entry.
+            if active_entries.iter().any(|active| active.id == entry.id) {
+                continue;
+            }
+            let action = if classify_absorption(new_source, entry) == Absorption::All {
+                record_absorption(entry, &new_version, &new_fp, now_ms);
+                EntryUpgradeAction::AbsorbedByUpstream
+            } else {
+                entry.status = EvolutionStatus::NeedsRebase;
+                EntryUpgradeAction::DeferredReplay
+            };
+            entry.base_kervex_version.clone_from(&new_version);
+            entry.base_source_fingerprint.clone_from(&new_fp);
+            entry_results.push(EntryUpgradeResult {
+                id: entry.id.clone(),
+                goal: entry.goal.clone(),
+                action,
+            });
+        }
 
         if active_entries.is_empty() {
             if cfg.dry_run {
                 return Ok(UpgradeOutcome {
                     mode: UpgradeMode::DryRunPreview,
-                    entries: Vec::new(),
+                    entries: entry_results,
                     slot_syncs: sync_slots(cfg, false)?,
                     staged_slot: None,
                     staged_record: None,
@@ -357,7 +384,7 @@ impl CoreUpgrader {
 
             return Ok(UpgradeOutcome {
                 mode: UpgradeMode::FastPathBinary,
-                entries: Vec::new(),
+                entries: entry_results,
                 slot_syncs: sync_slots(cfg, true)?,
                 staged_slot: Some(staged.slot),
                 staged_record: Some(staged),
@@ -371,6 +398,7 @@ impl CoreUpgrader {
             let _ = TwinSupervisor::open(&cfg.twin_state_dir)?;
         }
 
+        crate::paths::validate_outside_twin(&cfg.work_dir).map_err(UpgradeError::InvalidConfig)?;
         std::fs::create_dir_all(&cfg.work_dir)?;
         let seq = UPGRADE_SEQ.fetch_add(1, Ordering::Relaxed);
         let scratch_dir = cfg.work_dir.join(format!(
@@ -381,24 +409,17 @@ impl CoreUpgrader {
         ));
         snapshot_source_tree(new_source, &scratch_dir)?;
 
-        let now_ms = now_unix_ms();
-        let mut entry_results = Vec::with_capacity(active_entries.len());
         let mut pending_updates: Vec<EvolutionEntry> = Vec::with_capacity(active_entries.len());
 
         for entry in &active_entries {
             let mut updated = entry.clone();
             updated.status = EvolutionStatus::Active;
+            updated.base_kervex_version.clone_from(&new_version);
+            updated.base_source_fingerprint.clone_from(&new_fp);
 
             let absorption = classify_absorption(&scratch_dir, entry);
             if absorption == Absorption::All {
-                updated.status = EvolutionStatus::AbsorbedByUpstream;
-                updated.rebased_history.push(RebaseRecord {
-                    rebased_at_unix_ms: now_ms,
-                    target_kervex_version: new_version.clone(),
-                    target_source_fingerprint: new_fp.clone(),
-                    method: "absorbed".to_string(),
-                    summary: "Equivalent change already present in upstream source".to_string(),
-                });
+                record_absorption(&mut updated, &new_version, &new_fp, now_ms);
                 entry_results.push(EntryUpgradeResult {
                     id: entry.id.clone(),
                     goal: entry.goal.clone(),
@@ -593,6 +614,17 @@ impl CoreUpgrader {
             scratch_dir: Some(scratch_dir),
         })
     }
+}
+
+fn record_absorption(entry: &mut EvolutionEntry, version: &str, fingerprint: &str, now_ms: u64) {
+    entry.status = EvolutionStatus::AbsorbedByUpstream;
+    entry.rebased_history.push(RebaseRecord {
+        rebased_at_unix_ms: now_ms,
+        target_kervex_version: version.to_string(),
+        target_source_fingerprint: fingerprint.to_string(),
+        method: "absorbed".to_string(),
+        summary: "Equivalent change already present in target source stack".to_string(),
+    });
 }
 
 fn sync_slots(

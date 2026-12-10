@@ -498,7 +498,7 @@ pub fn import_user_bundle(
     crate::paths::validate_distribution_write_root(&req.slots_dir)?;
     crate::paths::validate_slot_layers(seed, &req.slots_dir)?;
     crate::audit::import_slot_bundle_checked(req, |target| {
-        crate::paths::validate_slot_replace(seed, &req.slots_dir, target)
+        crate::paths::validate_slot_write(seed, &req.slots_dir, target)
     })
     .map_err(|e| e.to_string())
 }

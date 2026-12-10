@@ -115,61 +115,96 @@ fn discover_seed_slots(
     exe: Option<&Path>,
     manifest: Option<&Path>,
 ) -> Result<Option<PathBuf>, String> {
-    validate_distribution_roots(user, cwd, manifest)?;
+    validate_slot_layers(None, user)?;
+    let mut candidates = Vec::new();
     if let Some(dir) = explicit {
         validate_explicit_seed(dir)?;
-        validate_slot_layers(Some(dir), user)?;
-        return Ok(Some(dir.to_path_buf()));
+        candidates.push(dir.to_path_buf());
     }
-    validate_slot_layers(None, user)?;
+    // A home coincidence is meaningful only on an actual supervised layout. A
+    // relocated bin/kervex beside slots/ must not gain write access via --home.
+    let supervised_home = exe.and_then(supervised_home);
     let home_slots = resolved_path(home_slots)?;
-    let mut candidates = Vec::new();
+    let mut implicit = Vec::new();
     if let Some(cwd) = cwd {
-        candidates.push(cwd.join("slots"));
+        let slots = cwd.join("slots");
+        implicit.push((slots, !is_kervex_source_root(cwd)));
     }
     if let Some(exe_dir) = exe.and_then(Path::parent) {
-        candidates.extend(exe_dir.ancestors().take(3).map(|dir| dir.join("slots")));
+        implicit.extend(
+            exe_dir
+                .ancestors()
+                .take(3)
+                .map(|dir| (dir.join("slots"), true)),
+        );
     }
     if let Some(manifest) = manifest {
-        candidates.push(manifest.join("slots"));
+        implicit.push((manifest.join("slots"), false));
     }
-    for slots in candidates {
-        if is_seed_candidate(&slots) && resolved_path(&slots)? != home_slots {
-            validate_slot_layers(Some(&slots), user)?;
-            return Ok(Some(slots));
+    // A copied core loses the original executable path. When the conventional
+    // installation is still visible in the same prefix, keep its seed protected.
+    if let Some(home) = &supervised_home {
+        if [home.join("bin/kervex"), home.join("kervex")]
+            .iter()
+            .any(|exe| exe.is_file())
+        {
+            implicit.push((home.join("slots"), false));
         }
     }
-    Ok(None)
-}
-
-fn validate_distribution_roots(
-    user: &Path,
-    cwd: Option<&Path>,
-    manifest: Option<&Path>,
-) -> Result<(), String> {
-    for root in cwd
-        .filter(|dir| is_kervex_source_root(dir))
-        .into_iter()
-        .chain(manifest)
-    {
-        let seed = root.join("slots");
-        if seed.is_dir() {
-            validate_slot_layers(Some(&seed), user)?;
+    for (slots, may_be_supervised_home) in implicit {
+        if is_seed_candidate(&slots)? {
+            let physical = resolved_path(&slots)?;
+            if may_be_supervised_home
+                && physical == home_slots
+                && supervised_home
+                    .as_ref()
+                    .is_some_and(|home| resolved_path(&home.join("slots")) == Ok(physical))
+            {
+                continue;
+            }
+            candidates.push(slots);
         }
     }
-    Ok(())
+    for seed in &candidates {
+        validate_slot_layers(Some(seed), user)?;
+    }
+    Ok(candidates.into_iter().next())
 }
 
 pub(crate) fn validate_distribution_write_root(user: &Path) -> Result<(), String> {
-    validate_distribution_roots(
+    let exe = env::current_exe().ok();
+    // Direct write callers have no CLI home. A verified supervised ancestor
+    // is sufficient to recover the conventional home used by that executable.
+    let home = exe
+        .as_deref()
+        .and_then(supervised_home)
+        .unwrap_or_else(|| resolve_home(None));
+    discover_seed_slots(
+        None,
         user,
+        &home.join("slots"),
         env::current_dir().ok().as_deref(),
+        exe.as_deref(),
         option_env!("CARGO_MANIFEST_DIR").map(Path::new),
     )
+    .map(|_| ())
+}
+
+fn supervised_home(exe: &Path) -> Option<PathBuf> {
+    let exe = exe.canonicalize().ok()?;
+    let slots = exe.parent()?;
+    let state = slots.parent()?;
+    if slots.file_name()? != "slots"
+        || state.file_name()? != "twin"
+        || is_twin_state_dir(state).ok() != Some(true)
+    {
+        return None;
+    }
+    state.parent().map(Path::to_path_buf)
 }
 
 pub(crate) fn validate_explicit_seed(dir: &Path) -> Result<(), String> {
-    if !dir.is_dir() || is_twin_slots(dir) {
+    if !is_seed_candidate(dir)? {
         return Err(format!(
             "invalid explicit seed slots directory: {}",
             dir.display()
@@ -178,16 +213,37 @@ pub(crate) fn validate_explicit_seed(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn is_twin_slots(dir: &Path) -> bool {
-    let in_twin_slots = |dir: &Path| {
-        dir.ancestors().any(|dir| {
-            dir.file_name().is_some_and(|name| name == "slots")
-                && dir
-                    .parent()
-                    .is_some_and(|parent| parent.join("twin_state.json").is_file())
-        })
-    };
-    in_twin_slots(dir) || resolved_path(dir).is_ok_and(|dir| in_twin_slots(&dir))
+fn is_twin_state_dir(dir: &Path) -> Result<bool, String> {
+    match dir.join("twin_state.json").symlink_metadata() {
+        Ok(_) => Ok(true), // Protect even damaged or incomplete state directories.
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(format!(
+            "cannot inspect Twin state at '{}': {err}",
+            dir.display()
+        )),
+    }
+}
+
+pub fn validate_outside_twin(target: &Path) -> Result<(), String> {
+    let absolute = std::path::absolute(target).map_err(|err| err.to_string())?;
+    let physical = resolved_path(&absolute)?;
+    for ancestor in absolute.ancestors().chain(physical.ancestors()) {
+        if is_twin_state_dir(ancestor)? {
+            return Err(format!(
+                "write target '{}' is inside Twin state directory '{}'",
+                target.display(),
+                ancestor.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn contains_twin_storage(dir: &Path) -> Result<bool, String> {
@@ -199,7 +255,7 @@ fn contains_twin_storage(dir: &Path) -> Result<bool, String> {
     if !metadata.is_dir() {
         return Ok(false);
     }
-    if dir.join("twin_state.json").is_file() && dir.join("slots").is_dir() {
+    if is_twin_state_dir(dir)? {
         return Ok(true);
     }
     for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
@@ -210,8 +266,16 @@ fn contains_twin_storage(dir: &Path) -> Result<bool, String> {
     Ok(false)
 }
 
-fn is_seed_candidate(dir: &Path) -> bool {
-    dir.is_dir() && !is_twin_slots(dir)
+fn is_seed_candidate(dir: &Path) -> Result<bool, String> {
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    for ancestor in dir.ancestors().chain(resolved_path(dir)?.ancestors()) {
+        if is_twin_state_dir(ancestor)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Resolve existing ancestors physically, including symlinks, before appending a new path.
@@ -239,17 +303,12 @@ pub(crate) fn resolved_path(path: &Path) -> Result<PathBuf, String> {
 
 /// Reject overlapping layers, not merely equal lexical root names.
 pub fn validate_slot_layers(seed: Option<&Path>, user: &Path) -> Result<(), String> {
-    if is_twin_slots(user) {
-        return Err("Twin binary storage is not a writable slot layer".to_string());
-    }
+    validate_outside_twin(user)?;
     let user = resolved_path(user)?;
     if user.exists() && !user.is_dir() {
         return Err("writable slot layer is not a directory".to_string());
     }
     if let Some(seed) = seed {
-        if is_twin_slots(seed) {
-            return Err("Twin binary storage is not a seed slot layer".to_string());
-        }
         let seed = resolved_path(seed)?;
         if seed.exists() && !seed.is_dir() {
             return Err("seed slot layer is not a directory".to_string());
@@ -270,20 +329,7 @@ pub(crate) fn validate_slot_write(
 ) -> Result<(), String> {
     validate_slot_layers(seed, user)?;
     let physical = resolved_path(target)?;
-    let is_state_record = |path: &Path| {
-        path.file_name()
-            .is_some_and(|name| name == "twin_state.json")
-            && path
-                .parent()
-                .is_some_and(|parent| parent.join("slots").is_dir())
-            && path.is_file()
-    };
-    if is_twin_slots(target) || is_state_record(target) || is_state_record(&physical) {
-        return Err(format!(
-            "slot write targets Twin state storage: {}",
-            target.display()
-        ));
-    }
+    validate_outside_twin(target)?;
     let seed = seed.map(resolved_path).transpose()?;
     if !physical.starts_with(resolved_path(user)?)
         || seed.as_ref().is_some_and(|seed| physical.starts_with(seed))
@@ -297,12 +343,8 @@ pub(crate) fn validate_slot_write(
 }
 
 /// Admit a directory replacement without walking unrelated user slots or following read-only links.
-pub(crate) fn validate_slot_replace(
-    seed: Option<&Path>,
-    user: &Path,
-    target: &Path,
-) -> Result<(), String> {
-    validate_slot_write(seed, user, target)?;
+pub(crate) fn validate_twin_replacement(target: &Path) -> Result<(), String> {
+    validate_outside_twin(target)?;
     if contains_twin_storage(target)? {
         return Err(format!(
             "slot replacement contains Twin storage: {}",
@@ -485,9 +527,9 @@ mod tests {
         let root = env::temp_dir().join(format!("kervex-paths-twin-{}", std::process::id()));
         let slots = root.join("slots");
         std::fs::create_dir_all(&slots).unwrap();
-        assert!(is_seed_candidate(&slots));
+        assert!(is_seed_candidate(&slots).unwrap());
         std::fs::write(root.join("twin_state.json"), "{}").unwrap();
-        assert!(!is_seed_candidate(&slots));
+        assert!(!is_seed_candidate(&slots).unwrap());
         assert!(
             resolve_seed_slots_dir(Some(&slots), &root.join("user"), &root.join("user")).is_err()
         );
@@ -506,6 +548,7 @@ mod tests {
         }
         std::fs::write(twin.join("twin_state.json"), "{}").unwrap();
         let exe = twin.join("slots/core-a");
+        std::fs::write(&exe, "fixture executable path").unwrap();
         assert_eq!(
             discover_seed_slots(
                 None,
@@ -566,6 +609,78 @@ mod tests {
             Some(&manifest)
         )
         .is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn every_seed_candidate_is_protected_even_behind_a_higher_priority_seed() {
+        let root = env::temp_dir().join(format!("kervex-all-seed-roots-{}", std::process::id()));
+        let cwd = root.join("checkout");
+        let manifest = root.join("manifest");
+        let prefix = root.join("installation");
+        let explicit = root.join("explicit/slots");
+        let exe = prefix.join("bin/tools/kervex");
+        let candidates = [
+            cwd.join("slots"),
+            prefix.join("bin/tools/slots"),
+            prefix.join("bin/slots"),
+            prefix.join("slots"),
+            manifest.join("slots"),
+            explicit.clone(),
+        ];
+        for candidate in &candidates {
+            std::fs::create_dir_all(candidate).unwrap();
+        }
+        std::fs::write(&exe, "fixture").unwrap();
+        for seed in &candidates {
+            for user in [
+                seed.clone(),
+                seed.join("nested"),
+                seed.parent().unwrap().to_path_buf(),
+            ] {
+                assert!(
+                    discover_seed_slots(
+                        Some(&explicit),
+                        &user,
+                        seed,
+                        Some(&cwd),
+                        Some(&exe),
+                        Some(&manifest)
+                    )
+                    .is_err(),
+                    "writable {} must not overlap candidate {}",
+                    user.display(),
+                    seed.display()
+                );
+            }
+        }
+        assert!(discover_seed_slots(
+            None,
+            &prefix.join("slots"),
+            &prefix.join("slots"),
+            None,
+            Some(&exe),
+            None
+        )
+        .is_err());
+        let user = root.join("isolated-user");
+        assert_eq!(
+            discover_seed_slots(
+                Some(&explicit),
+                &user,
+                &user,
+                Some(&cwd),
+                Some(&exe),
+                Some(&manifest)
+            )
+            .unwrap(),
+            Some(explicit)
+        );
+        assert_eq!(
+            discover_seed_slots(None, &user, &user, Some(&cwd), Some(&exe), Some(&manifest))
+                .unwrap(),
+            Some(cwd.join("slots"))
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }

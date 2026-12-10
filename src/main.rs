@@ -1480,6 +1480,12 @@ fn cmd_run(args: &[String]) -> ExitCode {
         None => (paths.work_dir.clone(), false),
     };
 
+    for target in [&work_path, &state_dir, &store] {
+        if let Err(err) = kervex::paths::validate_outside_twin(target) {
+            eprintln!("[FAIL] {err}");
+            return ExitCode::from(2);
+        }
+    }
     if let Err(err) = std::fs::create_dir_all(&work_path) {
         eprintln!("[FAIL] could not create work_dir {}: {err}", work_path.display());
         return ExitCode::from(2);

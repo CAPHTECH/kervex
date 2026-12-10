@@ -18,7 +18,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-pub const LEDGER_SCHEMA_VERSION: u32 = 3;
+pub const LEDGER_SCHEMA_VERSION: u32 = 4;
 
 const LEDGER_FILENAME: &str = "ledger.json";
 
@@ -31,6 +31,8 @@ pub enum EvolutionStatus {
     AbsorbedByUpstream,
     /// Manually disabled by the operator; skipped during stacking/upgrade.
     Disabled,
+    /// Not proved replayable on this baseline; an upgrade must validate it first.
+    NeedsRebase,
 }
 
 impl EvolutionStatus {
@@ -39,6 +41,7 @@ impl EvolutionStatus {
             EvolutionStatus::Active => "active",
             EvolutionStatus::AbsorbedByUpstream => "absorbed_by_upstream",
             EvolutionStatus::Disabled => "disabled",
+            EvolutionStatus::NeedsRebase => "needs_rebase",
         }
     }
 }
@@ -57,6 +60,7 @@ impl FromStr for EvolutionStatus {
             "active" => Ok(EvolutionStatus::Active),
             "absorbed_by_upstream" => Ok(EvolutionStatus::AbsorbedByUpstream),
             "disabled" => Ok(EvolutionStatus::Disabled),
+            "needs_rebase" => Ok(EvolutionStatus::NeedsRebase),
             other => Err(LedgerError::Parse(format!(
                 "unknown evolution status '{other}'"
             ))),
@@ -195,6 +199,7 @@ impl LedgerStore {
 
     /// Read-only admission: never stage into a different or unrepresentable Twin home.
     pub(crate) fn validate_binding(&self, twin_dir: &Path) -> Result<(), LedgerError> {
+        crate::paths::validate_outside_twin(&self.ledger_path()).map_err(LedgerError::Io)?;
         let twin_dir = crate::paths::resolved_path(twin_dir).map_err(LedgerError::Io)?;
         if twin_dir.to_str().is_none() {
             return Err(LedgerError::Parse(
@@ -296,7 +301,7 @@ impl LedgerStore {
         let entries = state.applied_entries()?;
         let active = entries
             .iter()
-            .filter(|entry| state.effective_status(entry) == EvolutionStatus::Active)
+            .filter(|entry| state.selected(entry))
             .cloned()
             .collect();
         Ok((entries.to_vec(), active))
@@ -342,7 +347,7 @@ impl LedgerStore {
         let enabled = match status {
             EvolutionStatus::Active => true,
             EvolutionStatus::Disabled => false,
-            EvolutionStatus::AbsorbedByUpstream => {
+            EvolutionStatus::AbsorbedByUpstream | EvolutionStatus::NeedsRebase => {
                 return Err(LedgerError::Parse(
                     "operator selection must be active or disabled".to_string(),
                 ))
@@ -448,6 +453,7 @@ impl LedgerStore {
     }
 
     fn write_state(&self, state: &mut LedgerState) -> Result<(), LedgerError> {
+        crate::paths::validate_outside_twin(&self.ledger_path()).map_err(LedgerError::Io)?;
         let sup = TwinSupervisor::open(state.twin_dir.as_ref().expect("bound ledger"))
             .map_err(twin_error)?;
         state.snapshots.retain(|s| {
@@ -547,14 +553,18 @@ impl LedgerState {
     }
 
     fn effective_status(&self, entry: &EvolutionEntry) -> EvolutionStatus {
-        if entry.status == EvolutionStatus::AbsorbedByUpstream {
-            return EvolutionStatus::AbsorbedByUpstream;
+        match entry.status {
+            EvolutionStatus::AbsorbedByUpstream | EvolutionStatus::NeedsRebase => entry.status,
+            _ if self.selected(entry) => EvolutionStatus::Active,
+            _ => EvolutionStatus::Disabled,
         }
-        match self.selection.get(&entry.id) {
-            Some(true) => EvolutionStatus::Active,
-            Some(false) => EvolutionStatus::Disabled,
-            None => entry.status,
-        }
+    }
+
+    fn selected(&self, entry: &EvolutionEntry) -> bool {
+        self.selection
+            .get(&entry.id)
+            .copied()
+            .unwrap_or(entry.status != EvolutionStatus::Disabled)
     }
 
     fn applied(&self) -> Result<Option<&LedgerSnapshot>, LedgerError> {
@@ -585,7 +595,7 @@ fn parse_state(raw: &str) -> Result<LedgerState, LedgerError> {
     let value = parse_json(raw).map_err(LedgerError::Parse)?;
     let invalid = || {
         LedgerError::Parse(
-            "invalid ledger schema (version 3 required; no legacy migration)".to_string(),
+            "invalid ledger schema (version 4 required; no legacy migration)".to_string(),
         )
     };
     if value.get("schema_version").and_then(JsonValue::as_u64) != Some(LEDGER_SCHEMA_VERSION as u64)

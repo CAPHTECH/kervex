@@ -752,6 +752,9 @@ impl AgentLoopHost {
         gate: VerificationGate,
         config: LoopHostConfig,
     ) -> Result<Self, LoopHostError> {
+        for target in [&config.work_dir, &config.store_dir] {
+            crate::paths::validate_outside_twin(target).map_err(LoopHostError::Catalog)?;
+        }
         let mut catalog = SlotCatalog::discover_layered(
             config.seed_dir(),
             config.writable_dir(),

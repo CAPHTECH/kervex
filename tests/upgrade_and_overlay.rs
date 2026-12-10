@@ -1046,7 +1046,7 @@ fn staged_upgrade_baseline_waits_for_commit() {
 fn legacy_ledger_is_rejected_not_silently_reset() {
     let tmp = TempDirGuard::new("legacy-ledger");
     let store = LedgerStore::open_or_create(tmp.path()).unwrap();
-    for schema in [1, 2] {
+    for schema in [1, 2, 3] {
         std::fs::write(
             tmp.path().join("ledger.json"),
             format!("{{\"schema_version\":{schema},\"entry_ids\":[\"evo-0001\"]}}"),
@@ -1513,7 +1513,28 @@ fn review_rejects_source_without_real_package_metadata() {
 
 #[test]
 fn enabled_patch_cannot_resurrect_absorption_and_replays_after_rollback() {
-    let tmp = TempDirGuard::new("absorption-precedes-selection");
+    check_absorption_after_upgrade("enabled");
+}
+
+#[test]
+fn skipped_patch_is_reclassified_before_fast_upgrade_commit() {
+    check_absorption_after_upgrade("fast");
+}
+
+#[test]
+fn skipped_patch_is_reclassified_before_rebased_upgrade_commit() {
+    check_absorption_after_upgrade("rebase");
+}
+
+#[test]
+fn skipped_unproved_patch_waits_for_a_verifying_upgrade_after_enable() {
+    check_absorption_after_upgrade("deferred");
+}
+
+fn check_absorption_after_upgrade(mode: &str) {
+    let fast = matches!(mode, "fast" | "deferred");
+    let absorbed = mode != "deferred";
+    let tmp = TempDirGuard::new(mode);
     let old = tmp.path().join("old");
     let old_bin = write_synthetic_v1(&old, "0.1.0");
     let twin = tmp.path().join("twin");
@@ -1538,51 +1559,102 @@ fn enabled_patch_cannot_resurrect_absorption_and_replays_after_rollback() {
         .supervise_launch(&[], 5_000)
         .unwrap();
     let first = store.active_entries().unwrap().remove(0);
+    if mode == "rebase" {
+        CoreEvolver::evolve(
+            &ScriptedBackend::new(vec![main_patch(&[("\"base-b\"", "\"user-b\"")])]),
+            &evolve(&old, "second"),
+        )
+        .unwrap();
+        TwinSupervisor::open(&twin)
+            .unwrap()
+            .supervise_launch(&[], 5_000)
+            .unwrap();
+    }
     store
         .set_status(&first.id, EvolutionStatus::Disabled)
         .unwrap();
-    assert!(store.active_entries().unwrap().is_empty());
-    assert_eq!(
-        store
-            .set_status(&first.id, EvolutionStatus::Active)
-            .unwrap()
-            .status,
-        EvolutionStatus::Active
-    );
+    assert!(!store
+        .active_entries()
+        .unwrap()
+        .iter()
+        .any(|entry| entry.id == first.id));
+    if mode == "enabled" {
+        assert_eq!(
+            store
+                .set_status(&first.id, EvolutionStatus::Active)
+                .unwrap()
+                .status,
+            EvolutionStatus::Active
+        );
+    }
 
     let new = tmp.path().join("new");
-    write_synthetic_v1(&new, "0.2.0");
+    let mut binary = write_synthetic_v1(&new, "0.2.0");
     let new_main = new.join("src/main.rs");
-    let upstream = std::fs::read_to_string(&new_main)
-        .unwrap()
-        .replacen(find, inserted, 1);
+    let mut upstream = std::fs::read_to_string(&new_main).unwrap();
+    if absorbed {
+        upstream = upstream.replacen(find, inserted, 1);
+    }
     std::fs::write(&new_main, &upstream).unwrap();
+    if fast {
+        binary = build_synthetic_project(&new, "0.2.0", &upstream);
+    }
     let up = UpgradeConfig::new(&twin, &ledger, tmp.path().join("upgrade"))
         .new_source_dir(&new)
+        .new_bin(binary)
         .build_release(false)
         .skip_clippy(true)
         .allow_ai_rebase(false);
     let outcome = CoreUpgrader::upgrade(None, &up).unwrap();
     assert_eq!(
-        outcome.entries[0].action,
-        EntryUpgradeAction::AbsorbedByUpstream
+        outcome.mode,
+        if fast {
+            UpgradeMode::FastPathBinary
+        } else {
+            UpgradeMode::RebasedSource
+        }
     );
+    if mode == "enabled" {
+        assert_eq!(
+            outcome.entries[0].action,
+            EntryUpgradeAction::AbsorbedByUpstream
+        );
+    }
+    if fast {
+        // A change to eligibility made between stage and boot must not bypass B's applicability.
+        store
+            .set_status(&first.id, EvolutionStatus::Active)
+            .unwrap();
+    }
     TwinSupervisor::open(&twin)
         .unwrap()
         .supervise_launch(&[], 5_000)
         .unwrap();
-    assert_eq!(
-        store.load_entry(&first.id).unwrap().status,
+    let expected_status = if absorbed {
         EvolutionStatus::AbsorbedByUpstream
-    );
+    } else {
+        EvolutionStatus::NeedsRebase
+    };
+    assert_eq!(store.load_entry(&first.id).unwrap().status, expected_status);
+    let fingerprint = kervex::ledger::compute_source_fingerprint(&new).unwrap();
+    assert!(store
+        .list_entries()
+        .unwrap()
+        .iter()
+        .all(|entry| entry.base_kervex_version == "0.2.0"
+            && entry.base_source_fingerprint == fingerprint));
     assert_eq!(
         store
             .set_status(&first.id, EvolutionStatus::Active)
             .unwrap()
             .status,
-        EvolutionStatus::AbsorbedByUpstream
+        expected_status
     );
-    assert!(store.active_entries().unwrap().is_empty());
+    assert!(!store
+        .active_entries()
+        .unwrap()
+        .iter()
+        .any(|entry| entry.id == first.id));
 
     // Observe the next evolve's actual stacked source at agent invocation without
     // publishing another candidate: A/B must still retain the generation to roll back to.
@@ -1604,7 +1676,12 @@ fn enabled_patch_cannot_resurrect_absorption_and_replays_after_rollback() {
         )
         .unwrap()
     };
-    assert_eq!(observe_replay(&new, "absorbed"), upstream);
+    let expected = if mode == "rebase" {
+        upstream.replace("\"base-b\"", "\"user-b\"")
+    } else {
+        upstream.clone()
+    };
+    assert_eq!(observe_replay(&new, "absorbed"), expected);
     TwinSupervisor::open(&twin)
         .unwrap()
         .manual_rollback()
@@ -1615,8 +1692,35 @@ fn enabled_patch_cannot_resurrect_absorption_and_replays_after_rollback() {
     );
     let old_main = std::fs::read_to_string(old.join("src/main.rs")).unwrap();
     let restored = observe_replay(&old, "rolled-back");
-    assert_eq!(restored, old_main.replacen(find, inserted, 1));
+    let expected = old_main.replacen(find, inserted, 1);
+    let expected = if mode == "rebase" {
+        expected.replace("\"base-b\"", "\"user-b\"")
+    } else {
+        expected
+    };
+    assert_eq!(restored, expected);
     assert_eq!(restored.matches("println!(\"once\")").count(), 1);
+    if !absorbed {
+        TwinSupervisor::open(&twin)
+            .unwrap()
+            .manual_rollback()
+            .unwrap();
+        let resumed = CoreUpgrader::upgrade(None, &up).unwrap();
+        assert_eq!(resumed.mode, UpgradeMode::RebasedSource);
+        assert_eq!(resumed.entries[0].action, EntryUpgradeAction::CleanApplied);
+        TwinSupervisor::open(&twin)
+            .unwrap()
+            .supervise_launch(&[], 5_000)
+            .unwrap();
+        assert_eq!(
+            store.load_entry(&first.id).unwrap().status,
+            EvolutionStatus::Active
+        );
+        assert_eq!(
+            observe_replay(&new, "verified"),
+            upstream.replacen(find, inserted, 1)
+        );
+    }
 }
 
 fn export_reference_bundle(root: &Path, slot: &Path) -> PathBuf {
@@ -1703,6 +1807,7 @@ fn import_cannot_replace_populated_twin_storage_or_an_ancestor() {
             && before.contains_key(Path::new("slots/core-b"))
     );
     for (root, name) in [
+        (&twin, "twin_journal.jsonl"),
         (&twin, "slots"),
         (&user, "state"),
         (&twin, "twin_state.json"),
@@ -1719,11 +1824,78 @@ fn import_cannot_replace_populated_twin_storage_or_an_ancestor() {
         );
         assert!(result.unwrap_err().contains("Twin"));
         assert_eq!(tree_bytes(&twin), before);
+        assert!(!TwinSupervisor::open(&twin)
+            .unwrap()
+            .journal_events()
+            .unwrap()
+            .is_empty());
         assert!(!std::fs::read_dir(root).unwrap().any(|entry| entry
             .unwrap()
             .file_name()
             .to_string_lossy()
             .starts_with(".kervex-import-")));
+    }
+    let arbitrary = twin.join("some/nested/location");
+    assert!(kervex::paths::validate_outside_twin(&arbitrary).is_err());
+    let req = BundleImportRequest {
+        bundle_dir: bundle,
+        slots_dir: arbitrary,
+        slot_dir_name: Some("new-slot".to_string()),
+        overwrite: false,
+        verify_gate: None,
+    };
+    assert!(kervex::audit::import_slot_bundle(&req)
+        .unwrap_err()
+        .to_string()
+        .contains("Twin"));
+    assert_eq!(tree_bytes(&twin), before);
+}
+
+#[test]
+fn relocated_distribution_cannot_be_used_as_home_even_with_an_explicit_seed() {
+    let tmp = TempDirGuard::new("relocated-distribution");
+    let prefix = tmp.path().join("installation");
+    let cwd = tmp.path().join("unrelated");
+    std::fs::create_dir_all(prefix.join("bin")).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    let exe = prefix.join("bin/kervex");
+    std::fs::copy(env!("CARGO_BIN_EXE_kervex"), &exe).unwrap();
+    let seed = prefix.join("slots");
+    let slot = seed.join("copy_bounded");
+    copy_dir_all(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots/copy_bounded"),
+        &slot,
+    );
+    let bundle = export_reference_bundle(tmp.path(), &slot);
+    let other = tmp.path().join("explicit-seed");
+    std::fs::create_dir_all(&other).unwrap();
+    let before = tree_bytes(&seed);
+    let supervisor = TwinSupervisor::init(prefix.join("twin"), &exe, "packaged core").unwrap();
+    let copied_exe = &supervisor.status().active_record().unwrap().binary_path;
+    for launched in [&exe, copied_exe] {
+        for explicit in [None, Some(other.as_path())] {
+            let mut child = Command::new(launched);
+            child
+                .current_dir(&cwd)
+                .args(["import-bundle", "--home"])
+                .arg(&prefix)
+                .arg("--bundle")
+                .arg(&bundle)
+                .args(["--name", "must-not-publish"]);
+            if let Some(path) = explicit {
+                child.arg("--slots-dir").arg(path);
+            }
+            let out = child.output().unwrap();
+            assert_eq!(
+                tree_bytes(&seed),
+                before,
+                "relocated seed must remain untouched"
+            );
+            assert!(
+                !out.status.success(),
+                "relocated distribution is not a writable home"
+            );
+        }
     }
 }
 
