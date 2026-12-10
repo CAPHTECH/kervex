@@ -1,0 +1,18 @@
+schema = "mukoz.link/1"
+import_table_addr = 0x000d0000
+
+[[modules]]
+name = "main"
+path = "bindings/linux-x86_64/main.bin"
+exports = { step = 0 }
+
+[[modules]]
+name = "cursor"
+path = "bindings/linux-x86_64/cursor.bin"
+exports = { plan = 0 }
+
+[imports]
+0 = "cursor.plan"
+
+[monitors]
+"cursor.plan" = "cursor/suite.x86_64.toml"

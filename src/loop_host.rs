@@ -83,6 +83,15 @@ pub struct SlotRuntimeStats {
     pub last_error: Option<String>,
 }
 
+/// Entry ABI convention for a `mukoz.link/1` assembly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkedEntryAbi {
+    /// Single `u64 -> u64` entry (`extern "C" fn(u64) -> u64`).
+    ScalarU64,
+    /// C-ABI `SlotEntryFn` with bounded `[regions.src]` / `[regions.dst]` buffers.
+    SlotEntry,
+}
+
 /// Metadata and runtime statistics for a discovered Peripheral Slot.
 #[derive(Debug, Clone)]
 pub struct CatalogSlot {
@@ -94,6 +103,7 @@ pub struct CatalogSlot {
     pub default_artifact_path: Option<PathBuf>,
     pub link_path: Option<PathBuf>,
     pub entry_symbol: Option<String>,
+    pub linked_abi: LinkedEntryAbi,
     pub link_modules: Vec<String>,
     pub import_table_addr: Option<u64>,
     pub imports_summary: Vec<String>,
@@ -246,6 +256,17 @@ impl SlotCatalog {
             (Vec::new(), None, Vec::new())
         };
 
+        let linked_abi = if metadata.link_path.is_some()
+            && metadata
+                .binding
+                .as_deref()
+                .is_some_and(binding_declares_regions)
+        {
+            LinkedEntryAbi::SlotEntry
+        } else {
+            LinkedEntryAbi::ScalarU64
+        };
+
         let entry = CatalogSlot {
             slot_id,
             origin,
@@ -255,6 +276,7 @@ impl SlotCatalog {
             default_artifact_path: metadata.artifact_path.clone(),
             link_path: metadata.link_path.clone(),
             entry_symbol: metadata.entry_symbol.clone(),
+            linked_abi,
             link_modules,
             import_table_addr,
             imports_summary,
@@ -333,6 +355,12 @@ pub enum LoopAction {
         objective: String,
         verify_input: Option<Vec<u8>>,
     },
+    Extend {
+        slot_id: String,
+        module_name: Option<String>,
+        objective: String,
+        verify_input: Option<Vec<u8>>,
+    },
     EvolveCore {
         goal: String,
         focus_files: Vec<PathBuf>,
@@ -367,6 +395,56 @@ pub fn parse_loop_action(raw: &str) -> LoopAction {
                 safe_msg
             },
         }
+    })
+}
+
+struct SlotTargetedAction {
+    slot_id: String,
+    module_name: Option<String>,
+    objective: String,
+    verify_input: Option<Vec<u8>>,
+}
+
+fn parse_slot_targeted_action(
+    obj: &BTreeMap<String, JsonValue>,
+    default_prefix: &str,
+) -> Option<SlotTargetedAction> {
+    let slot_id = obj
+        .get("slot_id")
+        .or_else(|| obj.get("slot"))
+        .and_then(JsonValue::as_str)?
+        .trim()
+        .to_string();
+    if slot_id.is_empty() {
+        return None;
+    }
+    let objective = obj
+        .get("objective")
+        .or_else(|| obj.get("goal"))
+        .or_else(|| obj.get("prompt"))
+        .and_then(JsonValue::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{default_prefix} '{slot_id}'"));
+    let module_name = obj
+        .get("module")
+        .or_else(|| obj.get("module_name"))
+        .and_then(JsonValue::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let verify_input =
+        if let Some(hex_s) = obj.get("verify_input_hex").and_then(JsonValue::as_str) {
+            Some(decode_hex_bytes(hex_s)?)
+        } else {
+            obj.get("verify_input")
+                .and_then(JsonValue::as_str)
+                .map(|s| s.as_bytes().to_vec())
+        };
+    Some(SlotTargetedAction {
+        slot_id,
+        module_name,
+        objective,
+        verify_input,
     })
 }
 
@@ -408,43 +486,27 @@ fn interpret_action_value(val: &JsonValue) -> Option<LoopAction> {
             })
         }
         "rewrite" | "synthesize" => {
-            let slot_id = obj
-                .get("slot_id")
-                .or_else(|| obj.get("slot"))
-                .and_then(JsonValue::as_str)?
-                .trim()
-                .to_string();
-            if slot_id.is_empty() {
-                return None;
-            }
-            let objective = obj
-                .get("objective")
-                .or_else(|| obj.get("prompt"))
-                .and_then(JsonValue::as_str)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| {
-                    format!("Synthesize verified raw machine code for slot '{slot_id}'")
-                });
-            let module_name = obj
-                .get("module")
-                .or_else(|| obj.get("module_name"))
-                .and_then(JsonValue::as_str)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let verify_input =
-                if let Some(hex_s) = obj.get("verify_input_hex").and_then(JsonValue::as_str) {
-                    Some(decode_hex_bytes(hex_s)?)
-                } else {
-                    obj.get("verify_input")
-                        .and_then(JsonValue::as_str)
-                        .map(|s| s.as_bytes().to_vec())
-                };
+            let parsed = parse_slot_targeted_action(
+                obj,
+                "Synthesize verified raw machine code for slot",
+            )?;
             Some(LoopAction::Rewrite {
-                slot_id,
-                module_name,
-                objective,
-                verify_input,
+                slot_id: parsed.slot_id,
+                module_name: parsed.module_name,
+                objective: parsed.objective,
+                verify_input: parsed.verify_input,
+            })
+        }
+        "extend" => {
+            let parsed = parse_slot_targeted_action(
+                obj,
+                "Extend peripheral slot with append-only verified capabilities for",
+            )?;
+            Some(LoopAction::Extend {
+                slot_id: parsed.slot_id,
+                module_name: parsed.module_name,
+                objective: parsed.objective,
+                verify_input: parsed.verify_input,
             })
         }
         "evolve_core" | "evolve-core" | "evolve" => {
@@ -787,6 +849,70 @@ impl AgentLoopHost {
         char_display_width(ch)
     }
 
+    /// Compute the next REPL line-editing state via the verified `tty.line_editor`
+    /// `mukoz.link/1` assembly when loaded, falling back safely to
+    /// [`rust_line_editor_step`] if unloaded or on fault/malformed output.
+    pub fn resolve_line_editor_step(
+        &mut self,
+        chars: &[char],
+        cursor: usize,
+        op: u8,
+        arg: u32,
+    ) -> (Vec<char>, usize) {
+        let timeout_ms = self.config.dispatch_timeout_ms;
+        let clamped_cursor = cursor.min(chars.len());
+        if chars.len() <= EDITOR_MAX_LINE_CHARS {
+            if let Some(assembly) = self.linked_assemblies.get("tty.line_editor") {
+                let in_buf = encode_line_editor_input(chars, clamped_cursor, op, arg);
+                let min_out = 8 + (chars.len() + 1) * 4;
+                let mut out_buf = vec![0u8; min_out.max(self.config.dispatch_out_cap)];
+                let mut host_ctx = crate::pal::HostCtx::empty();
+                let res = unsafe {
+                    assembly.call_slot_entry(
+                        "main.step",
+                        &mut host_ctx,
+                        &in_buf,
+                        &mut out_buf,
+                        timeout_ms,
+                    )
+                };
+                match res {
+                    Ok(ret) if ret >= 8 && (ret as usize) <= out_buf.len() => {
+                        if let Some((next_chars, next_cursor, _action)) =
+                            decode_line_editor_output(&out_buf[..ret as usize])
+                        {
+                            if let Some(s) = self.catalog.get_mut("tty.line_editor") {
+                                s.stats.dispatches += 1;
+                            }
+                            return (next_chars, next_cursor);
+                        }
+                        if let Some(s) = self.catalog.get_mut("tty.line_editor") {
+                            s.stats.faults += 1;
+                            s.stats.last_error = Some(format!(
+                                "invalid tty.line_editor output frame (ret={ret})"
+                            ));
+                        }
+                    }
+                    Ok(ret) => {
+                        if let Some(s) = self.catalog.get_mut("tty.line_editor") {
+                            s.stats.faults += 1;
+                            s.stats.last_error = Some(format!(
+                                "tty.line_editor returned out-of-range status {ret}"
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(s) = self.catalog.get_mut("tty.line_editor") {
+                            s.stats.faults += 1;
+                            s.stats.last_error = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        rust_line_editor_step(chars, clamped_cursor, op, arg)
+    }
+
     /// Sanitize untrusted text through the promoted `core.sanitize_bytes` `W^X` slot
     /// when active, falling back seamlessly to [`sanitize_untrusted_text`] if unpromoted
     /// or on any runtime trap/validation error.
@@ -1015,11 +1141,7 @@ impl AgentLoopHost {
         let mut reader = stdin.lock();
         self.run_repl_input(stdout.lock(), |host, writer| {
             match crate::pal::tty::RawModeGuard::enter_raw_mode() {
-                Ok(Some(_raw_guard)) => read_tty_line_from_bytes_with_width(
-                    &mut reader,
-                    writer,
-                    |ch| host.resolve_char_display_width(ch),
-                ),
+                Ok(Some(_raw_guard)) => read_tty_line_with_editor(&mut reader, writer, host),
                 Ok(None) | Err(_) => read_pipe_line(&mut reader, writer),
             }
         })
@@ -1039,6 +1161,7 @@ impl AgentLoopHost {
                  \x20 /use <codex|claude|agy>          Switch the active synthesis agent backend\n\
                  \x20 /call <slot_id> <text|hex:...>   Dispatch a slot (native linked u64 or W^X SlotEntryFn)\n\
                  \x20 /rewrite <slot> [--module <m>] <goal> Run verified raw-binary self-rewrite (hot-swaps module on linked slots)\n\
+                 \x20 /extend <slot> [--module <m>] <goal>  Append contract/tests & synthesize new slot feature (CoW + hot-swap)\n\
                  \x20 /import-bundle <dir> [name]      Verify & import a slot audit bundle into slots/ and register it\n\
                  \x20 /evolve-core <goal>              Propose, test, build, and stage a Twin Core upgrade (bypasses NL router)\n\
                  \x20 /journal [n]                     Show the last n audit journal entries (default 10)\n\
@@ -1082,36 +1205,22 @@ impl AgentLoopHost {
                 self.execute_dispatch(slot_id, &input_bytes, false, None)
             }
             "/rewrite" => {
-                let mut args = rest.splitn(2, char::is_whitespace);
-                let slot_id = args.next().unwrap_or("").trim();
-                let tail = args.next().unwrap_or("").trim();
-                let (module_name, objective) = if let Some(after_flag) = tail.strip_prefix("--module")
-                {
-                    let after_ws = after_flag.trim_start();
-                    if after_flag.len() == after_ws.len() {
-                        (None, tail)
-                    } else {
-                        let mut parts = after_ws.splitn(2, char::is_whitespace);
-                        let m = parts.next().unwrap_or("").trim();
-                        let obj = parts.next().unwrap_or("").trim();
-                        if m.is_empty() || obj.is_empty() {
-                            return LoopTurnReport::err(
-                                "rewrite",
-                                "Usage: /rewrite <slot_id> [--module <name>] <objective>",
-                            );
-                        }
-                        (Some(m), obj)
-                    }
-                } else {
-                    (None, tail)
-                };
-                if slot_id.is_empty() || objective.is_empty() {
+                let Some((slot_id, module_name, objective)) = parse_slot_module_goal(rest) else {
                     return LoopTurnReport::err(
                         "rewrite",
                         "Usage: /rewrite <slot_id> [--module <name>] <objective>",
                     );
-                }
+                };
                 self.execute_rewrite(slot_id, module_name, objective, None)
+            }
+            "/extend" => {
+                let Some((slot_id, module_name, goal)) = parse_slot_module_goal(rest) else {
+                    return LoopTurnReport::err(
+                        "extend",
+                        "Usage: /extend <slot_id> [--module <name>] <goal>",
+                    );
+                };
+                self.execute_extend(slot_id, module_name, goal, None)
             }
             "/import-bundle" => self.execute_import_bundle(rest),
             "/evolve-core" => {
@@ -1210,6 +1319,17 @@ impl AgentLoopHost {
                 objective,
                 verify_input,
             } => self.execute_rewrite(
+                &slot_id,
+                module_name.as_deref(),
+                &objective,
+                verify_input.as_deref(),
+            ),
+            LoopAction::Extend {
+                slot_id,
+                module_name,
+                objective,
+                verify_input,
+            } => self.execute_extend(
                 &slot_id,
                 module_name.as_deref(),
                 &objective,
@@ -1652,15 +1772,69 @@ impl AgentLoopHost {
         slot_info: &CatalogSlot,
         input_bytes: &[u8],
     ) -> LoopTurnReport {
-        let arg_u64 = match parse_linked_u64_input(input_bytes) {
-            Ok(v) => v,
-            Err(msg) => return LoopTurnReport::err("call", msg),
-        };
         let entry_symbol = slot_info
             .entry_symbol
             .clone()
             .unwrap_or_else(|| "main.run".to_string());
         let timeout_ms = self.config.dispatch_timeout_ms;
+
+        if slot_info.linked_abi == LinkedEntryAbi::SlotEntry {
+            let out_cap = self.config.dispatch_out_cap;
+            let assembly = match self.ensure_linked_assembly(slot_info) {
+                Ok(a) => a,
+                Err(err) => {
+                    if let Some(s) = self.catalog.get_mut(&slot_info.slot_id) {
+                        s.stats.last_error = Some(err.clone());
+                    }
+                    return LoopTurnReport::err("call", err);
+                }
+            };
+            let mut out_buf = vec![0u8; out_cap];
+            let mut ctx = crate::pal::HostCtx::empty();
+            return match unsafe {
+                assembly.call_slot_entry(&entry_symbol, &mut ctx, input_bytes, &mut out_buf, timeout_ms)
+            } {
+                Ok(ret) => {
+                    if let Some(s) = self.catalog.get_mut(&slot_info.slot_id) {
+                        s.stats.dispatches += 1;
+                        s.stats.last_error = None;
+                    }
+                    let out_slice = if ret > 0 {
+                        out_buf[..(ret as usize).min(out_buf.len())].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    let hc = crate::hostcall::HostcallContext::new(0);
+                    let mut report = LoopTurnReport::ok(
+                        "call",
+                        format_dispatch_result(
+                            &slot_info.slot_id,
+                            ret,
+                            &out_slice,
+                            &hc,
+                            "[linked] ",
+                        ),
+                    );
+                    report.dispatch_status = Some(ret);
+                    report.dispatch_output = Some(out_slice);
+                    report
+                }
+                Err(err) => {
+                    if let Some(s) = self.catalog.get_mut(&slot_info.slot_id) {
+                        if matches!(err, LinkedError::Trapped(_)) {
+                            s.stats.faults += 1;
+                        }
+                        s.stats.last_error = Some(err.to_string());
+                    }
+                    LoopTurnReport::err("call", format!("Linked dispatch failed: {err}"))
+                }
+            };
+        }
+
+        let arg_u64 = match parse_linked_u64_input(input_bytes) {
+            Ok(v) => v,
+            Err(msg) => return LoopTurnReport::err("call", msg),
+        };
 
         let assembly = match self.ensure_linked_assembly(slot_info) {
             Ok(a) => a,
@@ -1907,6 +2081,197 @@ impl AgentLoopHost {
         report
     }
 
+    /// Extend an existing peripheral slot using a monotonic append-only
+    /// [`crate::extend::FeatureExtensionSpec`], verifying via fail-closed
+    /// `mukoz check --gate`, committing Copy-on-Write into the writable User Layer,
+    /// and hot-swapping or promoting the new native artifact without restarting.
+    pub fn extend_slot_with_spec(
+        &mut self,
+        slot_id: &str,
+        spec: crate::extend::FeatureExtensionSpec,
+        objective: &str,
+    ) -> Result<crate::extend::ExtendOutcome, String> {
+        let slot_info = self
+            .catalog
+            .get(slot_id)
+            .ok_or_else(|| format!("Unknown slot '{slot_id}'. Run /slots to list available slots."))?
+            .clone();
+        let writable_slots_dir = self
+            .config
+            .writable_dir()
+            .ok_or_else(|| "no writable slot layer configured".to_string())?
+            .to_path_buf();
+        let turn_work = self.config.work_dir.join(format!(
+            "extend_turn_{}_{}",
+            self.turn_counter,
+            sanitize_filename(slot_id)
+        ));
+        let host_pal_id = self.core.target().pal_id;
+        let target_triple = self.core.target().mukoz_routine_target;
+        let seed_dir = self.config.seed_dir().map(Path::to_path_buf);
+
+        let req = crate::extend::ExtendRequest {
+            slot: &slot_info,
+            host_pal_id,
+            default_target_triple: target_triple,
+            backend: self.core.agent(),
+            gate: &self.gate,
+            store_dir: &self.config.store_dir,
+            work_dir: &turn_work,
+            seed_dir: seed_dir.as_deref(),
+            writable_slots_dir: &writable_slots_dir,
+            objective,
+            max_iterations: self.config.max_iterations,
+        };
+
+        let outcome = crate::extend::execute_slot_extension(&req, &spec).map_err(|err| {
+            if let Some(s) = self.catalog.get_mut(slot_id) {
+                s.stats.last_error = Some(err.to_string());
+            }
+            err.to_string()
+        })?;
+
+        let _ = self.core.record_verification(
+            slot_id,
+            &outcome.artifact_sha256,
+            "ACCEPT_WITHIN_SCOPE",
+            "extend",
+            format!(
+                "slot extended (+{} ensures, +{} suite values, module={:?}, {} iteration(s))",
+                outcome.added_ensures,
+                outcome.added_suite_values,
+                outcome.module_name,
+                outcome.iterations_used
+            ),
+        );
+
+        self.reload_slots().map_err(|e| e.to_string())?;
+        let updated_slot = self
+            .catalog
+            .get(slot_id)
+            .ok_or_else(|| format!("slot '{slot_id}' missing after extension commit"))?
+            .clone();
+
+        if let Some(ref mod_name) = outcome.module_name {
+            self.hot_swap_linked_module(slot_id, mod_name, &outcome.artifact_bytes)?;
+        } else if let Some(ref art_path) = updated_slot.default_artifact_path {
+            let prom_req = GateRequest::new(&updated_slot.suite_path, &self.config.store_dir)
+                .artifact(art_path);
+            self.core
+                .verify_and_promote_slot(slot_id, &self.gate, &prom_req)
+                .map_err(|e| format!("post-extend promotion failed: {e}"))?;
+        }
+
+        if let Some(s) = self.catalog.get_mut(slot_id) {
+            s.stats.rewrites += 1;
+            s.stats.last_error = None;
+        }
+        Ok(outcome)
+    }
+
+    fn execute_extend(
+        &mut self,
+        slot_id: &str,
+        requested_module: Option<&str>,
+        goal: &str,
+        verify_input: Option<&[u8]>,
+    ) -> LoopTurnReport {
+        let Some(slot_info) = self.catalog.get(slot_id).cloned() else {
+            return LoopTurnReport::err(
+                "extend",
+                format!("Unknown slot '{slot_id}'. Run /slots to list available slots."),
+            );
+        };
+        let resolved_module = if slot_info.link_path.is_some() {
+            match requested_module {
+                Some(m) => {
+                    if !slot_info.link_modules.is_empty()
+                        && !slot_info.link_modules.iter().any(|x| x == m)
+                    {
+                        return LoopTurnReport::err(
+                            "extend",
+                            format!(
+                                "Unknown module '{m}' for linked slot '{slot_id}' (available: {}).",
+                                slot_info.link_modules.join(", ")
+                            ),
+                        );
+                    }
+                    Some(m.to_string())
+                }
+                None => select_default_linked_module(&slot_info),
+            }
+        } else {
+            None
+        };
+
+        let prompt = crate::extend::build_extension_proposal_prompt(
+            &slot_info,
+            resolved_module.as_deref(),
+            goal,
+        );
+        let mut req = SynthesisRequest::new(
+            slot_id,
+            self.core.target().mukoz_routine_target,
+            prompt,
+        );
+        req.timeout_ms = self.config.planner_timeout_ms;
+
+        let resp = match self.core.agent().synthesize(&req) {
+            Ok(r) => r,
+            Err(err) => {
+                return LoopTurnReport::err("extend", format!("[DENIED] Agent error: {err}"));
+            }
+        };
+
+        let mut spec = match crate::extend::parse_feature_extension_spec(&resp.proposed_summary)
+            .or_else(|_| crate::extend::parse_feature_extension_spec(&resp.raw_output))
+        {
+            Ok(s) => s,
+            Err(err) => {
+                return LoopTurnReport::err("extend", format!("[DENIED] {err}"));
+            }
+        };
+        if spec.module_name.is_none() {
+            spec.module_name = resolved_module;
+        }
+
+        let outcome = match self.extend_slot_with_spec(slot_id, spec, goal) {
+            Ok(out) => out,
+            Err(err) => {
+                return LoopTurnReport::err("extend", format!("[DENIED] {err}"));
+            }
+        };
+
+        let mod_note = outcome
+            .module_name
+            .as_deref()
+            .map(|m| format!(" module '{m}'"))
+            .unwrap_or_default();
+        let mut msg = format!(
+            "[EXTENDED] Slot '{slot_id}'{mod_note}: +{} ensures, +{} suite case(s), sha256={}.., committed to {} after {} iteration(s).",
+            outcome.added_ensures,
+            outcome.added_suite_values,
+            &outcome.artifact_sha256[..12.min(outcome.artifact_sha256.len())],
+            outcome.user_slot_dir.display(),
+            outcome.iterations_used,
+        );
+        let mut report = LoopTurnReport::ok("extend", "");
+        if let Some(input_bytes) = verify_input {
+            let disp = self.execute_dispatch(slot_id, input_bytes, false, None);
+            if disp.ok {
+                msg.push_str("\n[verify-dispatch] ");
+                msg.push_str(&disp.output);
+                report.dispatch_status = disp.dispatch_status;
+                report.dispatch_output = disp.dispatch_output;
+            } else {
+                report.ok = false;
+                msg.push_str(&format!("\n[verify-dispatch FAILED] {}", disp.output));
+            }
+        }
+        report.output = msg;
+        report
+    }
+
     fn run_rewrite_for_slot(
         &mut self,
         slot_id: &str,
@@ -2049,7 +2414,9 @@ impl AgentLoopHost {
                KERVEX_ACTION: {\"action\":\"dispatch\",\"slot_id\":\"<id>\",\"input\":\"<utf8>\",\"auto_heal\":true}\n\
                (or use \"input_hex\":\"<hex>\" for binary input)\n\
              - Rewrite a slot or targeted module of a linked slot (and optionally dispatch verify_input afterward):\n\
-               KERVEX_ACTION: {\"action\":\"rewrite\",\"slot_id\":\"<id>\",\"module\":\"<optional module>\",\"objective\":\"<goal>\",\"verify_input\":\"<optional utf8>\"}\n",
+               KERVEX_ACTION: {\"action\":\"rewrite\",\"slot_id\":\"<id>\",\"module\":\"<optional module>\",\"objective\":\"<goal>\",\"verify_input\":\"<optional utf8>\"}\n\
+             - Extend an existing slot with new append-only contract guarantees & tests (preferred over /evolve-core for new behavior inside existing slots such as `tty.line_editor`):\n\
+               KERVEX_ACTION: {\"action\":\"extend\",\"slot_id\":\"<id>\",\"module\":\"<optional module>\",\"objective\":\"<goal>\"}\n",
         );
         if self.evolve_context().is_ok() {
             out.push_str(
@@ -2250,6 +2617,32 @@ fn format_dispatch_result(
     s
 }
 
+fn parse_slot_module_goal(rest: &str) -> Option<(&str, Option<&str>, &str)> {
+    let mut args = rest.splitn(2, char::is_whitespace);
+    let slot_id = args.next().unwrap_or("").trim();
+    let tail = args.next().unwrap_or("").trim();
+    let (module_name, objective) = if let Some(after_flag) = tail.strip_prefix("--module") {
+        let after_ws = after_flag.trim_start();
+        if after_flag.len() == after_ws.len() {
+            (None, tail)
+        } else {
+            let mut parts = after_ws.splitn(2, char::is_whitespace);
+            let m = parts.next().unwrap_or("").trim();
+            let obj = parts.next().unwrap_or("").trim();
+            if m.is_empty() || obj.is_empty() {
+                return None;
+            }
+            (Some(m), obj)
+        }
+    } else {
+        (None, tail)
+    };
+    if slot_id.is_empty() || objective.is_empty() {
+        return None;
+    }
+    Some((slot_id, module_name, objective))
+}
+
 fn parse_call_input(raw: &str) -> Result<Vec<u8>, String> {
     if let Some(hex_part) = raw.strip_prefix("hex:") {
         decode_hex_bytes(hex_part).ok_or_else(|| format!("invalid hex payload '{hex_part}'"))
@@ -2279,6 +2672,16 @@ fn truncate_preview(s: &str, max_chars: usize) -> String {
         out.push_str("...");
         out
     }
+}
+
+fn binding_declares_regions(binding_path: &Path) -> bool {
+    let Ok(text) = crate::gate::read_regular_text(binding_path) else {
+        return false;
+    };
+    text.lines().any(|raw_line| {
+        let trimmed = crate::toml::strip_comment(raw_line).trim();
+        trimmed.starts_with("[regions.")
+    })
 }
 
 fn parse_toml_top_level_string(content: &str, key: &str) -> Option<String> {
@@ -2614,6 +3017,132 @@ fn truncate_chars_with_suffix(input: &str, max_chars: usize) -> String {
     out
 }
 
+/// Line-editor opcode for [`tty.line_editor`]: insert character (`arg` = Unicode scalar).
+pub const EDITOR_OP_INSERT: u8 = 1;
+/// Line-editor opcode for [`tty.line_editor`]: delete character immediately before cursor.
+pub const EDITOR_OP_BACKSPACE: u8 = 2;
+/// Line-editor opcode for [`tty.line_editor`]: move cursor left by one character.
+pub const EDITOR_OP_MOVE_LEFT: u8 = 3;
+/// Line-editor opcode for [`tty.line_editor`]: move cursor right by one character.
+pub const EDITOR_OP_MOVE_RIGHT: u8 = 4;
+/// Line-editor opcode for [`tty.line_editor`]: delete character at cursor.
+pub const EDITOR_OP_DELETE_FORWARD: u8 = 5;
+/// Line-editor opcode for [`tty.line_editor`]: move cursor to start of line.
+pub const EDITOR_OP_HOME: u8 = 6;
+/// Line-editor opcode for [`tty.line_editor`]: move cursor to end of line.
+pub const EDITOR_OP_END: u8 = 7;
+/// Line-editor opcode for [`tty.line_editor`]: clear the entire line.
+pub const EDITOR_OP_CLEAR_LINE: u8 = 8;
+/// Line-editor opcode reserved for open-world feature growth (`/extend`): kill from cursor to end.
+pub const EDITOR_OP_KILL_TO_END: u8 = 9;
+/// Maximum line length (in Unicode scalar values) accepted by the `tty.line_editor` ABI.
+pub const EDITOR_MAX_LINE_CHARS: usize = 1024;
+
+/// Encode a `tty.line_editor` `SlotEntryFn` request frame:
+/// `[op: u8, 0, cursor: u16 LE, arg: u32 LE, chars: u32 LE ...]`.
+pub fn encode_line_editor_input(chars: &[char], cursor: usize, op: u8, arg: u32) -> Vec<u8> {
+    let clamped_cursor = cursor.min(chars.len()).min(u16::MAX as usize) as u16;
+    let mut out = Vec::with_capacity(8 + chars.len() * 4);
+    out.push(op);
+    out.push(0);
+    out.extend_from_slice(&clamped_cursor.to_le_bytes());
+    out.extend_from_slice(&arg.to_le_bytes());
+    for &ch in chars {
+        out.extend_from_slice(&(ch as u32).to_le_bytes());
+    }
+    out
+}
+
+/// Decode a `tty.line_editor` response frame into `(chars, cursor, action)`.
+pub fn decode_line_editor_output(bytes: &[u8]) -> Option<(Vec<char>, usize, u8)> {
+    if bytes.len() < 8 || !(bytes.len() - 8).is_multiple_of(4) {
+        return None;
+    }
+    let new_cursor = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
+    let new_len = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
+    let action = bytes[4];
+    if bytes[5..8] != [0, 0, 0] || action > 3 || new_cursor > new_len {
+        return None;
+    }
+    let actual_chars = (bytes.len() - 8) / 4;
+    if new_len != actual_chars {
+        return None;
+    }
+    let mut chars = Vec::with_capacity(new_len);
+    for chunk in bytes[8..].as_chunks::<4>().0 {
+        let code = u32::from_le_bytes(*chunk);
+        chars.push(char::from_u32(code)?);
+    }
+    Some((chars, new_cursor, action))
+}
+
+/// Safe Rust reference fallback matching the seed `tty.line_editor` contract (`op` 1..=8).
+pub fn rust_line_editor_step(chars: &[char], cursor: usize, op: u8, arg: u32) -> (Vec<char>, usize) {
+    let len = chars.len();
+    let cur = cursor.min(len);
+    let mut next = chars.to_vec();
+    match op {
+        EDITOR_OP_INSERT => {
+            if len < EDITOR_MAX_LINE_CHARS {
+                if let Some(ch) = char::from_u32(arg) {
+                    next.insert(cur, ch);
+                    return (next, cur + 1);
+                }
+            }
+            (next, cur)
+        }
+        EDITOR_OP_BACKSPACE => {
+            if cur > 0 {
+                next.remove(cur - 1);
+                (next, cur - 1)
+            } else {
+                (next, cur)
+            }
+        }
+        EDITOR_OP_MOVE_LEFT => (next, cur.saturating_sub(1)),
+        EDITOR_OP_MOVE_RIGHT => (next, if cur < len { cur + 1 } else { cur }),
+        EDITOR_OP_DELETE_FORWARD => {
+            if cur < len {
+                next.remove(cur);
+            }
+            (next, cur)
+        }
+        EDITOR_OP_HOME => (next, 0),
+        EDITOR_OP_END => (next, len),
+        EDITOR_OP_CLEAR_LINE => (Vec::new(), 0),
+        _ => (next, cur),
+    }
+}
+
+/// Strategy trait decoupling raw TTY I/O in the Core from line-editing and
+/// character-width verification slots (`tty.line_editor` + `tty.char_width`).
+pub trait TtyEditBackend {
+    fn char_width(&mut self, ch: char) -> usize;
+    fn edit_step(&mut self, chars: &[char], cursor: usize, op: u8, arg: u32) -> (Vec<char>, usize);
+}
+
+impl TtyEditBackend for AgentLoopHost {
+    fn char_width(&mut self, ch: char) -> usize {
+        self.resolve_char_display_width(ch)
+    }
+
+    fn edit_step(&mut self, chars: &[char], cursor: usize, op: u8, arg: u32) -> (Vec<char>, usize) {
+        self.resolve_line_editor_step(chars, cursor, op, arg)
+    }
+}
+
+struct WidthAdapter<F>(F);
+
+impl<F: FnMut(char) -> usize> TtyEditBackend for WidthAdapter<F> {
+    fn char_width(&mut self, ch: char) -> usize {
+        (self.0)(ch)
+    }
+
+    fn edit_step(&mut self, chars: &[char], cursor: usize, op: u8, arg: u32) -> (Vec<char>, usize) {
+        rust_line_editor_step(chars, cursor, op, arg)
+    }
+}
+
 pub fn read_tty_line_from_bytes<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -2622,14 +3151,183 @@ pub fn read_tty_line_from_bytes<R: Read, W: Write>(
 }
 
 /// Interactive raw-mode line reader parameterized by a character display-width
-/// callback so `AgentLoopHost` can delegate width decisions to the verified
-/// `tty.char_width` peripheral assembly with safe Rust fallback.
+/// callback, backed by [`read_tty_line_with_editor`] and the safe Rust
+/// line-editor fallback.
 pub fn read_tty_line_from_bytes_with_width<R: Read, W: Write, F: FnMut(char) -> usize>(
     reader: &mut R,
     writer: &mut W,
-    mut width_fn: F,
+    width_fn: F,
+) -> std::io::Result<Option<String>> {
+    let mut adapter = WidthAdapter(width_fn);
+    read_tty_line_with_editor(reader, writer, &mut adapter)
+}
+
+fn line_display_cols<B: TtyEditBackend>(chars: &[char], end: usize, backend: &mut B) -> usize {
+    chars[..end.min(chars.len())]
+        .iter()
+        .map(|&ch| backend.char_width(ch))
+        .sum()
+}
+
+fn write_repeat_byte<W: Write>(writer: &mut W, byte: u8, count: usize) -> std::io::Result<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    let chunk = [byte; 64];
+    let mut remaining = count;
+    while remaining > 0 {
+        let n = remaining.min(chunk.len());
+        writer.write_all(&chunk[..n])?;
+        remaining -= n;
+    }
+    Ok(())
+}
+
+fn render_tty_line_transition<W: Write, B: TtyEditBackend>(
+    writer: &mut W,
+    backend: &mut B,
+    old_chars: &[char],
+    old_cursor: usize,
+    new_chars: &[char],
+    new_cursor: usize,
+) -> std::io::Result<()> {
+    if new_chars == old_chars && new_cursor == old_cursor {
+        return Ok(());
+    }
+    let old_len = old_chars.len();
+    let new_len = new_chars.len();
+
+    // Fast path 1: appending one char at end of line (preserves exact byte-for-byte streaming echo).
+    if old_cursor == old_len
+        && new_len == old_len + 1
+        && new_cursor == new_len
+        && new_chars[..old_len] == *old_chars
+    {
+        let mut utf8 = [0u8; 4];
+        let encoded = new_chars[old_len].encode_utf8(&mut utf8);
+        writer.write_all(encoded.as_bytes())?;
+        return writer.flush();
+    }
+
+    // Fast path 2: single Backspace at end of line (exact 1/2-column erase sequence).
+    if old_cursor == old_len
+        && new_len + 1 == old_len
+        && new_cursor == new_len
+        && *new_chars == old_chars[..new_len]
+    {
+        let cols = backend.char_width(old_chars[new_len]);
+        return erase_terminal_columns(writer, cols);
+    }
+
+    // Fast path 3: Ctrl-U clear from end of line.
+    if old_cursor == old_len && new_len == 0 && new_cursor == 0 {
+        let total_cols = line_display_cols(old_chars, old_len, backend);
+        return erase_terminal_columns(writer, total_cols);
+    }
+
+    let old_cursor_cols = line_display_cols(old_chars, old_cursor, backend);
+    let new_cursor_cols = line_display_cols(new_chars, new_cursor, backend);
+
+    // Fast path 4: cursor-only movement (Left/Right/Home/End).
+    if new_chars == old_chars {
+        if new_cursor_cols < old_cursor_cols {
+            write_repeat_byte(writer, b'\x08', old_cursor_cols - new_cursor_cols)?;
+        } else if new_cursor_cols > old_cursor_cols {
+            write!(writer, "\x1b[{}C", new_cursor_cols - old_cursor_cols)?;
+        }
+        return writer.flush();
+    }
+
+    // General redraw (mid-line insert, mid-line backspace/delete, kill-to-end, mid-line clear).
+    let old_total_cols = line_display_cols(old_chars, old_len, backend);
+    let new_total_cols = line_display_cols(new_chars, new_len, backend);
+    write_repeat_byte(writer, b'\x08', old_cursor_cols)?;
+    let mut rendered = String::new();
+    for &ch in new_chars {
+        rendered.push(ch);
+    }
+    writer.write_all(rendered.as_bytes())?;
+    if old_total_cols > new_total_cols {
+        let clear_cols = old_total_cols - new_total_cols;
+        write_repeat_byte(writer, b' ', clear_cols)?;
+        write_repeat_byte(writer, b'\x08', clear_cols)?;
+    }
+    let back_cols = new_total_cols.saturating_sub(new_cursor_cols);
+    write_repeat_byte(writer, b'\x08', back_cols)?;
+    writer.flush()
+}
+
+fn decode_escape_editor_op<R: Read>(
+    reader: &mut R,
+    pending: &mut Option<u8>,
+) -> std::io::Result<Option<u8>> {
+    let Some(b2) = read_one_byte_raw(reader, pending)? else {
+        return Ok(None);
+    };
+    if b2 == 0x03 {
+        *pending = Some(0x03);
+        return Ok(None);
+    }
+    if b2 == b'[' {
+        let mut params: [u8; 8] = [0; 8];
+        let mut param_len = 0usize;
+        for _ in 0..32 {
+            match read_one_byte_raw(reader, pending)? {
+                Some(0x03) => {
+                    *pending = Some(0x03);
+                    return Ok(None);
+                }
+                Some(b) if (0x40..=0x7E).contains(&b) => {
+                    let p = &params[..param_len];
+                    let op = match b {
+                        b'D' => Some(EDITOR_OP_MOVE_LEFT),
+                        b'C' => Some(EDITOR_OP_MOVE_RIGHT),
+                        b'H' => Some(EDITOR_OP_HOME),
+                        b'F' => Some(EDITOR_OP_END),
+                        b'~' if p == b"3" || p.starts_with(b"3;") => Some(EDITOR_OP_DELETE_FORWARD),
+                        b'~' if p == b"1" || p == b"7" => Some(EDITOR_OP_HOME),
+                        b'~' if p == b"4" || p == b"8" => Some(EDITOR_OP_END),
+                        _ => None,
+                    };
+                    return Ok(op);
+                }
+                Some(b) => {
+                    if param_len < params.len() {
+                        params[param_len] = b;
+                        param_len += 1;
+                    }
+                }
+                None => return Ok(None),
+            }
+        }
+        return Ok(None);
+    }
+    if b2 == b'O' {
+        return match read_one_byte_raw(reader, pending)? {
+            Some(0x03) => {
+                *pending = Some(0x03);
+                Ok(None)
+            }
+            Some(b'D') => Ok(Some(EDITOR_OP_MOVE_LEFT)),
+            Some(b'C') => Ok(Some(EDITOR_OP_MOVE_RIGHT)),
+            Some(b'H') => Ok(Some(EDITOR_OP_HOME)),
+            Some(b'F') => Ok(Some(EDITOR_OP_END)),
+            _ => Ok(None),
+        };
+    }
+    Ok(None)
+}
+
+/// Thin TTY I/O shell delegating buffer/cursor state transitions and character
+/// display width calculation to a [`TtyEditBackend`] (`tty.line_editor` +
+/// `tty.char_width` when promoted, safe Rust fallback otherwise).
+pub fn read_tty_line_with_editor<R: Read, W: Write, B: TtyEditBackend>(
+    reader: &mut R,
+    writer: &mut W,
+    backend: &mut B,
 ) -> std::io::Result<Option<String>> {
     let mut chars: Vec<char> = Vec::new();
+    let mut cursor: usize = 0;
     let mut pending: Option<u8> = None;
 
     loop {
@@ -2638,6 +3336,20 @@ pub fn read_tty_line_from_bytes_with_width<R: Read, W: Write, F: FnMut(char) -> 
                 return Ok(None);
             }
             return Ok(Some(chars.into_iter().collect()));
+        };
+
+        let apply_op = |chars: &mut Vec<char>,
+                        cursor: &mut usize,
+                        op: u8,
+                        arg: u32,
+                        writer: &mut W,
+                        backend: &mut B|
+         -> std::io::Result<()> {
+            let (next_chars, next_cursor) = backend.edit_step(chars, *cursor, op, arg);
+            render_tty_line_transition(writer, backend, chars, *cursor, &next_chars, next_cursor)?;
+            *chars = next_chars;
+            *cursor = next_cursor.min(chars.len());
+            Ok(())
         };
 
         match first {
@@ -2662,50 +3374,37 @@ pub fn read_tty_line_from_bytes_with_width<R: Read, W: Write, F: FnMut(char) -> 
                 return Ok(None);
             }
             0x7F | 0x08 => {
-                // Backspace / DEL: pop one complete Unicode scalar value & erase its exact width
-                if let Some(ch) = chars.pop() {
-                    let cols = width_fn(ch);
-                    erase_terminal_columns(writer, cols)?;
-                }
+                apply_op(&mut chars, &mut cursor, EDITOR_OP_BACKSPACE, 0, writer, backend)?;
             }
             0x15 => {
-                // Ctrl-U: clear entire line visually and in memory
-                let total_cols: usize = chars.iter().map(|&c| width_fn(c)).sum();
-                chars.clear();
-                erase_terminal_columns(writer, total_cols)?;
+                apply_op(&mut chars, &mut cursor, EDITOR_OP_CLEAR_LINE, 0, writer, backend)?;
+            }
+            0x01 => {
+                apply_op(&mut chars, &mut cursor, EDITOR_OP_HOME, 0, writer, backend)?;
+            }
+            0x05 => {
+                apply_op(&mut chars, &mut cursor, EDITOR_OP_END, 0, writer, backend)?;
+            }
+            0x0B => {
+                apply_op(&mut chars, &mut cursor, EDITOR_OP_KILL_TO_END, 0, writer, backend)?;
             }
             0x1B => {
-                // Ignore escape sequences (e.g. arrow keys `\x1b[A`, `\x1b[3~`, SS3 `\x1bOA`)
-                if let Some(b2) = read_one_byte_raw(reader, &mut pending)? {
-                    if b2 == b'[' {
-                        for _ in 0..32 {
-                            match read_one_byte_raw(reader, &mut pending)? {
-                                Some(0x03) => {
-                                    pending = Some(0x03);
-                                    break;
-                                }
-                                Some(b) if (0x40..=0x7E).contains(&b) => break,
-                                Some(_) => continue,
-                                None => break,
-                            }
-                        }
-                    } else if b2 == b'O' {
-                        if read_one_byte_raw(reader, &mut pending)? == Some(0x03) {
-                            pending = Some(0x03);
-                        }
-                    } else if b2 == 0x03 {
-                        pending = Some(0x03);
-                    }
+                if let Some(op) = decode_escape_editor_op(reader, &mut pending)? {
+                    apply_op(&mut chars, &mut cursor, op, 0, writer, backend)?;
                 }
             }
             0x00..=0x1F => {
                 // Ignore other control characters cleanly
             }
             0x20..=0x7E => {
-                let ch = first as char;
-                chars.push(ch);
-                writer.write_all(&[first])?;
-                writer.flush()?;
+                apply_op(
+                    &mut chars,
+                    &mut cursor,
+                    EDITOR_OP_INSERT,
+                    first as u32,
+                    writer,
+                    backend,
+                )?;
             }
             0x80..=0xFF => {
                 let Some(expected) = utf8_lead_len(first) else {
@@ -2734,10 +3433,15 @@ pub fn read_tty_line_from_bytes_with_width<R: Read, W: Write, F: FnMut(char) -> 
                 if complete {
                     if let Ok(s) = std::str::from_utf8(&seq[..expected]) {
                         for ch in s.chars() {
-                            chars.push(ch);
+                            apply_op(
+                                &mut chars,
+                                &mut cursor,
+                                EDITOR_OP_INSERT,
+                                ch as u32,
+                                writer,
+                                backend,
+                            )?;
                         }
-                        writer.write_all(&seq[..expected])?;
-                        writer.flush()?;
                     }
                 }
             }

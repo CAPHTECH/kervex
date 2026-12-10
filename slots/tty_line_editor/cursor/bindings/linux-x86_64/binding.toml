@@ -1,0 +1,22 @@
+schema = "mukoz.binding/1"
+id = "tty.line_editor.cursor@linux-x86_64"
+contract = "tty.line_editor.cursor"
+target = "x86_64/raw/sysv-x86_64/none"
+
+[entry]
+kind = "raw_offset"
+offset = 0
+
+[arguments]
+rdi = "input.op"
+rsi = "input.cursor"
+rdx = "input.len"
+
+[results]
+plan = "rax"
+
+[stack]
+bytes = 16384
+
+[completion]
+kind = "return_to_sentinel"

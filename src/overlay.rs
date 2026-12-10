@@ -533,7 +533,7 @@ fn compute_missing_regressions(
     Ok(pending)
 }
 
-fn copy_slot_dir_exclusive(src: &Path, dst: &Path) -> Result<(), String> {
+pub(crate) fn copy_slot_dir_exclusive(src: &Path, dst: &Path) -> Result<(), String> {
     std::fs::create_dir(dst).map_err(|e| format!("failed to create '{}': {e}", dst.display()))?;
     let result = copy_slot_contents(src, dst);
     if result.is_err() {

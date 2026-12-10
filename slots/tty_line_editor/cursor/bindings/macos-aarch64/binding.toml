@@ -1,0 +1,22 @@
+schema = "mukoz.binding/1"
+id = "tty.line_editor.cursor@macos-aarch64"
+contract = "tty.line_editor.cursor"
+target = "aarch64/raw/apple-arm64/none"
+
+[entry]
+kind = "raw_offset"
+offset = 0
+
+[arguments]
+x0 = "input.op"
+x1 = "input.cursor"
+x2 = "input.len"
+
+[results]
+plan = "x0"
+
+[stack]
+bytes = 16384
+
+[completion]
+kind = "return_to_sentinel"

@@ -30,7 +30,7 @@ use kervex::gate::{
 use kervex::journal::{hex_encode, sha256_hex};
 use kervex::loop_host::{
     char_display_width, decode_line_bytes_utf8_safe, parse_loop_action, read_tty_line_from_bytes,
-    try_parse_loop_action, AgentLoopHost, LoopAction, LoopHostConfig, SlotCatalog,
+    try_parse_loop_action, AgentLoopHost, LinkedEntryAbi, LoopAction, LoopHostConfig, SlotCatalog,
 };
 use kervex::pal;
 use kervex::slot::GenerationId;
@@ -316,7 +316,7 @@ fn offline_catalog_discovers_reference_slots() {
     let catalog = SlotCatalog::discover(&slots_dir, pal::target_info().pal_id)
         .expect("discover reference slots");
 
-    assert_eq!(catalog.len(), 5);
+    assert_eq!(catalog.len(), 6);
     let cb = catalog
         .get("slot.copy_bounded")
         .expect("slot.copy_bounded discovered");
@@ -343,6 +343,11 @@ fn offline_catalog_discovers_reference_slots() {
         catalog.get("core.sanitize_bytes").is_some(),
         "dogfood core.sanitize_bytes slot should be discovered"
     );
+    let le = catalog
+        .get("tty.line_editor")
+        .expect("dogfood tty.line_editor slot should be discovered");
+    assert_eq!(le.linked_abi, LinkedEntryAbi::SlotEntry);
+    assert_eq!(le.link_modules, vec!["main".to_string(), "cursor".to_string()]);
 }
 
 #[test]

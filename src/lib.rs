@@ -20,6 +20,7 @@ pub mod agent;
 pub mod audit;
 pub mod core;
 pub mod evolve;
+pub mod extend;
 pub mod gate;
 pub mod hostcall;
 pub mod journal;

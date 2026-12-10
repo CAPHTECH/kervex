@@ -1,0 +1,57 @@
+schema = "mukoz.contract/1"
+id = "tty.line_editor.cursor"
+boundary = "routine"
+
+[inputs]
+op = "bv64"
+cursor = "bv64"
+len = "bv64"
+
+[results]
+plan = "bv64"
+
+[[requires]]
+id = "cursor_in_bounds"
+expr = "ule(input.cursor, input.len) and ule(input.len, bv64(1024))"
+
+[[ensures]]
+id = "plan_in_bounds"
+expr = "ule(result.plan & bv64(0xffff), lshr(result.plan, bv64(16)) & bv64(0xffff)) and ule(lshr(result.plan, bv64(16)) & bv64(0xffff), bv64(1024)) and ule(lshr(result.plan, bv64(32)), bv64(3))"
+
+[[ensures]]
+id = "op_insert"
+expr = "ite(input.op == bv64(1), ite(ult(input.len, bv64(1024)), result.plan == ((input.cursor + bv64(1)) | shl(input.len + bv64(1), bv64(16)) | shl(bv64(1), bv64(32))), result.plan == (input.cursor | shl(input.len, bv64(16)))), true)"
+
+[[ensures]]
+id = "op_backspace"
+expr = "ite(input.op == bv64(2), ite(ugt(input.cursor, bv64(0)), result.plan == ((input.cursor - bv64(1)) | shl(input.len - bv64(1), bv64(16)) | shl(bv64(2), bv64(32))), result.plan == (input.cursor | shl(input.len, bv64(16)))), true)"
+
+[[ensures]]
+id = "op_move_left"
+expr = "ite(input.op == bv64(3), result.plan == (ite(ugt(input.cursor, bv64(0)), input.cursor - bv64(1), bv64(0)) | shl(input.len, bv64(16))), true)"
+
+[[ensures]]
+id = "op_move_right"
+expr = "ite(input.op == bv64(4), result.plan == (ite(ult(input.cursor, input.len), input.cursor + bv64(1), input.len) | shl(input.len, bv64(16))), true)"
+
+[[ensures]]
+id = "op_delete_forward"
+expr = "ite(input.op == bv64(5), ite(ult(input.cursor, input.len), result.plan == (input.cursor | shl(input.len - bv64(1), bv64(16)) | shl(bv64(2), bv64(32))), result.plan == (input.cursor | shl(input.len, bv64(16)))), true)"
+
+[[ensures]]
+id = "op_home"
+expr = "ite(input.op == bv64(6), result.plan == shl(input.len, bv64(16)), true)"
+
+[[ensures]]
+id = "op_end"
+expr = "ite(input.op == bv64(7), result.plan == (input.len | shl(input.len, bv64(16))), true)"
+
+[[ensures]]
+id = "op_clear_line"
+expr = "ite(input.op == bv64(8), result.plan == shl(bv64(3), bv64(32)), true)"
+
+[effects]
+allow = []
+
+[termination]
+kind = "must_return"

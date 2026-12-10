@@ -1,0 +1,644 @@
+use kervex::agent::{
+    AgentBackend, AgentError, BackendCapabilities, BackendHealth, BackendKind, SynthesisRequest,
+    SynthesisResponse,
+};
+use kervex::core::TrustedCore;
+use kervex::extend::{
+    append_contract_ensures, parse_feature_extension_spec, ContractEnsureSpec, ExtendError,
+};
+use kervex::gate::{
+    parse_suite_metadata, CliMukozDriver, DriverCheckOutput, DriverCheckRequest, GateError,
+    GateRequest, MukozDriver, VerificationGate,
+};
+use kervex::journal::sha256_hex;
+use kervex::linked::{parse_link_manifest, LinkedAssembly};
+use kervex::loop_host::{
+    decode_line_editor_output, encode_line_editor_input, parse_loop_action,
+    read_tty_line_with_editor, rust_line_editor_step, AgentLoopHost, LoopAction, LoopHostConfig,
+    EDITOR_OP_BACKSPACE, EDITOR_OP_CLEAR_LINE, EDITOR_OP_DELETE_FORWARD, EDITOR_OP_END,
+    EDITOR_OP_HOME, EDITOR_OP_INSERT, EDITOR_OP_KILL_TO_END, EDITOR_OP_MOVE_LEFT,
+    EDITOR_OP_MOVE_RIGHT,
+};
+use kervex::overlay::SlotOrigin;
+use kervex::pal::{self, HostCtx};
+use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+mod common;
+use common::find_live_mukoz_bin;
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+static LIVE_LOCK: Mutex<()> = Mutex::new(());
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kervex-feature-growth-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn host_line_editor_link_path() -> PathBuf {
+    #[cfg(target_arch = "aarch64")]
+    {
+        repo_root().join("slots/tty_line_editor/link.aarch64.toml")
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        repo_root().join("slots/tty_line_editor/link.x86_64.toml")
+    }
+}
+
+fn cursor_v2_hex() -> &'static str {
+    #[cfg(target_arch = "aarch64")]
+    {
+        "e90301aaea0302aa0b0080d21f0400f1400200541f0800f1c00200541f0c00f1\
+         200300541f1000f1400300541f1400f1800300541f1800f1e00300541f1c00f1\
+         e00300541f2000f1e00300541f2400f120040054220000145f0010f102040054\
+         290400914a0400912b0080d21c000014610300b4290400d14a0400d14b0080d2\
+         17000014c10200b4290400d1140000143f0002eb420200542904009110000014\
+         3f0002ebc20100544a0400d14b0080d20b000014090080d209000014e90302aa\
+         07000014090080d20a0080d26b0080d2030000146b0080d2ea0301aa20410aaa\
+         00800baac0035fd6"
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        "4989f04989d14531d24883ff010f84550000004883ff020f84690000004883ff\
+         030f84790000004883ff040f84800000004883ff050f84870000004883ff060f\
+         84940000004883ff070f84920000004883ff080f84900000004883ff090f8497\
+         000000e99b0000004881fa000400000f838e00000049ffc049ffc141ba010000\
+         00e97d0000004885f60f847400000049ffc849ffc941ba02000000e963000000\
+         4885f60f845a00000049ffc8e9520000004839d60f834900000049ffc0e94100\
+         00004839d60f833800000049ffc941ba02000000e92a0000004531c0e9220000\
+         004989d0e91a0000004531c04531c941ba03000000e90900000041ba03000000\
+         4989f149c1e11049c1e2204c89c04c09c84c09d0c3"
+    }
+}
+
+struct MockShaDriver;
+
+impl MukozDriver for MockShaDriver {
+    fn name(&self) -> &str {
+        "mock-sha-driver"
+    }
+
+    fn platform_probe(&self, _store: &Path) -> Result<String, GateError> {
+        Ok("{\"host\":\"mock\"}".to_string())
+    }
+
+    fn platform_qualify(&self, isa: &str, _store: &Path) -> Result<String, GateError> {
+        Ok(format!("{{\"isa\":\"{isa}\",\"passed\":true}}"))
+    }
+
+    fn check(&self, req: &DriverCheckRequest) -> Result<DriverCheckOutput, GateError> {
+        let meta = parse_suite_metadata(&req.suite).ok();
+        let link_art = meta
+            .as_ref()
+            .and_then(|m| m.link_path.as_deref())
+            .and_then(|lp| parse_link_manifest(lp).ok())
+            .and_then(|lm| lm.modules.into_iter().next().map(|m| m.path));
+        let art_path = req
+            .artifact
+            .clone()
+            .or_else(|| req.modules.first().map(|(_, p)| p.clone()))
+            .or_else(|| meta.as_ref().and_then(|m| m.artifact_path.clone()))
+            .or(link_art)
+            .unwrap_or_else(|| req.suite.clone());
+        let bytes = std::fs::read(&art_path).unwrap_or_default();
+        let path_str = art_path.display().to_string();
+        let sha = sha256_hex(&bytes);
+        let len = bytes.len();
+        let target = pal::target_info().mukoz_routine_target;
+        let cd = sha256_hex(b"mock-contract");
+        let bd = sha256_hex(b"mock-binding");
+        let sd = sha256_hex(b"mock-suite");
+        let data_json = format!(
+            "{{\
+              \"run_id\":\"mock-feature-growth\",\
+              \"assessment\":{{\
+                \"admission\":\"ACCEPT_WITHIN_SCOPE\",\
+                \"release_authorized\":false,\
+                \"reasons\":[],\
+                \"limitations\":[],\
+                \"scope\":{{\
+                  \"contract\":\"slot.mock\",\
+                  \"binding\":\"slot.mock@host\",\
+                  \"contract_digest\":\"{cd}\",\
+                  \"binding_digest\":\"{bd}\",\
+                  \"suite_digest\":\"{sd}\",\
+                  \"evaluator\":\"emulated\",\
+                  \"target\":\"{target}\",\
+                  \"artifact\":{{\"path\":\"{path_str}\",\"digest\":\"{sha}\",\"bytes\":{len}}},\
+                  \"cases_planned\":64,\
+                  \"cases_completed\":64,\
+                  \"cases_failed\":0,\
+                  \"cases_skipped\":0\
+                }}\
+              }},\
+              \"findings\":[]\
+            }}"
+        );
+        Ok(DriverCheckOutput {
+            exit_code: Some(0),
+            raw_stdout: data_json.clone(),
+            data_json,
+        })
+    }
+
+    fn show(&self, id: &str, _disasm: bool, _store: &Path) -> Result<String, GateError> {
+        Ok(format!("{{\"id\":\"{id}\"}}"))
+    }
+
+    fn shrink(&self, id: &str, _budget: Option<usize>, _store: &Path) -> Result<String, GateError> {
+        Ok(format!("{{\"id\":\"{id}\",\"shrunk\":true}}"))
+    }
+
+    fn replay(
+        &self,
+        id: &str,
+        _artifact: Option<&Path>,
+        _store: &Path,
+    ) -> Result<String, GateError> {
+        Ok(format!("{{\"id\":\"{id}\",\"passed\":true}}"))
+    }
+
+    fn sfi_check(&self, _artifact: &Path, _profile: Option<&str>) -> Result<String, GateError> {
+        Ok("{\"allowed\":true}".to_string())
+    }
+}
+
+struct ScriptedExtendBackend {
+    responses: Arc<Mutex<Vec<String>>>,
+}
+
+impl ScriptedExtendBackend {
+    fn new(responses: Vec<String>) -> Self {
+        Self {
+            responses: Arc::new(Mutex::new(responses)),
+        }
+    }
+}
+
+impl AgentBackend for ScriptedExtendBackend {
+    fn kind(&self) -> BackendKind {
+        BackendKind::CodexAppServer
+    }
+
+    fn name(&self) -> &'static str {
+        "scripted-extend"
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            supports_streaming: false,
+            supports_sessions: false,
+            protocol: "mock".to_string(),
+        }
+    }
+
+    fn probe(&self) -> BackendHealth {
+        BackendHealth {
+            available: true,
+            binary_path: None,
+            detail: "mock".to_string(),
+        }
+    }
+
+    fn synthesize(&self, _req: &SynthesisRequest) -> Result<SynthesisResponse, AgentError> {
+        let mut q = self.responses.lock().unwrap();
+        let text = if q.is_empty() {
+            "empty".to_string()
+        } else {
+            q.remove(0)
+        };
+        Ok(SynthesisResponse {
+            backend_kind: BackendKind::CodexAppServer,
+            session_id: None,
+            proposed_summary: text.clone(),
+            artifact_bytes: None,
+            artifact_path: None,
+            raw_output: text,
+            metadata: BTreeMap::new(),
+        })
+    }
+}
+
+#[test]
+fn offline_tty_line_editor_native_step_matches_rust_across_all_ops() {
+    let manifest =
+        parse_link_manifest(&host_line_editor_link_path()).expect("parse tty.line_editor link");
+    let assembly =
+        LinkedAssembly::load_from_manifest(&manifest, &BTreeMap::new()).expect("load linked slot");
+
+    let cases: &[(Vec<char>, usize, u8, u32)] = &[
+        (vec![], 0, EDITOR_OP_INSERT, 'あ' as u32),
+        (vec!['あ', 'い'], 1, EDITOR_OP_INSERT, 'X' as u32),
+        (vec!['あ', 'い'], 1, EDITOR_OP_INSERT, '😀' as u32),
+        (vec!['あ', 'い'], 0, EDITOR_OP_BACKSPACE, 0),
+        (vec!['あ', 'X', 'い'], 2, EDITOR_OP_BACKSPACE, 0),
+        (vec!['あ', 'い'], 2, EDITOR_OP_MOVE_LEFT, 0),
+        (vec!['あ', 'い'], 0, EDITOR_OP_MOVE_LEFT, 0),
+        (vec!['あ', 'い'], 0, EDITOR_OP_MOVE_RIGHT, 0),
+        (vec!['あ', 'い'], 2, EDITOR_OP_MOVE_RIGHT, 0),
+        (vec!['あ', 'X', 'い'], 1, EDITOR_OP_DELETE_FORWARD, 0),
+        (vec!['あ', 'い'], 2, EDITOR_OP_DELETE_FORWARD, 0),
+        (vec!['あ', 'い', 'う'], 2, EDITOR_OP_HOME, 0),
+        (vec!['あ', 'い', 'う'], 1, EDITOR_OP_END, 0),
+        (vec!['あ', 'い', 'う'], 2, EDITOR_OP_CLEAR_LINE, 0),
+        (vec!['あ', 'い'], 1, EDITOR_OP_KILL_TO_END, 0),
+    ];
+
+    for &(ref chars, cursor, op, arg) in cases {
+        let in_buf = encode_line_editor_input(chars, cursor, op, arg);
+        let mut out_buf = vec![0xA5u8; 64];
+        let mut ctx = HostCtx::empty();
+        let ret = unsafe {
+            assembly.call_slot_entry("main.step", &mut ctx, &in_buf, &mut out_buf, 500)
+        }
+        .expect("native main.step");
+        assert!(ret >= 8, "expected success length, got {ret}");
+        let (nat_chars, nat_cursor, _) =
+            decode_line_editor_output(&out_buf[..ret as usize]).expect("decode native frame");
+        let (rust_chars, rust_cursor) = rust_line_editor_step(chars, cursor, op, arg);
+        assert_eq!(nat_chars, rust_chars, "op={op} cursor={cursor}");
+        assert_eq!(nat_cursor, rust_cursor, "op={op} cursor={cursor}");
+    }
+
+    // Invalid lengths & insufficient out_cap must return -1 and leave dst untouched.
+    for bad in [vec![], vec![1, 0, 0, 0], vec![3, 0, 5, 0, 0, 0, 0, 0, 0x41, 0, 0, 0]] {
+        let mut dst = vec![0x5Au8; 32];
+        let mut ctx = HostCtx::empty();
+        let ret =
+            unsafe { assembly.call_slot_entry("main.step", &mut ctx, &bad, &mut dst, 500) }
+                .expect("bad packet returns cleanly");
+        assert_eq!(ret, -1);
+        assert!(dst.iter().all(|&b| b == 0x5A));
+    }
+
+    let valid = encode_line_editor_input(&['あ', 'い'], 1, EDITOR_OP_INSERT, 'X' as u32);
+    let mut tiny_dst = vec![0x3Cu8; 16]; // needs 20 bytes
+    let mut ctx = HostCtx::empty();
+    let ret = unsafe {
+        assembly.call_slot_entry("main.step", &mut ctx, &valid, &mut tiny_dst, 500)
+    }
+    .expect("short dst returns cleanly");
+    assert_eq!(ret, -1);
+    assert!(tiny_dst.iter().all(|&b| b == 0x3C));
+}
+
+#[test]
+fn offline_thin_io_shell_supports_arrows_midline_cjk_home_end_delete_and_fallback() {
+    let dir = TempDirGuard::new("thin-shell-arrows");
+    let slots_dir = repo_root().join("slots");
+    let core = TrustedCore::new(dir.path().join("state")).expect("core");
+    let gate = VerificationGate::from_driver(MockShaDriver);
+    let cfg = LoopHostConfig::new(&slots_dir, dir.path().join("store"), dir.path().join("work"))
+        .auto_load(true);
+    let mut host = AgentLoopHost::new(core, gate, cfg).expect("init host");
+
+    // 1. "あいう" -> Left x2 (\x1b[D\x1bOD) -> insert 'X' -> "あXいう"
+    //    -> Left (\x1b[D) -> Backspace (deletes 'X'?! wait: cursor after 'X' is 2 -> Left makes 1 ('あ'|'Xいう') -> Backspace deletes 'あ' -> "Xいう")
+    //    Let's do a crystal-clear sequence:
+    //    "あいう" + Left x2 -> insert 'X' ("あXいう", cursor=2) + Right -> Delete ('う' deleted -> "あXい", cursor=2)
+    //    + Home (\x1b[H) + '!' -> "!あXい" + End (\x1b[F) + "Z\r" -> "!あXいZ"
+    let mut seq = "あいう".as_bytes().to_vec();
+    seq.extend_from_slice(b"\x1b[D\x1bOD"); // Left x2 (CSI D + SS3 D)
+    seq.push(b'X'); // insert 'X' -> "あXいう", cursor 2
+    seq.extend_from_slice(b"\x1bOC"); // Right (SS3 C) -> cursor 3 ('い'|'う')
+    seq.extend_from_slice(b"\x1b[3~"); // Delete -> deletes 'う' -> "あXい"
+    seq.extend_from_slice(b"\x1b[H"); // Home -> cursor 0
+    seq.push(b'!'); // insert '!' -> "!あXい"
+    seq.extend_from_slice(b"\x1b[F"); // End -> cursor 4
+    seq.extend_from_slice(b"Z\r");
+
+    let mut out = Vec::new();
+    let line = read_tty_line_with_editor(&mut Cursor::new(seq), &mut out, &mut host)
+        .expect("read edited line")
+        .expect("some line");
+    assert_eq!(line, "!あXいZ");
+    assert!(
+        host.catalog()
+            .get("tty.line_editor")
+            .unwrap()
+            .stats
+            .dispatches
+            > 0,
+        "native tty.line_editor should be dispatched during REPL editing"
+    );
+
+    // 2. Ctrl-A + insert + Ctrl-E + mid-line Ctrl-U
+    let mut seq2 = b"abc\x01!\x05?\r".to_vec(); // Home '!' End '?' -> "!abc?"
+    let mut out2 = Vec::new();
+    let line2 = read_tty_line_with_editor(&mut Cursor::new(&mut seq2), &mut out2, &mut host)
+        .expect("ctrl-a ctrl-e")
+        .expect("some line2");
+    assert_eq!(line2, "!abc?");
+
+    // 3. Safe Rust fallback works identically when auto_load is false (unloaded slot).
+    let dir2 = TempDirGuard::new("thin-shell-fallback");
+    let core2 = TrustedCore::new(dir2.path().join("state")).expect("core2");
+    let gate2 = VerificationGate::from_driver(MockShaDriver);
+    let cfg2 = LoopHostConfig::new(&slots_dir, dir2.path().join("store"), dir2.path().join("work"));
+    let mut fallback_host = AgentLoopHost::new(core2, gate2, cfg2).expect("fallback host");
+    let mut fallback_in = "日本語".as_bytes().to_vec();
+    fallback_in.extend_from_slice(b"\x1b[D\x7f!\r"); // Left 1 (before '語') -> BS deletes '本' -> insert '!' -> "日!語"
+    let mut fallback_out = Vec::new();
+    let line3 =
+        read_tty_line_with_editor(&mut Cursor::new(fallback_in), &mut fallback_out, &mut fallback_host)
+            .expect("fallback line")
+            .expect("some line3");
+    assert_eq!(line3, "日!語");
+    assert_eq!(
+        fallback_host
+            .catalog()
+            .get("tty.line_editor")
+            .unwrap()
+            .stats
+            .dispatches,
+        0
+    );
+}
+
+#[test]
+fn offline_monotonic_extend_guards_and_action_parsing() {
+    let dir = TempDirGuard::new("monotonic-guards");
+    let contract_path = dir.path().join("contract.toml");
+    let original = "\
+schema = \"mukoz.contract/1\"\n\
+id = \"demo.slot\"\n\
+boundary = \"routine\"\n\
+\n\
+[inputs]\n\
+x = \"bv64\"\n\
+\n\
+[results]\n\
+y = \"bv64\"\n\
+\n\
+[[ensures]]\n\
+id = \"existing_prop\"\n\
+expr = \"result.y == input.x\"\n\
+\n\
+[effects]\n\
+allow = []\n\
+\n\
+[termination]\n\
+kind = \"must_return\"\n";
+    std::fs::write(&contract_path, original).unwrap();
+
+    // Duplicate ID must fail closed without touching file.
+    let dup = append_contract_ensures(
+        &contract_path,
+        &[ContractEnsureSpec {
+            id: "existing_prop".into(),
+            expr: "true".into(),
+        }],
+    );
+    assert!(matches!(dup, Err(ExtendError::DuplicateEnsureId(_))));
+    assert_eq!(std::fs::read_to_string(&contract_path).unwrap(), original);
+
+    // Invalid ID or newline in expr must fail closed without touching file.
+    let bad_id = append_contract_ensures(
+        &contract_path,
+        &[ContractEnsureSpec {
+            id: "bad id!".into(),
+            expr: "true".into(),
+        }],
+    );
+    assert!(matches!(bad_id, Err(ExtendError::InvalidEnsure(_))));
+    let bad_expr = append_contract_ensures(
+        &contract_path,
+        &[ContractEnsureSpec {
+            id: "ok_id".into(),
+            expr: "true\n[effects]".into(),
+        }],
+    );
+    assert!(matches!(bad_expr, Err(ExtendError::InvalidEnsure(_))));
+    assert_eq!(std::fs::read_to_string(&contract_path).unwrap(), original);
+
+    // Valid append strictly preserves original bytes as exact prefix.
+    let added = append_contract_ensures(
+        &contract_path,
+        &[ContractEnsureSpec {
+            id: "extra_prop".into(),
+            expr: "result.y == input.x".into(),
+        }],
+    )
+    .expect("append valid ensures");
+    assert_eq!(added, 1);
+    let updated = std::fs::read(&contract_path).unwrap();
+    assert!(updated.starts_with(original.as_bytes()));
+    let updated_str = String::from_utf8(updated).unwrap();
+    assert!(updated_str.contains("id = \"extra_prop\""));
+
+    // Parse KERVEX_EXTEND & KERVEX_ACTION extend routing.
+    assert!(matches!(
+        parse_feature_extension_spec("no json"),
+        Err(ExtendError::InvalidProposal(_))
+    ));
+    assert!(matches!(
+        parse_feature_extension_spec("KERVEX_EXTEND: {\"module\":\"cursor\"}"),
+        Err(ExtendError::EmptyProposal)
+    ));
+    let parsed_spec = parse_feature_extension_spec(
+        "KERVEX_EXTEND: {\"module\":\"cursor\",\"ensures\":[{\"id\":\"op_kill_to_end\",\"expr\":\"true\"}],\"suite_values\":{\"op\":[\"9\"]}}",
+    )
+    .expect("parse KERVEX_EXTEND");
+    assert_eq!(parsed_spec.module_name.as_deref(), Some("cursor"));
+    assert_eq!(parsed_spec.module_ensures.len(), 1);
+    assert_eq!(
+        parsed_spec.module_suite_values.get("op"),
+        Some(&vec!["9".to_string()])
+    );
+
+    assert_eq!(
+        parse_loop_action(
+            "KERVEX_ACTION: {\"action\":\"extend\",\"slot_id\":\"tty.line_editor\",\"module\":\"cursor\",\"objective\":\"add ctrl-k\"}"
+        ),
+        LoopAction::Extend {
+            slot_id: "tty.line_editor".into(),
+            module_name: Some("cursor".into()),
+            objective: "add ctrl-k".into(),
+            verify_input: None,
+        }
+    );
+}
+
+#[test]
+fn live_mukoz_tty_line_editor_verifies_both_isas_and_extends_ctrl_k_live() {
+    let _guard = LIVE_LOCK.lock().unwrap();
+    let mukoz = find_live_mukoz_bin().expect("configured MUKOZ_BIN must resolve");
+
+    let dir = TempDirGuard::new("live-extend");
+    let store_dir = dir.path().join("store");
+    let work_dir = dir.path().join("work");
+    let user_slots_dir = dir.path().join("user_slots");
+    std::fs::create_dir_all(&user_slots_dir).unwrap();
+
+    let seed_slots = repo_root().join("slots");
+    let gate = VerificationGate::with_cli(CliMukozDriver::with_binary(&mukoz));
+    gate.ensure_qualified("aarch64", &store_dir)
+        .expect("qualify aarch64");
+    gate.ensure_qualified("x86_64", &store_dir)
+        .expect("qualify x86_64");
+
+    // 1. Verify all 4 seed suites (AArch64 + x86-64 leaf + linked) pass real mukoz check --gate.
+    for rel in [
+        "tty_line_editor/cursor/suite.aarch64.toml",
+        "tty_line_editor/cursor/suite.x86_64.toml",
+        "tty_line_editor/suite.aarch64.toml",
+        "tty_line_editor/suite.x86_64.toml",
+    ] {
+        let rep = gate
+            .verify_candidate(&GateRequest::new(seed_slots.join(rel), &store_dir))
+            .unwrap_or_else(|e| panic!("seed suite {rel} must pass mukoz: {e}"));
+        assert_eq!(rep.scope.cases_skipped, 0, "{rel} skipped cases");
+    }
+
+    // Snapshot Seed contract & cursor binary SHA-256 to prove Seed stays untouched.
+    let seed_cursor_contract_sha =
+        sha256_hex(&std::fs::read(seed_slots.join("tty_line_editor/cursor/contract.toml")).unwrap());
+    let seed_root_contract_sha =
+        sha256_hex(&std::fs::read(seed_slots.join("tty_line_editor/contract.toml")).unwrap());
+
+    // 2. First confirm fail-closed denial: if agent emits cursor v1 (without op=9),
+    //    real mukoz REJECTs the extended contract and leaves User Layer untouched.
+    let v1_cursor_path = if cfg!(target_arch = "aarch64") {
+        seed_slots.join("tty_line_editor/bindings/macos-aarch64/cursor.bin")
+    } else {
+        seed_slots.join("tty_line_editor/bindings/linux-x86_64/cursor.bin")
+    };
+    let v1_hex = std::fs::read(&v1_cursor_path)
+        .unwrap()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+
+    let extend_proposal = r#"KERVEX_EXTEND: {
+      "module": "cursor",
+      "root_ensures": [{
+        "id": "op_kill_to_end_step",
+        "expr": "ite(ult(len(input.src), bv64(8)), true, ite((((len(input.src) - bv64(8)) & bv64(3)) != bv64(0)), true, ite(ugt(zext(u16le(input.src, bv64(2)), 64), lshr(len(input.src) - bv64(8), bv64(2))), true, ite(input.src[bv64(0)] != bv8(9), true, ite(ugt(bv64(8) + zext(u16le(input.src, bv64(2)), 64) * bv64(4), len(before.dst)), result.written == bv64(0xffffffffffffffff) and after.dst == before.dst, result.written == bv64(8) + zext(u16le(input.src, bv64(2)), 64) * bv64(4) and zext(u16le(after.dst, bv64(0)), 64) == zext(u16le(input.src, bv64(2)), 64) and zext(u16le(after.dst, bv64(2)), 64) == zext(u16le(input.src, bv64(2)), 64) and after.dst[bv64(4)] == bv8(3) and slice(after.dst, bv64(5), bv64(3)) == hex\"000000\" and slice(after.dst, bv64(8), zext(u16le(input.src, bv64(2)), 64) * bv64(4)) == slice(input.src, bv64(8), zext(u16le(input.src, bv64(2)), 64) * bv64(4)) and slice(after.dst, bv64(8) + zext(u16le(input.src, bv64(2)), 64) * bv64(4), len(before.dst) - (bv64(8) + zext(u16le(input.src, bv64(2)), 64) * bv64(4))) == slice(before.dst, bv64(8) + zext(u16le(input.src, bv64(2)), 64) * bv64(4), len(before.dst) - (bv64(8) + zext(u16le(input.src, bv64(2)), 64) * bv64(4))))))))"
+      }],
+      "module_ensures": [{
+        "id": "op_kill_to_end",
+        "expr": "ite(input.op == bv64(9), result.plan == (input.cursor | shl(input.cursor, bv64(16)) | shl(bv64(3), bv64(32))), true)"
+      }],
+      "root_suite_values": {
+        "src": [
+          "09000000000000004230000044300000",
+          "0900010000000000423000004430000046300000",
+          "0900030000000000423000004430000046300000"
+        ]
+      },
+      "module_suite_values": {
+        "op": ["9"]
+      }
+    }"#;
+
+    let deny_backend = ScriptedExtendBackend::new(vec![
+        extend_proposal.to_string(),
+        format!("KERVEX_ARTIFACT_HEX: {v1_hex}"),
+    ]);
+    let core_deny = TrustedCore::with_backend(dir.path().join("state_deny"), Box::new(deny_backend))
+        .expect("core deny");
+    let mut host_deny = AgentLoopHost::new(
+        core_deny,
+        VerificationGate::with_cli(CliMukozDriver::with_binary(&mukoz)),
+        LoopHostConfig::new(&user_slots_dir, &store_dir, &work_dir)
+            .with_seed_slots(Some(seed_slots.clone()))
+            .user_slots_dir(&user_slots_dir)
+            .max_iterations(1),
+    )
+    .expect("host deny");
+    let deny_rep = host_deny.handle_line("/extend tty.line_editor --module cursor add Ctrl-K");
+    assert!(!deny_rep.ok, "v1 cursor without op=9 must fail mukoz extend gate: {deny_rep:?}");
+    assert!(
+        !user_slots_dir.join("tty_line_editor").exists(),
+        "denied extend must never materialize into User Layer"
+    );
+
+    // 3. Now run live REPL with auto_load(true) + scripted v2 cursor binary:
+    //    Confirm Ctrl-K is a no-op BEFORE /extend, then run /extend, then Ctrl-K works LIVE!
+    let pass_backend = ScriptedExtendBackend::new(vec![
+        extend_proposal.to_string(),
+        format!("KERVEX_ARTIFACT_HEX: {}", cursor_v2_hex()),
+    ]);
+    let core =
+        TrustedCore::with_backend(dir.path().join("state"), Box::new(pass_backend)).expect("core");
+    let mut host = AgentLoopHost::new(
+        core,
+        VerificationGate::with_cli(CliMukozDriver::with_binary(&mukoz)),
+        LoopHostConfig::new(&user_slots_dir, &store_dir, &work_dir)
+            .with_seed_slots(Some(seed_slots.clone()))
+            .user_slots_dir(&user_slots_dir)
+            .max_iterations(1)
+            .auto_load(true),
+    )
+    .expect("init live host with auto_load");
+
+    // Before /extend: arrow-key editing works natively, Ctrl-K is a no-op.
+    let mut before_in = "あいXYZ".as_bytes().to_vec();
+    before_in.extend_from_slice(b"\x1b[D\x1b[D\x0b\r"); // Left x2 (between X and Y) + Ctrl-K + Enter
+    let mut out_before = Vec::new();
+    let line_before =
+        read_tty_line_with_editor(&mut Cursor::new(before_in), &mut out_before, &mut host)
+            .expect("before extend")
+            .expect("some line before");
+    assert_eq!(line_before, "あいXYZ", "seed op=9 must be no-op before extend");
+
+    // Execute /extend via REPL command -> verifies leaf + monitored linked suite via real mukoz,
+    // commits CoW to UserOverride, reloads catalog, and hot-swaps `cursor` in place!
+    let rep = host.handle_line("/extend tty.line_editor --module cursor add Ctrl-K kill-to-end");
+    assert!(rep.ok, "expected live /extend success, got: {rep:?}");
+    assert!(rep.output.contains("[EXTENDED]"), "{}", rep.output);
+    assert_eq!(
+        host.catalog().get("tty.line_editor").unwrap().origin,
+        SlotOrigin::UserOverride
+    );
+
+    // Zero restart! Feed exact same "あいXYZ" + Left x2 + Ctrl-K + Return into the SAME host.
+    let mut after_in = "あいXYZ".as_bytes().to_vec();
+    after_in.extend_from_slice(b"\x1b[D\x1b[D\x0b\r");
+    let mut out_after = Vec::new();
+    let line_after =
+        read_tty_line_with_editor(&mut Cursor::new(after_in), &mut out_after, &mut host)
+            .expect("after extend")
+            .expect("some line after");
+    assert_eq!(
+        line_after, "あいX",
+        "hot-swapped cursor module must immediately support Ctrl-K kill-to-end without restart"
+    );
+
+    // Seed files must be byte-for-byte untouched.
+    assert_eq!(
+        sha256_hex(&std::fs::read(seed_slots.join("tty_line_editor/cursor/contract.toml")).unwrap()),
+        seed_cursor_contract_sha
+    );
+    assert_eq!(
+        sha256_hex(&std::fs::read(seed_slots.join("tty_line_editor/contract.toml")).unwrap()),
+        seed_root_contract_sha
+    );
+}

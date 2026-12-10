@@ -127,8 +127,8 @@ You can also run `cargo run` directly (`kervex` is configured as `default-run`),
 
 ### Inside the REPL
 
-- **Operator commands:** `/help`, `/slots`, `/use <codex|claude|agy>`, `/call <slot_id> <text|hex:...>` (or `/call <linked_slot> <n|0x...>` for native `u64` dispatch on `mukoz.link/1` assemblies via `LinkedAssembly`), `/rewrite <slot_id> [--module <name>] <objective>` (on linked multi-module slots, defaults `--module` to the last non-entry module, verifies via `SelfRewritingLoop::run_module`, and hot-swaps live into `LinkedAssembly::hot_swap_module`), `/import-bundle <bundle_dir> [slot_dir_name] [--verify] [--overwrite]`, `/evolve-core <goal>` (bypasses natural-language routing), `/journal [n]`, `/quit`.
-- **Natural-language instructions:** routed through the active `AgentBackend` into structured actions (`Dispatch` with automatic `mukoz`-gated self-rewrite auto-healing if a slot is still at `gen-0` safe-mode or traps, `Rewrite` with optional `module` target and immediate verification dispatch, `Status`, or `Respond`). Core evolution is never executed by natural-language routing: it can only suggest that the operator explicitly run `/evolve-core <goal>`.
+- **Operator commands:** `/help`, `/slots`, `/use <codex|claude|agy>`, `/call <slot_id> <text|hex:...>` (or `/call <linked_slot> <n|0x...>` for native `u64` dispatch on `mukoz.link/1` assemblies via `LinkedAssembly`), `/rewrite <slot_id> [--module <name>] <objective>` (on linked multi-module slots, defaults `--module` to the last non-entry module, verifies via `SelfRewritingLoop::run_module`, and hot-swaps live into `LinkedAssembly::hot_swap_module`), `/extend <slot_id> [--module <name>] <goal>` (monotonically appends new `[[ensures]]` clauses and `[generate.vars.*]` cases to `<home>/slots/`, verifies both linked and monitored leaf suites with `mukoz check --gate`, commits Copy-on-Write as `UserOverride`, and hot-swaps live without restarting), `/import-bundle <bundle_dir> [slot_dir_name] [--verify] [--overwrite]`, `/evolve-core <goal>` (bypasses natural-language routing), `/journal [n]`, `/quit`.
+- **Natural-language instructions:** routed through the active `AgentBackend` into structured actions (`Dispatch` with automatic `mukoz`-gated self-rewrite auto-healing if a slot is still at `gen-0` safe-mode or traps, `Rewrite` with optional `module` target and immediate verification dispatch, `Extend` for monotonic append-only feature growth inside existing slots, `Status`, or `Respond`). Core evolution is never executed by natural-language routing: it can only suggest that the operator explicitly run `/evolve-core <goal>`.
 - **Binary overrides:** set `KERVEX_CODEX_BIN`, `KERVEX_CLAUDE_BIN`, or `KERVEX_AGY_BIN` to pin an explicit backend executable path.
 
 ---
@@ -149,8 +149,9 @@ cargo run -- self-test
 
 ### Verify, Promote & Self-Rewrite Peripheral Slots with `mukoz`
 
-Five verified cross-platform reference slots (`macos-aarch64` + `linux-x86_64`) are included—two of which are **dogfooded live by Kervex itself** at runtime (with automatic safe-mode Rust fallback when unpromoted or on fault):
-- [`slots/tty_char_width`](slots/tty_char_width/README.md) — **Live Dogfooded REPL Display Width (`tty.char_width`)**: two-module `mukoz.link/1` assembly (`main` + `wide`, `[monitors] wide.is_wide`) called natively during Backspace / Ctrl-U line editing and hot-swappable without restarting Kervex.
+Six verified cross-platform reference slots (`macos-aarch64` + `linux-x86_64`) are included—three of which are **dogfooded live by Kervex itself** at runtime (with automatic safe-mode Rust fallback when unpromoted or on fault):
+- [`slots/tty_line_editor`](slots/tty_line_editor/README.md) — **Live Dogfooded REPL Line Editor (`tty.line_editor`)**: two-module `mukoz.link/1` `SlotEntryFn` assembly (`main` + `cursor`, `[monitors] cursor.plan`) separating thin TTY I/O in Core (`read_tty_line_with_editor`) from buffer/cursor editing logic (`←`/`→`, mid-line UTF-8/CJK insert & Backspace, Delete, Home, End, Ctrl-U), open to append-only growth via `/extend` / `kervex extend`.
+- [`slots/tty_char_width`](slots/tty_char_width/README.md) — **Live Dogfooded REPL Display Width (`tty.char_width`)**: two-module `mukoz.link/1` assembly (`main` + `wide`, `[monitors] wide.is_wide`) called natively during Backspace / Ctrl-U / cursor redraw and hot-swappable without restarting Kervex.
 - [`slots/sanitize_bytes`](slots/sanitize_bytes/README.md) — **Live Dogfooded Byte Sanitizer (`core.sanitize_bytes`)**: `SlotEntryFn` leaf routine (`sfi_profile = "aarch64-leaf-v1"`) invoked natively by `AgentLoopHost` to neutralize unsafe control/DEL bytes in untrusted planner responses.
 - [`slots/copy_bounded`](slots/copy_bounded/README.md) — bounded byte copy (`SlotEntryFn`, `sfi_profile = "aarch64-leaf-v1"`).
 - [`slots/slot_surgery`](slots/slot_surgery/README.md) — static slot surgery (`[artifact] base` + `slot`, ADR-33).
@@ -182,6 +183,13 @@ cargo run -- rewrite \
   --backend codex \
   --store /tmp/kervex-mukoz-store \
   --max-iters 5
+
+# Extend an existing slot monotonically (append contract ensures + test vectors, verify, CoW commit + hot-swap)
+cargo run -- extend \
+  --slot tty.line_editor \
+  --module cursor \
+  --goal "Add Ctrl-K kill-to-end (op=9)" \
+  --backend codex
 
 # Single-binary 1-module base case (also supports --policy <file> and --optimize)
 cargo run -- rewrite \

@@ -102,6 +102,7 @@ fn main() -> ExitCode {
         "gate-check" => cmd_gate_check(args.get(1..).unwrap_or(&[])),
         "promote" => cmd_promote(args.get(1..).unwrap_or(&[])),
         "rewrite" => cmd_rewrite(args.get(1..).unwrap_or(&[])),
+        "extend" => cmd_extend(args.get(1..).unwrap_or(&[])),
         "run" => cmd_run(args.get(1..).unwrap_or(&[])),
         "audit" => cmd_audit(args.get(1..).unwrap_or(&[])),
         "export-bundle" => cmd_export_bundle(args.get(1..).unwrap_or(&[])),
@@ -178,6 +179,7 @@ fn print_usage() {
          \x20 gate-check   Verify a candidate artifact via mukoz --suite <toml> --artifact <file> [options]\n\
          \x20 promote      Verify via mukoz, stage W^X, activate slot, and smoke-dispatch --slot <id> --suite <toml> --artifact <file>\n\
          \x20 rewrite      Run raw-binary self-rewriting loop --slot <id> --suite <toml> [options]\n\
+         \x20 extend       Grow a slot monotonically --slot <id> [--module <m>] --goal <text> [options]\n\
          \x20 run-linked   Load and execute a mukoz.link/1 multi-module assembly natively\n\
          \n\
          TWIN CORE, AUDIT & BUNDLES:\n\
@@ -1304,6 +1306,66 @@ fn doctor_emits_readiness_before_report_scans() {
     let code = doctor_with_hooks(&["--mukoz".into(), "/usr/bin/false".into()],
         || ready.set(true), || assert!(ready.get(), "doctor scans began before readiness"));
     assert_eq!(code, ExitCode::SUCCESS);
+}
+
+fn cmd_extend(args: &[String]) -> ExitCode {
+    const USAGE: &str = "USAGE: kervex extend --slot <id> [--module <name>] --goal <text> [--home <dir>] [--slots-dir <dir>] [--user-slots-dir <dir>] [--backend auto|codex|claude|agy] [--store <dir>] [--journal <dir>] [--work-dir <dir>] [--mukoz <bin>] [--max-iters N]";
+    let mut slot_opt: Option<String> = None;
+    let mut module_opt: Option<String> = None;
+    let mut goal_opt: Option<String> = None;
+    let mut forwarded: Vec<String> = Vec::with_capacity(args.len() + 2);
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            "--slot" => match next_arg(args, &mut i, "--slot") {
+                Ok(v) => slot_opt = Some(v.to_string()),
+                Err(e) => return argument_error(format_args!("Error: {e}")),
+            },
+            "--module" => match next_arg(args, &mut i, "--module") {
+                Ok(v) => module_opt = Some(v.to_string()),
+                Err(e) => return argument_error(format_args!("Error: {e}")),
+            },
+            "--goal" => match next_arg(args, &mut i, "--goal") {
+                Ok(v) => goal_opt = Some(v.to_string()),
+                Err(e) => return argument_error(format_args!("Error: {e}")),
+            },
+            "--home" | "--slots-dir" | "--user-slots-dir" | "--backend" | "--store"
+            | "--journal" | "--work-dir" | "--mukoz" | "--max-iters" => {
+                let flag = args[i].clone();
+                match next_arg(args, &mut i, &flag) {
+                    Ok(v) => {
+                        forwarded.push(flag);
+                        forwarded.push(v.to_string());
+                    }
+                    Err(e) => return argument_error(format_args!("Error: {e}")),
+                }
+            }
+            other => {
+                return argument_error(format_args!("Unknown option for extend: '{other}'"));
+            }
+        }
+        i += 1;
+    }
+
+    let Some(slot_id) = slot_opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return argument_error(format_args!("Error: --slot is required\n{USAGE}"));
+    };
+    let Some(goal) = goal_opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return argument_error(format_args!("Error: --goal is required\n{USAGE}"));
+    };
+    let mut cmd = format!("/extend {slot_id} ");
+    if let Some(m) = module_opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        cmd.push_str(&format!("--module {m} "));
+    }
+    cmd.push_str(&goal);
+    forwarded.push("--once".to_string());
+    forwarded.push(cmd);
+    cmd_run(&forwarded)
 }
 
 fn cmd_run(args: &[String]) -> ExitCode {

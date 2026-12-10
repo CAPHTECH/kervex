@@ -1,0 +1,29 @@
+schema = "mukoz.suite/1"
+id = "tty.line_editor.cursor.x86_64"
+contract = "contract.toml"
+binding = "bindings/linux-x86_64/binding.toml"
+executors = ["emulated"]
+
+[artifact]
+path = "../bindings/linux-x86_64/cursor.bin"
+max_bytes = 512
+
+[generate]
+seed = "20261210"
+boundary = "product"
+random_cases = 256
+
+[generate.vars.op]
+max = "bv64(12)"
+values = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+
+[generate.vars.len]
+max = "bv64(1024)"
+values = ["0", "1", "2", "4", "8", "512", "1023", "1024"]
+
+[generate.vars.cursor]
+max = "input.len"
+
+[limits]
+instructions_per_case = 10000
+wall_ms_per_case = 1000
