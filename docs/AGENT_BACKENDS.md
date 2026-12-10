@@ -49,7 +49,7 @@ pub trait AgentBackend: Send + Sync {
 | Type | Purpose |
 | :--- | :--- |
 | `BackendKind` | Identifies the backend: `CodexAppServer` (`#[default]`), `ClaudeCode`, `Agy`, or `Custom(String)`. Parses aliases case-insensitively (`"codex"`, `"codex-app-server"`, `"claude"`, `"claude-code"`, `"agy"`, `"antigravity"`). |
-| `SynthesisRequest` | Carries `slot_id`, target `mukoz` tuple (`aarch64/raw/apple-arm64/none` or `x86_64/raw/sysv-x86_64/none`), optional `contract.toml`/`binding.toml`/`suite.toml` context, task `prompt`, optional `prior_feedback` (`mukoz` counterexample or `pal_trap` fault report), optional `session_id` for multi-turn repair, `working_dir`, and `timeout_ms`. |
+| `SynthesisRequest` | Carries `slot_id`, target `mukoz` tuple (`aarch64/raw/apple-arm64/none` or `x86_64/raw/sysv-x86_64/none`), optional `contract.toml`/`binding.toml`/`suite.toml` context, task `prompt`, optional `prior_feedback` (`mukoz` counterexample or `pal_trap` fault report), optional `session_id` for multi-turn repair, `working_dir`, and `timeout_ms` (`0` uses `DEFAULT_TIMEOUT_MS` = `300,000` ms / 5 min; planning, `/extend`, and `/rewrite` per-turn budgets default to `300,000` ms and respect `KERVEX_AGENT_TIMEOUT_MS`). |
 | `SynthesisResponse` | Returns `backend_kind`, optional `session_id` (Codex thread ID / Claude session ID / AGY conversation ID), `proposed_summary`, `raw_output`, optional inline `artifact_bytes` or `artifact_path`, and structured `metadata`. |
 | `BackendCapabilities` | Advertises `supports_streaming`, `supports_sessions`, and a short `protocol` descriptor. |
 | `BackendHealth` | Local non-network availability probe (`available`, resolved `binary_path`, and diagnostic `detail`). |
@@ -81,6 +81,7 @@ Kervex Core                                    codex app-server
 ```
 
 Key design properties:
+- **Default Model:** Sends `gpt-6.2-sol` (`DEFAULT_CODEX_MODEL`, overrideable via `KERVEX_CODEX_MODEL`, `CodexConfig::with_model`, or `CodexConfig::without_model`) on both `thread/start` and `thread/resume`.
 - **Multi-Turn Repair:** Passing `SynthesisRequest::session_id` switches `thread/start` to `thread/resume`, preserving thread context. Both requests send the same configured sandbox, RPC approval policy, model, and working directory (when set); resume additionally sends threadId. Tests verify outgoing JSON, not the real app-server's enforcement.
 - **Approval Handling:** Incoming approval requests are answered with `ApprovalPolicy::Decline` by default. Separately, the default RPC `approvalPolicy="never"` asks the server not to request interactive approval: the read-only sandbox, not the absence of approval requests, constrains execution. Operator configuration can override these policies.
 - **Deadline & Bounded I/O:** Reads and all writes (including setup and approval replies) share the request deadline. The stdout reader has a one-frame bounded channel; incoming frames are limited to 1 MiB, the retained transcript to 8 MiB (including line separators), accumulated message deltas to 4 MiB, and stderr to 256 KiB. Oversized buffers are errors, never successful truncated proposals. Serialization, spawning, OS scheduling, and teardown can add overhead; this is not a real-time latency guarantee.
@@ -104,6 +105,7 @@ claude -p --output-format json \
 ```
 
 - Parses the JSON envelope on `stdout` (`result`, `session_id`, `is_error`, `subtype`, `total_cost_usd`, `duration_ms`, `num_turns`, and optional `structured_output` / artifact fields).
+- Defaults `--model` to `claude-opus-5-5` (`DEFAULT_CLAUDE_MODEL`, overrideable via `KERVEX_CLAUDE_MODEL`, `ClaudeConfig::with_model`, or `ClaudeConfig::without_model`).
 - Fails closed on non-zero exit status, `is_error: true`, malformed JSON, or wall-clock timeout.
 - Sends the rendered prompt on stdin (not argv), closing stdin after delivery. The same timeout covers stdin delivery and output collection. CLI stdout/stderr capture is limited to 8 MiB per stream; overflow is an error.
 - Defaults `--permission-mode` to `plan`; restricted mode confines file tools to working directories and removes ambient user/project/local settings. `--strict-mcp-config` excludes ambient MCP configurations, and `--tools` limits available built-ins, unlike an auto-approval allowlist. Resume receives these restrictions as well. The synthesis working directory is the supplied work/scratch directory.
@@ -125,6 +127,7 @@ agy --print <rendered_prompt> --output-format json \
 ```
 
 - Supports structured `--output-format json` (default, extracting `result`/`response`/`text`, `conversation_id`, and metadata) as well as `--output-format text`.
+- Defaults `--model` to `gemini-4-neon-high` (`DEFAULT_AGY_MODEL`, overrideable via `KERVEX_AGY_MODEL`, `AgyConfig::with_model`, or `AgyConfig::without_model`).
 - Defaults to `--mode plan --sandbox --disable-slash-commands` on new and resumed turns. The installed help describes the sandbox as **terminal restrictions**, not complete filesystem/custom-tool confinement. This limitation remains unverified against real agent execution.
 - Retains the rendered prompt in argv for the existing JSON/text output protocol: local help documents stdin for stream-json (which requires a different output protocol), not plain-text stdin with this protocol. Before spawn, rejects prompts over 131,071 UTF-8 bytes, reserving the NUL byte under Linux's 128 KiB per-argument ceiling. **AGY prompts remain visible to process inspection (`ps`)**; the limit does not provide confidentiality or guarantee against total argv/environment size limits.
 - Enforces CLI-side `--print-timeout` and process-level deadline with group cleanup on overrun. Stdout/stderr have explicit 8 MiB per-stream capture limits, shared with Claude.

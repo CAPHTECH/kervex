@@ -17,12 +17,17 @@ use std::path::PathBuf;
 
 const BACKEND_ID: &str = "claude-code";
 
+/// Default model identifier passed via `--model` when `KERVEX_CLAUDE_MODEL`
+/// is unset.
+pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5-5";
+
 /// Configuration for [`ClaudeCodeBackend`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaudeConfig {
     /// Executable path or binary name in `PATH` (default: `"claude"`).
     pub binary: PathBuf,
-    /// Optional model name (`--model <model>`).
+    /// Optional model name (`--model <model>`, defaults to [`DEFAULT_CLAUDE_MODEL`],
+    /// overrideable via `KERVEX_CLAUDE_MODEL`).
     pub model: Option<String>,
     /// Optional permission mode (`--permission-mode <mode>`, e.g. `"dontAsk"` or `"acceptEdits"`).
     pub permission_mode: Option<String>,
@@ -42,9 +47,10 @@ impl Default for ClaudeConfig {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("claude"));
+        let model = crate::agent::resolve_default_model("KERVEX_CLAUDE_MODEL", DEFAULT_CLAUDE_MODEL);
         Self {
             binary,
-            model: None,
+            model: Some(model),
             permission_mode: Some("plan".into()),
             allowed_tools: Vec::new(),
             bare: false,
@@ -64,6 +70,12 @@ impl ClaudeConfig {
     /// Sets the Claude model (`--model`).
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
+        self
+    }
+
+    /// Clears any default or previously configured `--model` flag.
+    pub fn without_model(mut self) -> Self {
+        self.model = None;
         self
     }
 

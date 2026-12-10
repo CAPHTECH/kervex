@@ -43,6 +43,9 @@ pub const DEFAULT_DISPATCH_OUT_CAP: usize = 4096;
 const REPL_PROMPT: &str = "kervex> ";
 /// Default per-dispatch watchdog timeout (ms).
 pub const DEFAULT_DISPATCH_TIMEOUT_MS: u64 = 500;
+/// Default per-turn timeout for natural-language planning and `/extend`
+/// proposal synthesis (5 minutes; overrideable via `KERVEX_AGENT_TIMEOUT_MS`).
+pub const DEFAULT_PLANNER_TIMEOUT_MS: u64 = 300_000;
 
 /// Errors produced while initializing or operating [`AgentLoopHost`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -596,7 +599,10 @@ impl LoopHostConfig {
             dispatch_out_cap: DEFAULT_DISPATCH_OUT_CAP,
             auto_load: false,
             auto_heal: true,
-            planner_timeout_ms: 60_000,
+            planner_timeout_ms: crate::agent::resolve_timeout_ms(
+                "KERVEX_AGENT_TIMEOUT_MS",
+                DEFAULT_PLANNER_TIMEOUT_MS,
+            ),
             evolve_turn_timeout_ms: DEFAULT_EVOLVE_TURN_TIMEOUT_MS,
             source_dir: None,
             twin_state_dir: None,

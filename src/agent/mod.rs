@@ -14,9 +14,9 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 
-pub use agy::{AgyBackend, AgyConfig};
-pub use claude::{ClaudeCodeBackend, ClaudeConfig};
-pub use codex::{ApprovalPolicy, CodexAppServerBackend, CodexConfig};
+pub use agy::{AgyBackend, AgyConfig, DEFAULT_AGY_MODEL};
+pub use claude::{ClaudeCodeBackend, ClaudeConfig, DEFAULT_CLAUDE_MODEL};
+pub use codex::{ApprovalPolicy, CodexAppServerBackend, CodexConfig, DEFAULT_CODEX_MODEL};
 
 use crate::json;
 
@@ -26,9 +26,9 @@ use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-/// Default synthesis timeout (60 seconds) used when a request leaves
+/// Default synthesis timeout (5 minutes / 300,000 ms) used when a request leaves
 /// `timeout_ms` unset (`0`).
-pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+pub const DEFAULT_TIMEOUT_MS: u64 = 300_000;
 
 /// Supported AI agent backend identifiers.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
@@ -457,6 +457,26 @@ impl BackendRegistry {
 
         descriptors
     }
+}
+
+/// Resolves an optional environment-variable model override, falling back to
+/// `default_model` when the variable is unset or blank.
+pub(crate) fn resolve_default_model(env_var: &str, default_model: &str) -> String {
+    std::env::var(env_var)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default_model.to_string())
+}
+
+/// Resolves a positive millisecond timeout from `env_var`, falling back to
+/// `default_ms` when unset, blank, zero, or not a valid integer.
+pub(crate) fn resolve_timeout_ms(env_var: &str, default_ms: u64) -> u64 {
+    std::env::var(env_var)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .unwrap_or(default_ms)
 }
 
 /// Shared zero-dependency process helpers for agent backends.

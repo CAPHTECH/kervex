@@ -43,11 +43,12 @@ const MAX_FEEDBACK_SNIPPET_CHARS: usize = 2_048;
 /// Default maximum synthesis/repair iterations per rewrite attempt.
 pub const DEFAULT_MAX_ITERATIONS: usize = 5;
 
-/// Default total wall-clock budget for a rewrite loop (5 minutes).
-pub const DEFAULT_TOTAL_TIMEOUT_MS: u64 = 300_000;
+/// Default total wall-clock budget for a rewrite loop (20 minutes).
+pub const DEFAULT_TOTAL_TIMEOUT_MS: u64 = 1_200_000;
 
-/// Default per-turn timeout for agent synthesis and gate checks (60 seconds).
-pub const DEFAULT_PER_TURN_TIMEOUT_MS: u64 = 60_000;
+/// Default per-turn timeout for agent synthesis and gate checks (5 minutes;
+/// overrideable via `KERVEX_AGENT_TIMEOUT_MS`).
+pub const DEFAULT_PER_TURN_TIMEOUT_MS: u64 = 300_000;
 
 /// File extensions explicitly refused as non-binary source/text artifacts.
 const FORBIDDEN_SOURCE_EXTENSIONS: &[&str] = &[
@@ -133,6 +134,11 @@ impl RewriteConfig {
         work_dir: impl Into<PathBuf>,
         objective: impl Into<String>,
     ) -> Self {
+        let per_turn_timeout_ms = crate::agent::resolve_timeout_ms(
+            "KERVEX_AGENT_TIMEOUT_MS",
+            DEFAULT_PER_TURN_TIMEOUT_MS,
+        );
+        let total_timeout_ms = DEFAULT_TOTAL_TIMEOUT_MS.max(per_turn_timeout_ms);
         Self {
             slot_id: slot_id.into(),
             suite_path: suite_path.into(),
@@ -142,8 +148,8 @@ impl RewriteConfig {
             work_dir: work_dir.into(),
             objective: objective.into(),
             max_iterations: DEFAULT_MAX_ITERATIONS,
-            total_timeout_ms: DEFAULT_TOTAL_TIMEOUT_MS,
-            per_turn_timeout_ms: DEFAULT_PER_TURN_TIMEOUT_MS,
+            total_timeout_ms,
+            per_turn_timeout_ms,
             shrink_budget: Some(200),
             enable_optimize: false,
             optimize_budget: Some(64),

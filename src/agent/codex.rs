@@ -33,6 +33,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const BACKEND_ID: &str = "codex-app-server";
+
+/// Default model identifier sent on `thread/start` and `thread/resume` when
+/// `KERVEX_CODEX_MODEL` is unset.
+pub const DEFAULT_CODEX_MODEL: &str = "gpt-6.2-sol";
 const MAX_STDERR_BYTES: usize = 256 * 1024;
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -68,7 +72,8 @@ pub struct CodexConfig {
     pub client_name: String,
     /// Client version sent in `initialize.params.clientInfo.version`.
     pub client_version: String,
-    /// Optional model override sent on both thread/start and thread/resume.
+    /// Optional model override sent on both thread/start and thread/resume
+    /// (defaults to [`DEFAULT_CODEX_MODEL`], overrideable via `KERVEX_CODEX_MODEL`).
     pub model: Option<String>,
     /// Policy for handling server-initiated approval requests.
     pub approval_policy: ApprovalPolicy,
@@ -90,12 +95,13 @@ impl Default for CodexConfig {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("codex"));
+        let model = crate::agent::resolve_default_model("KERVEX_CODEX_MODEL", DEFAULT_CODEX_MODEL);
         Self {
             binary,
             args: vec!["app-server".to_string()],
             client_name: "kervex".to_string(),
             client_version: env!("CARGO_PKG_VERSION").to_string(),
-            model: None,
+            model: Some(model),
             approval_policy: ApprovalPolicy::Decline,
             rpc_approval_policy: Some("never".to_string()),
             sandbox_mode: Some("read-only".to_string()),
@@ -124,6 +130,12 @@ impl CodexConfig {
     /// Sets an optional model identifier forwarded in thread/start and thread/resume.
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
+        self
+    }
+
+    /// Clears any default or previously configured model override.
+    pub fn without_model(mut self) -> Self {
+        self.model = None;
         self
     }
 

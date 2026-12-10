@@ -3,8 +3,11 @@ use kervex::agent::codex::{CodexTransport, CodexTransportFactory};
 use kervex::agent::{
     AgentBackend, AgentError, AgyBackend, AgyConfig, ApprovalPolicy, BackendCapabilities,
     BackendHealth, BackendKind, BackendRegistry, ClaudeCodeBackend, ClaudeConfig,
-    CodexAppServerBackend, CodexConfig, SynthesisRequest, SynthesisResponse,
+    CodexAppServerBackend, CodexConfig, SynthesisRequest, SynthesisResponse, DEFAULT_AGY_MODEL,
+    DEFAULT_CLAUDE_MODEL, DEFAULT_CODEX_MODEL, DEFAULT_TIMEOUT_MS,
 };
+use kervex::loop_host::{LoopHostConfig, DEFAULT_PLANNER_TIMEOUT_MS};
+use kervex::rewrite::{RewriteConfig, DEFAULT_PER_TURN_TIMEOUT_MS, DEFAULT_TOTAL_TIMEOUT_MS};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -885,6 +888,126 @@ fn default_backends_use_restrictive_flags_on_every_turn() {
         assert!(agy.windows(2).any(|w| w == ["--mode", "plan"]));
         assert!(agy.iter().any(|a| a == "--sandbox"));
     }
+}
+
+#[test]
+fn default_backends_forward_configured_default_models_and_allow_clearing() {
+    assert_eq!(DEFAULT_CODEX_MODEL, "gpt-6.2-sol");
+    assert_eq!(DEFAULT_CLAUDE_MODEL, "claude-opus-5-5");
+    assert_eq!(DEFAULT_AGY_MODEL, "gemini-4-neon-high");
+
+    let mut req = sample_request();
+    let expected_codex = std::env::var("KERVEX_CODEX_MODEL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_CODEX_MODEL.to_string());
+    let expected_claude = std::env::var("KERVEX_CLAUDE_MODEL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_CLAUDE_MODEL.to_string());
+    let expected_agy = std::env::var("KERVEX_AGY_MODEL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_AGY_MODEL.to_string());
+
+    assert_eq!(CodexConfig::default().model.as_deref(), Some(expected_codex.as_str()));
+    assert_eq!(ClaudeConfig::default().model.as_deref(), Some(expected_claude.as_str()));
+    assert_eq!(AgyConfig::default().model.as_deref(), Some(expected_agy.as_str()));
+
+    for session in [None, Some("resumed".to_string())] {
+        req.session_id = session.clone();
+        let claude = ClaudeCodeBackend::default().build_args(&req);
+        assert!(
+            claude
+                .windows(2)
+                .any(|w| w == ["--model", expected_claude.as_str()]),
+            "missing default claude model in {claude:?}"
+        );
+        let claude_no_model =
+            ClaudeCodeBackend::with_config(ClaudeConfig::default().without_model()).build_args(&req);
+        assert!(!claude_no_model.iter().any(|a| a == "--model"));
+
+        let agy = AgyBackend::default().build_args(&req);
+        assert!(
+            agy.windows(2)
+                .any(|w| w == ["--model", expected_agy.as_str()]),
+            "missing default agy model in {agy:?}"
+        );
+        let agy_no_model =
+            AgyBackend::with_config(AgyConfig::default().without_model()).build_args(&req);
+        assert!(!agy_no_model.iter().any(|a| a == "--model"));
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let factory = Arc::new(InMemoryFactory {
+            sent: Arc::clone(&sent),
+            scripted_replies: vec![
+                r#"{"id":1,"result":{"serverInfo":{"name":"in-mem-codex"}}}"#.to_string(),
+                r#"{"id":2,"result":{"thread":{"id":"thr_def"}}}"#.to_string(),
+                r#"{"id":3,"result":{"turn":{"id":"turn_def"}}}"#.to_string(),
+                r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","phase":"final_answer","text":"ok"}}}"#.to_string(),
+                r#"{"method":"turn/completed","params":{"turn":{"id":"turn_def","status":"completed"}}}"#.to_string(),
+            ],
+        });
+        let codex = CodexAppServerBackend::with_transport_factory(CodexConfig::default(), factory);
+        codex.synthesize(&req).expect("default codex request should succeed");
+        let frames = sent.lock().unwrap();
+        let expected_model_field = format!(r#""model":"{expected_codex}""#);
+        assert!(
+            frames[2].contains(&expected_model_field),
+            "missing {expected_model_field} in {}",
+            frames[2]
+        );
+    }
+
+    let sent_no_model = Arc::new(Mutex::new(Vec::new()));
+    let factory_no_model = Arc::new(InMemoryFactory {
+        sent: Arc::clone(&sent_no_model),
+        scripted_replies: vec![
+            r#"{"id":1,"result":{"serverInfo":{"name":"in-mem-codex"}}}"#.to_string(),
+            r#"{"id":2,"result":{"thread":{"id":"thr_nomodel"}}}"#.to_string(),
+            r#"{"id":3,"result":{"turn":{"id":"turn_nomodel"}}}"#.to_string(),
+            r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","phase":"final_answer","text":"ok"}}}"#.to_string(),
+            r#"{"method":"turn/completed","params":{"turn":{"id":"turn_nomodel","status":"completed"}}}"#.to_string(),
+        ],
+    });
+    let codex_no_model = CodexAppServerBackend::with_transport_factory(
+        CodexConfig::default().without_model(),
+        factory_no_model,
+    );
+    codex_no_model
+        .synthesize(&sample_request())
+        .expect("codex without_model should succeed");
+    assert!(!sent_no_model.lock().unwrap()[2].contains(r#""model":"#));
+}
+
+#[test]
+fn default_synthesis_planner_and_rewrite_timeouts_are_300s_plus() {
+    assert_eq!(DEFAULT_TIMEOUT_MS, 300_000);
+    assert_eq!(DEFAULT_PLANNER_TIMEOUT_MS, 300_000);
+    assert_eq!(DEFAULT_PER_TURN_TIMEOUT_MS, 300_000);
+    assert_eq!(DEFAULT_TOTAL_TIMEOUT_MS, 1_200_000);
+
+    let req = SynthesisRequest::new("slot.copy_bounded", "aarch64/raw/apple-arm64/none", "noop");
+    assert_eq!(req.effective_timeout_ms(), DEFAULT_TIMEOUT_MS);
+
+    let expected_override = std::env::var("KERVEX_AGENT_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0);
+    let expected_turn = expected_override.unwrap_or(300_000);
+
+    let host_cfg = LoopHostConfig::new("slots", "store", "work");
+    assert_eq!(host_cfg.planner_timeout_ms, expected_turn);
+
+    let rw_cfg = RewriteConfig::new("slot.copy_bounded", "suite.toml", "store", "work", "noop");
+    assert_eq!(rw_cfg.per_turn_timeout_ms, expected_turn);
+    assert_eq!(
+        rw_cfg.total_timeout_ms,
+        DEFAULT_TOTAL_TIMEOUT_MS.max(expected_turn)
+    );
 }
 
 #[test]

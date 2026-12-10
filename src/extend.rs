@@ -399,6 +399,7 @@ pub fn build_extension_proposal_prompt(
     out.push_str(
         "Propose a STRICTLY MONOTONIC, APPEND-ONLY feature extension for a Kervex peripheral slot.\n\
          Existing [[ensures]] clauses and suite test vectors MUST NOT be edited or deleted.\n\
+         All required contract and suite files are already inlined below; do NOT run tools to scan the repository—emit the KERVEX_EXTEND JSON object directly.\n\
          Respond with a single KERVEX_EXTEND JSON object containing ONLY new clauses/vectors.\n\n",
     );
     out.push_str(&format!("Slot: {}\nGoal: {}\n", slot.slot_id, goal));

@@ -4,7 +4,8 @@ use kervex::agent::{
 };
 use kervex::core::TrustedCore;
 use kervex::extend::{
-    append_contract_ensures, parse_feature_extension_spec, ContractEnsureSpec, ExtendError,
+    append_contract_ensures, build_extension_proposal_prompt, parse_feature_extension_spec,
+    ContractEnsureSpec, ExtendError,
 };
 use kervex::gate::{
     parse_suite_metadata, CliMukozDriver, DriverCheckOutput, DriverCheckRequest, GateError,
@@ -487,6 +488,24 @@ kind = \"must_return\"\n";
             verify_input: None,
         }
     );
+
+    let prompt_host = AgentLoopHost::new(
+        TrustedCore::with_backend(
+            dir.path().join("prompt-state"),
+            Box::new(ScriptedExtendBackend::new(Vec::new())),
+        )
+        .unwrap(),
+        VerificationGate::from_driver(MockShaDriver),
+        LoopHostConfig::new(repo_root().join("slots"), dir.path().join("store"), dir.path().join("work")),
+    )
+    .expect("init host for prompt check");
+    let slot = prompt_host
+        .catalog()
+        .get("tty.line_editor")
+        .expect("tty.line_editor slot");
+    let prompt = build_extension_proposal_prompt(slot, Some("cursor"), "add Ctrl-K");
+    assert!(prompt.contains("do NOT run tools to scan the repository"));
+    assert!(prompt.contains("KERVEX_EXTEND JSON object directly"));
 }
 
 #[test]

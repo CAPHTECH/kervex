@@ -17,6 +17,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 const BACKEND_ID: &str = "agy";
+
+/// Default model identifier passed via `--model` when `KERVEX_AGY_MODEL` is
+/// unset.
+pub const DEFAULT_AGY_MODEL: &str = "gemini-4-neon-high";
 // Linux MAX_ARG_STRLEN is 128 KiB including NUL. Reserve the final byte.
 const MAX_PROMPT_BYTES: usize = 128 * 1024 - 1;
 
@@ -27,7 +31,8 @@ pub struct AgyConfig {
     pub binary: PathBuf,
     /// Output format for print mode (`"json"` default, or `"text"`).
     pub output_format: String,
-    /// Optional model name (`--model <model>`).
+    /// Optional model name (`--model <model>`, defaults to [`DEFAULT_AGY_MODEL`],
+    /// overrideable via `KERVEX_AGY_MODEL`).
     pub model: Option<String>,
     /// Optional execution mode (`--mode <accept-edits|auto|plan>`).
     pub mode: Option<String>,
@@ -49,10 +54,11 @@ impl Default for AgyConfig {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("agy"));
+        let model = crate::agent::resolve_default_model("KERVEX_AGY_MODEL", DEFAULT_AGY_MODEL);
         Self {
             binary,
             output_format: "json".to_string(),
-            model: None,
+            model: Some(model),
             mode: Some("plan".into()),
             effort: None,
             sandbox: true,
@@ -79,6 +85,12 @@ impl AgyConfig {
     /// Sets `--model`.
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
+        self
+    }
+
+    /// Clears any default or previously configured `--model` flag.
+    pub fn without_model(mut self) -> Self {
+        self.model = None;
         self
     }
 
