@@ -1,7 +1,7 @@
 //! Core Evolution Ledger (`<home>/evolutions/`) for cumulative `/evolve-core`
 //! stacking and upstream `kervex upgrade` intent-based rebasing.
 //!
-//! Each verified `/evolve-core` patch is stored immutably in `entries/evo-NNNN.json`
+//! Verified patches and generation-bound snapshots are stored in one atomic `ledger.json`
 //! alongside its natural-language `goal`, verified `FileEdit` hunks, focus files,
 //! and verification status. Subsequent `/evolve-core` invocations replay all
 //! active entries on top of the clean source tree before proposing new edits,
@@ -12,15 +12,15 @@ use crate::evolve::{validate_editable_path, FileEdit};
 use crate::gate::json::{parse_json, JsonValue};
 use crate::journal::{now_unix_ms, sha256_hex};
 use crate::pal::fs::atomic_write;
+use crate::twin::{CoreSlotRecord, TwinSupervisor};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-pub const LEDGER_SCHEMA_VERSION: u32 = 1;
+pub const LEDGER_SCHEMA_VERSION: u32 = 4;
 
 const LEDGER_FILENAME: &str = "ledger.json";
-const ENTRIES_DIRNAME: &str = "entries";
 
 /// Lifecycle status of a single Core evolution entry in the ledger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +31,8 @@ pub enum EvolutionStatus {
     AbsorbedByUpstream,
     /// Manually disabled by the operator; skipped during stacking/upgrade.
     Disabled,
+    /// Not proved replayable on this baseline; an upgrade must validate it first.
+    NeedsRebase,
 }
 
 impl EvolutionStatus {
@@ -39,6 +41,7 @@ impl EvolutionStatus {
             EvolutionStatus::Active => "active",
             EvolutionStatus::AbsorbedByUpstream => "absorbed_by_upstream",
             EvolutionStatus::Disabled => "disabled",
+            EvolutionStatus::NeedsRebase => "needs_rebase",
         }
     }
 }
@@ -57,6 +60,7 @@ impl FromStr for EvolutionStatus {
             "active" => Ok(EvolutionStatus::Active),
             "absorbed_by_upstream" => Ok(EvolutionStatus::AbsorbedByUpstream),
             "disabled" => Ok(EvolutionStatus::Disabled),
+            "needs_rebase" => Ok(EvolutionStatus::NeedsRebase),
             other => Err(LedgerError::Parse(format!(
                 "unknown evolution status '{other}'"
             ))),
@@ -107,9 +111,10 @@ pub struct NewEvolutionRecord {
     pub clippy_passed: bool,
     pub resulting_core_sha256: String,
     pub twin_generation: u64,
+    pub rebased_history: Vec<RebaseRecord>,
 }
 
-/// Root manifest stored in `<evolutions_dir>/ledger.json`.
+/// Applied baseline and entry index projected from the generation-bound manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvolutionLedger {
     pub schema_version: u32,
@@ -165,6 +170,22 @@ pub struct LedgerStore {
     root: PathBuf,
 }
 
+#[derive(Default)]
+struct LedgerState {
+    twin_dir: Option<PathBuf>,
+    next_seq: u64,
+    snapshots: Vec<LedgerSnapshot>,
+    selection: BTreeMap<String, bool>,
+}
+
+struct LedgerSnapshot {
+    generation: u64,
+    sha256: String,
+    base_kervex_version: String,
+    base_source_fingerprint: String,
+    entries: Vec<EvolutionEntry>,
+}
+
 impl LedgerStore {
     /// Bind to `root` (`<home>/evolutions/`). Does not create files on disk until
     /// an evolution is recorded or metadata is updated.
@@ -176,49 +197,118 @@ impl LedgerStore {
         &self.root
     }
 
+    pub(crate) fn validate_write_path(&self, seed: Option<&Path>) -> Result<(), LedgerError> {
+        crate::paths::validate_output_path(seed, &self.ledger_path()).map_err(LedgerError::Io)
+    }
+
+    /// Read-only admission: never stage into a different or unrepresentable Twin home.
+    pub(crate) fn validate_binding(&self, twin_dir: &Path) -> Result<(), LedgerError> {
+        self.validate_write_path(None)?;
+        let twin_dir = crate::paths::resolved_path(twin_dir).map_err(LedgerError::Io)?;
+        if twin_dir.to_str().is_none() {
+            return Err(LedgerError::Parse(
+                "Twin state path must be UTF-8".to_string(),
+            ));
+        }
+        if self.root.exists() && !self.root.is_dir() {
+            return Err(LedgerError::Io(
+                "ledger root is not a directory".to_string(),
+            ));
+        }
+        let state = self.read_state()?;
+        if state.twin_dir.as_ref().is_some_and(|dir| dir != &twin_dir) {
+            return Err(LedgerError::Parse(
+                "ledger belongs to a different Twin state directory".to_string(),
+            ));
+        }
+        state.applied()?;
+        Ok(())
+    }
+
+    /// Persist the old committed binding/view BEFORE the first candidate can be published.
+    pub(crate) fn prepare_stage(&self, twin_dir: &Path) -> Result<(), LedgerError> {
+        self.validate_binding(twin_dir)?;
+        let mut state = self.read_state()?;
+        if state.twin_dir.is_none() {
+            let sup = TwinSupervisor::open(twin_dir).map_err(twin_error)?;
+            let active = sup.status().active_record().expect("validated Twin record");
+            if active.committed_at_unix_ms.is_none() {
+                return Err(LedgerError::Parse(
+                    "Twin active generation is not committed".to_string(),
+                ));
+            }
+            state.twin_dir = Some(twin_dir.canonicalize()?);
+            state.snapshots.push(LedgerSnapshot {
+                generation: active.generation,
+                sha256: active.sha256.clone(),
+                base_kervex_version: String::new(),
+                base_source_fingerprint: String::new(),
+                entries: Vec::new(),
+            });
+            self.write_state(&mut state)?;
+        }
+        Ok(())
+    }
+
     fn ledger_path(&self) -> PathBuf {
         self.root.join(LEDGER_FILENAME)
     }
 
-    fn entry_path(&self, id: &str) -> Result<PathBuf, LedgerError> {
-        validate_entry_id(id)?;
-        Ok(self.root.join(ENTRIES_DIRNAME).join(format!("{id}.json")))
-    }
-
-    /// Load `ledger.json`, returning an empty default manifest if not yet created.
+    /// Load the baseline selected by Twin's committed active generation.
     pub fn load_ledger(&self) -> Result<EvolutionLedger, LedgerError> {
-        let path = self.ledger_path();
-        if !path.is_file() {
-            return Ok(EvolutionLedger::default());
-        }
-        let raw = std::fs::read_to_string(&path)?;
-        parse_ledger_json(&raw)
+        let state = self.read_state()?;
+        let applied = state.applied()?;
+        Ok(EvolutionLedger {
+            next_seq: state.next_seq.max(1),
+            base_kervex_version: applied
+                .map(|s| s.base_kervex_version.clone())
+                .unwrap_or_default(),
+            base_source_fingerprint: applied
+                .map(|s| s.base_source_fingerprint.clone())
+                .unwrap_or_default(),
+            entry_ids: applied
+                .map(|s| s.entries.iter().map(|e| e.id.clone()).collect())
+                .unwrap_or_default(),
+            ..EvolutionLedger::default()
+        })
     }
 
     /// Load and validate an individual `EvolutionEntry` by ID (re-checking every
     /// edit path against the Immutable Boundary Guard).
     pub fn load_entry(&self, id: &str) -> Result<EvolutionEntry, LedgerError> {
-        let path = self.entry_path(id)?;
-        if !path.is_file() {
-            return Err(LedgerError::NotFound(id.to_string()));
-        }
-        let raw = std::fs::read_to_string(&path)?;
-        let entry = parse_entry_json(&raw)?;
-        for edit in &entry.edits {
-            validate_editable_path(&edit.path)
-                .map_err(|e| LedgerError::InvalidEdit(format!("{id}: {e}")))?;
-        }
-        Ok(entry)
+        validate_entry_id(id)?;
+        self.list_entries()?
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .ok_or_else(|| LedgerError::NotFound(id.to_string()))
     }
 
     /// Load all entries in deterministic ledger order.
     pub fn list_entries(&self) -> Result<Vec<EvolutionEntry>, LedgerError> {
-        let ledger = self.load_ledger()?;
-        let mut out = Vec::with_capacity(ledger.entry_ids.len());
-        for id in &ledger.entry_ids {
-            out.push(self.load_entry(id)?);
-        }
-        Ok(out)
+        let state = self.read_state()?;
+        Ok(state
+            .applied_entries()?
+            .iter()
+            .cloned()
+            .map(|mut entry| {
+                entry.status = state.effective_status(&entry);
+                entry
+            })
+            .collect())
+    }
+
+    /// Keep recorded applicability separate from the replay projection when staging an upgrade.
+    pub(crate) fn upgrade_entries(
+        &self,
+    ) -> Result<(Vec<EvolutionEntry>, Vec<EvolutionEntry>), LedgerError> {
+        let state = self.read_state()?;
+        let entries = state.applied_entries()?;
+        let active = entries
+            .iter()
+            .filter(|entry| state.selected(entry))
+            .cloned()
+            .collect();
+        Ok((entries.to_vec(), active))
     }
 
     /// Load all entries currently marked [`EvolutionStatus::Active`].
@@ -230,86 +320,464 @@ impl LedgerStore {
             .collect())
     }
 
-    /// Persist a newly verified Core evolution atomically and append it to `ledger.json`.
-    pub fn record_evolution(&self, rec: NewEvolutionRecord) -> Result<EvolutionEntry, LedgerError> {
-        for edit in &rec.edits {
-            validate_editable_path(&edit.path)
-                .map_err(|e| LedgerError::InvalidEdit(e.to_string()))?;
-        }
-
-        let mut ledger = self.load_ledger()?;
-        let seq = ledger.next_seq.max(1);
-        let id = format!("evo-{seq:04}");
-        ledger.next_seq = seq.saturating_add(1);
-        if ledger.base_kervex_version.is_empty() {
-            ledger.base_kervex_version = rec.base_kervex_version.clone();
-        }
-        if ledger.base_source_fingerprint.is_empty() {
-            ledger.base_source_fingerprint = rec.base_source_fingerprint.clone();
-        }
-        ledger.entry_ids.push(id.clone());
-
-        let entry = EvolutionEntry {
-            schema_version: LEDGER_SCHEMA_VERSION,
-            id: id.clone(),
-            created_at_unix_ms: now_unix_ms(),
-            status: EvolutionStatus::Active,
-            base_kervex_version: rec.base_kervex_version,
-            base_source_fingerprint: rec.base_source_fingerprint,
-            goal: rec.goal,
-            summary: rec.summary,
-            focus_files: rec.focus_files,
-            edits: rec.edits,
-            tests_passed: rec.tests_passed,
-            clippy_passed: rec.clippy_passed,
-            resulting_core_sha256: rec.resulting_core_sha256,
-            twin_generation: rec.twin_generation,
-            rebased_history: Vec::new(),
-        };
-
-        std::fs::create_dir_all(self.root.join(ENTRIES_DIRNAME))?;
-        let entry_path = self.entry_path(&id)?;
-        atomic_write(&entry_path, serialize_entry_json(&entry).as_bytes())
-            .map_err(|e| LedgerError::Io(e.to_string()))?;
-        atomic_write(&self.ledger_path(), serialize_ledger_json(&ledger).as_bytes())
-            .map_err(|e| LedgerError::Io(e.to_string()))?;
-
-        Ok(entry)
+    /// Record a staged evolution; it participates in replay only when committed by Twin.
+    pub fn record_evolution(
+        &self,
+        twin_dir: &Path,
+        rec: NewEvolutionRecord,
+    ) -> Result<EvolutionEntry, LedgerError> {
+        self.validate_evolve_baseline(&rec.base_kervex_version, &rec.base_source_fingerprint)?;
+        let sup = TwinSupervisor::open(twin_dir).map_err(twin_error)?;
+        let record = [&sup.status().slot_a, &sup.status().slot_b]
+            .into_iter()
+            .flatten()
+            .find(|r| r.generation == rec.twin_generation && r.sha256 == rec.resulting_core_sha256)
+            .ok_or_else(|| {
+                LedgerError::Parse("evolution does not match a Twin generation".to_string())
+            })?;
+        let version = rec.base_kervex_version.clone();
+        let fingerprint = rec.base_source_fingerprint.clone();
+        let entries = self.read_state()?.applied_entries()?.to_vec();
+        let added =
+            self.stage_snapshot(twin_dir, record, &version, &fingerprint, entries, vec![rec])?;
+        Ok(added.into_iter().next().expect("one new evolution"))
     }
 
-    /// Atomically overwrite an existing `EvolutionEntry` after validating its edits.
-    pub fn update_entry(&self, entry: &EvolutionEntry) -> Result<(), LedgerError> {
-        for edit in &entry.edits {
-            validate_editable_path(&edit.path)
-                .map_err(|e| LedgerError::InvalidEdit(format!("{}: {e}", entry.id)))?;
+    pub(crate) fn validate_evolve_baseline(
+        &self,
+        version: &str,
+        fingerprint: &str,
+    ) -> Result<(), LedgerError> {
+        let baseline = self.load_ledger()?;
+        let committed = (
+            baseline.base_kervex_version.as_str(),
+            baseline.base_source_fingerprint.as_str(),
+        );
+        let unused = committed == ("", "") && baseline.entry_ids.is_empty();
+        if !unused && (version, fingerprint) != committed {
+            return Err(LedgerError::Parse(
+                "evolve package version or source fingerprint differs from the committed ledger baseline; use `kervex upgrade` to change baselines"
+                    .to_string(),
+            ));
         }
-        let path = self.entry_path(&entry.id)?;
-        if !path.is_file() {
-            return Err(LedgerError::NotFound(entry.id.clone()));
-        }
-        atomic_write(&path, serialize_entry_json(entry).as_bytes())
-            .map_err(|e| LedgerError::Io(e.to_string()))?;
         Ok(())
     }
 
     /// Update an entry's [`EvolutionStatus`] atomically.
-    pub fn set_status(&self, id: &str, status: EvolutionStatus) -> Result<EvolutionEntry, LedgerError> {
-        let mut entry = self.load_entry(id)?;
-        entry.status = status;
-        self.update_entry(&entry)?;
+    pub fn set_status(
+        &self,
+        id: &str,
+        status: EvolutionStatus,
+    ) -> Result<EvolutionEntry, LedgerError> {
+        self.set_status_with_ready(id, status, || {})
+    }
+
+    /// Notify readiness only after selecting the same entry the write will update.
+    pub fn set_status_with_ready(
+        &self,
+        id: &str,
+        status: EvolutionStatus,
+        ready: impl FnOnce(),
+    ) -> Result<EvolutionEntry, LedgerError> {
+        validate_entry_id(id)?;
+        let enabled = match status {
+            EvolutionStatus::Active => true,
+            EvolutionStatus::Disabled => false,
+            EvolutionStatus::AbsorbedByUpstream | EvolutionStatus::NeedsRebase => {
+                return Err(LedgerError::Parse(
+                    "operator selection must be active or disabled".to_string(),
+                ))
+            }
+        };
+        let mut state = self.read_state()?;
+        let mut entry = state
+            .applied()?
+            .and_then(|s| s.entries.iter().find(|entry| entry.id == id))
+            .cloned()
+            .ok_or_else(|| LedgerError::NotFound(id.to_string()))?;
+        self.validate_write_path(None)?;
+        ready();
+        state.selection.insert(id.to_string(), enabled);
+        entry.status = state.effective_status(&entry);
+        self.write_state(&mut state)?;
         Ok(entry)
     }
 
-    /// Update the root ledger's baseline upstream version and source fingerprint.
-    pub fn update_base_metadata(&self, version: &str, fingerprint: &str) -> Result<(), LedgerError> {
-        let mut ledger = self.load_ledger()?;
-        ledger.base_kervex_version = version.to_string();
-        ledger.base_source_fingerprint = fingerprint.to_string();
-        std::fs::create_dir_all(&self.root)?;
-        atomic_write(&self.ledger_path(), serialize_ledger_json(&ledger).as_bytes())
-            .map_err(|e| LedgerError::Io(e.to_string()))?;
-        Ok(())
+    /// Replace entries and baseline together, bound to a staged Twin binary.
+    pub(crate) fn stage_snapshot(
+        &self,
+        twin_dir: &Path,
+        record: &CoreSlotRecord,
+        version: &str,
+        fingerprint: &str,
+        mut entries: Vec<EvolutionEntry>,
+        new_entries: Vec<NewEvolutionRecord>,
+    ) -> Result<Vec<EvolutionEntry>, LedgerError> {
+        self.validate_binding(twin_dir)?;
+        let twin_dir = twin_dir.canonicalize()?;
+        let sup = TwinSupervisor::open(&twin_dir).map_err(twin_error)?;
+        if sup.status().pending_slot != Some(record.slot)
+            || sup.status().active_slot == record.slot
+            || record.committed_at_unix_ms.is_some()
+            || sup
+                .status()
+                .slot_record(record.slot)
+                .is_none_or(|r| r.generation != record.generation || r.sha256 != record.sha256)
+        {
+            return Err(LedgerError::Parse(
+                "staged ledger does not match Twin state".to_string(),
+            ));
+        }
+        let mut state = self.read_state()?;
+        if state.twin_dir.as_ref() != Some(&twin_dir) {
+            return Err(LedgerError::Parse(
+                "ledger belongs to a different Twin state directory".to_string(),
+            ));
+        }
+        let mut added = Vec::new();
+        for rec in new_entries {
+            let seq = state.next_seq.max(1);
+            state.next_seq = seq
+                .checked_add(1)
+                .ok_or_else(|| LedgerError::Parse("evolution sequence exhausted".to_string()))?;
+            let entry = EvolutionEntry {
+                schema_version: LEDGER_SCHEMA_VERSION,
+                id: format!("evo-{seq:04}"),
+                created_at_unix_ms: now_unix_ms(),
+                status: EvolutionStatus::Active,
+                base_kervex_version: rec.base_kervex_version,
+                base_source_fingerprint: rec.base_source_fingerprint,
+                goal: rec.goal,
+                summary: rec.summary,
+                focus_files: rec.focus_files,
+                edits: rec.edits,
+                tests_passed: rec.tests_passed,
+                clippy_passed: rec.clippy_passed,
+                resulting_core_sha256: rec.resulting_core_sha256,
+                twin_generation: rec.twin_generation,
+                rebased_history: rec.rebased_history,
+            };
+            added.push(entry.clone());
+            entries.push(entry);
+        }
+        for entry in &entries {
+            validate_entry(entry)?;
+        }
+        state
+            .snapshots
+            .retain(|s| s.generation != record.generation);
+        state.snapshots.push(LedgerSnapshot {
+            generation: record.generation,
+            sha256: record.sha256.clone(),
+            base_kervex_version: version.to_string(),
+            base_source_fingerprint: fingerprint.to_string(),
+            entries,
+        });
+        self.write_state(&mut state)?;
+        Ok(added)
     }
+
+    fn read_state(&self) -> Result<LedgerState, LedgerError> {
+        let path = self.ledger_path();
+        match path.symlink_metadata() {
+            Ok(metadata) if metadata.is_file() => parse_state(&std::fs::read_to_string(&path)?),
+            Ok(_) => Err(LedgerError::Io(format!(
+                "ledger is not a regular file: {}",
+                path.display()
+            ))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(LedgerState::default()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn write_state(&self, state: &mut LedgerState) -> Result<(), LedgerError> {
+        self.validate_write_path(None)?;
+        let sup = TwinSupervisor::open(state.twin_dir.as_ref().expect("bound ledger"))
+            .map_err(twin_error)?;
+        state.snapshots.retain(|s| {
+            [&sup.status().slot_a, &sup.status().slot_b]
+                .into_iter()
+                .flatten()
+                .any(|r| r.generation == s.generation && r.sha256 == s.sha256)
+        });
+        let mut map = BTreeMap::new();
+        map.insert(
+            "schema_version".to_string(),
+            JsonValue::Number(LEDGER_SCHEMA_VERSION.to_string()),
+        );
+        map.insert(
+            "next_seq".to_string(),
+            JsonValue::Number(state.next_seq.max(1).to_string()),
+        );
+        map.insert(
+            "twin_state_dir".to_string(),
+            JsonValue::String(
+                state
+                    .twin_dir
+                    .as_ref()
+                    .expect("bound ledger")
+                    .to_str()
+                    .ok_or_else(|| LedgerError::Parse("Twin state path must be UTF-8".to_string()))?
+                    .to_string(),
+            ),
+        );
+        map.insert(
+            "selection".to_string(),
+            JsonValue::Object(
+                state
+                    .selection
+                    .iter()
+                    .map(|(id, enabled)| (id.clone(), JsonValue::Bool(*enabled)))
+                    .collect(),
+            ),
+        );
+        map.insert(
+            "snapshots".to_string(),
+            JsonValue::Array(
+                state
+                    .snapshots
+                    .iter()
+                    .map(|s| {
+                        let mut map = BTreeMap::new();
+                        map.insert(
+                            "generation".to_string(),
+                            JsonValue::Number(s.generation.to_string()),
+                        );
+                        map.insert("sha256".to_string(), JsonValue::String(s.sha256.clone()));
+                        map.insert(
+                            "base_kervex_version".to_string(),
+                            JsonValue::String(s.base_kervex_version.clone()),
+                        );
+                        map.insert(
+                            "base_source_fingerprint".to_string(),
+                            JsonValue::String(s.base_source_fingerprint.clone()),
+                        );
+                        map.insert(
+                            "entries".to_string(),
+                            JsonValue::Array(s.entries.iter().map(entry_to_json).collect()),
+                        );
+                        JsonValue::Object(map)
+                    })
+                    .collect(),
+            ),
+        );
+        std::fs::create_dir_all(&self.root)?;
+        atomic_write(
+            &self.ledger_path(),
+            JsonValue::Object(map).to_json_string().as_bytes(),
+        )
+        .map_err(|e| LedgerError::Io(e.to_string()))
+    }
+}
+
+fn twin_error(err: crate::twin::TwinError) -> LedgerError {
+    LedgerError::Io(err.to_string())
+}
+
+fn validate_entry(entry: &EvolutionEntry) -> Result<(), LedgerError> {
+    validate_entry_id(&entry.id)?;
+    for edit in &entry.edits {
+        validate_editable_path(&edit.path)
+            .map_err(|e| LedgerError::InvalidEdit(format!("{}: {e}", entry.id)))?;
+    }
+    Ok(())
+}
+
+impl LedgerState {
+    fn applied_entries(&self) -> Result<&[EvolutionEntry], LedgerError> {
+        Ok(self
+            .applied()?
+            .map_or(&[], |snapshot| snapshot.entries.as_slice()))
+    }
+
+    fn effective_status(&self, entry: &EvolutionEntry) -> EvolutionStatus {
+        match entry.status {
+            EvolutionStatus::AbsorbedByUpstream | EvolutionStatus::NeedsRebase => entry.status,
+            _ if self.selected(entry) => EvolutionStatus::Active,
+            _ => EvolutionStatus::Disabled,
+        }
+    }
+
+    fn selected(&self, entry: &EvolutionEntry) -> bool {
+        self.selection
+            .get(&entry.id)
+            .copied()
+            .unwrap_or(entry.status != EvolutionStatus::Disabled)
+    }
+
+    fn applied(&self) -> Result<Option<&LedgerSnapshot>, LedgerError> {
+        let Some(dir) = &self.twin_dir else {
+            return Ok(None);
+        };
+        let sup = TwinSupervisor::open(dir).map_err(twin_error)?;
+        let active = sup
+            .status()
+            .active_record()
+            .expect("validated Twin active record");
+        if active.committed_at_unix_ms.is_none() {
+            return Err(LedgerError::Parse(
+                "Twin active generation is not committed".to_string(),
+            ));
+        }
+        self.snapshots
+            .iter()
+            .find(|s| s.generation == active.generation && s.sha256 == active.sha256)
+            .map(Some)
+            .ok_or_else(|| {
+                LedgerError::Parse("no ledger snapshot for committed Twin generation".to_string())
+            })
+    }
+}
+
+fn parse_state(raw: &str) -> Result<LedgerState, LedgerError> {
+    let value = parse_json(raw).map_err(LedgerError::Parse)?;
+    let invalid = || {
+        LedgerError::Parse(
+            "invalid ledger schema (version 4 required; no legacy migration)".to_string(),
+        )
+    };
+    if value.get("schema_version").and_then(JsonValue::as_u64) != Some(LEDGER_SCHEMA_VERSION as u64)
+    {
+        return Err(invalid());
+    }
+    let twin_dir = value
+        .get("twin_state_dir")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(invalid)?;
+    let next_seq = value
+        .get("next_seq")
+        .and_then(JsonValue::as_u64)
+        .filter(|n| *n > 0)
+        .ok_or_else(invalid)?;
+    let mut snapshots = Vec::new();
+    let JsonValue::Object(selection) = value.get("selection").ok_or_else(invalid)? else {
+        return Err(invalid());
+    };
+    let selection = selection
+        .iter()
+        .map(|(id, enabled)| {
+            validate_entry_id(id)?;
+            Ok((id.clone(), enabled.as_bool().ok_or_else(invalid)?))
+        })
+        .collect::<Result<BTreeMap<_, _>, LedgerError>>()?;
+    for snapshot in value
+        .get("snapshots")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(invalid)?
+    {
+        let generation = snapshot
+            .get("generation")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(invalid)?;
+        let sha256 = snapshot
+            .get("sha256")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(invalid)?
+            .to_string();
+        let base_kervex_version = snapshot
+            .get("base_kervex_version")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(invalid)?
+            .to_string();
+        let base_source_fingerprint = snapshot
+            .get("base_source_fingerprint")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(invalid)?
+            .to_string();
+        let mut entries = Vec::new();
+        for entry in snapshot
+            .get("entries")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(invalid)?
+        {
+            let entry = parse_entry_value(entry)?;
+            validate_entry(&entry)?;
+            entries.push(entry);
+        }
+        snapshots.push(LedgerSnapshot {
+            generation,
+            sha256,
+            base_kervex_version,
+            base_source_fingerprint,
+            entries,
+        });
+    }
+    Ok(LedgerState {
+        twin_dir: Some(PathBuf::from(twin_dir)),
+        next_seq,
+        snapshots,
+        selection,
+    })
+}
+
+/// Read the exact Kervex manifest's package version from offline Cargo metadata.
+pub(crate) fn source_package_version(source: &Path, timeout_ms: u64) -> Result<String, String> {
+    read_source_version(source, timeout_ms)
+        .map_err(|err| format!("{}: {err}", source.join("Cargo.toml").display()))
+}
+
+fn read_source_version(source: &Path, timeout_ms: u64) -> Result<String, String> {
+    use crate::pal::proc::{proc_run, ProcSpec};
+    use std::io::Read;
+
+    let manifest = source
+        .canonicalize()
+        .map_err(|err| err.to_string())?
+        .join("Cargo.toml");
+    let mut raw = String::new();
+    crate::journal::open_regular(&manifest, false, false)
+        .and_then(|mut file| file.read_to_string(&mut raw))
+        .map_err(|err| err.to_string())?;
+    crate::evolve::require_package_version_declaration(&raw).map_err(str::to_owned)?;
+    let invalid = || "expected the manifest directory of a Kervex package".to_string();
+    let manifest_arg = manifest.to_str().ok_or_else(invalid)?;
+    let spec = ProcSpec::new("cargo")
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--frozen",
+            "--manifest-path",
+            manifest_arg,
+        ])
+        .env_allowlist([
+            "PATH",
+            "HOME",
+            "USER",
+            "TMPDIR",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "RUSTUP_TOOLCHAIN",
+        ])
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .timeout_ms(timeout_ms);
+    let result = proc_run(&spec).map_err(|err| err.to_string())?;
+    if result.timed_out || result.stdout_truncated || result.exit_code != Some(0) {
+        return Err(format!(
+            "could not resolve Cargo metadata: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        ));
+    }
+    let output = std::str::from_utf8(&result.stdout).map_err(|_| invalid())?;
+    let metadata = parse_json(output)?;
+    metadata
+        .get("packages")
+        .and_then(JsonValue::as_array)
+        .and_then(|packages| {
+            packages.iter().find(|package| {
+                package
+                    .get("manifest_path")
+                    .and_then(JsonValue::as_str)
+                    .map(Path::new)
+                    == Some(manifest.as_path())
+                    && package.get("name").and_then(JsonValue::as_str) == Some("kervex")
+            })
+        })
+        .and_then(|package| package.get("version"))
+        .and_then(JsonValue::as_str)
+        .map(str::to_string)
+        .ok_or_else(invalid)
 }
 
 /// Computes a deterministic SHA-256 fingerprint across all `.rs` files under
@@ -374,80 +842,7 @@ fn validate_entry_id(id: &str) -> Result<(), LedgerError> {
     Ok(())
 }
 
-fn serialize_ledger_json(ledger: &EvolutionLedger) -> String {
-    let mut map = BTreeMap::new();
-    map.insert(
-        "schema_version".to_string(),
-        JsonValue::Number(ledger.schema_version.to_string()),
-    );
-    map.insert(
-        "base_kervex_version".to_string(),
-        JsonValue::String(ledger.base_kervex_version.clone()),
-    );
-    map.insert(
-        "base_source_fingerprint".to_string(),
-        JsonValue::String(ledger.base_source_fingerprint.clone()),
-    );
-    map.insert(
-        "next_seq".to_string(),
-        JsonValue::Number(ledger.next_seq.to_string()),
-    );
-    map.insert(
-        "entry_ids".to_string(),
-        JsonValue::Array(
-            ledger
-                .entry_ids
-                .iter()
-                .cloned()
-                .map(JsonValue::String)
-                .collect(),
-        ),
-    );
-    let mut out = JsonValue::Object(map).to_json_string();
-    out.push('\n');
-    out
-}
-
-fn parse_ledger_json(raw: &str) -> Result<EvolutionLedger, LedgerError> {
-    let val = parse_json(raw).map_err(LedgerError::Parse)?;
-    let schema_version = val
-        .get("schema_version")
-        .and_then(JsonValue::as_u64)
-        .unwrap_or(LEDGER_SCHEMA_VERSION as u64) as u32;
-    let base_kervex_version = val
-        .get("base_kervex_version")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("")
-        .to_string();
-    let base_source_fingerprint = val
-        .get("base_source_fingerprint")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("")
-        .to_string();
-    let next_seq = val
-        .get("next_seq")
-        .and_then(JsonValue::as_u64)
-        .unwrap_or(1);
-    let entry_ids = val
-        .get("entry_ids")
-        .and_then(JsonValue::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    Ok(EvolutionLedger {
-        schema_version,
-        base_kervex_version,
-        base_source_fingerprint,
-        next_seq,
-        entry_ids,
-    })
-}
-
-fn serialize_entry_json(entry: &EvolutionEntry) -> String {
+fn entry_to_json(entry: &EvolutionEntry) -> JsonValue {
     let edits = entry
         .edits
         .iter()
@@ -543,13 +938,10 @@ fn serialize_entry_json(entry: &EvolutionEntry) -> String {
     map.insert("verification".to_string(), JsonValue::Object(verification));
     map.insert("rebased_history".to_string(), JsonValue::Array(rebased));
 
-    let mut out = JsonValue::Object(map).to_json_string();
-    out.push('\n');
-    out
+    JsonValue::Object(map)
 }
 
-fn parse_entry_json(raw: &str) -> Result<EvolutionEntry, LedgerError> {
-    let val = parse_json(raw).map_err(LedgerError::Parse)?;
+fn parse_entry_value(val: &JsonValue) -> Result<EvolutionEntry, LedgerError> {
     let schema_version = val
         .get("schema_version")
         .and_then(JsonValue::as_u64)
@@ -698,4 +1090,276 @@ fn parse_entry_json(raw: &str) -> Result<EvolutionEntry, LedgerError> {
         twin_generation,
         rebased_history,
     })
+}
+
+#[cfg(all(test, unix))]
+mod review_tests {
+    use super::*;
+    use crate::twin::PreflightPolicy;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Fixture {
+        root: PathBuf,
+        twin: PathBuf,
+        bin: PathBuf,
+        store: LedgerStore,
+    }
+    impl Fixture {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("kervex-ledger-review-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            let bin = root.join("core.sh");
+            std::fs::write(&bin, "#!/bin/sh\nif [ \"$1\" = self-test ]; then exit 0; fi\nprintf '%s\\n' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\nexit 0\n").unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let twin = root.join("twin");
+            TwinSupervisor::init(&twin, &bin, "initial").unwrap();
+            let store = LedgerStore::open_or_create(root.join("ledger")).unwrap();
+            Self {
+                root,
+                twin,
+                bin,
+                store,
+            }
+        }
+        fn stage(&self) -> CoreSlotRecord {
+            TwinSupervisor::open(&self.twin)
+                .unwrap()
+                .stage_candidate(&self.bin, "candidate", &PreflightPolicy::default())
+                .unwrap()
+        }
+        fn commit(&self) {
+            TwinSupervisor::open(&self.twin)
+                .unwrap()
+                .supervise_launch(&[], 2_000)
+                .unwrap();
+        }
+        fn record(&self, record: &CoreSlotRecord) -> EvolutionEntry {
+            self.record_with_version(record, "0.1.0").unwrap()
+        }
+        fn record_with_version(
+            &self,
+            record: &CoreSlotRecord,
+            version: &str,
+        ) -> Result<EvolutionEntry, LedgerError> {
+            self.store
+                .record_evolution(
+                    &self.twin,
+                    NewEvolutionRecord {
+                        base_kervex_version: version.to_string(),
+                        base_source_fingerprint: "base".to_string(),
+                        goal: "intent".to_string(),
+                        summary: "verified patch".to_string(),
+                        focus_files: Vec::new(),
+                        edits: vec![FileEdit {
+                            path: "src/main.rs".to_string(),
+                            find: "old".to_string(),
+                            replace: "new".to_string(),
+                        }],
+                        tests_passed: true,
+                        clippy_passed: true,
+                        resulting_core_sha256: record.sha256.clone(),
+                        twin_generation: record.generation,
+                        rebased_history: Vec::new(),
+                    },
+                )
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn round6_recorder_refuses_version_only_baseline_change() {
+        let f = Fixture::new("version-only");
+        f.store.prepare_stage(&f.twin).unwrap();
+        f.record(&f.stage());
+        f.commit();
+        let pending = f.stage();
+        let before = std::fs::read(f.store.ledger_path()).unwrap();
+        let result = f.record_with_version(&pending, "0.2.0");
+        assert!(
+            std::fs::read(f.store.ledger_path()).unwrap() == before,
+            "the recorder must not publish a version-mismatched snapshot"
+        );
+        assert!(result.unwrap_err().to_string().contains("kervex upgrade"));
+    }
+
+    #[test]
+    fn first_stage_interruption_cannot_be_read_as_unused_ledger() {
+        let f = Fixture::new("first-interruption");
+        f.store.prepare_stage(&f.twin).unwrap();
+        assert!(f.store.list_entries().unwrap().is_empty());
+        f.stage(); // Simulate interruption before recording this candidate.
+        f.commit();
+        assert!(
+            f.store.list_entries().is_err(),
+            "an unrepresented committed generation must fail closed"
+        );
+        assert!(f.store.validate_binding(&f.twin).is_err());
+    }
+
+    #[test]
+    fn snapshot_admission_rejects_committed_records() {
+        let f = Fixture::new("pending-only");
+        f.store.prepare_stage(&f.twin).unwrap();
+        let active = TwinSupervisor::open(&f.twin)
+            .unwrap()
+            .status()
+            .active_record()
+            .unwrap()
+            .clone();
+        let before = std::fs::read(f.store.ledger_path()).unwrap();
+        assert!(f
+            .store
+            .stage_snapshot(
+                &f.twin,
+                &active,
+                "invented",
+                "invented",
+                Vec::new(),
+                Vec::new()
+            )
+            .is_err());
+        assert_eq!(std::fs::read(f.store.ledger_path()).unwrap(), before);
+        let pending = f.stage();
+        f.record(&pending);
+        f.commit();
+        assert!(f
+            .store
+            .stage_snapshot(
+                &f.twin,
+                &pending,
+                "invented",
+                "invented",
+                Vec::new(),
+                Vec::new()
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn operator_selection_survives_pending_commit_and_rollback() {
+        let f = Fixture::new("selection");
+        f.store.prepare_stage(&f.twin).unwrap();
+        let first = f.stage();
+        let entry = f.record(&first);
+        f.commit();
+        let second = f.stage();
+        f.store
+            .stage_snapshot(
+                &f.twin,
+                &second,
+                "0.2.0",
+                "new-base",
+                f.store.list_entries().unwrap(),
+                Vec::new(),
+            )
+            .unwrap();
+        f.store
+            .set_status(&entry.id, EvolutionStatus::Disabled)
+            .unwrap();
+        f.commit();
+        assert_eq!(
+            f.store.load_entry(&entry.id).unwrap().status,
+            EvolutionStatus::Disabled
+        );
+        TwinSupervisor::open(&f.twin)
+            .unwrap()
+            .manual_rollback()
+            .unwrap();
+        assert_eq!(
+            f.store.load_entry(&entry.id).unwrap().status,
+            EvolutionStatus::Disabled
+        );
+        f.store
+            .set_status(&entry.id, EvolutionStatus::Active)
+            .unwrap();
+        TwinSupervisor::open(&f.twin)
+            .unwrap()
+            .manual_rollback()
+            .unwrap();
+        assert_eq!(
+            f.store.load_entry(&entry.id).unwrap().status,
+            EvolutionStatus::Active
+        );
+        assert!(f
+            .store
+            .set_status(&entry.id, EvolutionStatus::AbsorbedByUpstream)
+            .is_err());
+    }
+
+    #[test]
+    fn failed_atomic_replace_preserves_prior_bytes_and_selection() {
+        let f = Fixture::new("failed-replace");
+        f.store.prepare_stage(&f.twin).unwrap();
+        let record = f.stage();
+        let entry = f.record(&record);
+        f.commit();
+        let before = std::fs::read(f.store.ledger_path()).unwrap();
+        let mut candidate = f.store.read_state().unwrap();
+        candidate.selection.insert(entry.id.clone(), false);
+        let moved = f.store.root().join("prior-ledger.json");
+        std::fs::rename(f.store.ledger_path(), &moved).unwrap();
+        std::fs::create_dir(f.store.ledger_path()).unwrap();
+        let marker = f.store.ledger_path().join("not-a-file");
+        std::fs::write(&marker, "obstruction").unwrap();
+        assert!(
+            f.store.write_state(&mut candidate).is_err(),
+            "a file cannot atomically replace a directory, even as root"
+        );
+        assert_eq!(std::fs::read(&moved).unwrap(), before);
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "obstruction");
+        std::fs::remove_dir_all(f.store.ledger_path()).unwrap();
+        std::fs::rename(moved, f.store.ledger_path()).unwrap();
+        assert_eq!(std::fs::read(f.store.ledger_path()).unwrap(), before);
+        assert_eq!(
+            f.store.load_entry(&entry.id).unwrap().status,
+            EvolutionStatus::Active
+        );
+    }
+
+    #[test]
+    fn only_verified_not_found_is_an_empty_ledger() {
+        use std::os::unix::fs::symlink;
+        let f = Fixture::new("manifest-types");
+        assert!(f.store.load_ledger().unwrap().entry_ids.is_empty());
+        std::fs::create_dir_all(f.store.root()).unwrap();
+        let path = f.store.ledger_path();
+        std::fs::create_dir(&path).unwrap();
+        assert!(f.store.load_ledger().is_err());
+        assert!(f.store.prepare_stage(&f.twin).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        symlink(f.root.join("missing-manifest"), &path).unwrap();
+        assert!(
+            f.store.load_ledger().is_err(),
+            "dangling link is not verified absence"
+        );
+        assert!(f.store.list_entries().is_err());
+        assert!(f.store.prepare_stage(&f.twin).is_err());
+        std::fs::remove_file(&path).unwrap();
+        symlink(&path, &path).unwrap();
+        assert!(f.store.load_ledger().is_err());
+        assert!(f.store.prepare_stage(&f.twin).is_err());
+        assert_eq!(
+            TwinSupervisor::open(&f.twin).unwrap().status().pending_slot,
+            None
+        );
+    }
+
+    #[test]
+    fn non_utf8_twin_binding_is_rejected_without_mutation() {
+        use std::os::unix::ffi::OsStringExt;
+        let f = Fixture::new("non-utf8");
+        let twin = f
+            .root
+            .join(std::ffi::OsString::from_vec(b"twin-\xff".to_vec()));
+        #[cfg(target_os = "linux")]
+        std::fs::create_dir_all(&twin).unwrap();
+        assert!(f.store.validate_binding(&twin).is_err());
+        assert!(f.store.prepare_stage(&twin).is_err());
+        assert!(!f.store.ledger_path().exists());
+    }
 }

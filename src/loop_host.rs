@@ -16,7 +16,7 @@
 
 use crate::agent::proc_util::decode_hex as decode_hex_bytes;
 use crate::agent::SynthesisRequest;
-use crate::audit::{import_slot_bundle, BundleImportRequest, BundleImportVerify};
+use crate::audit::{BundleImportRequest, BundleImportVerify};
 use crate::core::{CoreError, TrustedCore};
 use crate::evolve::{
     validate_editable_path, CoreEvolveConfig, CoreEvolver, DEFAULT_EVOLVE_TURN_TIMEOUT_MS,
@@ -125,6 +125,9 @@ impl SlotCatalog {
         user_slots_dir: Option<&Path>,
         host_pal_id: &str,
     ) -> Result<Self, LoopHostError> {
+        if let Some(user) = user_slots_dir {
+            crate::paths::validate_slot_layers(seed_slots_dir, user).map_err(LoopHostError::Catalog)?;
+        }
         let mut slots = BTreeMap::new();
         if let Some(seed_dir) = seed_slots_dir {
             Self::scan_dir_into(seed_dir, host_pal_id, SlotOrigin::Seed, &mut slots)?;
@@ -160,12 +163,6 @@ impl SlotCatalog {
             )));
         }
 
-        let preferred_suite = match host_pal_id {
-            "macos-aarch64" => "suite.aarch64.toml",
-            "linux-x86_64" => "suite.x86_64.toml",
-            _ => "suite.toml",
-        };
-
         let mut dirs: Vec<PathBuf> = std::fs::read_dir(slots_dir)?
             .filter_map(|e| e.ok().map(|ent| ent.path()))
             .filter(|p| {
@@ -178,101 +175,94 @@ impl SlotCatalog {
         dirs.sort();
 
         for dir in dirs {
-            let candidate = dir.join(preferred_suite);
-            let suite_path = if candidate.is_file() {
-                candidate
-            } else {
-                let fallback = dir.join("suite.toml");
-                if fallback.is_file() {
-                    fallback
-                } else {
-                    continue;
-                }
-            };
-
-            let metadata = parse_suite_metadata(&suite_path).map_err(|e| {
-                LoopHostError::Catalog(format!(
-                    "failed to parse {}: {e}",
-                    suite_path.display()
-                ))
-            })?;
-
-            let (contract_id, regression_var, contract_preview) = match metadata.contract.as_deref()
-            {
-                Some(cp) if cp.is_file() => match std::fs::read_to_string(cp) {
-                    Ok(text) => {
-                        let cid = parse_toml_top_level_string(&text, "id");
-                        let rvar = parse_first_input_var(&text).unwrap_or_else(|| "src".to_string());
-                        let preview = truncate_preview(&text, 600);
-                        (cid, rvar, preview)
-                    }
-                    Err(_) => (None, "src".to_string(), String::new()),
-                },
-                _ => (None, "src".to_string(), String::new()),
-            };
-
-            let slot_id = contract_id
-                .or_else(|| {
-                    metadata.suite_id.as_deref().map(|sid| {
-                        sid.strip_suffix(".aarch64")
-                            .or_else(|| sid.strip_suffix(".x86_64"))
-                            .unwrap_or(sid)
-                            .to_string()
-                    })
-                })
-                .unwrap_or_else(|| {
-                    dir.file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "slot.unnamed".to_string())
-                });
-
-            let (link_modules, import_table_addr, imports_summary) =
-                if let Some(ref lp) = metadata.link_path {
-                    if lp.is_file() {
-                        match parse_link_manifest(lp) {
-                            Ok(manifest) => {
-                                let mods: Vec<String> =
-                                    manifest.modules.iter().map(|m| m.name.clone()).collect();
-                                let import_addr = manifest
-                                    .import_table_addr
-                                    .or(Some(default_import_table_addr() as u64));
-                                let imps: Vec<String> = manifest
-                                    .imports
-                                    .iter()
-                                    .map(|(idx, sym)| format!("slot {idx} -> {sym}"))
-                                    .collect();
-                                (mods, import_addr, imps)
-                            }
-                            Err(_) => (Vec::new(), None, Vec::new()),
-                        }
-                    } else {
-                        (Vec::new(), None, Vec::new())
-                    }
-                } else {
-                    (Vec::new(), None, Vec::new())
-                };
-
-            let entry = CatalogSlot {
-                slot_id: slot_id.clone(),
-                origin,
-                suite_path,
-                contract_path: metadata.contract.clone(),
-                binding_path: metadata.binding.clone(),
-                default_artifact_path: metadata.artifact_path.clone(),
-                link_path: metadata.link_path.clone(),
-                entry_symbol: metadata.entry_symbol.clone(),
-                link_modules,
-                import_table_addr,
-                imports_summary,
-                regression_var,
-                contract_preview,
-                metadata,
-                stats: SlotRuntimeStats::default(),
-            };
-            slots.insert(slot_id, entry);
+            if let Some(entry) = Self::read_slot_dir(&dir, host_pal_id, origin, &dir)? {
+                slots.insert(entry.slot_id.clone(), entry);
+            }
         }
-
         Ok(())
+    }
+
+    /// Read only this slot; identity_dir preserves its logical basename while it is staged.
+    pub(crate) fn read_slot_dir(
+        dir: &Path,
+        host_pal_id: &str,
+        origin: SlotOrigin,
+        identity_dir: &Path,
+    ) -> Result<Option<CatalogSlot>, LoopHostError> {
+        let preferred_suite = crate::overlay::preferred_suite(host_pal_id);
+        let candidate = dir.join(preferred_suite);
+        let suite_path = if candidate.is_file() {
+            candidate
+        } else {
+            let fallback = dir.join("suite.toml");
+            if fallback.is_file() {
+                fallback
+            } else {
+                return Ok(None);
+            }
+        };
+
+        let metadata = parse_suite_metadata(&suite_path).map_err(|e| {
+            LoopHostError::Catalog(format!("failed to parse {}: {e}", suite_path.display()))
+        })?;
+
+        let (contract_id, regression_var, contract_preview) = match metadata.contract.as_deref() {
+            Some(cp) if cp.is_file() => match std::fs::read_to_string(cp) {
+                Ok(text) => {
+                    let cid = parse_toml_top_level_string(&text, "id");
+                    let rvar = parse_first_input_var(&text).unwrap_or_else(|| "src".to_string());
+                    let preview = truncate_preview(&text, 600);
+                    (cid, rvar, preview)
+                }
+                Err(_) => (None, "src".to_string(), String::new()),
+            },
+            _ => (None, "src".to_string(), String::new()),
+        };
+
+        let slot_id = contract_id.or_else(|| {
+            metadata.suite_id.as_deref().map(|sid| {
+                sid.strip_suffix(".aarch64").or_else(|| sid.strip_suffix(".x86_64")).unwrap_or(sid).to_string()
+            })
+        }).unwrap_or_else(|| {
+            identity_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "slot.unnamed".to_string())
+        });
+
+        let (link_modules, import_table_addr, imports_summary) = if let Some(ref lp) = metadata.link_path {
+            if lp.is_file() {
+                match parse_link_manifest(lp) {
+                    Ok(manifest) => {
+                        let mods: Vec<String> = manifest.modules.iter().map(|m| m.name.clone()).collect();
+                        let import_addr = manifest.import_table_addr.or(Some(default_import_table_addr() as u64));
+                        let imps: Vec<String> = manifest.imports.iter().map(|(idx, sym)| format!("slot {idx} -> {sym}")).collect();
+                        (mods, import_addr, imps)
+                    }
+                    Err(_) => (Vec::new(), None, Vec::new()),
+                }
+            } else {
+                (Vec::new(), None, Vec::new())
+            }
+        } else {
+            (Vec::new(), None, Vec::new())
+        };
+
+        let entry = CatalogSlot {
+            slot_id,
+            origin,
+            suite_path,
+            contract_path: metadata.contract.clone(),
+            binding_path: metadata.binding.clone(),
+            default_artifact_path: metadata.artifact_path.clone(),
+            link_path: metadata.link_path.clone(),
+            entry_symbol: metadata.entry_symbol.clone(),
+            link_modules,
+            import_table_addr,
+            imports_summary,
+            regression_var,
+            contract_preview,
+            metadata,
+            stats: SlotRuntimeStats::default(),
+        };
+        Ok(Some(entry))
     }
 
     pub fn slots(&self) -> impl Iterator<Item = &CatalogSlot> {
@@ -575,7 +565,8 @@ fn extract_balanced_json_object(s: &str) -> Option<&str> {
 /// Configuration for [`AgentLoopHost`].
 #[derive(Debug, Clone)]
 pub struct LoopHostConfig {
-    pub slots_dir: PathBuf,
+    /// Optional seed in layered mode; the single-root constructor is writable user-only until user_slots_dir is supplied.
+    pub slots_dir: Option<PathBuf>,
     pub user_slots_dir: Option<PathBuf>,
     pub evolutions_dir: Option<PathBuf>,
     pub store_dir: PathBuf,
@@ -600,7 +591,7 @@ impl LoopHostConfig {
         work_dir: impl Into<PathBuf>,
     ) -> Self {
         Self {
-            slots_dir: slots_dir.into(),
+            slots_dir: Some(slots_dir.into()),
             user_slots_dir: None,
             evolutions_dir: None,
             store_dir: store_dir.into(),
@@ -679,6 +670,19 @@ impl LoopHostConfig {
         self
     }
 
+    pub fn with_seed_slots(mut self, dir: Option<PathBuf>) -> Self {
+        self.slots_dir = dir;
+        self
+    }
+
+    fn seed_dir(&self) -> Option<&Path> {
+        self.user_slots_dir.as_ref().and(self.slots_dir.as_deref())
+    }
+
+    fn writable_dir(&self) -> Option<&Path> {
+        self.user_slots_dir.as_deref().or(self.slots_dir.as_deref())
+    }
+
     pub fn evolutions_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.evolutions_dir = Some(dir.into());
         self
@@ -749,9 +753,12 @@ impl AgentLoopHost {
         gate: VerificationGate,
         config: LoopHostConfig,
     ) -> Result<Self, LoopHostError> {
+        for target in [&config.work_dir, &config.store_dir] {
+            crate::paths::validate_outside_twin(target).map_err(LoopHostError::Catalog)?;
+        }
         let mut catalog = SlotCatalog::discover_layered(
-            Some(&config.slots_dir),
-            config.user_slots_dir.as_deref(),
+            config.seed_dir(),
+            config.writable_dir(),
             core.target().pal_id,
         )?;
 
@@ -1215,23 +1222,14 @@ impl AgentLoopHost {
         // Dispatch under pal_trap + hostcalls + monotonic regression capture
         // (Copy-on-Write materializing Seed slots into user_slots_dir before writing).
         let mut out_buf = vec![0u8; self.config.dispatch_out_cap];
-        let dispatch_res = if self.config.user_slots_dir.is_some() {
-            // In-process REPL execution trusts admitted code to meet the native contract.
-            unsafe { self.core.dispatch_with_hostcalls(
+        // In-process REPL execution trusts admitted code to meet the native contract.
+        let dispatch_res = unsafe {
+            self.core.dispatch_with_hostcalls(
                 slot_id,
                 input_bytes,
                 &mut out_buf,
                 self.config.dispatch_timeout_ms,
-            ) }
-        } else {
-            unsafe { self.core.dispatch_with_regression_capture(
-                slot_id,
-                &slot_info.suite_path,
-                &slot_info.regression_var,
-                input_bytes,
-                &mut out_buf,
-                self.config.dispatch_timeout_ms,
-            ) }
+            )
         };
 
         match dispatch_res {
@@ -1267,8 +1265,8 @@ impl AgentLoopHost {
                     s.stats.last_error = Some(trap_err.to_string());
                 }
 
-                let mut recorded_suite_path = slot_info.suite_path.clone();
-                if self.config.user_slots_dir.is_some() {
+                let recorded_suite_path;
+                {
                     match self.ensure_writable_slot(slot_id) {
                         Ok(writable) => {
                             if let Err(reg_err) = append_suite_regression(
@@ -1356,8 +1354,8 @@ impl AgentLoopHost {
     pub fn reload_slots(&mut self) -> Result<Vec<String>, LoopHostError> {
         let host_pal = self.core.target().pal_id;
         let newly_discovered = self.catalog.reload_layered(
-            Some(&self.config.slots_dir),
-            self.config.user_slots_dir.as_deref(),
+            self.config.seed_dir(),
+            self.config.writable_dir(),
             host_pal,
         )?;
         for slot in self.catalog.slots() {
@@ -1376,8 +1374,8 @@ impl AgentLoopHost {
             .clone();
 
         if slot.origin == SlotOrigin::Seed {
-            if let Some(ref user_dir) = self.config.user_slots_dir {
-                if user_dir != &self.config.slots_dir {
+            if let Some(user_dir) = self.config.user_slots_dir.clone() {
+                {
                     let seed_slot_dir = slot.suite_path.parent().ok_or_else(|| {
                         format!(
                             "seed suite '{}' missing parent dir",
@@ -1389,22 +1387,34 @@ impl AgentLoopHost {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "suite.toml".to_string());
-                    let _ = materialize_slot_cow(
+                    let destination = materialize_slot_cow(
                         seed_slot_dir,
-                        user_dir,
+                        &user_dir,
                         &suite_filename,
                         slot.contract_path.as_deref(),
                     )?;
                     self.reload_slots().map_err(|e| e.to_string())?;
-                    return self
+                    let writable = self
                         .catalog
                         .get(slot_id)
                         .cloned()
-                        .ok_or_else(|| format!("slot '{slot_id}' vanished after CoW reload"));
+                        .ok_or_else(|| format!("slot '{slot_id}' vanished after CoW reload"))?;
+                    if writable.origin == SlotOrigin::Seed
+                        || writable.suite_path.parent() != Some(destination.as_path())
+                    {
+                        return Err(format!(
+                            "slot '{slot_id}' did not resolve to its CoW destination"
+                        ));
+                    }
+                    crate::paths::validate_slot_write(self.config.seed_dir(), &user_dir, &writable.suite_path)?;
+                    return Ok(writable);
                 }
             }
         }
 
+        let user = self.config.writable_dir().ok_or_else(|| "no writable user slot layer configured".to_string())?;
+        crate::paths::validate_distribution_write_root(user)?;
+        crate::paths::validate_slot_write(self.config.seed_dir(), user, &slot.suite_path)?;
         Ok(slot)
     }
 
@@ -1455,17 +1465,16 @@ impl AgentLoopHost {
 
         let req = BundleImportRequest {
             bundle_dir: PathBuf::from(bundle_dir),
-            slots_dir: self
-                .config
-                .user_slots_dir
-                .clone()
-                .unwrap_or_else(|| self.config.slots_dir.clone()),
+            slots_dir: match self.config.writable_dir() {
+                Some(user) => user.to_path_buf(),
+                None => return LoopTurnReport::err("import_bundle", "no writable user slot layer configured"),
+            },
             slot_dir_name,
             overwrite,
             verify_gate,
         };
 
-        match import_slot_bundle(&req) {
+        match crate::overlay::import_user_bundle(self.config.seed_dir(), &req) {
             Ok(imported) => {
                 if let Err(err) = self.reload_slots() {
                     return LoopTurnReport::err(
@@ -1729,13 +1738,6 @@ impl AgentLoopHost {
             );
         }
 
-        let writable_slot = match self.ensure_writable_slot(slot_id) {
-            Ok(s) => s,
-            Err(err) => {
-                return LoopTurnReport::err("rewrite", format!("[DENIED] CoW materialize failed: {err}"));
-            }
-        };
-
         let turn_work = self.config.work_dir.join(format!(
             "turn_{}_{}_{}",
             self.turn_counter,
@@ -1745,7 +1747,7 @@ impl AgentLoopHost {
 
         let mut rw_cfg = RewriteConfig::new(
             slot_id,
-            &writable_slot.suite_path,
+            &slot_info.suite_path,
             &self.config.store_dir,
             &turn_work,
             objective,
@@ -1755,10 +1757,10 @@ impl AgentLoopHost {
         .enable_optimize(self.config.enable_optimize)
         .optimize_budget(self.config.optimize_budget);
 
-        if let Some(ref cp) = writable_slot.contract_path {
+        if let Some(ref cp) = slot_info.contract_path {
             rw_cfg = rw_cfg.contract_path(cp);
         }
-        if let Some(ref bp) = writable_slot.binding_path {
+        if let Some(ref bp) = slot_info.binding_path {
             rw_cfg = rw_cfg.binding_path(bp);
         }
 
@@ -1784,7 +1786,7 @@ impl AgentLoopHost {
         );
 
         let swapped_sha = {
-            let assembly = match self.ensure_linked_assembly(&writable_slot) {
+            let assembly = match self.ensure_linked_assembly(slot_info) {
                 Ok(a) => a,
                 Err(err) => {
                     if let Some(s) = self.catalog.get_mut(slot_id) {
@@ -1821,7 +1823,7 @@ impl AgentLoopHost {
         let mut report = LoopTurnReport::ok("rewrite", "");
 
         if let Some(input_bytes) = verify_input {
-            let disp = self.execute_linked_dispatch(&writable_slot, input_bytes);
+            let disp = self.execute_linked_dispatch(slot_info, input_bytes);
             if disp.ok {
                 msg.push_str("\n[verify-dispatch] ");
                 msg.push_str(&disp.output);
@@ -1842,7 +1844,11 @@ impl AgentLoopHost {
         slot_id: &str,
         objective: &str,
     ) -> Result<(u64, usize), String> {
-        let slot = self.ensure_writable_slot(slot_id)?;
+        let slot = self
+            .catalog
+            .get(slot_id)
+            .ok_or_else(|| format!("slot '{slot_id}' not found"))?
+            .clone();
 
         let turn_work = self.config.work_dir.join(format!(
             "turn_{}_{}",

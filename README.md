@@ -112,7 +112,7 @@ You can also run `cargo run` directly (`kervex` is configured as `default-run`),
 
 **What `kervex` configures automatically:**
 - **Twin Core A/B Supervision:** Locates `kervex-supervisor` next to the binary or on `$PATH`, initializes Twin Core A/B state if needed, and enables TTY pass-through (`--interactive`), live Core handoffs (`--follow-handoff`), and post-boot crash recovery (`--auto-recover`). Pass `--no-supervisor` to run unsupervised.
-- **Persistent Home & Growth Isolation:** Defaults to `./.kervex` when inside a Kervex checkout/project, or `$XDG_DATA_HOME/kervex` / `$HOME/.kervex` otherwise (override with `--home <dir>` or `$KERVEX_HOME`; pass `--ephemeral` for a temporary session). User slot rewrites, imported bundles, and runtime regression captures live in `<home>/slots/` via Copy-on-Write (`UserOverride`) over read-only Seed `slots/`, and verified Core self-evolutions are recorded in `<home>/evolutions/` (`ledger.json`) for upstream-safe upgrades (`kervex upgrade`).
+- **Persistent Home & Growth Isolation:** Defaults to `./.kervex` when inside a Kervex checkout/project, or `$XDG_DATA_HOME/kervex` / `$HOME/.kervex` otherwise (override with `--home <dir>` or `$KERVEX_HOME`; pass `--ephemeral` for a temporary session). Imported bundles and runtime regression captures live in the user layer `<home>/slots/` over read-only Seed `slots/`; regression writes use Copy-on-Write (`UserOverride`), while rewrite-only artifacts stay in work_dir/store without pinning seed slots. Verified Core self-evolutions are recorded in a generation-bound `<home>/evolutions/ledger.json` for upstream-safe upgrades (`kervex upgrade`).
 - **Auto-Discovery:** Detects `slots/`, the Rust `source_dir` for `/evolve-core`, the `mukoz` verification gate, and the first installed AI synthesis backend (`codex` -> `claude` -> `agy`, overrideable via `--backend` or `$KERVEX_BACKEND`). For `mukoz`, `--mukoz` takes precedence over `MUKOZ_BIN`: a bare name searches `PATH` only, while a value with a slash (e.g. `./mukoz`) selects that path only. With neither override, discovery searches `PATH`, then `~/bin`, then beside the Kervex executable. `kervex doctor` displays the resolved absolute path used for invocation.
 
 ### Inside the REPL
@@ -232,7 +232,7 @@ Inspect historical Audit Journal & Twin Core provenance, export/import tamper-ev
 # Audit journal + Twin Core A/B binary SHA-256 digests
 cargo run -- audit --journal /tmp/kervex-journal --twin-state /tmp/kervex-twin
 
-# Export, verify, and import a self-contained slot bundle into another Seed's slots/ dir
+# Export, verify, and import a self-contained slot bundle into another home's user layer
 cargo run -- export-bundle \
   --slot slot.copy_bounded \
   --suite slots/copy_bounded/suite.aarch64.toml \
@@ -242,6 +242,7 @@ cargo run -- export-bundle \
 cargo run -- verify-bundle --bundle /tmp/kervex-bundle
 cargo run -- import-bundle \
   --bundle /tmp/kervex-bundle \
+  --home /tmp/other-kervex-home \
   --slots-dir /tmp/other-seed/slots \
   --verify --store /tmp/kervex-mukoz-store
 
@@ -256,8 +257,8 @@ cargo run --bin kervex -- run-linked \
 
 Kervex keeps distributed **Seed** assets strictly separate from **User Growth** under `<home>` so pulling or installing a newer Kervex release never clobbers user-evolved capabilities:
 
-- **Periphery Two-Layer Overlay (`kervex slots`):** Distributed `slots/` stays read-only (`origin=seed`). Rewrites, `/import-bundle`, and runtime-fault regression captures Copy-on-Write materialize the slot into `<home>/slots/` (`origin=user-override` + `.kervex-origin.json`). Run `kervex slots status` to inspect origins/drift or `kervex slots sync` to monotonically merge safe upstream test additions while preserving private regressions and warning on breaking contract changes.
-- **Core Evolution Ledger & Intent-Based Rebase (`kervex evolutions`, `kervex upgrade`):** Verified `/evolve-core` patches are stored in `<home>/evolutions/` (`ledger.json` + `entries/evo-NNNN.json`) and cumulatively stacked on subsequent `/evolve-core` runs. When upgrading Kervex:
+- **Periphery Two-Layer Overlay (`kervex slots`):** Distributed `slots/` stays read-only (`origin=seed`), including with explicit `--slots-dir` (which always selects the seed). Runtime-fault regression writes Copy-on-Write materialize the slot into `<home>/slots/` (`origin=user-override` + `.kervex-origin.json`); rewrite-only operations do not materialize it. CLI/REPL imports install directly in the user layer, classified as `user` for new IDs or `user-override` for matching seed IDs, without creating seed origin metadata. Run `kervex slots status` to inspect origins/pending additions without merging, or `kervex slots sync` to monotonically merge safe upstream tests while preserving private regressions and warning on breaking contract changes. Override the writable layer with `--user-slots-dir` on run/slots/import-bundle.
+- **Core Evolution Ledger & Intent-Based Rebase (`kervex evolutions`, `kervex upgrade`):** Verified `/evolve-core` patches, including successful upgrade repairs with structured audit attribution, are stored in one atomically replaced `<home>/evolutions/ledger.json` and cumulatively stacked from the committed Twin generation. The initial binding is saved before first stage, staged changes remain pending until Twin commit, and the applied view follows generation/SHA through rollback. Operator replay selection persists independently of snapshots; skipped patches must be assessed against the new baseline and cannot replay until verified. Schema 4 does not automatically migrate schema 1–3 manifests or `entries/evo-NNNN.json` files; preserve legacy data separately (see [Twin Core](docs/TWIN_CORE.md#core-evolution-ledger--upstream-upgrades-kervex-evolutions--kervex-upgrade)). Every upgrade mode requires explicit `--new-source` with meaningful package/version/source metadata; pairing its separately supplied binary remains the operator's responsibility. Binding and disjoint layer configuration are validated before stage; sync uses target seed slots only after validation. When upgrading Kervex:
 
 ```sh
 # Inspect layered Seed/User peripheral slots and Evolution Ledger entries
@@ -265,9 +266,9 @@ kervex slots status
 kervex evolutions list
 
 # Preview an upstream upgrade without modifying Twin Core or Ledger
-kervex upgrade --dry-run [--new-source /path/to/new-kervex]
+kervex upgrade --dry-run --new-source /path/to/new-kervex
 
-# Upgrade: Fast-Path binary stage if no evolutions are active, or cumulative rebase
+# Upgrade: fast-path binary stage if no evolutions are operator-selected, or cumulative rebase
 # (absorbs upstream duplicates cleanly, clean-applies non-conflicting patches, and
 #  uses AI intent-based rebase under Immutable Boundary Guard for conflicts)
 kervex upgrade --new-source /path/to/new-kervex [--new-bin /path/to/new-kervex-bin] [--no-ai]

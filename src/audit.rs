@@ -625,12 +625,13 @@ impl Drop for TempDirCleanup {
 ///    leaves `slots_dir` untouched.
 /// 4. Atomically renames the staging directory into `<slots_dir>/<dir_name>`.
 pub fn import_slot_bundle(req: &BundleImportRequest<'_>) -> Result<BundleImportReport, AuditError> {
-    import_slot_bundle_with_ready(req, || {})
+    import_slot_bundle_checked(req, None, || {})
 }
 
 /// Notify a supervisor after checking the explicit destination name, before bundle work.
-pub fn import_slot_bundle_with_ready(
+pub(crate) fn import_slot_bundle_checked(
     req: &BundleImportRequest<'_>,
+    seed: Option<&Path>,
     ready: impl FnOnce(),
 ) -> Result<BundleImportReport, AuditError> {
     let custom_name = req.slot_dir_name.as_deref().map(str::trim);
@@ -675,7 +676,8 @@ pub fn import_slot_bundle_with_ready(
         custom_name.map_or_else(|| sanitize_slot_dir_name(&manifest.slot_id), str::to_owned);
 
     let target_dir = req.slots_dir.join(&dir_name);
-    if target_dir.exists() && !req.overwrite {
+    let replace_existing = target_dir.exists();
+    if replace_existing && !req.overwrite {
         return Err(AuditError::BundleInvalid(format!(
             "target slot directory already exists: {} (enable overwrite to replace)",
             target_dir.display()
@@ -709,16 +711,44 @@ pub fn import_slot_bundle_with_ready(
 
     let suite_filename = suite_filename_for_target(&manifest.target);
 
+    // Resolve every replacement/cleanup path before creating the staging directory.
+    let nonce = now_unix_ms();
+    let pid = std::process::id();
+    let staging_dir = req.slots_dir.join(format!(
+        ".kervex-import-{dir_name}-{pid}-{nonce}"
+    ));
+    let backup_dir = req.slots_dir.join(format!(
+        ".kervex-import-bak-{dir_name}-{pid}-{nonce}"
+    ));
+    crate::paths::validate_distribution_write_root(&req.slots_dir)
+        .map_err(AuditError::BundleInvalid)?;
+    for path in [&target_dir, &staging_dir]
+        .into_iter()
+        .chain(replace_existing.then_some(&backup_dir))
+    {
+        crate::paths::validate_twin_replacement(path).map_err(AuditError::BundleInvalid)?;
+        crate::paths::validate_slot_write(seed, &req.slots_dir, path)
+            .map_err(AuditError::BundleInvalid)?;
+    }
+    if let Some(verify) = &req.verify_gate {
+        crate::paths::validate_output_path(seed, verify.store_dir)
+            .map_err(AuditError::BundleInvalid)?;
+    }
+    if replace_existing {
+        match backup_dir.symlink_metadata() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => {
+                return Err(AuditError::BundleInvalid(
+                    "import backup path already exists".to_string(),
+                ));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
     // Step 2: Stage into a sibling temp directory inside `slots_dir`.
     std::fs::create_dir_all(&req.slots_dir)?;
-    let staging_dir = req.slots_dir.join(format!(
-        ".kervex-import-{}-{}-{}",
-        dir_name,
-        std::process::id(),
-        now_unix_ms()
-    ));
-    let _ = std::fs::remove_dir_all(&staging_dir);
-    std::fs::create_dir_all(&staging_dir)?;
+    // Descendants written below have safe relative paths in this fresh tree.
+    std::fs::create_dir(&staging_dir)?;
     let mut staging_guard = TempDirCleanup::new(staging_dir.clone());
 
     let mut files_installed = 0usize;
@@ -772,14 +802,7 @@ pub fn import_slot_bundle_with_ready(
     }
 
     // Step 4: Atomically move staging_dir -> target_dir.
-    if target_dir.exists() {
-        let backup_dir = req.slots_dir.join(format!(
-            ".kervex-import-bak-{}-{}-{}",
-            dir_name,
-            std::process::id(),
-            now_unix_ms()
-        ));
-        let _ = std::fs::remove_dir_all(&backup_dir);
+    if replace_existing {
         std::fs::rename(&target_dir, &backup_dir).map_err(|e| {
             AuditError::Io(format!(
                 "failed to back up existing slot dir '{}': {e}",

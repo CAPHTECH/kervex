@@ -19,7 +19,9 @@
 
 use crate::agent::{AgentBackend, AgentError, SynthesisRequest, SynthesisResponse};
 use crate::journal::{open_regular, PrivateDir};
-use crate::ledger::{compute_source_fingerprint, LedgerError, LedgerStore, NewEvolutionRecord};
+use crate::ledger::{
+    compute_source_fingerprint, source_package_version, LedgerError, LedgerStore, NewEvolutionRecord,
+};
 use crate::pal::fs::atomic_write;
 use crate::pal::proc::{proc_run, ProcSpec};
 use crate::rewrite::sanitize_untrusted_text;
@@ -684,7 +686,8 @@ impl CoreEvolver {
             read_focus_file(&cfg.source_dir, &rel)?;
             Ok::<_, EvolveError>(rel)
         }).collect::<Result<Vec<_>, _>>()?;
-        let base_version = read_package_version(&cfg.source_dir)?;
+        source_package_version(&cfg.source_dir, cfg.cargo_timeout_ms)
+            .map_err(EvolveError::InvalidConfig)?;
         ready();
 
         // Snapshot source_dir into an isolated scratch directory (NEVER mutates source_dir).
@@ -890,6 +893,17 @@ impl CoreEvolver {
                 cfg.twin_state_dir.display()
             );
             let mut sup = TwinSupervisor::open(&cfg.twin_state_dir)?;
+            let ledger_record = if let Some(ref ledger_dir) = cfg.ledger_dir {
+                let store = LedgerStore::open_or_create(ledger_dir)?;
+                let version = source_package_version(&cfg.source_dir, cfg.cargo_timeout_ms)
+                    .map_err(EvolveError::Io)?;
+                let fingerprint = compute_source_fingerprint(&cfg.source_dir)?;
+                store.validate_evolve_baseline(&version, &fingerprint)?;
+                store.prepare_stage(&cfg.twin_state_dir)?;
+                Some((store, version, fingerprint))
+            } else {
+                None
+            };
             let staged_record =
                 match sup.stage_candidate(&built_bin, &patch.summary, &cfg.preflight) {
                     Ok(rec) => rec,
@@ -912,26 +926,28 @@ impl CoreEvolver {
             );
             let _ = atomic_write(&scratch_dir.join("verified_patch.json"), summary_json.as_bytes());
 
-            let ledger_entry_id = if let Some(ref ledger_dir) = cfg.ledger_dir {
-                let store = LedgerStore::open_or_create(ledger_dir)?;
-                let base_fp = compute_source_fingerprint(&cfg.source_dir)?;
+            let ledger_entry_id = if let Some((store, base_version, base_fp)) = ledger_record {
                 let focus_strs: Vec<String> = cfg
                     .focus_files
                     .iter()
                     .map(|p| p.to_string_lossy().replace('\\', "/"))
                     .collect();
-                let entry = store.record_evolution(NewEvolutionRecord {
-                    base_kervex_version: base_version,
-                    base_source_fingerprint: base_fp,
-                    goal: cfg.goal.clone(),
-                    summary: patch.summary.clone(),
-                    focus_files: focus_strs,
-                    edits: patch.edits.clone(),
-                    tests_passed: cfg.run_tests,
-                    clippy_passed: !cfg.skip_clippy,
-                    resulting_core_sha256: staged_record.sha256.clone(),
-                    twin_generation: staged_record.generation,
-                })?;
+                let entry = store.record_evolution(
+                    &cfg.twin_state_dir,
+                    NewEvolutionRecord {
+                        base_kervex_version: base_version,
+                        base_source_fingerprint: base_fp,
+                        goal: cfg.goal.clone(),
+                        summary: patch.summary.clone(),
+                        focus_files: focus_strs,
+                        edits: patch.edits.clone(),
+                        tests_passed: cfg.run_tests,
+                        clippy_passed: !cfg.skip_clippy,
+                        resulting_core_sha256: staged_record.sha256.clone(),
+                        twin_generation: staged_record.generation,
+                        rebased_history: Vec::new(),
+                    },
+                )?;
                 Some(entry.id)
             } else {
                 None
@@ -972,41 +988,6 @@ pub(crate) fn detect_default_developer_dir() -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn read_package_version(source_dir: &Path) -> Result<String, EvolveError> {
-    use crate::gate::json::{parse_json, JsonValue};
-
-    require_source_path(source_dir)?;
-    let path = source_dir.join("Cargo.toml");
-    let invalid = |message: &str| EvolveError::InvalidConfig(format!("{}: {message}", path.display()));
-    let mut raw = String::new();
-    open_regular(&path, false, false)
-        .and_then(|mut file| file.read_to_string(&mut raw))
-        .map_err(|e| invalid(&e.to_string()))?;
-    require_package_version_declaration(&raw).map_err(invalid)?;
-
-    let canonical = path.canonicalize().map_err(|e| invalid(&e.to_string()))?;
-    let manifest = canonical.to_str().ok_or_else(|| invalid("manifest path is not UTF-8"))?;
-    let spec = ProcSpec::new("cargo")
-        .args(["metadata", "--offline", "--no-deps", "--format-version=1", "--manifest-path", manifest])
-        .env_allowlist(["PATH", "HOME", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"])
-        .env("RUSTUP_AUTO_INSTALL", "0")
-        .timeout_ms(DEFAULT_EVOLVE_CARGO_TIMEOUT_MS);
-    let result = proc_run(&spec).map_err(|e| invalid(&e.to_string()))?;
-    if result.timed_out || result.exit_code != Some(0) {
-        let detail = sanitize_untrusted_text(&String::from_utf8_lossy(&result.stderr), MAX_FEEDBACK_CHARS);
-        return Err(invalid(&format!("cargo metadata failed (exit={:?}, timeout={}): {detail}", result.exit_code, result.timed_out)));
-    }
-    let json = parse_json(std::str::from_utf8(&result.stdout).map_err(|e| invalid(&e.to_string()))?)
-        .map_err(|e| invalid(&e))?;
-    json.get("packages")
-        .and_then(JsonValue::as_array)
-        .and_then(|packages| packages.iter().find(|pkg| pkg.get("manifest_path").and_then(JsonValue::as_str) == Some(manifest)))
-        .and_then(|pkg| pkg.get("version"))
-        .and_then(JsonValue::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| invalid("Cargo did not report a package version for this manifest"))
-}
-
 fn require_source_path(path: &Path) -> Result<(), EvolveError> {
     if path.as_os_str().is_empty() {
         return Err(EvolveError::InvalidConfig("source path must not be empty".into()));
@@ -1016,7 +997,7 @@ fn require_source_path(path: &Path) -> Result<(), EvolveError> {
 
 // Admit only a direct version declaration in an unambiguous, single-line package
 // stanza. Cargo still validates the manifest and the version's TOML/SemVer syntax.
-fn require_package_version_declaration(raw: &str) -> Result<(), &'static str> {
+pub(crate) fn require_package_version_declaration(raw: &str) -> Result<(), &'static str> {
     const AMBIGUOUS: &str = "ambiguous TOML before or inside [package]; only understood single-line declarations are accepted";
     let mut package = false;
     let mut has_version = false;

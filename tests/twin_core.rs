@@ -1697,7 +1697,8 @@ fn inadmissible_evolution_inputs_never_signal_or_create_scratch() {
         }
         if work.exists() { std::fs::remove_dir_all(&work).unwrap(); }
     }
-    for (bytes, diagnostic) in [("{", "ledger parse error"), (r#"{"entry_ids":["evo-0001"]}"#, "entry not found")] {
+    let missing_snapshot = format!(r#"{{"schema_version":4,"twin_state_dir":"{}","next_seq":2,"selection":{{"evo-0001":true}},"snapshots":[]}}"#, state.display());
+    for (bytes, diagnostic) in [("{", "ledger parse error"), (&missing_snapshot, "no ledger snapshot for committed Twin generation")] {
         std::fs::write(ledger.join("ledger.json"), bytes).unwrap();
         for args in [&evolve[..], &["evolutions", "list"][..]] {
             let (out, signalled) = invoke(&[args, &["--ledger", ledger.to_str().unwrap()]].concat());
@@ -1750,7 +1751,7 @@ fn unused_verification_options_and_unknown_modules_are_not_admitted() {
     let journal = journal.to_str().unwrap();
     let store = store.to_str().unwrap();
     let audit = ["audit", "--journal", journal];
-    let import = ["import-bundle", "--bundle", bundle.to_str().unwrap(), "--slots-dir", destination.to_str().unwrap()];
+    let import = ["import-bundle", "--bundle", bundle.to_str().unwrap(), "--user-slots-dir", destination.to_str().unwrap()];
     let run = ["run-linked", "--link", link_path.to_str().unwrap(), "--entry", "main.run", "--arg-u64", "20"];
     let rewrite = ["rewrite", "--slot", "slot.fixture", "--suite", linked_suite.to_str().unwrap(), "--backend", "codex", "--max-iters", "1"];
     let gate = ["gate-check", "--suite", linked_suite.to_str().unwrap(), "--mukoz", "/usr/bin/false", "--fail-fast"];
@@ -1843,7 +1844,7 @@ fn upgrade_consumes_explicit_source_metadata_in_apply_and_preview() {
     let ledger = tmp.path().join("ledger");
     let ready = tmp.path().join("ready");
     let preflight = tmp.path().join("preflight-ran");
-    let core = write_exec_script(tmp.path(), "candidate.sh", &format!("#!/bin/sh\ntouch '{}'\n", preflight.display()));
+    let core = write_exec_script(tmp.path(), "candidate.sh", &format!("#!/bin/sh\nif [ \"$1\" = self-test ]; then touch '{}'; else printf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"; fi\n", preflight.display()));
     TwinSupervisor::init(&state, &core, "initial").unwrap();
     let manifest = state.join("twin_state.json");
     let before = std::fs::read(&manifest).unwrap();
@@ -1893,26 +1894,43 @@ fn upgrade_consumes_explicit_source_metadata_in_apply_and_preview() {
             std::fs::write(&manifest, &before).unwrap();
         }
     }
+    std::fs::write(&cargo, "[package]\nname = \"kervex\"\nversion = \"8.9.1\"\n[workspace]\n").unwrap();
+    for preview in [true, false] {
+        let out = invoke(preview, None);
+        let diagnostic = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{diagnostic}");
+        assert!(diagnostic.contains("--new-source <dir> is required for every upgrade mode"), "{diagnostic}");
+        assert!(!ready.exists() && !preflight.exists() && !ledger.exists());
+        assert_eq!(std::fs::read(&manifest).unwrap(), before);
+        assert!(std::fs::read_dir(&user_slots).unwrap().next().is_none());
+    }
     for (preview, explicit, expected, version) in [
-        (true, None, "binary", "version = \"8.9.1\""),
-        (false, None, "binary", "version = \"8.9.1\""),
         (true, Some(Path::new(".")), "0.0.0", "version = \"0.0.0\""),
         (false, Some(Path::new(".")), "0.0.0", "version = \"0.0.0\""),
         (true, Some(Path::new(".")), "8.9.1", "\"version\" = \"8.9.1\" # project version"),
         (false, Some(Path::new(".")), "8.9.1", "\"version\" = \"8.9.1\" # project version"),
     ] {
-        std::fs::write(&cargo, format!("[package]\nname = \"fixture\"\n{version}\n[workspace]\n")).unwrap();
+        std::fs::write(&cargo, format!("[package]\nname = \"kervex\"\n{version}\n[workspace]\n")).unwrap();
         let out = invoke(preview, explicit);
         let text = String::from_utf8_lossy(&out.stdout);
         if !out.status.success() || !ready.exists() || !text.contains(&format!("Target Version: {expected}\n")) {
             failures.push((format!("positive: {expected}"), preview, out.status.code(), ready.exists(), preflight.exists(), text.into_owned()));
         }
         if ready.exists() { std::fs::remove_file(&ready).unwrap(); }
+        if !preview {
+            let store = kervex::ledger::LedgerStore::open_or_create(&ledger).unwrap();
+            let mut sup = TwinSupervisor::open(&state).unwrap();
+            assert_eq!(sup.status().pending_slot, Some(CoreSlot::B));
+            assert_eq!(store.load_ledger().unwrap().base_kervex_version, "");
+            assert!(matches!(sup.supervise_launch(&[], 5_000).unwrap(), SuperviseOutcome::Promoted { slot: CoreSlot::B, .. }));
+            assert_eq!(store.load_ledger().unwrap().base_kervex_version, expected);
+            // Keep the two valid versions independent applied-upgrade trials.
+            std::fs::write(&manifest, &before).unwrap();
+            std::fs::remove_dir_all(&ledger).unwrap();
+        }
     }
     assert!(failures.is_empty(), "upgrade substituted or discarded source input: {failures:?}");
     assert!(preflight.exists());
-    assert_eq!(TwinSupervisor::open(&state).unwrap().status().pending_slot, Some(CoreSlot::B));
-    assert_eq!(kervex::ledger::LedgerStore::open_or_create(&ledger).unwrap().load_ledger().unwrap().base_kervex_version, "8.9.1");
 }
 
 #[test]
@@ -1930,7 +1948,7 @@ fn every_cli_path_option_rejects_explicit_empty_before_ready() {
         ("audit", &["--journal", "--twin-state", "--replay-store", "--artifact", "--mukoz", "--attest-sig", "--allowed-signers", "--signed-json"]),
         ("export-bundle", &["--suite", "--artifact", "--journal", "--out"]),
         ("verify-bundle", &["--bundle"]),
-        ("import-bundle", &["--bundle", "--slots-dir", "--name", "--store", "--mukoz"]),
+        ("import-bundle", &["--bundle", "--slots-dir", "--home", "--user-slots-dir", "--name", "--store", "--mukoz"]),
         ("run-linked", &["--link"]),
         ("evolve-core", &["--source-dir", "--twin-state", "--work-dir", "--ledger", "--file"]),
         ("upgrade", &["--home", "--twin-state", "--ledger", "--work-dir", "--new-bin", "--new-source", "--seed-slots", "--user-slots"]),
@@ -2010,6 +2028,9 @@ fn gate_check_sends_fail_fast_only_in_diagnostic_mode() {
 #[test]
 fn upgrade_rejects_options_unused_by_the_resolved_mode() {
     let tmp = TempDirGuard::new("upgrade-option-mode");
+    std::fs::create_dir(tmp.path().join("src")).unwrap();
+    std::fs::write(tmp.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(tmp.path().join("Cargo.toml"), "[package]\nname = \"kervex\"\nversion = \"1.0.0\"\n[workspace]\n").unwrap();
     let ready = tmp.path().join("ready");
     let mut failures = Vec::new();
     for (options, diagnostic) in [
@@ -2022,7 +2043,7 @@ fn upgrade_rejects_options_unused_by_the_resolved_mode() {
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_kervex"))
             .current_dir(tmp.path())
-            .args(["upgrade", "--dry-run", "--home", "."])
+            .args(["upgrade", "--dry-run", "--home", ".", "--new-source", "."])
             .args(options)
             .env("KERVEX_TWIN_READY_FILE", &ready)
             .env("KERVEX_TWIN_TOKEN", "test")
@@ -2118,7 +2139,7 @@ fn invalid_arguments_in_other_cli_families_do_not_signal() {
                 "import-bundle",
                 "--bundle",
                 "missing",
-                "--slots-dir",
+                "--user-slots-dir",
                 "slots",
                 "--name",
                 "../invalid",
@@ -2144,7 +2165,7 @@ fn invalid_arguments_in_other_cli_families_do_not_signal() {
             "goal must not be empty",
         ),
         (
-            &["upgrade", "--no-ai", "--ledger", ledger],
+            &["upgrade", "--no-ai", "--ledger", ledger, "--new-source", env!("CARGO_MANIFEST_DIR")],
             "requires `--new-bin",
         ),
         (
