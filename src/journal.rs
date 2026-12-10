@@ -9,6 +9,7 @@
 //! - Startup reload and integrity validation (schema, monotonic sequence numbers,
 //!   and SHA-256 hex digest formatting).
 
+use crate::json::{parse_json_checked, write_string as write_json_str, JsonValue};
 use crate::pal::{self, PalError};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -586,7 +587,7 @@ impl JournalRecord {
 
     /// Parse and validate a single JSONL record line.
     pub fn from_json_line(line_no: usize, line: &str) -> Result<Self, JournalError> {
-        let value = parse_json(line).map_err(|detail| JournalError::InvalidFormat {
+        let value = parse_journal_json(line).map_err(|detail| JournalError::InvalidFormat {
             line: line_no,
             detail,
         })?;
@@ -718,7 +719,7 @@ impl SlotManifestSnapshot {
 
     pub fn from_json_str(input: &str) -> Result<Self, JournalError> {
         let val =
-            parse_json(input).map_err(|detail| JournalError::InvalidFormat { line: 1, detail })?;
+            parse_journal_json(input).map_err(|detail| JournalError::InvalidFormat { line: 1, detail })?;
         let obj = val.as_object().ok_or_else(|| JournalError::InvalidFormat {
             line: 1,
             detail: "manifest must be a JSON object".to_string(),
@@ -1003,50 +1004,8 @@ impl AuditJournal {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal Self-Contained RFC 8259 JSON Codec (Zero External Crates)
+// Journal JSON schema helpers
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq)]
-enum JsonValue {
-    Null,
-    Bool(bool),
-    UInt(u64),
-    Int(i64),
-    String(String),
-    Array(Vec<JsonValue>),
-    Object(BTreeMap<String, JsonValue>),
-}
-
-impl JsonValue {
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            JsonValue::String(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    fn as_u64(&self) -> Option<u64> {
-        match self {
-            JsonValue::UInt(u) => Some(*u),
-            JsonValue::Int(i) if *i >= 0 => Some(*i as u64),
-            _ => None,
-        }
-    }
-
-    fn as_array(&self) -> Option<&[JsonValue]> {
-        match self {
-            JsonValue::Array(arr) => Some(arr.as_slice()),
-            _ => None,
-        }
-    }
-
-    fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
-        match self {
-            JsonValue::Object(map) => Some(map),
-            _ => None,
-        }
-    }
-}
 
 fn req_str<'a>(
     obj: &'a BTreeMap<String, JsonValue>,
@@ -1063,7 +1022,7 @@ fn req_str<'a>(
 
 fn req_u64(obj: &BTreeMap<String, JsonValue>, key: &str, line: usize) -> Result<u64, JournalError> {
     obj.get(key)
-        .and_then(JsonValue::as_u64)
+        .and_then(journal_u64)
         .ok_or_else(|| JournalError::InvalidFormat {
             line,
             detail: format!("missing or non-u64 field '{key}'"),
@@ -1077,8 +1036,7 @@ fn opt_u64(
 ) -> Result<Option<u64>, JournalError> {
     match obj.get(key) {
         None | Some(JsonValue::Null) => Ok(None),
-        Some(v) => v
-            .as_u64()
+        Some(v) => journal_u64(v)
             .map(Some)
             .ok_or_else(|| JournalError::InvalidFormat {
                 line,
@@ -1149,281 +1107,50 @@ fn req_usize(
     })
 }
 
-fn write_json_str(s: &str, out: &mut String) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
+fn parse_journal_json(input: &str) -> Result<JsonValue, String> {
+    parse_json_checked(input, 64, |value| match value.as_number() {
+        Some(n) if n.parse::<i64>().is_err() && value.as_u64().is_none() => {
+            Err("expected a signed or unsigned integer")
         }
-    }
-    out.push('"');
+        _ => Ok(()),
+    })
 }
 
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
+// Journal records use signed/unsigned integer tokens; signed zero is nonnegative.
+fn journal_u64(value: &JsonValue) -> Option<u64> {
+    if value.as_number()? == "-0" { Some(0) } else { value.as_u64() }
 }
-
-fn parse_json(input: &str) -> Result<JsonValue, String> {
-    let mut parser = JsonParser {
-        bytes: input.as_bytes(),
-        pos: 0,
-    };
-    let val = parser.parse_value(0)?;
-    parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return Err(format!("trailing bytes at offset {}", parser.pos));
-    }
-    Ok(val)
-}
-
-impl<'a> JsonParser<'a> {
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn skip_ws(&mut self) {
-        while let Some(b) = self.peek() {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn expect_byte(&mut self, expected: u8) -> Result<(), String> {
-        match self.peek() {
-            Some(b) if b == expected => {
-                self.pos += 1;
-                Ok(())
-            }
-            Some(b) => Err(format!(
-                "expected '{}' at offset {}, found '{}'",
-                expected as char, self.pos, b as char
-            )),
-            None => Err(format!(
-                "unexpected EOF while expecting '{}'",
-                expected as char
-            )),
-        }
-    }
-
-    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
-        if depth > 64 {
-            return Err("JSON nesting depth exceeded".to_string());
-        }
-        self.skip_ws();
-        match self.peek() {
-            Some(b'{') => self.parse_object(depth + 1),
-            Some(b'[') => self.parse_array(depth + 1),
-            Some(b'"') => self.parse_string().map(JsonValue::String),
-            Some(b't') => self.parse_literal(b"true", JsonValue::Bool(true)),
-            Some(b'f') => self.parse_literal(b"false", JsonValue::Bool(false)),
-            Some(b'n') => self.parse_literal(b"null", JsonValue::Null),
-            Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            Some(b) => Err(format!(
-                "unexpected byte '{}' at offset {}",
-                b as char, self.pos
-            )),
-            None => Err("unexpected EOF".to_string()),
-        }
-    }
-
-    fn parse_literal(&mut self, lit: &[u8], val: JsonValue) -> Result<JsonValue, String> {
-        if self.bytes[self.pos..].starts_with(lit) {
-            self.pos += lit.len();
-            Ok(val)
-        } else {
-            Err(format!("invalid literal at offset {}", self.pos))
-        }
-    }
-
-    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, String> {
-        self.expect_byte(b'{')?;
-        self.skip_ws();
-        let mut map = BTreeMap::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonValue::Object(map));
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string()?;
-            self.skip_ws();
-            self.expect_byte(b':')?;
-            let val = self.parse_value(depth)?;
-            map.insert(key, val);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Object(map));
-                }
-                _ => {
-                    return Err(format!("expected ',' or '}}' at offset {}", self.pos));
-                }
-            }
-        }
-    }
-
-    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
-        self.expect_byte(b'[')?;
-        self.skip_ws();
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonValue::Array(items));
-        }
-        loop {
-            let val = self.parse_value(depth)?;
-            items.push(val);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Array(items));
-                }
-                _ => {
-                    return Err(format!("expected ',' or ']' at offset {}", self.pos));
-                }
-            }
-        }
-    }
-
-    fn parse_number(&mut self) -> Result<JsonValue, String> {
-        let start = self.pos;
-        let negative = if self.peek() == Some(b'-') {
-            self.pos += 1;
-            true
-        } else {
-            false
-        };
-        let digits_start = self.pos;
-        while let Some(b'0'..=b'9') = self.peek() {
-            self.pos += 1;
-        }
-        if self.pos == digits_start {
-            return Err(format!("invalid number at offset {start}"));
-        }
-        let raw = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| "invalid UTF-8 in number".to_string())?;
-        if negative {
-            raw.parse::<i64>()
-                .map(JsonValue::Int)
-                .map_err(|e| format!("invalid signed integer '{raw}': {e}"))
-        } else {
-            raw.parse::<u64>()
-                .map(JsonValue::UInt)
-                .map_err(|e| format!("invalid unsigned integer '{raw}': {e}"))
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        self.expect_byte(b'"')?;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            match b {
-                b'"' => {
-                    self.pos += 1;
-                    return Ok(out);
-                }
-                b'\\' => {
-                    self.pos += 1;
-                    let esc = self
-                        .peek()
-                        .ok_or_else(|| "unterminated escape sequence".to_string())?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\x08'),
-                        b'f' => out.push('\x0c'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let code = self.parse_hex4()?;
-                            if (0xD800..=0xDBFF).contains(&code) {
-                                // UTF-16 surrogate pair
-                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                    return Err("missing low surrogate in \\u escape".to_string());
-                                }
-                                self.pos += 2;
-                                let low = self.parse_hex4()?;
-                                if !(0xDC00..=0xDFFF).contains(&low) {
-                                    return Err("invalid low surrogate in \\u escape".to_string());
-                                }
-                                let cp = 0x10000
-                                    + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                                let ch = char::from_u32(cp)
-                                    .ok_or_else(|| "invalid Unicode scalar".to_string())?;
-                                out.push(ch);
-                            } else {
-                                let ch = char::from_u32(code as u32)
-                                    .ok_or_else(|| "invalid Unicode scalar".to_string())?;
-                                out.push(ch);
-                            }
-                        }
-                        other => {
-                            return Err(format!("unknown escape '\\{}'", other as char));
-                        }
-                    }
-                }
-                c if c < 0x20 => {
-                    return Err(format!("unescaped control byte 0x{c:02x} in string"));
-                }
-                _ => {
-                    // Decode full UTF-8 character safely from remaining slice
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                        .map_err(|_| "invalid UTF-8 in string".to_string())?;
-                    let ch = rest
-                        .chars()
-                        .next()
-                        .ok_or_else(|| "unexpected EOF in string".to_string())?;
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
-                }
-            }
-        }
-        Err("unterminated JSON string".to_string())
-    }
-
-    fn parse_hex4(&mut self) -> Result<u16, String> {
-        if self.pos + 4 > self.bytes.len() {
-            return Err("truncated \\uXXXX escape".to_string());
-        }
-        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-            .map_err(|_| "invalid UTF-8 in \\u escape".to_string())?;
-        self.pos += 4;
-        u16::from_str_radix(hex, 16).map_err(|_| format!("invalid hex escape '\\u{hex}'"))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Unit Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn journal_rejects_leading_zero_in_records_and_snapshots() {
+        let record = r#"{"seq":01,"timestamp_ms":0,"kind":"SlotRegistered","slot_id":"slot.test"}"#;
+        assert!(matches!(JournalRecord::from_json_line(4, record), Err(JournalError::InvalidFormat { line: 4, .. })));
+        let snapshot = |time| format!(r#"{{"updated_at_ms":{time},"target":"test","slots":[]}}"#);
+        assert_eq!(SlotManifestSnapshot::from_json_str(&snapshot("1")).unwrap().updated_at_ms, 1);
+        for invalid in ["01", "1.0", "1e0"] {
+            assert!(SlotManifestSnapshot::from_json_str(&snapshot(invalid)).is_err());
+        }
+    }
+
+    #[test]
+    fn consolidation_characterizes_journal_json_integer_fields() {
+        use super::*;
+        let parse = |seq| {
+            JournalRecord::from_json_line(
+                4,
+                &format!(r#"{{"seq":{seq},"timestamp_ms":0,"kind":"SlotRegistered","slot_id":"\uD83D\uDE00"}}"#),
+            )
+        };
+        assert_eq!(parse("18446744073709551615").unwrap().seq, u64::MAX);
+        for invalid in ["1.0", "1e0", "-1", "18446744073709551616"] {
+            assert!(matches!(parse(invalid), Err(JournalError::InvalidFormat { line: 4, .. })), "{invalid}");
+        }
+        assert_eq!(parse("-0").unwrap().seq, 0);
+        assert_eq!(parse("1").unwrap().event, JournalEvent::SlotRegistered { slot_id: "😀".into() });
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 

@@ -6,7 +6,7 @@
 //! ```
 //! and parses the structured JSON envelope returned on stdout.
 
-use crate::agent::json::JsonValue;
+use crate::json::JsonValue;
 use crate::agent::proc_util;
 use crate::agent::{
     AgentBackend, AgentError, BackendCapabilities, BackendHealth, BackendKind, SynthesisRequest,

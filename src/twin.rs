@@ -15,6 +15,7 @@
 //! - Runtime recovery classifies signal deaths and exit101 as crashes, not ordinary errors.
 //! - Host permissions must protect the installed supervisor; this is not a same-UID sandbox.
 
+use crate::json::{parse_json_checked, write_string as write_json_str, JsonValue};
 use crate::journal::{
     append_sync_file, is_valid_sha256_hex, now_unix_ms, open_append, open_regular, random_hex,
     sha256_hex, FileLock, PrivateDir, NONBLOCK,
@@ -40,6 +41,11 @@ pub const ENV_TWIN_STATE: &str = "KERVEX_TWIN_STATE";
 
 /// Read a supplied path in the supervisor or supervised CLI. An empty argument
 /// is not omission, and must not turn into a path relative to the current directory.
+/// The nonempty Unicode Twin-state environment setting, if present.
+pub fn twin_state_env() -> Option<String> {
+    std::env::var(ENV_TWIN_STATE).ok().filter(|s| !s.is_empty())
+}
+
 pub fn next_cli_path<'a>(args: &'a [String], index: &mut usize, flag: &str) -> Result<&'a str, String> {
     *index += 1;
     match args.get(*index).map(String::as_str) {
@@ -2015,7 +2021,12 @@ fn load_twin_state(state_dir: &Path) -> Result<TwinCoreState, TwinError> {
 }
 
 fn parse_twin_state(input: &str) -> Result<TwinCoreState, TwinError> {
-    let val = parse_json(input).map_err(TwinError::StateCorrupt)?;
+    let val = parse_json_checked(input, 32, |value| match value {
+        JsonValue::Array(_) => Err("Twin state does not support arrays"),
+        JsonValue::Number(_) if value.as_u64().is_none() => Err("expected an unsigned integer"),
+        _ => Ok(()),
+    })
+    .map_err(TwinError::StateCorrupt)?;
     let obj = val
         .as_object()
         .ok_or_else(|| TwinError::StateCorrupt("state root must be JSON object".to_string()))?;
@@ -2075,7 +2086,7 @@ fn parse_opt_slot_record(
             }
             let committed_at_unix_ms = match obj.get("committed_at_unix_ms") {
                 None | Some(JsonValue::Null) => None,
-                Some(JsonValue::UInt(u)) => Some(*u),
+                Some(v) if v.as_u64().is_some() => v.as_u64(),
                 _ => {
                     return Err(TwinError::StateCorrupt(
                         "committed_at_unix_ms must be u64 or null".to_string(),
@@ -2095,56 +2106,6 @@ fn parse_opt_slot_record(
     }
 }
 
-fn write_json_str(s: &str, out: &mut String) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-#[derive(Debug, Clone)]
-enum JsonValue {
-    Null,
-    Bool,
-    UInt(u64),
-    String(String),
-    Object(BTreeMap<String, JsonValue>),
-}
-
-impl JsonValue {
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            JsonValue::String(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    fn as_u64(&self) -> Option<u64> {
-        match self {
-            JsonValue::UInt(u) => Some(*u),
-            _ => None,
-        }
-    }
-
-    fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
-        match self {
-            JsonValue::Object(m) => Some(m),
-            _ => None,
-        }
-    }
-}
-
 fn req_str<'a>(obj: &'a BTreeMap<String, JsonValue>, key: &str) -> Result<&'a str, TwinError> {
     obj.get(key)
         .and_then(JsonValue::as_str)
@@ -2157,160 +2118,6 @@ fn req_u64(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<u64, TwinErro
         .ok_or_else(|| TwinError::StateCorrupt(format!("missing or non-u64 field '{key}'")))
 }
 
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-fn parse_json(input: &str) -> Result<JsonValue, String> {
-    let mut p = JsonParser {
-        bytes: input.as_bytes(),
-        pos: 0,
-    };
-    let v = p.parse_value(0)?;
-    p.skip_ws();
-    if p.pos != p.bytes.len() {
-        return Err("trailing characters".to_string());
-    }
-    Ok(v)
-}
-
-impl<'a> JsonParser<'a> {
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn skip_ws(&mut self) {
-        while let Some(b) = self.peek() {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
-        if depth > 32 {
-            return Err("max depth exceeded".to_string());
-        }
-        self.skip_ws();
-        match self.peek() {
-            Some(b'{') => self.parse_object(depth + 1),
-            Some(b'"') => self.parse_string().map(JsonValue::String),
-            Some(b't') if self.bytes[self.pos..].starts_with(b"true") => {
-                self.pos += 4;
-                Ok(JsonValue::Bool)
-            }
-            Some(b'f') if self.bytes[self.pos..].starts_with(b"false") => {
-                self.pos += 5;
-                Ok(JsonValue::Bool)
-            }
-            Some(b'n') if self.bytes[self.pos..].starts_with(b"null") => {
-                self.pos += 4;
-                Ok(JsonValue::Null)
-            }
-            Some(b'0'..=b'9') => self.parse_u64(),
-            _ => Err(format!("unexpected token at offset {}", self.pos)),
-        }
-    }
-
-    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, String> {
-        self.pos += 1; // '{'
-        self.skip_ws();
-        let mut map = BTreeMap::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonValue::Object(map));
-        }
-        loop {
-            self.skip_ws();
-            if self.peek() != Some(b'"') {
-                return Err("expected string key".to_string());
-            }
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err("expected ':'".to_string());
-            }
-            self.pos += 1;
-            let val = self.parse_value(depth)?;
-            map.insert(key, val);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Object(map));
-                }
-                _ => return Err("expected ',' or '}'".to_string()),
-            }
-        }
-    }
-
-    fn parse_u64(&mut self) -> Result<JsonValue, String> {
-        let start = self.pos;
-        while let Some(b'0'..=b'9') = self.peek() {
-            self.pos += 1;
-        }
-        let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "bad utf8")?;
-        s.parse::<u64>()
-            .map(JsonValue::UInt)
-            .map_err(|e| format!("invalid u64 '{s}': {e}"))
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        self.pos += 1; // '"'
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            match b {
-                b'"' => {
-                    self.pos += 1;
-                    return Ok(out);
-                }
-                b'\\' => {
-                    self.pos += 1;
-                    let esc = self.peek().ok_or_else(|| "eof in escape".to_string())?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\x08'),
-                        b'f' => out.push('\x0c'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            if self.pos + 4 > self.bytes.len() {
-                                return Err("truncated \\u".to_string());
-                            }
-                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                                .map_err(|_| "bad utf8")?;
-                            self.pos += 4;
-                            let cp = u32::from_str_radix(hex, 16).map_err(|_| "bad hex")?;
-                            if let Some(ch) = char::from_u32(cp) {
-                                out.push(ch);
-                            }
-                        }
-                        _ => return Err("unknown escape".to_string()),
-                    }
-                }
-                c if c < 0x20 => return Err("unescaped control".to_string()),
-                _ => {
-                    let rest =
-                        std::str::from_utf8(&self.bytes[self.pos..]).map_err(|_| "invalid utf8")?;
-                    let ch = rest.chars().next().ok_or("eof")?;
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
-                }
-            }
-        }
-        Err("unterminated string".to_string())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2318,6 +2125,18 @@ mod tests {
     use std::sync::atomic::AtomicU64;
 
     static HANDOFF_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn twin_state_checks_json_syntax_and_keeps_unsigned_schema() {
+        let state = |promotions, event| format!(r#"{{"active_slot":"A","total_promotions":{promotions},"total_rollbacks":0,"last_event":"{event}"}}"#);
+        assert_eq!(parse_twin_state(&state("1", r"A\uD83D\uDE00B")).unwrap().last_event, "A😀B");
+        for n in ["01", "1.0", "1e0", "-1", "[]"] {
+            assert!(parse_twin_state(&state(n, "event")).is_err(), "{n}");
+        }
+        for escape in [r"\uD83D", r"\uDE00", r"\uD83D\u0041", r"\u+041"] {
+            assert!(parse_twin_state(&state("1", escape)).is_err(), "{escape}");
+        }
+    }
 
     #[test]
     fn launch_attribution_distinguishes_loader_errors_and_ready_io() {

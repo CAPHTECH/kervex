@@ -1716,7 +1716,7 @@ impl SpecKind {
         let text = std::str::from_utf8(bytes).map_err(|_| invalid("expected UTF-8 TOML"))?;
         let mut refs = Vec::new();
         let mut modules = BTreeMap::<usize, (Option<String>, Option<PathBuf>)>::new();
-        let string = |value| crate::regression::decode_toml_string(value).map_err(invalid);
+        let string = |value| crate::toml::decode_toml_string(value).map_err(invalid);
         let file_ref = |value| {
             let reference = string(value)?;
             if reference.is_empty() {
@@ -1724,7 +1724,7 @@ impl SpecKind {
             }
             Ok(path.parent().unwrap_or(Path::new("")).join(reference))
         };
-        for entry in crate::regression::toml_assignments(text).map_err(invalid)? {
+        for entry in crate::toml::toml_assignments(text).map_err(invalid)? {
             let parts = entry.path.iter().map(String::as_str).collect::<Vec<_>>();
             if let (Link, ["modules", field @ ("name" | "path")], Some(element)) =
                 (self, parts.as_slice(), entry.array_element)
@@ -1784,7 +1784,7 @@ impl SpecKind {
                         Policy => "mukoz.policy/1",
                         Binary => unreachable!(),
                     };
-                    if crate::regression::decode_toml_string(entry.value).map_err(invalid)?
+                    if crate::toml::decode_toml_string(entry.value).map_err(invalid)?
                         != expected
                     {
                         return Err(invalid("unrecognized schema"));

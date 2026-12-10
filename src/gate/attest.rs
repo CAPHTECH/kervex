@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::pal::proc::{proc_run, ProcSpec};
 
-use super::json::{parse_json, JsonValue};
+use crate::json::{parse_json, JsonValue, GATE_DEPTH};
 use super::{
     parse_check_admission, require_envelope_version, sha256_matches, Admission, GateError,
     ScopeInfo,
@@ -181,7 +181,7 @@ pub fn verify_attestation(
     let signed_text = std::str::from_utf8(&signed_bytes).map_err(|e| {
         GateError::AttestationFailed(format!("signed check payload is not valid UTF-8: {e}"))
     })?;
-    let parsed = parse_json(signed_text).map_err(|e| {
+    let parsed = parse_json(signed_text, GATE_DEPTH).map_err(|e| {
         GateError::AttestationFailed(format!("signed check payload is not valid JSON: {e}"))
     })?;
 

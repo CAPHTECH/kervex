@@ -3,9 +3,10 @@
 //! Cooperating writers serialize the read-modify-write on a stable sibling lock
 //! file and replace the suite atomically. Only regression values are edited.
 
+use crate::toml::{is_key_byte, Scan, Scanner};
 use crate::journal::hex_encode;
 use crate::pal::{self, PalError};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -75,10 +76,6 @@ impl From<std::io::Error> for RegressionError {
     fn from(err: std::io::Error) -> Self {
         Self::Io(err.to_string())
     }
-}
-
-fn is_key_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
 }
 
 fn malformed(path: &Path, detail: &'static str) -> RegressionError {
@@ -225,6 +222,35 @@ struct Array {
 }
 
 impl Array {
+    fn scan(scan: &mut Scanner<'_>) -> Scan<Self> {
+        let open = scan.pos;
+        scan.require(b'[')?;
+        scan.trivia();
+        let mut token_end = open + 1;
+        let mut values = Vec::new();
+        let mut trailing_comma = false;
+        while scan.peek() != Some(b']') {
+            values.push(scan.string()?);
+            token_end = scan.pos;
+            scan.trivia();
+            trailing_comma = scan.eat(b',');
+            if !trailing_comma {
+                break;
+            }
+            token_end = scan.pos;
+            scan.trivia();
+        }
+        let close = scan.pos;
+        scan.require(b']')?;
+        Ok(Array {
+            open,
+            close,
+            token_end,
+            trailing_comma,
+            values,
+        })
+    }
+
     fn insert(&self, text: &mut String, literal: &str) {
         let inner = &text[self.open + 1..self.close];
         if let Some(line_break) = inner.rfind('\n') {
@@ -257,72 +283,6 @@ impl Array {
             text.insert_str(self.token_end, &format!("{separator}{literal}"));
         }
     }
-}
-
-// Narrow TOML layout scanner, not a general TOML parser. It understands paths,
-// regression arrays, and inline tables on the route to an array; balanced values
-// elsewhere are only skipped. Ambiguous regression layouts fail without writing.
-type Scan<T> = Result<T, &'static str>;
-
-/// Decoded assignment paths with the original value span. Unlike a line scan,
-/// this never treats text inside a value as a table header or a key.
-pub(crate) struct TomlAssignment<'a> {
-    pub path: Vec<String>,
-    pub array_element: Option<usize>,
-    pub value: &'a str,
-}
-
-pub(crate) fn toml_assignments(text: &str) -> Scan<Vec<TomlAssignment<'_>>> {
-    let mut scan = Scanner { text, pos: 0 };
-    let (mut table, mut array_element) = (Vec::new(), None);
-    let mut active_arrays: BTreeMap<Vec<String>, usize> = BTreeMap::new();
-    let mut keys = BTreeSet::new();
-    let mut entries = Vec::new();
-    loop {
-        scan.trivia();
-        if scan.peek().is_none() {
-            return Ok(entries);
-        }
-        if scan.eat(b'[') {
-            let array_table = scan.eat(b'[');
-            table = scan.key()?;
-            scan.require(b']')?;
-            if array_table {
-                scan.require(b']')?;
-                // A new element cannot inherit descendants of the previous element.
-                active_arrays.retain(|path, _| !path.starts_with(&table));
-                active_arrays.insert(table.clone(), scan.pos);
-            }
-            array_element = (1..=table.len())
-                .rev()
-                .find_map(|len| active_arrays.get(&table[..len]).copied());
-        } else {
-            let mut path = table.clone();
-            path.extend(scan.key()?);
-            if !keys.insert((array_element, path.clone())) {
-                return Err("duplicate key");
-            }
-            scan.require(b'=')?;
-            scan.horizontal();
-            let start = scan.pos;
-            scan.skip_value()?;
-            entries.push(TomlAssignment {
-                path,
-                array_element,
-                value: text[start..scan.pos].trim_end(),
-            });
-        }
-        scan.line_end()?;
-    }
-}
-
-pub(crate) fn decode_toml_string(text: &str) -> Scan<String> {
-    let mut scan = Scanner { text, pos: 0 };
-    let value = scan.string()?;
-    if scan.peek().is_some() {
-        return Err("trailing tokens after TOML string");
-    }
-    Ok(value)
 }
 
 impl Layout {
@@ -392,7 +352,7 @@ impl Layout {
                     if path.len() != 4 || var.array.is_some() {
                         return Err("duplicate or ambiguous regression values");
                     }
-                    var.array = Some(scan.array()?);
+                    var.array = Some(Array::scan(scan)?);
                     return Ok(());
                 }
             } else if path.len() <= 3 {
@@ -429,199 +389,6 @@ impl Layout {
 
 fn regression_prefix(path: &[String]) -> bool {
     path.first().is_some_and(|key| key == "generate") && path.get(1).is_none_or(|key| key == "vars")
-}
-
-struct Scanner<'a> {
-    text: &'a str,
-    pos: usize,
-}
-
-impl Scanner<'_> {
-    fn peek(&self) -> Option<u8> {
-        self.text.as_bytes().get(self.pos).copied()
-    }
-
-    fn eat(&mut self, byte: u8) -> bool {
-        if self.peek() != Some(byte) {
-            return false;
-        }
-        self.pos += 1;
-        true
-    }
-
-    fn require(&mut self, byte: u8) -> Scan<()> {
-        self.eat(byte).then_some(()).ok_or("unexpected TOML token")
-    }
-
-    fn horizontal(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t')) {
-            self.pos += 1;
-        }
-    }
-
-    fn comment(&mut self) {
-        if self.eat(b'#') {
-            while !matches!(self.peek(), None | Some(b'\n')) {
-                self.pos += 1;
-            }
-        }
-    }
-
-    fn trivia(&mut self) {
-        loop {
-            self.horizontal();
-            self.comment();
-            self.eat(b'\r');
-            if !self.eat(b'\n') {
-                break;
-            }
-        }
-    }
-
-    fn line_end(&mut self) -> Scan<()> {
-        self.horizontal();
-        self.comment();
-        self.eat(b'\r');
-        if self.peek().is_none() || self.eat(b'\n') {
-            Ok(())
-        } else {
-            Err("unexpected text after TOML statement")
-        }
-    }
-
-    fn key(&mut self) -> Scan<Vec<String>> {
-        let mut keys = Vec::new();
-        loop {
-            self.horizontal();
-            let key = if matches!(self.peek(), Some(b'\'' | b'"')) {
-                self.string()?
-            } else {
-                let start = self.pos;
-                while self.peek().is_some_and(is_key_byte) {
-                    self.pos += 1;
-                }
-                if self.pos == start {
-                    return Err("expected TOML key");
-                }
-                self.text[start..self.pos].into()
-            };
-            keys.push(key);
-            self.horizontal();
-            if !self.eat(b'.') {
-                return Ok(keys);
-            }
-        }
-    }
-
-    fn string(&mut self) -> Scan<String> {
-        let quote = self
-            .peek()
-            .filter(|q| matches!(q, b'\'' | b'"'))
-            .ok_or("expected TOML string")?;
-        self.pos += 1;
-        if self.text.as_bytes()[self.pos..].starts_with(&[quote, quote]) {
-            return Err("unsupported multiline TOML string");
-        }
-        let mut out = String::new();
-        while !self.eat(quote) {
-            let c = self.text[self.pos..]
-                .chars()
-                .next()
-                .ok_or("unterminated TOML string")?;
-            self.pos += c.len_utf8();
-            if c < ' ' && c != '\t' || c == '\u{7f}' {
-                return Err("control character in TOML string");
-            }
-            if c != '\\' || quote != b'"' {
-                out.push(c);
-                continue;
-            }
-            let escape = self.peek().ok_or("unterminated TOML escape")?;
-            self.pos += 1;
-            out.push(match escape {
-                b'"' => '"',
-                b'\\' => '\\',
-                b'b' => '\u{8}',
-                b't' => '\t',
-                b'n' => '\n',
-                b'f' => '\u{c}',
-                b'r' => '\r',
-                b'u' | b'U' => {
-                    let end = self.pos + if escape == b'u' { 4 } else { 8 };
-                    let hex = self
-                        .text
-                        .get(self.pos..end)
-                        .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
-                        .ok_or("invalid Unicode escape")?;
-                    self.pos = end;
-                    u32::from_str_radix(hex, 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                        .ok_or("invalid Unicode scalar")?
-                }
-                _ => return Err("invalid TOML escape"),
-            });
-        }
-        Ok(out)
-    }
-
-    fn array(&mut self) -> Scan<Array> {
-        let open = self.pos;
-        self.require(b'[')?;
-        self.trivia();
-        let mut token_end = open + 1;
-        let mut values = Vec::new();
-        let mut trailing_comma = false;
-        while self.peek() != Some(b']') {
-            values.push(self.string()?);
-            token_end = self.pos;
-            self.trivia();
-            trailing_comma = self.eat(b',');
-            if !trailing_comma {
-                break;
-            }
-            token_end = self.pos;
-            self.trivia();
-        }
-        let close = self.pos;
-        self.require(b']')?;
-        Ok(Array {
-            open,
-            close,
-            token_end,
-            trailing_comma,
-            values,
-        })
-    }
-
-    fn skip_value(&mut self) -> Scan<()> {
-        let start = self.pos;
-        let mut closing = Vec::new();
-        while let Some(byte) = self.peek() {
-            match byte {
-                b'\'' | b'"' => {
-                    self.string()?;
-                }
-                b'[' | b'{' => {
-                    closing.push(if byte == b'[' { b']' } else { b'}' });
-                    self.pos += 1;
-                }
-                b']' | b'}' if !closing.is_empty() => {
-                    if closing.pop() != Some(byte) {
-                        return Err("unbalanced TOML value");
-                    }
-                    self.pos += 1;
-                }
-                b'\n' | b'\r' | b',' | b'}' | b'#' if closing.is_empty() => break,
-                b'#' => self.comment(),
-                _ => self.pos += 1,
-            }
-        }
-        if self.pos == start || !closing.is_empty() {
-            return Err("missing or incomplete TOML value");
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]

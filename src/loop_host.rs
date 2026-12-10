@@ -14,6 +14,7 @@
 //!   automatically triggers `SelfRewritingLoop` under `mukoz` (`ACCEPT_WITHIN_SCOPE`),
 //!   promotes into `W^X` memory, and retries the dispatch.
 
+use crate::json::{extract_object, parse_json, JsonValue};
 use crate::agent::proc_util::decode_hex as decode_hex_bytes;
 use crate::agent::SynthesisRequest;
 use crate::audit::{BundleImportRequest, BundleImportVerify};
@@ -30,7 +31,7 @@ use crate::rewrite::{
     sanitize_untrusted_text, RewriteConfig, RewriteOutcome, SelfRewritingLoop,
 };
 use crate::slot::{DispatchError, GenerationId};
-use crate::twin::ENV_TWIN_STATE;
+use crate::twin::twin_state_env;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{BufRead, Read, Write};
@@ -346,8 +347,8 @@ pub enum LoopAction {
 /// **only** when a valid `KERVEX_ACTION` / JSON action object is recognized.
 /// Non-action JSON objects (such as raw JSON-RPC protocol frames) return `None`.
 pub fn try_parse_loop_action(raw: &str) -> Option<LoopAction> {
-    let json_slice = extract_action_json(raw)?;
-    let val = parse_json(json_slice).ok()?;
+    let json_slice = extract_object(raw, "KERVEX_ACTION:")?;
+    let val = parse_json(json_slice, 64).ok()?;
     interpret_action_value(&val)
 }
 
@@ -488,78 +489,6 @@ fn interpret_action_value(val: &JsonValue) -> Option<LoopAction> {
         }
         _ => None,
     }
-}
-
-fn extract_action_json(raw: &str) -> Option<&str> {
-    // 1. Explicit `KERVEX_ACTION:` marker (single-line or multi-line JSON object)
-    if let Some(marker_pos) = raw.find("KERVEX_ACTION:") {
-        let after = &raw[marker_pos + "KERVEX_ACTION:".len()..];
-        if let Some(obj) = extract_balanced_json_object(after) {
-            return Some(obj);
-        }
-    }
-
-    // 2. Fenced ```json ... ``` or ``` ... ``` block
-    let mut search = raw;
-    while let Some(fence_start) = search.find("```") {
-        let after_fence = &search[fence_start + 3..];
-        let Some(nl) = after_fence.find('\n') else {
-            break;
-        };
-        let lang = after_fence[..nl].trim().to_ascii_lowercase();
-        let body = &after_fence[nl + 1..];
-        let Some(fence_end) = body.find("```") else {
-            break;
-        };
-        let inner = body[..fence_end].trim();
-        if (lang.is_empty() || lang == "json") && inner.starts_with('{') {
-            if let Some(obj) = extract_balanced_json_object(inner) {
-                return Some(obj);
-            }
-        }
-        search = &body[fence_end + 3..];
-    }
-
-    // 3. Raw trimmed JSON object
-    let trimmed = raw.trim();
-    if trimmed.starts_with('{') {
-        return extract_balanced_json_object(trimmed);
-    }
-
-    None
-}
-
-fn extract_balanced_json_object(s: &str) -> Option<&str> {
-    let start = s.find('{')?;
-    let bytes = s.as_bytes();
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-
-    for (rel, &b) in bytes[start..].iter().enumerate() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-        } else {
-            match b {
-                b'"' => in_string = true,
-                b'{' => depth += 1,
-                b'}' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return Some(&s[start..=start + rel]);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    None
 }
 
 /// Configuration for [`AgentLoopHost`].
@@ -1900,9 +1829,7 @@ impl AgentLoopHost {
             std::env::current_dir().ok().filter(|cwd| cwd.join("Cargo.toml").is_file())
         })
             .ok_or("Core source directory not configured (pass --source-dir <dir> or run from the Kervex workspace root).")?;
-        let env_twin = std::env::var(ENV_TWIN_STATE)
-            .ok()
-            .filter(|s| !s.is_empty())
+        let env_twin = twin_state_env()
             .map(PathBuf::from);
         let supervised = env_twin.is_some();
         let twin = self.config.twin_state_dir.clone().or(env_twin)
@@ -2225,11 +2152,8 @@ fn parse_toml_top_level_string(content: &str, key: &str) -> Option<String> {
         if let Some(after_key) = line.strip_prefix(key) {
             let after_ws = after_key.trim_start();
             if let Some(after_eq) = after_ws.strip_prefix('=') {
-                let val = after_eq.trim();
-                if let Some(inner) = val.strip_prefix('"') {
-                    if let Some(end) = inner.find('"') {
-                        return Some(inner[..end].to_string());
-                    }
+                if let Some(value) = crate::toml::double_quoted_prefix(after_eq.trim()) {
+                    return Some(value.to_owned());
                 }
             }
         }
@@ -2254,7 +2178,7 @@ fn parse_first_input_var(contract_toml: &str) -> Option<String> {
                 if !name.is_empty()
                     && name
                         .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                        .all(crate::toml::is_key_byte)
                 {
                     return Some(name.to_string());
                 }
@@ -2262,230 +2186,6 @@ fn parse_first_input_var(contract_toml: &str) -> Option<String> {
         }
     }
     None
-}
-
-// ---------------------------------------------------------------------------
-// Independent JSON subset parser for LoopAction routing (not strict RFC 8259).
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-enum JsonValue {
-    Null,
-    Bool(bool),
-    Number,
-    String(String),
-    Array(Vec<JsonValue>),
-    Object(BTreeMap<String, JsonValue>),
-}
-
-impl JsonValue {
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            JsonValue::String(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    fn as_bool(&self) -> Option<bool> {
-        match self {
-            JsonValue::Bool(b) => Some(*b),
-            _ => None,
-        }
-    }
-
-    fn as_array(&self) -> Option<&[JsonValue]> {
-        match self {
-            JsonValue::Array(items) => Some(items.as_slice()),
-            _ => None,
-        }
-    }
-
-    fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
-        match self {
-            JsonValue::Object(m) => Some(m),
-            _ => None,
-        }
-    }
-}
-
-struct JsonParser<'a> {
-    input: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-fn parse_json(input: &str) -> Result<JsonValue, String> {
-    let mut p = JsonParser {
-        input,
-        bytes: input.as_bytes(),
-        pos: 0,
-    };
-    let v = p.parse_value(0)?;
-    p.skip_ws();
-    if p.pos != p.bytes.len() {
-        return Err("trailing characters".to_string());
-    }
-    Ok(v)
-}
-
-impl<'a> JsonParser<'a> {
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn skip_ws(&mut self) {
-        while let Some(b) = self.peek() {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
-        if depth > 64 {
-            return Err("max depth exceeded".to_string());
-        }
-        self.skip_ws();
-        match self.peek() {
-            Some(b'{') => self.parse_object(depth + 1),
-            Some(b'[') => self.parse_array(depth + 1),
-            Some(b'"') => self.parse_string().map(JsonValue::String),
-            Some(b't') if self.bytes[self.pos..].starts_with(b"true") => {
-                self.pos += 4;
-                Ok(JsonValue::Bool(true))
-            }
-            Some(b'f') if self.bytes[self.pos..].starts_with(b"false") => {
-                self.pos += 5;
-                Ok(JsonValue::Bool(false))
-            }
-            Some(b'n') if self.bytes[self.pos..].starts_with(b"null") => {
-                self.pos += 4;
-                Ok(JsonValue::Null)
-            }
-            Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            _ => Err("unexpected token".to_string()),
-        }
-    }
-
-    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, String> {
-        self.pos += 1; // '{'
-        self.skip_ws();
-        let mut map = BTreeMap::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonValue::Object(map));
-        }
-        loop {
-            self.skip_ws();
-            if self.peek() != Some(b'"') {
-                return Err("expected string key".to_string());
-            }
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err("expected ':'".to_string());
-            }
-            self.pos += 1;
-            let val = self.parse_value(depth)?;
-            map.insert(key, val);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Object(map));
-                }
-                _ => return Err("expected ',' or '}'".to_string()),
-            }
-        }
-    }
-
-    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
-        self.pos += 1; // '['
-        self.skip_ws();
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonValue::Array(items));
-        }
-        loop {
-            items.push(self.parse_value(depth)?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Array(items));
-                }
-                _ => return Err("expected ',' or ']'".to_string()),
-            }
-        }
-    }
-
-    fn parse_number(&mut self) -> Result<JsonValue, String> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        while let Some(b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') = self.peek() {
-            self.pos += 1;
-        }
-        if self.pos == start {
-            return Err("invalid number".to_string());
-        }
-        Ok(JsonValue::Number)
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        self.pos += 1; // '"'
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            match b {
-                b'"' => {
-                    self.pos += 1;
-                    return Ok(out);
-                }
-                b'\\' => {
-                    self.pos += 1;
-                    let esc = self.peek().ok_or_else(|| "eof in escape".to_string())?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\x08'),
-                        b'f' => out.push('\x0c'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            if self.pos + 4 > self.bytes.len() {
-                                return Err("truncated \\u".to_string());
-                            }
-                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                                .map_err(|_| "bad utf8")?;
-                            self.pos += 4;
-                            let cp = u32::from_str_radix(hex, 16).map_err(|_| "bad hex")?;
-                            if let Some(ch) = char::from_u32(cp) {
-                                out.push(ch);
-                            }
-                        }
-                        _ => return Err("unknown escape".to_string()),
-                    }
-                }
-                c if c < 0x20 => return Err("unescaped control".to_string()),
-                _ => {
-                    let ch = self.input[self.pos..].chars().next().ok_or("eof")?;
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
-                }
-            }
-        }
-        Err("unterminated string".to_string())
-    }
 }
 
 fn parse_linked_u64_input(input_bytes: &[u8]) -> Result<u64, String> {
@@ -2866,10 +2566,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn routing_rejects_non_json_numbers_and_lone_surrogates() {
+        for number in ["01", "-", "1e", "1e+", "1.", "1-2"] {
+            let raw = format!(r#"{{"action":"status","extra":{number}}}"#);
+            assert_eq!(try_parse_loop_action(&raw), None, "{number}");
+            assert!(matches!(parse_loop_action(&raw), LoopAction::Respond { .. }));
+        }
+        for escape in [r"\uD83D", r"\uDE00", r"\uD83D\u0041", r"\u+041"] {
+            let raw = format!(r#"{{"action":"respond","message":"{escape}"}}"#);
+            assert_eq!(try_parse_loop_action(&raw), None, "{escape}");
+        }
+        assert_eq!(
+            try_parse_loop_action(r#"{"action":"respond","message":"A\uD83D\uDE00B"}"#),
+            Some(LoopAction::Respond { message: "A😀B".into() }),
+        );
+    }
+
+    #[test]
+    fn consolidation_characterizes_loop_metadata_lookup() {
+        assert_eq!(parse_toml_top_level_string("# intro\nid = \"a#b\" # tail\n[inputs]", "id").as_deref(), Some("a#b"));
+        assert_eq!(parse_toml_top_level_string("[inputs]\nid = \"not top level\"", "id"), None);
+        assert_eq!(parse_first_input_var("[inputs]\n# skip\nbad.key = 1\nname_1 = 2").as_deref(), Some("name_1"));
+        assert_eq!(parse_first_input_var("[inputs] # not an exact header\nx = 1"), None);
+    }
+
+    #[test]
+    fn consolidation_characterizes_routing_json_and_envelope() {
+        for number in ["0", "-10", "1.25", "1e+3"] {
+            assert_eq!(
+                try_parse_loop_action(&format!(r#"{{"action":"status","extra":{number}}}"#)),
+                Some(LoopAction::Status),
+            );
+        }
+        assert_eq!(
+            try_parse_loop_action(
+                "```json\n{\"action\":\"status\"}\n```\nKERVEX_ACTION: {\"action\":\"respond\",\"message\":\"}\\\"日本語\"}",
+            ),
+            Some(LoopAction::Respond { message: "}\"日本語".into() }),
+        );
+    }
+
+    #[test]
     fn routing_json_long_strings_preserve_current_grammar() {
         for content in ["ascii", "日本語🙂"] {
             let text = content.repeat(32_000);
-            let parsed = parse_json(&format!("\"{text}\"")).unwrap();
+            let parsed = parse_json(&format!("\"{text}\""), 64).unwrap();
             assert_eq!(parsed.as_str(), Some(text.as_str()));
         }
         assert_eq!(parse_call_input("hex:").unwrap(), Vec::<u8>::new());

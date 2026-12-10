@@ -17,7 +17,7 @@
 //! protocol logic from process spawning so tests can exercise both real child
 //! stdio scripts and deterministic in-memory transports without network calls.
 
-use crate::agent::json::{self, JsonValue};
+use crate::json::{self, JsonValue};
 use crate::agent::proc_util;
 use crate::agent::{
     AgentBackend, AgentError, BackendCapabilities, BackendHealth, BackendKind, SynthesisRequest,
@@ -447,7 +447,7 @@ impl CodexAppServerBackend {
     ) -> Result<(), AgentError> {
         let msg = json::obj([
             ("jsonrpc", JsonValue::String("2.0".to_string())),
-            ("id", JsonValue::Int(id)),
+            ("id", JsonValue::Number(id.to_string())),
             ("method", JsonValue::String(method.to_string())),
             ("params", params),
         ]);
@@ -476,7 +476,7 @@ impl CodexAppServerBackend {
     ) -> Result<(), AgentError> {
         let msg = json::obj([
             ("jsonrpc", JsonValue::String("2.0".to_string())),
-            ("id", id.clone()),
+            ("id", reply_id(id.clone())),
             (
                 "result",
                 json::obj([(
@@ -539,7 +539,7 @@ impl CodexAppServerBackend {
                 "transcript size",
             )?;
             session.raw_lines.push(trimmed.to_string());
-            let parsed = json::parse(trimmed).map_err(|err| AgentError::Protocol {
+            let parsed = json::parse_json(trimmed, super::JSON_DEPTH).map_err(|err| AgentError::Protocol {
                 backend: BACKEND_ID.to_string(),
                 detail: format!("malformed JSON-RPC frame during {phase}: {err}"),
             })?;
@@ -949,6 +949,25 @@ fn check_size(size: usize, limit: usize, label: &str) -> Result<(), AgentError> 
         })
     } else {
         Ok(())
+    }
+}
+
+// Echo server request IDs with the same numeric spelling as before the shared
+// parser began preserving number lexemes for gate and journal consumers.
+fn reply_id(id: JsonValue) -> JsonValue {
+    match id {
+        JsonValue::Number(raw) => {
+            if let Ok(n) = raw.parse::<i64>() {
+                JsonValue::Number(n.to_string())
+            } else if let Some(n) = raw.parse::<f64>().ok().filter(|n| n.is_finite()) {
+                JsonValue::Number(n.to_string())
+            } else {
+                JsonValue::Null
+            }
+        }
+        JsonValue::Object(map) => JsonValue::Object(map.into_iter().map(|(k, v)| (k, reply_id(v))).collect()),
+        JsonValue::Array(items) => JsonValue::Array(items.into_iter().map(reply_id).collect()),
+        other => other,
     }
 }
 

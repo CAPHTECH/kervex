@@ -7,7 +7,7 @@
 //! Supports both structured JSON (`--output-format json`, default) and plain
 //! text (`--output-format text`) responses.
 
-use crate::agent::json::JsonValue;
+use crate::json::JsonValue;
 use crate::agent::proc_util;
 use crate::agent::{
     AgentBackend, AgentError, BackendCapabilities, BackendHealth, BackendKind, SynthesisRequest,

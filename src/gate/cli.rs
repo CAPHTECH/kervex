@@ -6,7 +6,7 @@ use crate::paths::{executable_on_path, executable_path, resolve_executable};
 
 use crate::pal::proc::{proc_run, ProcSpec};
 
-use super::json::{parse_json, JsonValue};
+use crate::json::{parse_json, JsonValue, GATE_DEPTH};
 use super::{
     parse_check_admission, require_envelope_version, DriverCheckOutput, DriverCheckRequest,
     GateError, MukozDriver,
@@ -174,7 +174,7 @@ impl CliMukozDriver {
             });
         }
 
-        let env = parse_json(trimmed).map_err(|e| {
+        let env = parse_json(trimmed, GATE_DEPTH).map_err(|e| {
             GateError::Protocol(format!(
                 "{op}: failed to parse mukoz JSON envelope: {e} (stderr={stderr})"
             ))

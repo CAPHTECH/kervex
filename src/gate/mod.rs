@@ -19,6 +19,7 @@ pub mod cli;
 pub use attest::{verify_attestation, AttestationReport, AttestationRequirement, AttestationScope};
 pub use cli::{CliMukozConfig, CliMukozDriver};
 
+use crate::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
@@ -29,7 +30,7 @@ use std::str::FromStr;
 
 use crate::journal::{is_valid_sha256_hex, normalize_sha256_hex, sha256_hex};
 use crate::pal::PalError;
-use crate::regression::{decode_toml_string, toml_assignments};
+use crate::toml::{decode_toml_string, inline_items, toml_assignments, unsigned_token};
 
 /// Admission verdict returned by `mukoz check`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -442,7 +443,7 @@ pub fn parse_suite_metadata(suite_path: &Path) -> Result<SuiteMetadata, GateErro
                             line_idx + 1
                         ))
                     })?;
-                    contract = Some(resolve_relative_path(base_dir, &s));
+                    contract = Some(crate::paths::resolve_relative_path(base_dir, &s));
                 }
                 "binding" => {
                     let s = parse_toml_string(val).map_err(|e| {
@@ -452,7 +453,7 @@ pub fn parse_suite_metadata(suite_path: &Path) -> Result<SuiteMetadata, GateErro
                             line_idx + 1
                         ))
                     })?;
-                    binding = Some(resolve_relative_path(base_dir, &s));
+                    binding = Some(crate::paths::resolve_relative_path(base_dir, &s));
                 }
                 "executors" => {
                     executors = parse_toml_string_array(val).map_err(|e| {
@@ -474,7 +475,7 @@ pub fn parse_suite_metadata(suite_path: &Path) -> Result<SuiteMetadata, GateErro
                             line_idx + 1
                         ))
                     })?;
-                    artifact_path = Some(resolve_relative_path(base_dir, &s));
+                    artifact_path = Some(crate::paths::resolve_relative_path(base_dir, &s));
                 }
                 "max_bytes" => {
                     max_bytes = Some(parse_toml_usize(val).map_err(|e| {
@@ -502,7 +503,7 @@ pub fn parse_suite_metadata(suite_path: &Path) -> Result<SuiteMetadata, GateErro
                             line_idx + 1
                         ))
                     })?;
-                    base = Some(resolve_relative_path(base_dir, &s));
+                    base = Some(crate::paths::resolve_relative_path(base_dir, &s));
                 }
                 "slot" => {
                     slot = Some(parse_toml_slot_inline_table(val).map_err(|e| {
@@ -604,7 +605,7 @@ fn parse_binding_link_and_entry(
                         line_idx + 1
                     ))
                 })?;
-                link_path = Some(normalize_lexical_path(&resolve_relative_path(
+                link_path = Some(normalize_lexical_path(&crate::paths::resolve_relative_path(
                     binding_dir,
                     &s,
                 )));
@@ -664,29 +665,13 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
 
 fn parse_toml_string_array(raw: &str) -> Result<Vec<String>, String> {
     let s = raw.trim();
-    let inner = s
-        .strip_prefix('[')
-        .and_then(|x| x.strip_suffix(']'))
+    let items = inline_items(s, '[', ']')
         .ok_or_else(|| format!("expected TOML array `[...]`, got `{s}`"))?;
     let mut out = Vec::new();
-    for part in inner.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
+    for part in items {
         out.push(parse_toml_string(part)?);
     }
     Ok(out)
-}
-
-fn resolve_relative_path(base_dir: Option<&Path>, raw: &str) -> PathBuf {
-    let p = PathBuf::from(raw);
-    if p.is_relative() {
-        if let Some(dir) = base_dir {
-            return dir.join(p);
-        }
-    }
-    p
 }
 
 fn parse_toml_string(raw: &str) -> Result<String, String> {
@@ -694,12 +679,9 @@ fn parse_toml_string(raw: &str) -> Result<String, String> {
 }
 
 fn parse_toml_usize(raw: &str) -> Result<usize, String> {
-    let cleaned: String = raw.trim().chars().filter(|&c| c != '_').collect();
-    if let Some(hex) = cleaned
-        .strip_prefix("0x")
-        .or_else(|| cleaned.strip_prefix("0X"))
-    {
-        usize::from_str_radix(hex, 16).map_err(|e| format!("invalid hex integer `{raw}`: {e}"))
+    let (cleaned, hex) = unsigned_token(raw);
+    if hex {
+        usize::from_str_radix(&cleaned, 16).map_err(|e| format!("invalid hex integer `{raw}`: {e}"))
     } else {
         cleaned
             .parse::<usize>()
@@ -709,20 +691,14 @@ fn parse_toml_usize(raw: &str) -> Result<usize, String> {
 
 fn parse_toml_slot_inline_table(raw: &str) -> Result<(usize, usize), String> {
     let s = raw.trim();
-    let inner = s
-        .strip_prefix('{')
-        .and_then(|x| x.strip_suffix('}'))
+    let items = inline_items(s, '{', '}')
         .ok_or_else(|| {
             format!("expected inline table `{{ offset = ..., len = ... }}`, got `{s}`")
         })?;
 
     let mut offset = None;
     let mut len = None;
-    for entry in inner.split(',') {
-        let entry = entry.trim();
-        if entry.is_empty() {
-            continue;
-        }
+    for entry in items {
         let (k, v) = entry
             .split_once('=')
             .ok_or_else(|| format!("expected `key = value` inside inline table, got `{entry}`"))?;
@@ -930,7 +906,7 @@ impl VerificationGate {
         let probe_json = self.driver.platform_probe(store)?;
         let qualify_json = self.driver.platform_qualify(isa, store)?;
 
-        let qval = json::parse_json(&qualify_json).map_err(|e| {
+        let qval = json::parse_json(&qualify_json, json::GATE_DEPTH).map_err(|e| {
             GateError::Protocol(format!("platform_qualify returned invalid JSON: {e}"))
         })?;
         let passed = qval
@@ -1191,7 +1167,7 @@ impl VerificationGate {
         profile: Option<&str>,
     ) -> Result<SfiReport, GateError> {
         let raw_json = self.driver.sfi_check(artifact, profile)?;
-        let parsed = json::parse_json(&raw_json)
+        let parsed = json::parse_json(&raw_json, json::GATE_DEPTH)
             .map_err(|e| GateError::Protocol(format!("sfi_check returned invalid JSON: {e}")))?;
         let allowed = parsed
             .get("allowed")
@@ -1228,7 +1204,7 @@ impl VerificationGate {
         let raw_json = self
             .driver
             .optimize(suite, seed_artifact, out_path, budget, store)?;
-        let parsed = json::parse_json(&raw_json)
+        let parsed = json::parse_json(&raw_json, json::GATE_DEPTH)
             .map_err(|e| GateError::Protocol(format!("optimize returned invalid JSON: {e}")))?;
 
         let seed_bytes = parsed.get("seed_bytes").and_then(json::JsonValue::as_u64);
@@ -1424,7 +1400,7 @@ fn parse_check_admission(data: &json::JsonValue) -> Result<Admission, GateError>
 
 /// Parse admission from serialized in-process check data.
 pub fn check_data_admission(data: &str) -> Result<Admission, GateError> {
-    let data = json::parse_json(data).map_err(|err| GateError::Protocol(err.to_string()))?;
+    let data = json::parse_json(data, json::GATE_DEPTH).map_err(|err| GateError::Protocol(err.to_string()))?;
     parse_check_admission(&data)
 }
 
@@ -1442,7 +1418,7 @@ fn require_envelope_version(envelope: &json::JsonValue) -> Result<(), GateError>
 }
 
 fn parse_gate_report(output: &DriverCheckOutput) -> Result<GateReport, GateError> {
-    let data = json::parse_json(&output.data_json)
+    let data = json::parse_json(&output.data_json, json::GATE_DEPTH)
         .map_err(|e| GateError::Protocol(format!("failed to parse check data JSON: {e}")))?;
 
     let run_id = data
@@ -1605,349 +1581,6 @@ fn str_vec_field(obj: &json::JsonValue, key: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-// ---------------------------------------------------------------------------
-// Compact self-contained RFC 8259 JSON parser/serializer (zero external deps)
-// ---------------------------------------------------------------------------
-
-pub(crate) mod json {
-    use std::collections::BTreeMap;
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(crate) enum JsonValue {
-        Null,
-        Bool(bool),
-        Number(String),
-        String(String),
-        Array(Vec<JsonValue>),
-        Object(BTreeMap<String, JsonValue>),
-    }
-
-    impl JsonValue {
-        pub(crate) fn get(&self, key: &str) -> Option<&JsonValue> {
-            match self {
-                JsonValue::Object(map) => map.get(key),
-                _ => None,
-            }
-        }
-
-        pub(crate) fn as_str(&self) -> Option<&str> {
-            match self {
-                JsonValue::String(s) => Some(s.as_str()),
-                _ => None,
-            }
-        }
-
-        pub(crate) fn as_bool(&self) -> Option<bool> {
-            match self {
-                JsonValue::Bool(b) => Some(*b),
-                _ => None,
-            }
-        }
-
-        pub(crate) fn as_u64(&self) -> Option<u64> {
-            match self {
-                JsonValue::Number(n) => n.parse::<u64>().ok(),
-                _ => None,
-            }
-        }
-
-        pub(crate) fn as_array(&self) -> Option<&[JsonValue]> {
-            match self {
-                JsonValue::Array(arr) => Some(arr.as_slice()),
-                _ => None,
-            }
-        }
-
-        pub(crate) fn to_json_string(&self) -> String {
-            let mut out = String::new();
-            self.write_json(&mut out);
-            out
-        }
-
-        fn write_json(&self, out: &mut String) {
-            match self {
-                JsonValue::Null => out.push_str("null"),
-                JsonValue::Bool(true) => out.push_str("true"),
-                JsonValue::Bool(false) => out.push_str("false"),
-                JsonValue::Number(n) => out.push_str(n),
-                JsonValue::String(s) => write_escaped_string(s, out),
-                JsonValue::Array(arr) => {
-                    out.push('[');
-                    for (i, item) in arr.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        item.write_json(out);
-                    }
-                    out.push(']');
-                }
-                JsonValue::Object(map) => {
-                    out.push('{');
-                    for (i, (k, v)) in map.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        write_escaped_string(k, out);
-                        out.push(':');
-                        v.write_json(out);
-                    }
-                    out.push('}');
-                }
-            }
-        }
-    }
-
-    fn write_escaped_string(s: &str, out: &mut String) {
-        out.push('"');
-        for ch in s.chars() {
-            match ch {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                '\x08' => out.push_str("\\b"),
-                '\x0c' => out.push_str("\\f"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                c if (c as u32) < 0x20 => {
-                    use std::fmt::Write;
-                    let _ = write!(out, "\\u{:04x}", c as u32);
-                }
-                c => out.push(c),
-            }
-        }
-        out.push('"');
-    }
-
-    pub(crate) fn parse_json(input: &str) -> Result<JsonValue, String> {
-        let mut parser = Parser {
-            bytes: input.as_bytes(),
-            pos: 0,
-        };
-        let val = parser.parse_value()?;
-        parser.skip_ws();
-        if parser.pos != parser.bytes.len() {
-            return Err(format!("trailing bytes at offset {}", parser.pos));
-        }
-        Ok(val)
-    }
-
-    struct Parser<'a> {
-        bytes: &'a [u8],
-        pos: usize,
-    }
-
-    impl<'a> Parser<'a> {
-        fn skip_ws(&mut self) {
-            while self.pos < self.bytes.len() {
-                match self.bytes[self.pos] {
-                    b' ' | b'\t' | b'\n' | b'\r' => self.pos += 1,
-                    _ => break,
-                }
-            }
-        }
-
-        fn peek(&self) -> Option<u8> {
-            self.bytes.get(self.pos).copied()
-        }
-
-        fn parse_value(&mut self) -> Result<JsonValue, String> {
-            self.skip_ws();
-            let b = self
-                .peek()
-                .ok_or_else(|| "unexpected end of JSON".to_string())?;
-            match b {
-                b'n' => self.parse_literal(b"null", JsonValue::Null),
-                b't' => self.parse_literal(b"true", JsonValue::Bool(true)),
-                b'f' => self.parse_literal(b"false", JsonValue::Bool(false)),
-                b'"' => self.parse_string().map(JsonValue::String),
-                b'[' => self.parse_array(),
-                b'{' => self.parse_object(),
-                b'-' | b'0'..=b'9' => self.parse_number(),
-                other => Err(format!(
-                    "unexpected byte 0x{other:02x} at offset {}",
-                    self.pos
-                )),
-            }
-        }
-
-        fn parse_literal(&mut self, lit: &[u8], val: JsonValue) -> Result<JsonValue, String> {
-            if self.bytes[self.pos..].starts_with(lit) {
-                self.pos += lit.len();
-                Ok(val)
-            } else {
-                Err(format!("invalid literal at offset {}", self.pos))
-            }
-        }
-
-        fn parse_string(&mut self) -> Result<String, String> {
-            if self.peek() != Some(b'"') {
-                return Err(format!("expected '\"' at offset {}", self.pos));
-            }
-            self.pos += 1;
-            let mut out = String::new();
-            while self.pos < self.bytes.len() {
-                let b = self.bytes[self.pos];
-                if b == b'"' {
-                    self.pos += 1;
-                    return Ok(out);
-                }
-                if b == b'\\' {
-                    self.pos += 1;
-                    let esc = self
-                        .peek()
-                        .ok_or_else(|| "unterminated string escape".to_string())?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\x08'),
-                        b'f' => out.push('\x0c'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let code = self.parse_hex4()?;
-                            if (0xD800..=0xDBFF).contains(&code) {
-                                if !self.bytes[self.pos..].starts_with(b"\\u") {
-                                    return Err("missing low surrogate".to_string());
-                                }
-                                self.pos += 2;
-                                let low = self.parse_hex4()?;
-                                if !(0xDC00..=0xDFFF).contains(&low) {
-                                    return Err("invalid low surrogate".to_string());
-                                }
-                                let cp = 0x10000
-                                    + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                                let ch = char::from_u32(cp)
-                                    .ok_or_else(|| "invalid unicode scalar".to_string())?;
-                                out.push(ch);
-                            } else {
-                                let ch = char::from_u32(code as u32)
-                                    .ok_or_else(|| "invalid unicode scalar".to_string())?;
-                                out.push(ch);
-                            }
-                        }
-                        _ => return Err(format!("invalid escape '\\{}'", esc as char)),
-                    }
-                } else if b < 0x20 {
-                    return Err(format!("unescaped control char at offset {}", self.pos));
-                } else {
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                        .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
-                    let ch = rest.chars().next().unwrap();
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
-                }
-            }
-            Err("unterminated JSON string".to_string())
-        }
-
-        fn parse_hex4(&mut self) -> Result<u16, String> {
-            if self.pos + 4 > self.bytes.len() {
-                return Err("truncated \\uXXXX escape".to_string());
-            }
-            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                .map_err(|_| "invalid hex escape".to_string())?;
-            let val = u16::from_str_radix(hex, 16).map_err(|_| format!("invalid hex `{hex}`"))?;
-            self.pos += 4;
-            Ok(val)
-        }
-
-        fn parse_number(&mut self) -> Result<JsonValue, String> {
-            let start = self.pos;
-            if self.peek() == Some(b'-') {
-                self.pos += 1;
-            }
-            match self.peek() {
-                Some(b'0') => self.pos += 1,
-                Some(b'1'..=b'9') => {
-                    while matches!(self.peek(), Some(b'0'..=b'9')) {
-                        self.pos += 1;
-                    }
-                }
-                _ => return Err(format!("invalid number at offset {start}")),
-            }
-            if self.peek() == Some(b'.') {
-                self.pos += 1;
-                if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                    return Err(format!("invalid fraction at offset {}", self.pos));
-                }
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-            }
-            if matches!(self.peek(), Some(b'e' | b'E')) {
-                self.pos += 1;
-                if matches!(self.peek(), Some(b'+' | b'-')) {
-                    self.pos += 1;
-                }
-                if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                    return Err(format!("invalid exponent at offset {}", self.pos));
-                }
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-            }
-            let num = std::str::from_utf8(&self.bytes[start..self.pos])
-                .map_err(|_| "invalid number UTF-8".to_string())?;
-            Ok(JsonValue::Number(num.to_string()))
-        }
-
-        fn parse_array(&mut self) -> Result<JsonValue, String> {
-            self.pos += 1; // '['
-            let mut items = Vec::new();
-            self.skip_ws();
-            if self.peek() == Some(b']') {
-                self.pos += 1;
-                return Ok(JsonValue::Array(items));
-            }
-            loop {
-                items.push(self.parse_value()?);
-                self.skip_ws();
-                match self.peek() {
-                    Some(b',') => self.pos += 1,
-                    Some(b']') => {
-                        self.pos += 1;
-                        return Ok(JsonValue::Array(items));
-                    }
-                    _ => return Err(format!("expected ',' or ']' at offset {}", self.pos)),
-                }
-            }
-        }
-
-        fn parse_object(&mut self) -> Result<JsonValue, String> {
-            self.pos += 1; // '{'
-            let mut map = BTreeMap::new();
-            self.skip_ws();
-            if self.peek() == Some(b'}') {
-                self.pos += 1;
-                return Ok(JsonValue::Object(map));
-            }
-            loop {
-                self.skip_ws();
-                let key = self.parse_string()?;
-                self.skip_ws();
-                if self.peek() != Some(b':') {
-                    return Err(format!("expected ':' at offset {}", self.pos));
-                }
-                self.pos += 1;
-                let val = self.parse_value()?;
-                map.insert(key, val);
-                self.skip_ws();
-                match self.peek() {
-                    Some(b',') => self.pos += 1,
-                    Some(b'}') => {
-                        self.pos += 1;
-                        return Ok(JsonValue::Object(map));
-                    }
-                    _ => return Err(format!("expected ',' or '}}' at offset {}", self.pos)),
-                }
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2285,7 +1918,7 @@ mod tests {
             AttestationRequirement::new(&sig_path, &allowed_signers, "owner@kervex", &check_json);
 
         // Valid signature + matching digest & target succeeds.
-        let parsed = json::parse_json(&envelope).unwrap();
+        let parsed = json::parse_json(&envelope, json::GATE_DEPTH).unwrap();
         let scope = parsed
             .get("data")
             .unwrap()

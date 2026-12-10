@@ -43,7 +43,7 @@ use kervex::paths::{
 use kervex::rewrite::{RewriteConfig, RewriteError, RewriteOutcome, SelfRewritingLoop};
 use kervex::slot::{DispatchError, GenerationId};
 use kervex::twin::{
-    next_cli_path, TwinSupervisor, ENV_TWIN_GENERATION, ENV_TWIN_READY_FILE, ENV_TWIN_SLOT, ENV_TWIN_STATE,
+    next_cli_path, TwinSupervisor, ENV_TWIN_GENERATION, ENV_TWIN_READY_FILE, ENV_TWIN_SLOT, twin_state_env,
     ENV_TWIN_TOKEN, TWIN_HANDOFF_EXIT_CODE,
 };
 use kervex::upgrade::{CoreUpgrader, UpgradeConfig};
@@ -73,8 +73,7 @@ fn main() -> ExitCode {
     if args.len() > 1
         && matches!(first, "status" | "twin-status" | "backends" | "self-test" | "-V" | "--version" | "-h" | "--help" | "help")
     {
-        eprintln!("Error: '{first}' takes no arguments");
-        return ExitCode::from(2);
+        return argument_error(format_args!("Error: '{first}' takes no arguments"));
     }
 
     let code = match first {
@@ -123,15 +122,34 @@ fn main() -> ExitCode {
         }
         other if other.starts_with('-') => cmd_start(&args),
         other => {
-            eprintln!("Unknown subcommand: '{other}'\n");
+            let code = argument_error(format_args!("Unknown subcommand: '{other}'\n"));
             print_usage();
-            ExitCode::from(2)
+            code
         }
     };
     if code == ExitCode::SUCCESS {
         signal_twin_ready_if_supervised();
     }
     code
+}
+
+fn argument_error(message: std::fmt::Arguments<'_>) -> ExitCode {
+    eprintln!("{message}");
+    ExitCode::from(2)
+}
+
+fn init_cli_core(
+    state_dir: &Path,
+    backend: Box<dyn kervex::agent::AgentBackend>,
+    cleanup_journal: bool,
+) -> Result<TrustedCore, ExitCode> {
+    TrustedCore::with_backend(state_dir, backend).map_err(|err| {
+        let code = argument_error(format_args!("[FAIL] TrustedCore init failed: {err}"));
+        if cleanup_journal {
+            let _ = std::fs::remove_dir_all(state_dir);
+        }
+        code
+    })
 }
 
 fn print_usage() {
@@ -197,8 +215,7 @@ fn make_cli_driver(mukoz_bin: Option<&Path>) -> CliMukozDriver {
 
 fn admit_cli_gate(mukoz_bin: Option<&Path>) -> Result<VerificationGate, ExitCode> {
     make_cli_driver(mukoz_bin).admit().map(VerificationGate::with_cli).map_err(|err| {
-        eprintln!("Error: {err}");
-        ExitCode::from(2)
+        argument_error(format_args!("Error: {err}"))
     })
 }
 
@@ -357,24 +374,15 @@ fn cmd_qualify(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "--isa" => match next_arg(args, &mut i, "--isa") {
                 Ok(v) => isa = v.to_string(),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--store" => match next_cli_path(args, &mut i, "--store") {
                 Ok(v) => store = PathBuf::from(v),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--mukoz" => match next_cli_path(args, &mut i, "--mukoz") {
                 Ok(v) => mukoz_bin = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "-h" | "--help" => {
                 println!(
@@ -383,16 +391,14 @@ fn cmd_qualify(args: &[String]) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("Unknown option for qualify: '{other}'");
-                return ExitCode::from(2);
+                return argument_error(format_args!("Unknown option for qualify: '{other}'"));
             }
         }
         i += 1;
     }
 
     if !matches!(isa.as_str(), "aarch64" | "x86_64") {
-        eprintln!("Error: --isa must be aarch64 or x86_64");
-        return ExitCode::from(2);
+        return argument_error(format_args!("Error: --isa must be aarch64 or x86_64"));
     }
     if !admit_paths(&[], &[], &[&store]) { return ExitCode::from(2); }
     let Ok(gate) = admit_cli_gate(mukoz_bin.as_deref()) else { return ExitCode::from(2); };
@@ -432,67 +438,40 @@ fn cmd_gate_check(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "--suite" => match next_cli_path(args, &mut i, "--suite") {
                 Ok(v) => suite = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--artifact" => match next_cli_path(args, &mut i, "--artifact") {
                 Ok(v) => artifact = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--store" => match next_cli_path(args, &mut i, "--store") {
                 Ok(v) => store = PathBuf::from(v),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--mukoz" => match next_cli_path(args, &mut i, "--mukoz") {
                 Ok(v) => mukoz_bin = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--policy" => match next_cli_path(args, &mut i, "--policy") {
                 Ok(v) => policy = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--fail-fast" => fail_fast = true,
             "--attest-sig" => match next_cli_path(args, &mut i, "--attest-sig") {
                 Ok(v) => attest_sig = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--allowed-signers" => match next_cli_path(args, &mut i, "--allowed-signers") {
                 Ok(v) => allowed_signers = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--signer" => match next_arg(args, &mut i, "--signer") {
                 Ok(v) => signer = Some(v.to_string()),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--signed-json" => match next_cli_path(args, &mut i, "--signed-json") {
                 Ok(v) => signed_json = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "-h" | "--help" => {
                 println!(
@@ -501,29 +480,23 @@ fn cmd_gate_check(args: &[String]) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("Unknown option for gate-check: '{other}'");
-                return ExitCode::from(2);
+                return argument_error(format_args!("Unknown option for gate-check: '{other}'"));
             }
         }
         i += 1;
     }
 
     let Some(suite_path) = suite else {
-        eprintln!("Error: --suite <suite.toml> is required");
-        return ExitCode::from(2);
+        return argument_error(format_args!("Error: --suite <suite.toml> is required"));
     };
 
     let attestation = match build_attestation(attest_sig, allowed_signers, signer, signed_json) {
         Ok(att) => att,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return ExitCode::from(2);
-        }
+        Err(e) => return argument_error(format_args!("Error: {e}")),
     };
 
     if fail_fast && attestation.is_some() {
-        eprintln!("Error: attestation options cannot be used with diagnostic-only --fail-fast");
-        return ExitCode::from(2);
+        return argument_error(format_args!("Error: attestation options cannot be used with diagnostic-only --fail-fast"));
     }
     let mut req = GateRequest::new(suite_path, store).fail_fast(fail_fast);
     if let Some(art) = artifact {
@@ -585,73 +558,43 @@ fn cmd_promote(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "--slot" => match next_arg(args, &mut i, "--slot") {
                 Ok(v) => slot_id = Some(v.to_string()),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--suite" => match next_cli_path(args, &mut i, "--suite") {
                 Ok(v) => suite = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--artifact" => match next_cli_path(args, &mut i, "--artifact") {
                 Ok(v) => artifact = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--store" => match next_cli_path(args, &mut i, "--store") {
                 Ok(v) => store = PathBuf::from(v),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--journal" => match next_cli_path(args, &mut i, "--journal") {
                 Ok(v) => journal_dir = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--mukoz" => match next_cli_path(args, &mut i, "--mukoz") {
                 Ok(v) => mukoz_bin = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--attest-sig" => match next_cli_path(args, &mut i, "--attest-sig") {
                 Ok(v) => attest_sig = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--allowed-signers" => match next_cli_path(args, &mut i, "--allowed-signers") {
                 Ok(v) => allowed_signers = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--signer" => match next_arg(args, &mut i, "--signer") {
                 Ok(v) => signer = Some(v.to_string()),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--signed-json" => match next_cli_path(args, &mut i, "--signed-json") {
                 Ok(v) => signed_json = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "-h" | "--help" => {
                 println!(
@@ -660,32 +603,25 @@ fn cmd_promote(args: &[String]) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("Unknown option for promote: '{other}'");
-                return ExitCode::from(2);
+                return argument_error(format_args!("Unknown option for promote: '{other}'"));
             }
         }
         i += 1;
     }
 
     let Some(slot_id) = slot_id else {
-        eprintln!("Error: --slot <id> is required");
-        return ExitCode::from(2);
+        return argument_error(format_args!("Error: --slot <id> is required"));
     };
     let Some(suite_path) = suite else {
-        eprintln!("Error: --suite <suite.toml> is required");
-        return ExitCode::from(2);
+        return argument_error(format_args!("Error: --suite <suite.toml> is required"));
     };
     let Some(artifact_path) = artifact else {
-        eprintln!("Error: --artifact <file> is required");
-        return ExitCode::from(2);
+        return argument_error(format_args!("Error: --artifact <file> is required"));
     };
 
     let attestation = match build_attestation(attest_sig, allowed_signers, signer, signed_json) {
         Ok(att) => att,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return ExitCode::from(2);
-        }
+        Err(e) => return argument_error(format_args!("Error: {e}")),
     };
 
     let (state_dir, cleanup_temp) = match journal_dir {
@@ -814,101 +750,61 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "--slot" => match next_arg(args, &mut i, "--slot") {
                 Ok(v) => slot_id = Some(v.to_string()),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--suite" => match next_cli_path(args, &mut i, "--suite") {
                 Ok(v) => suite = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--contract" => match next_cli_path(args, &mut i, "--contract") {
                 Ok(v) => contract = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--binding" => match next_cli_path(args, &mut i, "--binding") {
                 Ok(v) => binding = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--backend" => match next_backend(args, &mut i) {
                 Ok(v) => backend = v,
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--store" => match next_cli_path(args, &mut i, "--store") {
                 Ok(v) => store = PathBuf::from(v),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--journal" => match next_cli_path(args, &mut i, "--journal") {
                 Ok(v) => journal_dir = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--work-dir" => match next_cli_path(args, &mut i, "--work-dir") {
                 Ok(v) => work_dir = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--mukoz" => match next_cli_path(args, &mut i, "--mukoz") {
                 Ok(v) => mukoz_bin = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--max-iters" => match next_arg(args, &mut i, "--max-iters") {
                 Ok(v) => match v.parse::<usize>() {
                     Ok(n) if n > 0 => max_iters = n,
                     _ => {
-                        eprintln!("Error: --max-iters must be a positive integer");
-                        return ExitCode::from(2);
+                        return argument_error(format_args!("Error: --max-iters must be a positive integer"));
                     }
                 },
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--optimize" => enable_optimize = true,
             "--module" => match next_arg(args, &mut i, "--module") {
                 Ok(v) => module_name = Some(v.to_string()),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--policy" => match next_cli_path(args, &mut i, "--policy") {
                 Ok(v) => policy = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--prompt" => match next_arg(args, &mut i, "--prompt") {
                 Ok(v) => prompt = v.to_string(),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "-h" | "--help" => {
                 println!(
@@ -917,38 +813,32 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("Unknown option for rewrite: '{other}'");
-                return ExitCode::from(2);
+                return argument_error(format_args!("Unknown option for rewrite: '{other}'"));
             }
         }
         i += 1;
     }
 
     let Some(slot_id) = slot_id else {
-        eprintln!("Error: --slot <id> is required");
-        return ExitCode::from(2);
+        return argument_error(format_args!("Error: --slot <id> is required"));
     };
     let Some(suite_path) = suite else {
-        eprintln!("Error: --suite <suite.toml> is required");
-        return ExitCode::from(2);
+        return argument_error(format_args!("Error: --suite <suite.toml> is required"));
     };
 
     if slot_id.trim().is_empty()
         || module_name.as_deref().is_some_and(|name| name.trim().is_empty())
     {
-        eprintln!("Error: --slot and any supplied --module must not be empty");
-        return ExitCode::from(2);
+        return argument_error(format_args!("Error: --slot and any supplied --module must not be empty"));
     }
     for (option, path) in [("--contract", contract.as_deref()), ("--binding", binding.as_deref())] {
         if path.is_some_and(|path| !path.is_file()) {
-            eprintln!("Error: {option} must name a file");
-            return ExitCode::from(2);
+            return argument_error(format_args!("Error: {option} must name a file"));
         }
     }
     if let Some(name) = module_name.as_deref() {
         if enable_optimize {
-            eprintln!("Error: --optimize is unavailable in --module mode");
-            return ExitCode::from(2);
+            return argument_error(format_args!("Error: --optimize is unavailable in --module mode"));
         }
         let module = (|| {
             let meta = parse_suite_metadata(&suite_path).map_err(|err| err.to_string())?;
@@ -957,8 +847,7 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
             require_link_module(&manifest, name.trim())
         })();
         if let Err(err) = module {
-            eprintln!("Error: {err}");
-            return ExitCode::from(2);
+            return argument_error(format_args!("Error: {err}"));
         }
     }
 
@@ -987,22 +876,15 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
     let Ok(gate) = admit_cli_gate(mukoz_bin.as_deref()) else { return ExitCode::from(2); };
     let agent = match BackendRegistry::new().create_by_name(&backend) {
         Ok(agent) => agent,
-        Err(err) => { eprintln!("Error: {err}"); return ExitCode::from(2); }
+        Err(err) => { return argument_error(format_args!("Error: {err}")); }
     };
     let health = agent.probe();
     if !health.available {
-        eprintln!("Error: {}", health.detail);
-        return ExitCode::from(2);
+        return argument_error(format_args!("Error: {}", health.detail));
     }
-    let core = match TrustedCore::with_backend(&state_dir, agent) {
+    let core = match init_cli_core(&state_dir, agent, cleanup_journal) {
         Ok(c) => c,
-        Err(err) => {
-            eprintln!("[FAIL] TrustedCore init failed: {err}");
-            if cleanup_journal {
-                let _ = std::fs::remove_dir_all(&state_dir);
-            }
-            return ExitCode::from(2);
-        }
+        Err(code) => return code,
     };
     if let Err(err) = core.register_slot(&slot_id) {
         eprintln!("[FAIL] register_slot failed: {err}");
@@ -1151,10 +1033,7 @@ fn cmd_start(args: &[String]) -> ExitCode {
                         home_opt = Some(PathBuf::from(v));
                         forwarded.push(v.to_string());
                     }
-                    Err(e) => {
-                        eprintln!("Error: {e}");
-                        return ExitCode::from(2);
-                    }
+                    Err(e) => return argument_error(format_args!("Error: {e}")),
                 }
             }
             other => {
@@ -1164,8 +1043,7 @@ fn cmd_start(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let already_supervised = env::var(ENV_TWIN_STATE)
-        .ok()
+    let already_supervised = twin_state_env()
         .is_some_and(|s| !s.trim().is_empty());
 
     if !no_supervisor && !already_supervised {
@@ -1189,8 +1067,7 @@ fn cmd_start(args: &[String]) -> ExitCode {
             {
                 use std::os::unix::process::CommandExt;
                 let err = cmd.exec();
-                eprintln!("[FAIL] failed to exec {}: {err}", sup_bin.display());
-                return ExitCode::from(2);
+                return argument_error(format_args!("[FAIL] failed to exec {}: {err}", sup_bin.display()));
             }
             #[cfg(not(unix))]
             {
@@ -1200,8 +1077,7 @@ fn cmd_start(args: &[String]) -> ExitCode {
                         _ => ExitCode::FAILURE,
                     },
                     Err(err) => {
-                        eprintln!("[FAIL] failed to spawn {}: {err}", sup_bin.display());
-                        ExitCode::from(2)
+                        argument_error(format_args!("[FAIL] failed to spawn {}: {err}", sup_bin.display()))
                     }
                 };
             }
@@ -1217,8 +1093,7 @@ fn cmd_start(args: &[String]) -> ExitCode {
 
 fn resolve_cli_seed(explicit: Option<&Path>, user: &Path, home_slots: &Path) -> Result<Option<PathBuf>, ExitCode> {
     resolve_seed_slots_dir(explicit, user, home_slots).map_err(|err| {
-        eprintln!("Error: {err}");
-        ExitCode::from(2)
+        argument_error(format_args!("Error: {err}"))
     })
 }
 
@@ -1237,31 +1112,19 @@ fn doctor_with_hooks(args: &[String], ready: impl FnOnce(), start_report: impl F
         match args[i].as_str() {
             "--home" => match next_cli_path(args, &mut i, "--home") {
                 Ok(v) => home_opt = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--slots-dir" => match next_cli_path(args, &mut i, "--slots-dir") {
                 Ok(v) => slots_opt = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--source-dir" => match next_cli_path(args, &mut i, "--source-dir") {
                 Ok(v) => source_opt = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--mukoz" => match next_cli_path(args, &mut i, "--mukoz") {
                 Ok(v) => mukoz_opt = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "-h" | "--help" => {
                 println!(
@@ -1270,8 +1133,7 @@ fn doctor_with_hooks(args: &[String], ready: impl FnOnce(), start_report: impl F
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("Unknown option for doctor: '{other}'");
-                return ExitCode::from(2);
+                return argument_error(format_args!("Unknown option for doctor: '{other}'"));
             }
         }
         i += 1;
@@ -1460,9 +1322,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut once: Option<String> = None;
     let mut evolve_timeout_ms: u64 = DEFAULT_EVOLVE_TURN_TIMEOUT_MS;
     let mut source_dir_opt: Option<PathBuf> = None;
-    let mut twin_state_dir: Option<PathBuf> = env::var(ENV_TWIN_STATE)
-        .ok()
-        .filter(|s| !s.is_empty())
+    let mut twin_state_dir: Option<PathBuf> = twin_state_env()
         .map(PathBuf::from);
 
     let mut i = 0;
@@ -1470,109 +1330,68 @@ fn cmd_run(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "--home" => match next_cli_path(args, &mut i, "--home") {
                 Ok(v) => home_opt = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--ephemeral" => ephemeral = true,
             "--slots-dir" => match next_cli_path(args, &mut i, "--slots-dir") {
                 Ok(v) => slots_dir_opt = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--user-slots-dir" => match next_cli_path(args, &mut i, "--user-slots-dir") {
                 Ok(v) => user_slots_opt = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--backend" => match next_backend(args, &mut i) {
                 Ok(v) => backend_opt = Some(v),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--store" => match next_cli_path(args, &mut i, "--store") {
                 Ok(v) => store_opt = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--journal" => match next_cli_path(args, &mut i, "--journal") {
                 Ok(v) => journal_dir = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--work-dir" => match next_cli_path(args, &mut i, "--work-dir") {
                 Ok(v) => work_dir = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--mukoz" => match next_cli_path(args, &mut i, "--mukoz") {
                 Ok(v) => mukoz_bin = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--max-iters" => match next_arg(args, &mut i, "--max-iters") {
                 Ok(v) => match v.parse::<usize>() {
                     Ok(n) if n > 0 => max_iters = n,
                     _ => {
-                        eprintln!("Error: --max-iters must be a positive integer");
-                        return ExitCode::from(2);
+                        return argument_error(format_args!("Error: --max-iters must be a positive integer"));
                     }
                 },
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--optimize" => enable_optimize = true,
             "--auto-load" => auto_load = true,
             "--once" => match next_arg(args, &mut i, "--once") {
                 Ok(v) => once = Some(v.to_string()),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--source-dir" => match next_cli_path(args, &mut i, "--source-dir") {
                 Ok(v) => source_dir_opt = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--twin-state" => match next_cli_path(args, &mut i, "--twin-state") {
                 Ok(v) => twin_state_dir = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--evolve-timeout-ms" => match next_arg(args, &mut i, "--evolve-timeout-ms") {
                 Ok(v) => match v.parse::<u64>() {
                     Ok(ms) if ms > 0 => evolve_timeout_ms = ms,
                     _ => {
-                        eprintln!("Error: --evolve-timeout-ms must be a positive integer");
-                        return ExitCode::from(2);
+                        return argument_error(format_args!("Error: --evolve-timeout-ms must be a positive integer"));
                     }
                 },
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "-h" | "--help" => {
                 println!(
@@ -1581,8 +1400,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("Unknown option for run: '{other}'");
-                return ExitCode::from(2);
+                return argument_error(format_args!("Unknown option for run: '{other}'"));
             }
         }
         i += 1;
@@ -1599,8 +1417,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     if !admit_paths(&[], &dirs, &[&paths.home, &store]) { return ExitCode::from(2); }
     if let Some(twin) = twin_state_dir.as_deref() {
         if let Err(err) = TwinSupervisor::open(twin) {
-            eprintln!("Error: {err}");
-            return ExitCode::from(2);
+            return argument_error(format_args!("Error: {err}"));
         }
     }
     let source_dir = detect_source_dir(source_dir_opt.as_deref());
@@ -1611,8 +1428,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let (driver, mukoz_available) = match driver.clone().admit() {
         Ok(admitted) => (admitted, true),
         Err(err) if explicit_verifier => {
-            eprintln!("Error: {err}");
-            return ExitCode::from(2);
+            return argument_error(format_args!("Error: {err}"));
         }
         Err(_) => (driver, false),
     };
@@ -1643,24 +1459,16 @@ fn cmd_run(args: &[String]) -> ExitCode {
 
     for target in [&work_path, &state_dir, &store] {
         if let Err(err) = kervex::paths::validate_outside_twin(target) {
-            eprintln!("[FAIL] {err}");
-            return ExitCode::from(2);
+            return argument_error(format_args!("[FAIL] {err}"));
         }
     }
     if let Err(err) = std::fs::create_dir_all(&work_path) {
-        eprintln!("[FAIL] could not create work_dir {}: {err}", work_path.display());
-        return ExitCode::from(2);
+        return argument_error(format_args!("[FAIL] could not create work_dir {}: {err}", work_path.display()));
     }
 
-    let core = match TrustedCore::with_backend(&state_dir, selected.backend) {
+    let core = match init_cli_core(&state_dir, selected.backend, cleanup_journal) {
         Ok(c) => c,
-        Err(err) => {
-            eprintln!("[FAIL] TrustedCore init failed: {err}");
-            if cleanup_journal {
-                let _ = std::fs::remove_dir_all(&state_dir);
-            }
-            return ExitCode::from(2);
-        }
+        Err(code) => return code,
     };
 
 
@@ -1772,97 +1580,58 @@ fn cmd_audit(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "--journal" => match next_cli_path(args, &mut i, "--journal") {
                 Ok(v) => journal_dir = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--twin-state" => match next_cli_path(args, &mut i, "--twin-state") {
                 Ok(v) => twin_state = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--replay-store" => match next_cli_path(args, &mut i, "--replay-store") {
                 Ok(v) => replay_store = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--counterexample" => match next_arg(args, &mut i, "--counterexample") {
                 Ok(v) => counterexamples.push(v.to_string()),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--artifact" => match next_cli_path(args, &mut i, "--artifact") {
                 Ok(v) => artifact = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--mukoz" => match next_cli_path(args, &mut i, "--mukoz") {
                 Ok(v) => mukoz_bin = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--attest-sig" => match next_cli_path(args, &mut i, "--attest-sig") {
                 Ok(v) => attest_sig = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--allowed-signers" => match next_cli_path(args, &mut i, "--allowed-signers") {
                 Ok(v) => allowed_signers = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--signer" => match next_arg(args, &mut i, "--signer") {
                 Ok(v) => signer = Some(v.to_string()),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--signed-json" => match next_cli_path(args, &mut i, "--signed-json") {
                 Ok(v) => signed_json = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--expected-digest" => match next_arg(args, &mut i, "--expected-digest") {
                 Ok(v) => expected_digest = Some(v.to_string()),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--expected-target" => match next_arg(args, &mut i, "--expected-target") {
                 Ok(v) => expected_target = Some(v.to_string()),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             flag if spec_flags.contains(&flag) => match next_arg(args, &mut i, flag) {
                 Ok(v) => {
                     let index = spec_flags.iter().position(|&opt| opt == flag).unwrap();
                     expected_specs[index] = Some(v);
                 }
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "-h" | "--help" => {
                 println!(
@@ -1871,44 +1640,35 @@ fn cmd_audit(args: &[String]) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("Unknown option for audit: '{other}'");
-                return ExitCode::from(2);
+                return argument_error(format_args!("Unknown option for audit: '{other}'"));
             }
         }
         i += 1;
     }
 
     let Some(journal_dir) = journal_dir else {
-        eprintln!("Error: --journal <dir> is required");
-        return ExitCode::from(2);
+        return argument_error(format_args!("Error: --journal <dir> is required"));
     };
 
     let attestation = match build_attestation(attest_sig, allowed_signers, signer, signed_json) {
         Ok(request) => request,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return ExitCode::from(2);
-        }
+        Err(e) => return argument_error(format_args!("Error: {e}")),
     };
     let mut attestation = if let Some(att_req) = attestation {
         let Some(exp_digest) = expected_digest.as_deref() else {
-            eprintln!("Error: --expected-digest <hex> is required with --attest-sig");
-            return ExitCode::from(2);
+            return argument_error(format_args!("Error: --expected-digest <hex> is required with --attest-sig"));
         };
         if !kervex::journal::is_valid_sha256_hex(exp_digest) {
-            eprintln!("Error: --expected-digest must be a lowercase SHA-256 hex digest");
-            return ExitCode::from(2);
+            return argument_error(format_args!("Error: --expected-digest must be a lowercase SHA-256 hex digest"));
         }
         if expected_target.as_deref().is_some_and(|target| target.trim().is_empty()) {
-            eprintln!("Error: --expected-target must not be blank");
-            return ExitCode::from(2);
+            return argument_error(format_args!("Error: --expected-target must not be blank"));
         }
         let [contract_digest, binding_digest, suite_digest] =
             expected_specs.map(Option::unwrap_or_default);
         for (flag, digest) in spec_flags.into_iter().zip([contract_digest, binding_digest, suite_digest]) {
             if !kervex::gate::sha256_matches(digest, digest) {
-                eprintln!("Error: {flag} <sha256> is required with --attest-sig");
-                return ExitCode::from(2);
+                return argument_error(format_args!("Error: {flag} <sha256> is required with --attest-sig"));
             }
         }
         let expected = kervex::gate::AttestationScope {
@@ -1921,31 +1681,26 @@ fn cmd_audit(args: &[String]) -> ExitCode {
         Some((att_req, expected))
     } else {
         if expected_digest.is_some() || expected_target.is_some() {
-            eprintln!("Error: --expected-digest and --expected-target require attestation options");
-            return ExitCode::from(2);
+            return argument_error(format_args!("Error: --expected-digest and --expected-target require attestation options"));
         }
         for (flag, digest) in spec_flags.into_iter().zip(expected_specs) {
             if digest.is_some() {
-                eprintln!("Error: {flag} requires attestation options");
-                return ExitCode::from(2);
+                return argument_error(format_args!("Error: {flag} requires attestation options"));
             }
         }
         None
     };
     let replay = if counterexamples.is_empty() {
         if replay_store.is_some() || artifact.is_some() || mukoz_bin.is_some() {
-            eprintln!("Error: --replay-store, --artifact and --mukoz require --counterexample");
-            return ExitCode::from(2);
+            return argument_error(format_args!("Error: --replay-store, --artifact and --mukoz require --counterexample"));
         }
         None
     } else {
         let Some(store) = replay_store else {
-            eprintln!("Error: --replay-store <dir> is required with --counterexample");
-            return ExitCode::from(2);
+            return argument_error(format_args!("Error: --replay-store <dir> is required with --counterexample"));
         };
         if counterexamples.iter().any(|id| id.trim().is_empty()) {
-            eprintln!("Error: --counterexample must not be blank");
-            return ExitCode::from(2);
+            return argument_error(format_args!("Error: --counterexample must not be blank"));
         }
         if !admit_paths(&[], &[&store], &[]) { return ExitCode::from(2); }
         let Ok(gate) = admit_cli_gate(mukoz_bin.as_deref()) else { return ExitCode::from(2); };
@@ -2038,38 +1793,23 @@ fn cmd_export_bundle(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "--slot" => match next_arg(args, &mut i, "--slot") {
                 Ok(v) => slot_id = Some(v.to_string()),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--suite" => match next_cli_path(args, &mut i, "--suite") {
                 Ok(v) => suite = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--artifact" => match next_cli_path(args, &mut i, "--artifact") {
                 Ok(v) => artifact = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--journal" => match next_cli_path(args, &mut i, "--journal") {
                 Ok(v) => journal_dir = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--out" => match next_cli_path(args, &mut i, "--out") {
                 Ok(v) => out_dir = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "-h" | "--help" => {
                 println!(
@@ -2078,8 +1818,7 @@ fn cmd_export_bundle(args: &[String]) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("Unknown option for export-bundle: '{other}'");
-                return ExitCode::from(2);
+                return argument_error(format_args!("Unknown option for export-bundle: '{other}'"));
             }
         }
         i += 1;
@@ -2088,10 +1827,9 @@ fn cmd_export_bundle(args: &[String]) -> ExitCode {
     let (Some(slot_id), Some(suite_path), Some(artifact_path), Some(journal_dir), Some(out_dir)) =
         (slot_id, suite, artifact, journal_dir, out_dir)
     else {
-        eprintln!(
+        return argument_error(format_args!(
             "Error: --slot, --suite, --artifact, --journal, and --out are all required"
-        );
-        return ExitCode::from(2);
+        ));
     };
 
     let req = BundleExportRequest {
@@ -2135,31 +1873,25 @@ fn cmd_verify_bundle(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "--bundle" => match next_cli_path(args, &mut i, "--bundle") {
                 Ok(v) => bundle_dir = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "-h" | "--help" => {
                 println!("USAGE: kervex verify-bundle --bundle <dir>");
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("Unknown option for verify-bundle: '{other}'");
-                return ExitCode::from(2);
+                return argument_error(format_args!("Unknown option for verify-bundle: '{other}'"));
             }
         }
         i += 1;
     }
 
     let Some(bundle_dir) = bundle_dir else {
-        eprintln!("Error: --bundle <dir> is required");
-        return ExitCode::from(2);
+        return argument_error(format_args!("Error: --bundle <dir> is required"));
     };
 
     if let Err(err) = kervex::audit::validate_bundle_inputs(&bundle_dir) {
-        eprintln!("Error: {err}");
-        return ExitCode::from(2);
+        return argument_error(format_args!("Error: {err}"));
     }
     signal_twin_ready_if_supervised();
     match verify_slot_bundle(&bundle_dir) {
@@ -2202,17 +1934,11 @@ fn cmd_import_bundle(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "--bundle" => match next_cli_path(args, &mut i, "--bundle") {
                 Ok(v) => bundle_dir = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--slots-dir" => match next_cli_path(args, &mut i, "--slots-dir") {
                 Ok(v) => slots_dir = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--home" | "--user-slots-dir" => {
                 let flag = args[i].as_str();
@@ -2224,34 +1950,22 @@ fn cmd_import_bundle(args: &[String]) -> ExitCode {
                             user_slots = Some(PathBuf::from(value));
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        return ExitCode::from(2);
-                    }
+                    Err(err) => return argument_error(format_args!("Error: {err}")),
                 }
             }
             "--name" => match next_cli_path(args, &mut i, "--name") {
                 Ok(v) => slot_dir_name = Some(v.to_string()),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--verify" => run_verify = true,
             "--overwrite" => overwrite = true,
             "--store" => match next_cli_path(args, &mut i, "--store") {
                 Ok(v) => store = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--mukoz" => match next_cli_path(args, &mut i, "--mukoz") {
                 Ok(v) => mukoz_bin = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "-h" | "--help" => {
                 println!(
@@ -2260,16 +1974,14 @@ fn cmd_import_bundle(args: &[String]) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("Unknown option for import-bundle: '{other}'");
-                return ExitCode::from(2);
+                return argument_error(format_args!("Unknown option for import-bundle: '{other}'"));
             }
         }
         i += 1;
     }
 
     let Some(bundle_dir) = bundle_dir else {
-        eprintln!("Error: --bundle <dir> is required");
-        return ExitCode::from(2);
+        return argument_error(format_args!("Error: --bundle <dir> is required"));
     };
     let paths = KervexPaths::from_home(resolve_home(home.as_deref()));
     let seed_opt = slots_dir;
@@ -2280,8 +1992,7 @@ fn cmd_import_bundle(args: &[String]) -> ExitCode {
     };
 
     if !run_verify && (store.is_some() || mukoz_bin.is_some()) {
-        eprintln!("Error: --store and --mukoz require --verify");
-        return ExitCode::from(2);
+        return argument_error(format_args!("Error: --store and --mukoz require --verify"));
     }
 
     let gate_holder = if run_verify {
@@ -2363,30 +2074,18 @@ fn cmd_run_linked(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "--link" => match next_cli_path(args, &mut i, "--link") {
                 Ok(v) => link_path = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--entry" => match next_arg(args, &mut i, "--entry") {
                 Ok(v) => entry = Some(v.to_string()),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--arg-u64" => match next_arg(args, &mut i, "--arg-u64") {
                 Ok(v) => match parse_u64_dec_or_hex(v) {
                     Ok(n) => arg_u64 = Some(n),
-                    Err(e) => {
-                        eprintln!("Error: {e}");
-                        return ExitCode::from(2);
-                    }
+                    Err(e) => return argument_error(format_args!("Error: {e}")),
                 },
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--module" => match next_arg(args, &mut i, "--module") {
                 Ok(v) => match v.split_once('=') {
@@ -2395,27 +2094,19 @@ fn cmd_run_linked(args: &[String]) -> ExitCode {
                             .push((name.trim().to_string(), PathBuf::from(file.trim())));
                     }
                     _ => {
-                        eprintln!("Error: --module expects <name>=<file>, got '{v}'");
-                        return ExitCode::from(2);
+                        return argument_error(format_args!("Error: --module expects <name>=<file>, got '{v}'"));
                     }
                 },
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--timeout-ms" => match next_arg(args, &mut i, "--timeout-ms") {
                 Ok(v) => match v.parse::<u64>() {
                     Ok(ms) if ms > 0 => timeout_ms = ms,
                     _ => {
-                        eprintln!("Error: --timeout-ms must be a positive integer");
-                        return ExitCode::from(2);
+                        return argument_error(format_args!("Error: --timeout-ms must be a positive integer"));
                     }
                 },
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "-h" | "--help" => {
                 println!(
@@ -2424,16 +2115,14 @@ fn cmd_run_linked(args: &[String]) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("Unknown option for run-linked: '{other}'");
-                return ExitCode::from(2);
+                return argument_error(format_args!("Unknown option for run-linked: '{other}'"));
             }
         }
         i += 1;
     }
 
     let (Some(link_path), Some(entry), Some(arg_u64)) = (link_path, entry, arg_u64) else {
-        eprintln!("Error: --link <link.toml>, --entry <module.symbol>, and --arg-u64 <n> are required");
-        return ExitCode::from(2);
+        return argument_error(format_args!("Error: --link <link.toml>, --entry <module.symbol>, and --arg-u64 <n> are required"));
     };
 
     let manifest = match parse_link_manifest(&link_path) {
@@ -2447,12 +2136,10 @@ fn cmd_run_linked(args: &[String]) -> ExitCode {
     let mut overrides = BTreeMap::new();
     for (name, path) in &module_override_paths {
         if let Err(err) = require_link_module(&manifest, name) {
-            eprintln!("Error: {err}");
-            return ExitCode::from(2);
+            return argument_error(format_args!("Error: {err}"));
         }
         if overrides.contains_key(name) {
-            eprintln!("Error: duplicate module override '{name}'");
-            return ExitCode::from(2);
+            return argument_error(format_args!("Error: duplicate module override '{name}'"));
         }
         match kervex::gate::read_regular_file(path) {
             Ok(bytes) => {
@@ -2511,9 +2198,7 @@ fn cmd_run_linked(args: &[String]) -> ExitCode {
 
 fn cmd_evolve_core(args: &[String]) -> ExitCode {
     let mut source_dir: Option<PathBuf> = None;
-    let mut twin_state: Option<PathBuf> = env::var(ENV_TWIN_STATE)
-        .ok()
-        .filter(|s| !s.is_empty())
+    let mut twin_state: Option<PathBuf> = twin_state_env()
         .map(PathBuf::from);
     let mut work_dir: Option<PathBuf> = None;
     let mut ledger_dir: Option<PathBuf> = None;
@@ -2530,58 +2215,36 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "--source-dir" => match next_cli_path(args, &mut i, "--source-dir") {
                 Ok(v) => source_dir = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--twin-state" => match next_cli_path(args, &mut i, "--twin-state") {
                 Ok(v) => twin_state = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--work-dir" => match next_cli_path(args, &mut i, "--work-dir") {
                 Ok(v) => work_dir = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--ledger" => match next_cli_path(args, &mut i, "--ledger") {
                 Ok(v) => ledger_dir = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--backend" => match next_backend(args, &mut i) {
                 Ok(v) => backend_name = v,
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--file" => match next_cli_path(args, &mut i, "--file") {
                 Ok(v) => focus_files.push(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--max-iters" => match next_arg(args, &mut i, "--max-iters") {
                 Ok(v) => match v.parse::<usize>() {
                     Ok(n) if n > 0 => max_iters = n,
                     _ => {
-                        eprintln!("Error: --max-iters must be a positive integer");
-                        return ExitCode::from(2);
+                        return argument_error(format_args!("Error: --max-iters must be a positive integer"));
                     }
                 },
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--debug-build" => build_release = false,
             "--skip-clippy" => skip_clippy = true,
@@ -2589,21 +2252,14 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
                 Ok(v) => match v.parse::<u64>() {
                     Ok(ms) if ms > 0 => evolve_timeout_ms = ms,
                     _ => {
-                        eprintln!("Error: --evolve-timeout-ms must be a positive integer");
-                        return ExitCode::from(2);
+                        return argument_error(format_args!("Error: --evolve-timeout-ms must be a positive integer"));
                     }
                 },
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--goal" => match next_arg(args, &mut i, "--goal") {
                 Ok(v) => goal = Some(v.to_string()),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "-h" | "--help" => {
                 println!(
@@ -2612,8 +2268,7 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("Unknown option for evolve-core: '{other}'");
-                return ExitCode::from(2);
+                return argument_error(format_args!("Unknown option for evolve-core: '{other}'"));
             }
         }
         i += 1;
@@ -2622,24 +2277,19 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
     let (Some(source_dir), Some(twin_state), Some(work_dir), Some(goal)) =
         (source_dir, twin_state, work_dir, goal)
     else {
-        eprintln!(
+        return argument_error(format_args!(
             "Error: --source-dir, --twin-state, --work-dir, and --goal are all required"
-        );
-        return ExitCode::from(2);
+        ));
     };
 
     let registry = BackendRegistry::new();
     let backend = match registry.create_by_name(&backend_name) {
         Ok(b) => b,
-        Err(err) => {
-            eprintln!("[FAIL] invalid backend '{backend_name}': {err}");
-            return ExitCode::from(2);
-        }
+        Err(err) => return argument_error(format_args!("[FAIL] invalid backend '{backend_name}': {err}")),
     };
     let health = backend.probe();
     if !health.available {
-        eprintln!("Error: {}", health.detail);
-        return ExitCode::from(2);
+        return argument_error(format_args!("Error: {}", health.detail));
     }
 
     let mut cfg = CoreEvolveConfig::new(source_dir, twin_state, work_dir, goal)
@@ -2698,66 +2348,39 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "--home" => match next_cli_path(args, &mut i, "--home") {
                 Ok(v) => home_opt = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--twin-state" => match next_cli_path(args, &mut i, "--twin-state") {
                 Ok(v) => twin_opt = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--ledger" => match next_cli_path(args, &mut i, "--ledger") {
                 Ok(v) => ledger_opt = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--work-dir" => match next_cli_path(args, &mut i, "--work-dir") {
                 Ok(v) => work_opt = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--new-bin" => match next_cli_path(args, &mut i, "--new-bin") {
                 Ok(v) => new_bin_opt = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--new-source" => match next_cli_path(args, &mut i, "--new-source") {
                 Ok(v) => new_source_opt = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--seed-slots" => match next_cli_path(args, &mut i, "--seed-slots") {
                 Ok(v) => seed_slots_opt = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--user-slots" => match next_cli_path(args, &mut i, "--user-slots") {
                 Ok(v) => user_slots_opt = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--backend" => match next_backend(args, &mut i) {
                 Ok(v) => backend_opt = Some(v),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--no-ai" => no_ai = true,
             "--dry-run" => dry_run = true,
@@ -2768,27 +2391,19 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
                 Ok(v) => match v.parse::<usize>() {
                     Ok(n) if n > 0 => max_iters = Some(n),
                     _ => {
-                        eprintln!("Error: --max-iters must be a positive integer");
-                        return ExitCode::from(2);
+                        return argument_error(format_args!("Error: --max-iters must be a positive integer"));
                     }
                 },
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--evolve-timeout-ms" => match next_arg(args, &mut i, "--evolve-timeout-ms") {
                 Ok(v) => match v.parse::<u64>() {
                     Ok(ms) if ms > 0 => timeout_ms = Some(ms),
                     _ => {
-                        eprintln!("Error: --evolve-timeout-ms must be a positive integer");
-                        return ExitCode::from(2);
+                        return argument_error(format_args!("Error: --evolve-timeout-ms must be a positive integer"));
                     }
                 },
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "-h" | "--help" => {
                 println!(
@@ -2797,8 +2412,7 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("Unknown option for upgrade: '{other}'");
-                return ExitCode::from(2);
+                return argument_error(format_args!("Unknown option for upgrade: '{other}'"));
             }
         }
         i += 1;
@@ -2806,8 +2420,7 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
 
     let ai_options = backend_opt.is_some() || max_iters.is_some() || timeout_ms.is_some();
     if ai_options && (no_ai || dry_run) {
-        eprintln!("Error: --backend, --max-iters and --evolve-timeout-ms require AI rebase (no --no-ai or --dry-run)");
-        return ExitCode::from(2);
+        return argument_error(format_args!("Error: --backend, --max-iters and --evolve-timeout-ms require AI rebase (no --no-ai or --dry-run)"));
     }
     let explicit_twin = twin_opt.is_some();
     let explicit_work = work_opt.is_some();
@@ -2820,8 +2433,7 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
     let seed_slots = seed_slots_opt;
     let user_slots = user_slots_opt.unwrap_or_else(|| paths.user_slots_dir.clone());
     let Some(new_source) = new_source_opt else {
-        eprintln!("Error: --new-source <dir> is required for every upgrade mode");
-        return ExitCode::from(2);
+        return argument_error(format_args!("Error: --new-source <dir> is required for every upgrade mode"));
     };
 
     let mut cfg = UpgradeConfig::new(twin_dir, ledger_dir, work_dir)
@@ -2919,17 +2531,11 @@ fn cmd_evolutions(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "--home" => match next_cli_path(args, &mut i, "--home") {
                 Ok(v) => home_opt = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--ledger" => match next_cli_path(args, &mut i, "--ledger") {
                 Ok(v) => ledger_opt = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "-h" | "--help" => {
                 println!(
@@ -2938,8 +2544,7 @@ fn cmd_evolutions(args: &[String]) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             other if other.starts_with('-') => {
-                eprintln!("Unknown option for evolutions: '{other}'");
-                return ExitCode::from(2);
+                return argument_error(format_args!("Unknown option for evolutions: '{other}'"));
             }
             other => positional.push(other.to_string()),
         }
@@ -2963,8 +2568,7 @@ fn cmd_evolutions(args: &[String]) -> ExitCode {
         1
     };
     if positional.len() > allowed {
-        eprintln!("Error: unexpected positional arguments for evolutions {action}");
-        return ExitCode::from(2);
+        return argument_error(format_args!("Error: unexpected positional arguments for evolutions {action}"));
     }
     match action {
         "list" => {
@@ -3004,8 +2608,7 @@ fn cmd_evolutions(args: &[String]) -> ExitCode {
         },
         "show" => {
             let Some(id) = positional.get(1) else {
-                eprintln!("Error: `evolutions show <id>` requires an entry ID");
-                return ExitCode::from(2);
+                return argument_error(format_args!("Error: `evolutions show <id>` requires an entry ID"));
             };
             match store.load_entry(id) {
                 Ok(e) => {
@@ -3042,8 +2645,7 @@ fn cmd_evolutions(args: &[String]) -> ExitCode {
         }
         "disable" | "enable" => {
             let Some(id) = positional.get(1) else {
-                eprintln!("Error: `evolutions {action} <id>` requires an entry ID");
-                return ExitCode::from(2);
+                return argument_error(format_args!("Error: `evolutions {action} <id>` requires an entry ID"));
             };
             let new_status = if action == "disable" {
                 EvolutionStatus::Disabled
@@ -3063,8 +2665,7 @@ fn cmd_evolutions(args: &[String]) -> ExitCode {
             }
         }
         other => {
-            eprintln!("Unknown action for evolutions: '{other}' (expected list|show|disable|enable)");
-            ExitCode::from(2)
+            argument_error(format_args!("Unknown action for evolutions: '{other}' (expected list|show|disable|enable)"))
         }
     }
 }
@@ -3080,24 +2681,15 @@ fn cmd_slots(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "--home" => match next_cli_path(args, &mut i, "--home") {
                 Ok(v) => home_opt = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--slots-dir" => match next_cli_path(args, &mut i, "--slots-dir") {
                 Ok(v) => slots_opt = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--user-slots-dir" => match next_cli_path(args, &mut i, "--user-slots-dir") {
                 Ok(v) => user_slots_opt = Some(PathBuf::from(v)),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    return ExitCode::from(2);
-                }
+                Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "-h" | "--help" => {
                 println!(
@@ -3106,8 +2698,7 @@ fn cmd_slots(args: &[String]) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             other if other.starts_with('-') => {
-                eprintln!("Unknown option for slots: '{other}'");
-                return ExitCode::from(2);
+                return argument_error(format_args!("Unknown option for slots: '{other}'"));
             }
             other => positional.push(other.to_string()),
         }
@@ -3123,16 +2714,14 @@ fn cmd_slots(args: &[String]) -> ExitCode {
     };
     let action = positional.first().map(String::as_str).unwrap_or("status");
     if positional.len() > 1 {
-        eprintln!("Error: unexpected positional arguments for slots {action}");
-        return ExitCode::from(2);
+        return argument_error(format_args!("Error: unexpected positional arguments for slots {action}"));
     }
 
     let apply_sync = match action {
         "status" => false,
         "sync" => true,
         other => {
-            eprintln!("Unknown action for slots: '{other}' (expected status|sync)");
-            return ExitCode::from(2);
+            return argument_error(format_args!("Unknown action for slots: '{other}' (expected status|sync)"));
         }
     };
     if !admit_paths(&[], &[], &[&paths.home, &user_dir]) { return ExitCode::from(2); }
@@ -3201,7 +2790,7 @@ fn cmd_slots(args: &[String]) -> ExitCode {
 fn cmd_twin_status() {
     let slot = env::var(ENV_TWIN_SLOT).ok().filter(|s| !s.is_empty());
     let generation = env::var(ENV_TWIN_GENERATION).ok().filter(|s| !s.is_empty());
-    let state = env::var(ENV_TWIN_STATE).ok().filter(|s| !s.is_empty());
+    let state = twin_state_env();
 
     match (slot, generation, state) {
         (Some(s), g, st) => {

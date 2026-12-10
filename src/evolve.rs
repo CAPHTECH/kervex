@@ -17,6 +17,7 @@
 //!    `TwinSupervisor::stage_candidate` (running `<candidate> self-test` +
 //!    optional `ssh-keygen` attestation).
 
+use crate::json::{extract_object, parse_json, JsonValue, write_string as write_json_str};
 use crate::agent::{AgentBackend, AgentError, SynthesisRequest, SynthesisResponse};
 use crate::journal::{open_regular, PrivateDir};
 use crate::ledger::{
@@ -47,6 +48,8 @@ const FORBIDDEN_EXACT_PATHS: &[&str] = &[
     "src/twin.rs",
     "src/evolve.rs",
     "src/journal.rs",
+    "src/json.rs",
+    "src/toml.rs",
     "src/lib.rs",
     "src/paths.rs",
     "Cargo.toml",
@@ -58,6 +61,33 @@ const FORBIDDEN_EXACT_PATHS: &[&str] = &[
 
 #[cfg(test)]
 mod environment_tests {
+    #[test]
+    fn core_patch_uses_strict_json_grammar() {
+        use super::try_parse_core_patch as parse;
+        let patch = |extra, summary| format!(r#"KERVEX_CORE_PATCH: {{"summary":"{summary}","extra":{extra},"edits":[{{"path":"src/example.rs","find":"old","replace":"new"}}]}}"#);
+        assert_eq!(parse(&patch("1.0e2", r"A\uD83D\uDE00B")).unwrap().unwrap().summary, "A😀B");
+        for extra in ["01", "1e", "1.", "1-2"] {
+            assert!(parse(&patch(extra, "summary")).is_err(), "{extra}");
+        }
+        for escape in [r"\uD83D", r"\uDE00", r"\uD83D\u0041", r"\u+041"] {
+            assert!(parse(&patch("1", escape)).is_err(), "{escape}");
+        }
+    }
+
+    #[test]
+    fn consolidation_characterizes_cargo_declarations() {
+        use super::require_package_version_declaration as admit;
+        assert!(admit("[\"package\"] # comment\n'Version' = 0\n'version' = '1.0.0'\nkeywords = ['a#b', \"a\\\"b\"]").is_ok());
+        for manifest in [
+            "hint = '''\n[package]\nversion = '1'\n'''",
+            "[package]\nversion.workspace = true",
+            "[package]\nversion = '1'\nversion = '2'",
+            "[package]\nversion = '1'\n[dependencies",
+        ] {
+            assert!(admit(manifest).is_err(), "{manifest}");
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -348,10 +378,10 @@ pub struct CorePatch {
 /// Attempt to parse a structured `KERVEX_CORE_PATCH` from `raw`, returning `None`
 /// if no patch JSON object is present (e.g. raw JSON-RPC protocol frames).
 pub fn try_parse_core_patch(raw: &str) -> Result<Option<CorePatch>, EvolveError> {
-    let Some(json_slice) = extract_patch_json(raw) else {
+    let Some(json_slice) = extract_object(raw, "KERVEX_CORE_PATCH:") else {
         return Ok(None);
     };
-    let val = match parse_json(json_slice) {
+    let val = match parse_json(json_slice, 64) {
         Ok(v) => v,
         Err(detail) => {
             if raw.contains("KERVEX_CORE_PATCH:") {
@@ -449,73 +479,6 @@ pub fn parse_core_patch_from_response(resp: &SynthesisResponse) -> Result<CorePa
     Err(EvolveError::InvalidPatch(
         "agent response contained no valid KERVEX_CORE_PATCH JSON object".to_string(),
     ))
-}
-
-fn extract_patch_json(raw: &str) -> Option<&str> {
-    if let Some(pos) = raw.find("KERVEX_CORE_PATCH:") {
-        let after = &raw[pos + "KERVEX_CORE_PATCH:".len()..];
-        if let Some(obj) = extract_balanced_json_object(after) {
-            return Some(obj);
-        }
-    }
-
-    let mut search = raw;
-    while let Some(fence_start) = search.find("```") {
-        let after = &search[fence_start + 3..];
-        let Some(nl) = after.find('\n') else {
-            break;
-        };
-        let lang = after[..nl].trim().to_ascii_lowercase();
-        let body = &after[nl + 1..];
-        let Some(fence_end) = body.find("```") else {
-            break;
-        };
-        let inner = body[..fence_end].trim();
-        if (lang.is_empty() || lang == "json") && inner.starts_with('{') {
-            if let Some(obj) = extract_balanced_json_object(inner) {
-                return Some(obj);
-            }
-        }
-        search = &body[fence_end + 3..];
-    }
-
-    let trimmed = raw.trim();
-    if trimmed.starts_with('{') {
-        return extract_balanced_json_object(trimmed);
-    }
-    None
-}
-
-fn extract_balanced_json_object(s: &str) -> Option<&str> {
-    let start = s.find('{')?;
-    let bytes = s.as_bytes();
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (rel, &b) in bytes[start..].iter().enumerate() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-        } else {
-            match b {
-                b'"' => in_string = true,
-                b'{' => depth += 1,
-                b'}' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return Some(&s[start..=start + rel]);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1022,7 +985,7 @@ pub(crate) fn require_package_version_declaration(raw: &str) -> Result<(), &'sta
     let mut package = false;
     let mut has_version = false;
     for line in raw.lines() {
-        let line = single_line_toml(line).ok_or(AMBIGUOUS)?.trim();
+        let line = crate::toml::single_line(line).ok_or(AMBIGUOUS)?.trim();
         if line.is_empty() {
             continue;
         }
@@ -1034,16 +997,13 @@ pub(crate) fn require_package_version_declaration(raw: &str) -> Result<(), &'sta
         } else if package {
             let (key, value) = line.split_once('=').ok_or(AMBIGUOUS)?;
             let key = key.trim();
-            let key = ['"', '\''].into_iter()
-                .find_map(|q| key.strip_prefix(q).and_then(|s| s.strip_suffix(q)))
-                .unwrap_or(key);
-            if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+            let key = crate::toml::quoted_edges(key).map_or(key, |(_, key)| key);
+            if key.is_empty() || !key.bytes().all(crate::toml::is_key_byte) {
                 return Err(AMBIGUOUS);
             }
             if key == "version" {
                 let value = value.trim();
-                let direct_string = ['"', '\''].into_iter()
-                    .any(|quote| value.len() >= 2 && value.starts_with(quote) && value.ends_with(quote));
+                let direct_string = crate::toml::quoted_edges(value).is_some();
                 if has_version || !direct_string {
                     return Err("[package] version must be a single direct string");
                 }
@@ -1052,38 +1012,6 @@ pub(crate) fn require_package_version_declaration(raw: &str) -> Result<(), &'sta
         }
     }
     has_version.then_some(()).ok_or("an explicit [package] version is required")
-}
-
-// Reject rather than continue if a line could consume tokens on subsequent
-// lines, including before [package] where one could hide a fake table header.
-fn single_line_toml(line: &str) -> Option<&str> {
-    let mut chars = line.char_indices();
-    let mut quote = None;
-    let mut closing = Vec::new();
-    while let Some((i, ch)) = chars.next() {
-        if let Some(q) = quote {
-            if ch == '\\' && q == '"' {
-                chars.next()?;
-            } else if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '#' => return closing.is_empty().then_some(&line[..i]),
-            '"' | '\'' => {
-                if line[i + 1..].starts_with(if ch == '"' { "\"\"" } else { "''" }) {
-                    return None;
-                }
-                quote = Some(ch);
-            }
-            '[' => closing.push(']'),
-            '{' => closing.push('}'),
-            ']' | '}' if closing.pop() != Some(ch) => return None,
-            _ => {}
-        }
-    }
-    (quote.is_none() && closing.is_empty()).then_some(line)
 }
 
 pub(crate) fn snapshot_source_tree(source_dir: &Path, scratch_dir: &Path) -> Result<(), EvolveError> {
@@ -1429,230 +1357,4 @@ fn serialize_verified_patch(
     }
     out.push_str("]}\n");
     out
-}
-
-fn write_json_str(s: &str, out: &mut String) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-// ---------------------------------------------------------------------------
-// Minimal Pure-Std RFC 8259 JSON Parser for KERVEX_CORE_PATCH
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-enum JsonValue {
-    Null,
-    Bool,
-    Number,
-    String(String),
-    Array(Vec<JsonValue>),
-    Object(BTreeMap<String, JsonValue>),
-}
-
-impl JsonValue {
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            JsonValue::String(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    fn as_array(&self) -> Option<&[JsonValue]> {
-        match self {
-            JsonValue::Array(a) => Some(a.as_slice()),
-            _ => None,
-        }
-    }
-
-    fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
-        match self {
-            JsonValue::Object(m) => Some(m),
-            _ => None,
-        }
-    }
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-fn parse_json(input: &str) -> Result<JsonValue, String> {
-    let mut p = JsonParser {
-        bytes: input.as_bytes(),
-        pos: 0,
-    };
-    let v = p.parse_value(0)?;
-    p.skip_ws();
-    if p.pos != p.bytes.len() {
-        return Err("trailing bytes".to_string());
-    }
-    Ok(v)
-}
-
-impl<'a> JsonParser<'a> {
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn skip_ws(&mut self) {
-        while let Some(b) = self.peek() {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
-        if depth > 64 {
-            return Err("max depth exceeded".to_string());
-        }
-        self.skip_ws();
-        match self.peek() {
-            Some(b'{') => self.parse_object(depth + 1),
-            Some(b'[') => self.parse_array(depth + 1),
-            Some(b'"') => self.parse_string().map(JsonValue::String),
-            Some(b't') if self.bytes[self.pos..].starts_with(b"true") => {
-                self.pos += 4;
-                Ok(JsonValue::Bool)
-            }
-            Some(b'f') if self.bytes[self.pos..].starts_with(b"false") => {
-                self.pos += 5;
-                Ok(JsonValue::Bool)
-            }
-            Some(b'n') if self.bytes[self.pos..].starts_with(b"null") => {
-                self.pos += 4;
-                Ok(JsonValue::Null)
-            }
-            Some(b'-' | b'0'..=b'9') => {
-                while let Some(b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') = self.peek() {
-                    self.pos += 1;
-                }
-                Ok(JsonValue::Number)
-            }
-            _ => Err(format!("unexpected token at offset {}", self.pos)),
-        }
-    }
-
-    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, String> {
-        self.pos += 1;
-        self.skip_ws();
-        let mut map = BTreeMap::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonValue::Object(map));
-        }
-        loop {
-            self.skip_ws();
-            if self.peek() != Some(b'"') {
-                return Err("expected string key".to_string());
-            }
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err("expected ':'".to_string());
-            }
-            self.pos += 1;
-            let val = self.parse_value(depth)?;
-            map.insert(key, val);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Object(map));
-                }
-                _ => return Err("expected ',' or '}'".to_string()),
-            }
-        }
-    }
-
-    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
-        self.pos += 1;
-        self.skip_ws();
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonValue::Array(items));
-        }
-        loop {
-            items.push(self.parse_value(depth)?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Array(items));
-                }
-                _ => return Err("expected ',' or ']'".to_string()),
-            }
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        self.pos += 1;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            match b {
-                b'"' => {
-                    self.pos += 1;
-                    return Ok(out);
-                }
-                b'\\' => {
-                    self.pos += 1;
-                    let esc = self.peek().ok_or_else(|| "eof in escape".to_string())?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\x08'),
-                        b'f' => out.push('\x0c'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            if self.pos + 4 > self.bytes.len() {
-                                return Err("truncated \\u".to_string());
-                            }
-                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                                .map_err(|_| "bad utf8")?;
-                            self.pos += 4;
-                            let cp = u32::from_str_radix(hex, 16).map_err(|_| "bad hex")?;
-                            if let Some(ch) = char::from_u32(cp) {
-                                out.push(ch);
-                            }
-                        }
-                        _ => return Err("unknown escape".to_string()),
-                    }
-                }
-                c if c < 0x20 => return Err("unescaped control".to_string()),
-                _ => {
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                        .map_err(|_| "invalid utf8")?;
-                    let ch = rest.chars().next().ok_or("eof")?;
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
-                }
-            }
-        }
-        Err("unterminated string".to_string())
-    }
 }

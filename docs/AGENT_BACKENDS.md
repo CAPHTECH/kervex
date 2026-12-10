@@ -22,7 +22,7 @@ Regardless of which growth driver generates or repairs a Peripheral Slot (or pro
 +-------------------------------------------------------------------+
 ```
 
-Because `src/agent/*` sits inside the Kervex workspace alongside the Trusted Core, the multi-backend module uses **Rust `std` plus minimal Unix process-group FFI**, with zero external crate dependencies, keeping it auditable and offline-buildable. Agent envelopes use an internal JSON parser/serializer; other modules have independent parsers, including a narrower, non-strict LoopAction routing parser. These are not one shared RFC 8259 implementation.
+Because `src/agent/*` sits inside the Kervex workspace alongside the Trusted Core, the multi-backend module uses **Rust `std` plus minimal Unix process-group FFI**, with zero external crate dependencies, keeping it auditable and offline-buildable. Agent envelopes and LoopAction routing use the shared internal RFC 8259 JSON parser; each consumer applies its own schema after syntax validation.
 
 Built-in defaults are read-only proposal modes: Codex uses a read-only sandbox, Claude uses restricted plan mode with only Read/Grep/Glob available, and AGY uses plan mode with terminal sandbox restrictions. **Under default configuration, peripheral synthesis must return artifact bytes inline as hex**, rather than depending on writing an artifact file. Core evolution returns patch descriptions for the host to validate and apply. Operator configuration can broaden the defaults; it is trusted operator input, not permission granted by agent output. AGY's documented terminal sandbox is not evidence of complete filesystem or custom-tool confinement. No real-backend permission enforcement is established by the offline mock tests.
 

@@ -9,7 +9,7 @@
 //! upstream versions.
 
 use crate::evolve::{validate_editable_path, FileEdit};
-use crate::gate::json::{parse_json, JsonValue};
+use crate::json::{parse_json, JsonValue, GATE_DEPTH};
 use crate::journal::{now_unix_ms, sha256_hex};
 use crate::pal::fs::atomic_write;
 use crate::twin::{CoreSlotRecord, TwinSupervisor};
@@ -712,7 +712,7 @@ impl LedgerState {
 }
 
 fn parse_state(raw: &str) -> Result<LedgerState, LedgerError> {
-    let value = parse_json(raw).map_err(LedgerError::Parse)?;
+    let value = parse_json(raw, GATE_DEPTH).map_err(LedgerError::Parse)?;
     let invalid = || {
         LedgerError::Parse(
             "invalid ledger schema (version 4 required; no legacy migration)".to_string(),
@@ -840,7 +840,7 @@ fn read_source_version(cargo: &Path, source: &Path, timeout_ms: u64) -> Result<S
         return Err(error);
     }
     let output = std::str::from_utf8(&result.stdout).map_err(|_| invalid())?;
-    let metadata = parse_json(output)?;
+    let metadata = parse_json(output, GATE_DEPTH)?;
     metadata
         .get("packages")
         .and_then(JsonValue::as_array)

@@ -608,6 +608,14 @@ pub fn auto_detect_backend(explicit: Option<&str>) -> Result<SelectedBackend, Ag
     Ok(codex)
 }
 
+pub(crate) fn resolve_relative_path(base_dir: Option<&Path>, raw: &str) -> PathBuf {
+    let path = PathBuf::from(raw);
+    match base_dir {
+        Some(dir) if path.is_relative() => dir.join(path),
+        _ => path,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

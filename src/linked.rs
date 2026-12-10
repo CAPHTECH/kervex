@@ -6,6 +6,7 @@
 //! `0x000f_0000` on `linux-x86_64`), supporting live per-module hot-swapping without
 //! disturbing sibling modules and hardware fault containment via `pal::trap::trap_run`.
 
+use crate::toml::{inline_items, linked_string as parse_toml_string, strip_comment as strip_toml_comment, unsigned_token};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -218,7 +219,7 @@ pub fn parse_link_manifest(path: &Path) -> Result<LinkManifest, LinkedError> {
                                 path.display()
                             ))
                         })?;
-                        current.path = resolve_relative(base_dir, &p);
+                        current.path = crate::paths::resolve_relative_path(base_dir, &p);
                     }
                     "exports" => {
                         current.exports = parse_exports_inline_table(val).map_err(|e| {
@@ -271,7 +272,7 @@ pub fn parse_link_manifest(path: &Path) -> Result<LinkManifest, LinkedError> {
                         path.display()
                     ))
                 })?;
-                monitors.insert(sym, resolve_relative(base_dir, &suite));
+                monitors.insert(sym, crate::paths::resolve_relative_path(base_dir, &suite));
             }
             Section::Other => {}
         }
@@ -651,89 +652,15 @@ fn split_qualified_symbol(symbol: &str) -> Result<(&str, &str), LinkedError> {
     Ok((m, s))
 }
 
-fn resolve_relative(base_dir: Option<&Path>, raw: &str) -> PathBuf {
-    let p = PathBuf::from(raw);
-    if p.is_relative() {
-        if let Some(dir) = base_dir {
-            return dir.join(p);
-        }
-    }
-    p
-}
-
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (i, ch) in line.char_indices() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-        } else {
-            match ch {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                '#' => return &line[..i],
-                _ => {}
-            }
-        }
-    }
-    line
-}
-
 fn parse_toml_key(raw: &str) -> String {
-    let s = raw.trim();
-    if s.len() >= 2 && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\''))) {
-        s[1..s.len() - 1].to_string()
-    } else {
-        s.to_string()
-    }
-}
-
-fn parse_toml_string(raw: &str) -> Result<String, String> {
-    let s = raw.trim();
-    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
-        return Ok(s[1..s.len() - 1].to_string());
-    }
-    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        let mut out = String::new();
-        let mut chars = s[1..s.len() - 1].chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                match chars.next() {
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some('n') => out.push('\n'),
-                    Some('r') => out.push('\r'),
-                    Some('t') => out.push('\t'),
-                    Some(other) => return Err(format!("unsupported escape `\\{other}`")),
-                    None => return Err("unterminated escape".to_string()),
-                }
-            } else {
-                out.push(ch);
-            }
-        }
-        return Ok(out);
-    }
-    Err(format!("expected quoted string, got `{s}`"))
+    let key = raw.trim();
+    crate::toml::quoted_edges(key).map_or(key, |(_, key)| key).to_owned()
 }
 
 fn parse_toml_u64(raw: &str) -> Result<u64, String> {
-    let cleaned: String = raw.trim().chars().filter(|&c| c != '_').collect();
-    if let Some(hex) = cleaned
-        .strip_prefix("0x")
-        .or_else(|| cleaned.strip_prefix("0X"))
-    {
-        u64::from_str_radix(hex, 16).map_err(|e| format!("invalid hex `{raw}`: {e}"))
+    let (cleaned, hex) = unsigned_token(raw);
+    if hex {
+        u64::from_str_radix(&cleaned, 16).map_err(|e| format!("invalid hex `{raw}`: {e}"))
     } else {
         cleaned
             .parse::<u64>()
@@ -748,16 +675,10 @@ fn parse_toml_usize(raw: &str) -> Result<usize, String> {
 
 fn parse_exports_inline_table(raw: &str) -> Result<BTreeMap<String, usize>, String> {
     let s = raw.trim();
-    let inner = s
-        .strip_prefix('{')
-        .and_then(|x| x.strip_suffix('}'))
+    let items = inline_items(s, '{', '}')
         .ok_or_else(|| format!("expected inline table `{{ ... }}`, got `{s}`"))?;
     let mut map = BTreeMap::new();
-    for entry in inner.split(',') {
-        let entry = entry.trim();
-        if entry.is_empty() {
-            continue;
-        }
+    for entry in items {
         let (k, v) = entry
             .split_once('=')
             .ok_or_else(|| format!("expected `symbol = offset`, got `{entry}`"))?;
@@ -773,6 +694,14 @@ fn parse_exports_inline_table(raw: &str) -> Result<BTreeMap<String, usize>, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consolidation_characterizes_link_manifest_strings() {
+        assert_eq!(strip_toml_comment(r##"path = "a\"#b" # comment"##), r##"path = "a\"#b" "##);
+        assert_eq!(parse_toml_string(r##""a\"#b\n""##).unwrap(), "a\"#b\n");
+        assert_eq!(parse_toml_string(r#"'a\b'"#).unwrap(), r#"a\b"#);
+        assert!(parse_toml_string(r#""\u0041""#).is_err());
+    }
     use crate::pal::TrapKind;
     use std::sync::Mutex;
 

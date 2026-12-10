@@ -4,7 +4,7 @@
 //! Ensures upstream Kervex updates never overwrite user-grown peripheral slots,
 //! imported bundles, or runtime-captured regression test cases in `suite.toml`.
 
-use crate::gate::json::{parse_json, JsonValue};
+use crate::json::{parse_json, JsonValue, GATE_DEPTH};
 use crate::gate::parse_suite_metadata;
 use crate::journal::{now_unix_ms, sha256_hex};
 use crate::pal::fs::atomic_write;
@@ -83,7 +83,7 @@ impl SlotOriginMetadata {
     }
 
     pub fn from_json_str(raw: &str) -> Result<Self, String> {
-        let val = parse_json(raw)?;
+        let val = parse_json(raw, GATE_DEPTH)?;
         let schema_version = val
             .get("schema_version")
             .and_then(JsonValue::as_u64)
