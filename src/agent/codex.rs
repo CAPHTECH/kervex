@@ -207,17 +207,8 @@ impl CodexTransportFactory for StdioProcessTransportFactory {
         }
 
         let mut process = proc_util::ProcessGroup::spawn(&mut cmd, BACKEND_ID)?;
-        let child = &mut process.child;
-
-        let stdin = child.stdin.take().ok_or_else(|| AgentError::SpawnFailed {
-            backend: BACKEND_ID.to_string(),
-            detail: "failed to capture child stdin".to_string(),
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| AgentError::SpawnFailed {
-            backend: BACKEND_ID.to_string(),
-            detail: "failed to capture child stdout".to_string(),
-        })?;
-        let stderr = child.stderr.take();
+        let (stdin, stdout, stderr) = process.take_pipes();
+        let stdin = stdin.expect("piped stdin");
 
         let (tx, rx) = mpsc::sync_channel::<Result<Option<String>, String>>(1);
         let stdout_thread = thread::spawn(move || {
@@ -257,10 +248,8 @@ impl CodexTransportFactory for StdioProcessTransportFactory {
         });
 
         let stderr_thread = thread::spawn(move || {
-            stderr
-                .map(|pipe| proc_util::read_capped(pipe, MAX_STDERR_BYTES))
-                .transpose()
-                .map(|bytes| String::from_utf8_lossy(&bytes.unwrap_or_default()).into_owned())
+            proc_util::read_capped(stderr, MAX_STDERR_BYTES)
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         });
 
         Ok(Box::new(StdioProcessTransport {
