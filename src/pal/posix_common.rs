@@ -415,6 +415,12 @@ pub unsafe fn trap_run<F: FnOnce() -> T, T>(timeout_ms: u64, f: F) -> Result<T, 
 /// All callbacks return scalars: no host-owned result/destructor may be skipped
 /// when the expired guest deadline is delivered after host Rust has finished.
 pub(crate) fn hostcall<F: FnOnce() -> T, T: Copy>(f: F) -> T {
+    // SysV requires DF=0 on entry to Core code; the guest may have left it set.
+    // This also covers the deadline siglongjmp below (signal entry clears DF).
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("cld", options(nomem, nostack));
+    }
     let frame = current_trap_frame();
     if frame.is_null() || !unsafe { (*frame).active.swap(false, Ordering::SeqCst) } {
         return f();
