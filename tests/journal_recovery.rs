@@ -79,6 +79,17 @@ fn audit_process_worker() {
     let Some(dir) = std::env::var_os("JOURNAL_TEST_DIR") else {
         return;
     };
+    match std::env::var("JOURNAL_TEST_REJECT").as_deref() {
+        Ok("inspect") => {
+            assert!(AuditJournal::reload(&dir).is_err());
+            return;
+        }
+        Ok("startup") => {
+            assert!(AuditJournal::open(&dir).is_err());
+            return;
+        }
+        _ => {}
+    }
     let journal = AuditJournal::open(PathBuf::from(dir)).unwrap();
     if let Some(gate) = std::env::var_os("JOURNAL_TEST_GATE") {
         std::fs::write(
@@ -234,24 +245,29 @@ fn journal_non_regular_input_is_rejected_without_blocking() {
         } else {
             std::fs::create_dir(&path).unwrap();
         }
-        assert!(AuditJournal::reload(&tmp.0).is_err());
-        let mut child = worker(&tmp.0)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(!status.success());
-                break;
+        for mode in ["inspect", "startup"] {
+            let mut child = worker(&tmp.0)
+                .env("JOURNAL_TEST_REJECT", mode)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(
+                        status.success(),
+                        "{mode} worker must explicitly observe rejection"
+                    );
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("journal {mode} blocked on non-regular input");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            if std::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("journal open blocked on non-regular input");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
 }

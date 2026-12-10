@@ -1436,11 +1436,23 @@ impl TwinSupervisor {
                 .stderr(Stdio::piped());
         }
 
-        let mut child = cmd.spawn().map_err(|e| {
-            TwinError::FallbackFailed(format!(
-                "failed to spawn {}: {e}",
-                record.binary_path.display()
-            ))
+        #[cfg(test)]
+        let spawn = TEST_SPAWN_ERRNO.with(|errno| match errno.take() {
+            Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+            None => cmd.spawn(),
+        });
+        #[cfg(not(test))]
+        let spawn = cmd.spawn();
+        let mut child = spawn.map_err(|e| {
+            let message = format!("failed to spawn {}: {e}", record.binary_path.display());
+            // POSIX errno numbers shared by the supported Darwin and Linux targets.
+            const ENOENT: i32 = 2;
+            const ENOEXEC: i32 = 8;
+            const EACCES: i32 = 13;
+            match e.raw_os_error() {
+                Some(ENOENT | ENOEXEC | EACCES) => TwinError::FallbackFailed(message),
+                _ => TwinError::Io(message),
+            }
         })?;
 
         let mut capture = match ChildCapture::new(&mut child) {
@@ -1531,6 +1543,13 @@ impl TwinSupervisor {
         // Phase 2: Readiness verified; wait for process exit.
         let final_status = match exit_status {
             Some(st) => st,
+            None if !capture.has_pipes() => match child.wait() {
+                Ok(status) => status,
+                Err(err) => {
+                    stop_child(&mut child);
+                    return Err(err.into());
+                }
+            },
             None => loop {
                 if let Err(err) = capture.drain() {
                     stop_child(&mut child);
@@ -1601,6 +1620,11 @@ fn is_crash(exit_code: i32) -> bool {
     exit_code == -1 || exit_code == 101
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SPAWN_ERRNO: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
 fn read_ready_file(path: &Path) -> Option<String> {
     let file = open_regular(path, false, false).ok()?;
     let mut content = String::new();
@@ -1624,6 +1648,10 @@ struct ChildCapture {
 }
 
 impl ChildCapture {
+    fn has_pipes(&self) -> bool {
+        self.stdout.is_some() || self.stderr.is_some()
+    }
+
     fn new(child: &mut std::process::Child) -> std::io::Result<Self> {
         use std::os::fd::AsRawFd;
         let capture = Self {
@@ -2218,6 +2246,72 @@ mod tests {
     use std::sync::atomic::AtomicU64;
 
     static HANDOFF_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn host_spawn_failures_preserve_active_and_pending_state() {
+        #[cfg(target_os = "macos")]
+        const EAGAIN: i32 = 35;
+        #[cfg(target_os = "linux")]
+        const EAGAIN: i32 = 11;
+
+        let mut failures = Vec::new();
+        for pending in [false, true] {
+            for errno in [EAGAIN, 24, 23, 12] { // EAGAIN, EMFILE, ENFILE, ENOMEM
+                let dir = PrivateDir::new(&std::env::temp_dir(), "spawn-error-test").unwrap();
+                let marker = dir.0.join("executed");
+                let binary = dir.0.join("source");
+                write_exec(&binary, "#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\nprintf '%s' \"$KERVEX_TWIN_SLOT\" > \"$1\"\n");
+                let state_dir = dir.0.join("state");
+                let mut sup = TwinSupervisor::init(&state_dir, &binary, "A").unwrap();
+                let args = [marker.to_str().unwrap().to_owned()];
+                sup.stage_candidate(&binary, "B", &PreflightPolicy::default().run_self_test(false)).unwrap();
+                if !pending {
+                    sup.supervise_launch(&args, 2000).unwrap();
+                    assert_eq!(sup.status().active_slot, CoreSlot::B);
+                    std::fs::remove_file(&marker).unwrap();
+                }
+                let manifest = state_dir.join(STATE_FILENAME);
+                let before = std::fs::read(&manifest).unwrap();
+                TEST_SPAWN_ERRNO.with(|cell| cell.set(Some(errno)));
+                let result = sup.supervise_loop(&args, &SuperviseLoopOptions::default().auto_recover(true));
+                let io_matches = matches!(&result, Err(TwinError::Io(msg)) if msg.contains(&std::io::Error::from_raw_os_error(errno).to_string()));
+                let unchanged = std::fs::read(&manifest).unwrap() == before;
+                if !io_matches || !unchanged || marker.exists() {
+                    failures.push((pending, errno, result, unchanged, std::fs::read_to_string(&marker).ok()));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "host spawn error changed slot state or launched a replacement: {failures:?}");
+    }
+
+    #[test]
+    fn missing_interpreter_rejects_active_and_pending_boots() {
+        for pending in [false, true] {
+            let dir = PrivateDir::new(&std::env::temp_dir(), "interpreter-test").unwrap();
+            let interpreter = dir.0.join("sh");
+            std::os::unix::fs::symlink("/bin/sh", &interpreter).unwrap();
+            let active = dir.0.join("active");
+            write_exec(&active, "#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\necho VERIFIED_A\n");
+            let candidate = dir.0.join("candidate");
+            write_exec(&candidate, &format!("#!{}\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\necho VERIFIED_B\n", interpreter.display()));
+            let mut sup = TwinSupervisor::init(dir.0.join("state"), &active, "A").unwrap();
+            sup.stage_candidate(&candidate, "B", &PreflightPolicy::default().run_self_test(false)).unwrap();
+            if !pending {
+                assert!(matches!(sup.supervise_launch(&[], 2000).unwrap(), SuperviseOutcome::Promoted { slot: CoreSlot::B, .. }));
+            }
+            std::fs::remove_file(interpreter).unwrap();
+            let outcome = sup.supervise_loop(&[], &SuperviseLoopOptions::default().auto_recover(true)).unwrap();
+            match outcome {
+                SuperviseOutcome::RolledBackToActive { active_slot: CoreSlot::A, fallback_stdout, fallback_exit_code: 0, .. } if pending => assert_eq!(fallback_stdout, "VERIFIED_A\n"),
+                SuperviseOutcome::ActiveRan { slot: CoreSlot::A, stdout, exit_code: 0, .. } if !pending => assert_eq!(stdout, "VERIFIED_A\n"),
+                other => panic!("wrong missing-interpreter recovery: {other:?}"),
+            }
+            let disk = TwinSupervisor::open(sup.state_dir()).unwrap();
+            assert_eq!(disk.status().active_slot, CoreSlot::A);
+            assert_eq!(disk.status().pending_slot, None);
+            assert_eq!(disk.status().total_rollbacks, 1);
+        }
+    }
 
     #[test]
     fn integrity_recovery_selects_once_from_locked_current_state() {

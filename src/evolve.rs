@@ -648,6 +648,15 @@ impl CoreEvolver {
         backend: &dyn AgentBackend,
         cfg: &CoreEvolveConfig,
     ) -> Result<CoreEvolveOutcome, EvolveError> {
+        Self::evolve_with_ready(backend, cfg, || {})
+    }
+
+    /// Notify a supervisor after configuration and Twin state admission, before work.
+    pub fn evolve_with_ready(
+        backend: &dyn AgentBackend,
+        cfg: &CoreEvolveConfig,
+        ready: impl FnOnce(),
+    ) -> Result<CoreEvolveOutcome, EvolveError> {
         if cfg.goal.trim().is_empty() {
             return Err(EvolveError::InvalidConfig(
                 "evolution goal must not be empty".to_string(),
@@ -667,6 +676,7 @@ impl CoreEvolver {
 
         // Fail fast if Twin Core state is not initialized.
         let _ = TwinSupervisor::open(&cfg.twin_state_dir)?;
+        ready();
 
         // Snapshot source_dir into an isolated scratch directory (NEVER mutates source_dir).
         std::fs::create_dir_all(&cfg.work_dir)?;

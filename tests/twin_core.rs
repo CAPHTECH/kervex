@@ -1587,6 +1587,198 @@ fn healthy_finite_command_outlives_only_the_boot_budget() {
 }
 
 #[test]
+fn invalid_audit_option_combinations_never_signal_or_promote() {
+    let tmp = TempDirGuard::new("audit-invalid-ready");
+    let journal = tmp.path().join("journal");
+    kervex::journal::AuditJournal::open(&journal).unwrap();
+    let core = PathBuf::from(env!("CARGO_BIN_EXE_kervex"));
+    let dir = tmp.path().join("state");
+    let mut sup = TwinSupervisor::init(&dir, &core, "initial").unwrap();
+    sup.stage_candidate(
+        &core,
+        "pending",
+        &PreflightPolicy::default().run_self_test(false),
+    )
+    .unwrap();
+    let manifest = dir.join("twin_state.json");
+    let before = std::fs::read(&manifest).unwrap();
+    let ready = tmp.path().join("ready");
+    let mut failures = Vec::new();
+    for opts in [
+        &["--counterexample", "fixture"][..],
+        &["--attest-sig", "fixture.sig"],
+        &[
+            "--attest-sig",
+            "fixture.sig",
+            "--allowed-signers",
+            "signers",
+            "--signer",
+            "fixture",
+        ],
+    ] {
+        let mut args = vec![
+            "audit".into(),
+            "--journal".into(),
+            journal.to_str().unwrap().into(),
+        ];
+        args.extend(opts.iter().map(|s| (*s).to_owned()));
+        let direct = Command::new(&core)
+            .args(&args)
+            .env("KERVEX_TWIN_READY_FILE", &ready)
+            .env("KERVEX_TWIN_TOKEN", "test-token")
+            .output()
+            .unwrap();
+        assert_eq!(
+            direct.status.code(),
+            Some(2),
+            "{opts:?}: {:?}",
+            direct.stderr
+        );
+        let signalled = ready.exists();
+        if signalled {
+            std::fs::remove_file(&ready).unwrap();
+        }
+        let outcome = sup
+            .supervise_loop(&args, &SuperviseLoopOptions::default().auto_recover(true))
+            .unwrap();
+        if signalled
+            || std::fs::read(&manifest).unwrap() != before
+            || !matches!(
+                outcome,
+                SuperviseOutcome::ActiveRan {
+                    slot: CoreSlot::B,
+                    exit_code: 2,
+                    ..
+                }
+            )
+        {
+            failures.push((opts, signalled, outcome));
+        }
+        // Reset only the isolated fixture state so every invalid combination starts pending.
+        std::fs::write(&manifest, &before).unwrap();
+    }
+    assert!(
+        failures.is_empty(),
+        "invalid audit arguments signalled or promoted: {failures:?}"
+    );
+}
+
+#[test]
+fn invalid_arguments_in_other_cli_families_do_not_signal() {
+    let tmp = TempDirGuard::new("finite-arguments");
+    let ready = tmp.path().join("ready");
+    let ledger = tmp.path().join("ledger");
+    let ledger = ledger.to_str().unwrap();
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["qualify", "--isa", "invalid", "--mukoz", "/invalid-mukoz"],
+            "--isa must",
+        ),
+        (
+            &["gate-check", "--attest-sig", "s.sig", "--suite", "missing"],
+            "--allowed-signers",
+        ),
+        (&["promote", "--slot", "slot.fixture"], "--suite"),
+        (
+            &[
+                "rewrite",
+                "--slot",
+                "slot.fixture",
+                "--suite",
+                "missing",
+                "--module",
+                "",
+            ],
+            "must not be empty",
+        ),
+        (&["doctor", "--slots-dir"], "missing value"),
+        (&["run", "--max-iters", "0"], "--max-iters"),
+        (&["export-bundle", "--out", "unused"], "are all required"),
+        (&["verify-bundle"], "--bundle"),
+        (
+            &[
+                "import-bundle",
+                "--bundle",
+                "missing",
+                "--slots-dir",
+                "slots",
+                "--name",
+                "../invalid",
+            ],
+            "unsafe target slot directory name",
+        ),
+        (
+            &["run-linked", "--link", "link.toml", "--module", "bad"],
+            "--module expects",
+        ),
+        (
+            &[
+                "evolve-core",
+                "--source-dir",
+                ".",
+                "--twin-state",
+                "state",
+                "--work-dir",
+                "work",
+                "--goal",
+                "",
+            ],
+            "goal must not be empty",
+        ),
+        (
+            &["upgrade", "--no-ai", "--ledger", ledger],
+            "requires `--new-bin",
+        ),
+        (
+            &["evolutions", "--ledger", ledger, "show", "../invalid"],
+            "invalid entry id",
+        ),
+        (
+            &["evolutions", "--ledger", ledger, "enable", "../invalid"],
+            "invalid entry id",
+        ),
+        (
+            &["evolutions", "--ledger", ledger, "disable", "../invalid"],
+            "invalid entry id",
+        ),
+        (
+            &["evolutions", "--ledger", ledger, "list", "extra"],
+            "unexpected positional arguments",
+        ),
+        (
+            &["slots", "sync", "extra"],
+            "unexpected positional arguments",
+        ),
+        (&["start", "--no-supervisor", "--unknown"], "Unknown option"),
+        (&["status", "--unknown"], "takes no arguments"),
+        (&["twin-status", "--unknown"], "takes no arguments"),
+        (&["backends", "--unknown"], "takes no arguments"),
+        (&["self-test", "--unknown"], "takes no arguments"),
+        (&["--version", "--unknown"], "takes no arguments"),
+        (&["help", "--unknown"], "takes no arguments"),
+    ];
+    for (args, diagnostic) in cases {
+        let out = Command::new(env!("CARGO_BIN_EXE_kervex"))
+            .current_dir(tmp.path())
+            .args(*args)
+            .env("KERVEX_HOME", tmp.path().join("home"))
+            .env("KERVEX_TWIN_READY_FILE", &ready)
+            .env("KERVEX_TWIN_TOKEN", "test-token")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains(diagnostic),
+            "{args:?}: {stderr}"
+        );
+        assert!(
+            !ready.exists(),
+            "{args:?} wrote the ready signal before admission"
+        );
+    }
+}
+
+#[test]
 fn twin_journal_append_rejects_redirection_without_changing_sentinel() {
     for hard_link in [false, true] {
         let tmp = TempDirGuard::new("twin-log-alias");

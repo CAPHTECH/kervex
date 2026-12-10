@@ -20,7 +20,7 @@
 
 use kervex::agent::BackendRegistry;
 use kervex::audit::{
-    audit_attestation, audit_journal, export_slot_bundle, import_slot_bundle,
+    audit_attestation, audit_journal, export_slot_bundle, import_slot_bundle_with_ready,
     replay_audit_counterexamples, verify_slot_bundle, BundleExportRequest, BundleImportRequest,
     BundleImportVerify,
 };
@@ -70,6 +70,12 @@ fn main() -> ExitCode {
     let Some(first) = args.first().map(String::as_str) else {
         return cmd_start(&[]);
     };
+    if args.len() > 1
+        && matches!(first, "status" | "twin-status" | "backends" | "self-test" | "-V" | "--version" | "-h" | "--help" | "help")
+    {
+        eprintln!("Error: '{first}' takes no arguments");
+        return ExitCode::from(2);
+    }
 
     let code = match first {
         "start" => cmd_start(&args[1..]),
@@ -327,6 +333,10 @@ fn cmd_qualify(args: &[String]) -> ExitCode {
         i += 1;
     }
 
+    if !matches!(isa.as_str(), "aarch64" | "x86_64") {
+        eprintln!("Error: --isa must be aarch64 or x86_64");
+        return ExitCode::from(2);
+    }
     let gate = make_cli_gate(mukoz_bin.as_deref());
     signal_twin_ready_if_supervised();
     match gate.ensure_qualified(&isa, &store) {
@@ -897,6 +907,12 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    if slot_id.trim().is_empty()
+        || module_name.as_deref().is_some_and(|name| name.trim().is_empty())
+    {
+        eprintln!("Error: --slot and any supplied --module must not be empty");
+        return ExitCode::from(2);
+    }
     let mut cfg = RewriteConfig::new(&slot_id, &suite_path, &store, &work_path, &prompt)
         .max_iterations(max_iters)
         .enable_optimize(enable_optimize);
@@ -1708,6 +1724,42 @@ fn cmd_audit(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
+    let attestation = match build_attestation(attest_sig, allowed_signers, signer, signed_json) {
+        Ok(request) => request,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let attestation = if let Some(att_req) = attestation {
+        let Some(exp_digest) = expected_digest else {
+            eprintln!("Error: --expected-digest <hex> is required with --attest-sig");
+            return ExitCode::from(2);
+        };
+        if !kervex::journal::is_valid_sha256_hex(&exp_digest) {
+            eprintln!("Error: --expected-digest must be a lowercase SHA-256 hex digest");
+            return ExitCode::from(2);
+        }
+        let exp_target = expected_target
+            .unwrap_or_else(|| pal::target_info().mukoz_routine_target.to_string());
+        Some((att_req, exp_digest, exp_target))
+    } else {
+        if expected_digest.is_some() || expected_target.is_some() {
+            eprintln!("Error: --expected-digest and --expected-target require attestation options");
+            return ExitCode::from(2);
+        }
+        None
+    };
+    let replay = if counterexamples.is_empty() {
+        None
+    } else {
+        let Some(store) = replay_store else {
+            eprintln!("Error: --replay-store <dir> is required with --counterexample");
+            return ExitCode::from(2);
+        };
+        Some((make_cli_gate(mukoz_bin.as_deref()), store))
+    };
+
     signal_twin_ready_if_supervised();
     let mut report = match audit_journal(&journal_dir, twin_state.as_deref()) {
         Ok(r) => r,
@@ -1717,25 +1769,7 @@ fn cmd_audit(args: &[String]) -> ExitCode {
         }
     };
 
-    if attest_sig.is_some()
-        || allowed_signers.is_some()
-        || signer.is_some()
-        || signed_json.is_some()
-    {
-        let att_req = match build_attestation(attest_sig, allowed_signers, signer, signed_json) {
-            Ok(Some(r)) => r,
-            Ok(None) => unreachable!(),
-            Err(e) => {
-                eprintln!("Error: {e}");
-                return ExitCode::from(2);
-            }
-        };
-        let Some(exp_digest) = expected_digest else {
-            eprintln!("Error: --expected-digest <hex> is required with --attest-sig");
-            return ExitCode::from(2);
-        };
-        let exp_target = expected_target
-            .unwrap_or_else(|| pal::target_info().mukoz_routine_target.to_string());
+    if let Some((att_req, exp_digest, exp_target)) = attestation {
         match audit_attestation(&att_req, &exp_digest, &exp_target) {
             Ok(att_rep) => {
                 report.attestation_ok = Some(true);
@@ -1752,12 +1786,7 @@ fn cmd_audit(args: &[String]) -> ExitCode {
         }
     }
 
-    if !counterexamples.is_empty() {
-        let Some(store) = replay_store else {
-            eprintln!("Error: --replay-store <dir> is required with --counterexample");
-            return ExitCode::from(2);
-        };
-        let gate = make_cli_gate(mukoz_bin.as_deref());
+    if let Some((gate, store)) = replay {
         match replay_audit_counterexamples(&gate, &store, &counterexamples, artifact.as_deref()) {
             Ok(replays) => {
                 report.replay_checked = replays.len();
@@ -2036,8 +2065,7 @@ fn cmd_import_bundle(args: &[String]) -> ExitCode {
         verify_gate,
     };
 
-    signal_twin_ready_if_supervised();
-    match import_slot_bundle(&req) {
+    match import_slot_bundle_with_ready(&req, signal_twin_ready_if_supervised) {
         Ok(report) => {
             println!("[OK] Imported slot bundle '{}'", report.slot_id);
             println!("  Installed Dir:  {}", report.installed_dir.display());
@@ -2193,6 +2221,10 @@ fn cmd_run_linked(args: &[String]) -> ExitCode {
         }
     };
 
+    if let Err(err) = assembly.entry_addr(&entry) {
+        eprintln!("[FAIL] Linked execution failed: {err}");
+        return ExitCode::FAILURE;
+    }
     signal_twin_ready_if_supervised();
     match assembly.call_u64_1(&entry, arg_u64, timeout_ms) {
         Ok(result) => {
@@ -2359,8 +2391,7 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
         cfg = cfg.ledger_dir(ldir);
     }
 
-    signal_twin_ready_if_supervised();
-    match CoreEvolver::evolve(backend.as_ref(), &cfg) {
+    match CoreEvolver::evolve_with_ready(backend.as_ref(), &cfg, signal_twin_ready_if_supervised) {
         Ok(outcome) => {
             println!(
                 "[STAGED] Twin Core Slot {} (gen-{}, sha256={}) after {} iteration(s)",
@@ -2556,8 +2587,7 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
         None
     };
 
-    signal_twin_ready_if_supervised();
-    match CoreUpgrader::upgrade(backend_box.as_deref(), &cfg) {
+    match CoreUpgrader::upgrade_with_ready(backend_box.as_deref(), &cfg, signal_twin_ready_if_supervised) {
         Ok(outcome) => {
             println!("Kervex Upgrade Result");
             println!("  Mode:           {}", outcome.mode);
@@ -2642,6 +2672,15 @@ fn cmd_evolutions(args: &[String]) -> ExitCode {
     };
 
     let action = positional.first().map(String::as_str).unwrap_or("list");
+    let allowed = if matches!(action, "show" | "enable" | "disable") {
+        2
+    } else {
+        1
+    };
+    if positional.len() > allowed {
+        eprintln!("Error: unexpected positional arguments for evolutions {action}");
+        return ExitCode::from(2);
+    }
     match action {
         "list" => {
             signal_twin_ready_if_supervised();
@@ -2683,9 +2722,9 @@ fn cmd_evolutions(args: &[String]) -> ExitCode {
                 eprintln!("Error: `evolutions show <id>` requires an entry ID");
                 return ExitCode::from(2);
             };
-            signal_twin_ready_if_supervised();
             match store.load_entry(id) {
                 Ok(e) => {
+                    signal_twin_ready_if_supervised();
                     println!("Evolution {}", e.id);
                     println!("  Status:       {}", e.status);
                     println!("  Base Version: v{}", e.base_kervex_version);
@@ -2726,8 +2765,11 @@ fn cmd_evolutions(args: &[String]) -> ExitCode {
             } else {
                 EvolutionStatus::Active
             };
-            signal_twin_ready_if_supervised();
-            match store.set_status(id, new_status) {
+            let entry = store.load_entry(id).and_then(|_| {
+                signal_twin_ready_if_supervised();
+                store.set_status(id, new_status)
+            });
+            match entry {
                 Ok(e) => {
                     println!("[OK] Evolution {} is now {}", e.id, e.status);
                     ExitCode::SUCCESS
@@ -2795,6 +2837,10 @@ fn cmd_slots(args: &[String]) -> ExitCode {
     let seed_dir = resolve_seed_slots_dir(slots_opt.as_deref());
     let user_dir = user_slots_opt.unwrap_or_else(|| paths.user_slots_dir.clone());
     let action = positional.first().map(String::as_str).unwrap_or("status");
+    if positional.len() > 1 {
+        eprintln!("Error: unexpected positional arguments for slots {action}");
+        return ExitCode::from(2);
+    }
 
     let apply_sync = match action {
         "status" => false,
