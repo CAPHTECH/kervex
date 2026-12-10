@@ -1251,6 +1251,9 @@ fn failed_boot_and_superseded_candidate_do_not_change_applied_ledger() {
         .unwrap()
         .binary_path
         .clone();
+    // Twin's installed slots are read-only; model deliberate owner-level tampering.
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(pending, "tampered").unwrap();
     TwinSupervisor::open(&twin)
         .unwrap()
@@ -2909,6 +2912,70 @@ fn wait_until(mut condition: impl FnMut() -> bool, millis: u64) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     condition()
+}
+
+#[test]
+fn cli_selection_writes_only_the_exact_committed_entry_id() {
+    use kervex::ledger::{EvolutionStatus, NewEvolutionRecord};
+
+    let tmp = TempDirGuard::new("exact-selection-id");
+    let source = tmp.path().join("source");
+    let bin = write_synthetic_v1(&source, "0.2.0");
+    let twin = tmp.path().join("twin");
+    let ledger = tmp.path().join("ledger");
+    let mut sup = TwinSupervisor::init(&twin, &bin, "initial").unwrap();
+    let outcome = CoreUpgrader::upgrade(
+        None,
+        &UpgradeConfig::new(&twin, &ledger, tmp.path().join("work"))
+            .new_source_dir(&source)
+            .new_bin(bin),
+    )
+    .unwrap();
+    let record = outcome.staged_record.unwrap();
+    let store = LedgerStore::open_or_create(&ledger).unwrap();
+    let entry = store.record_evolution(&twin, NewEvolutionRecord {
+        base_kervex_version: "0.2.0".into(),
+        base_source_fingerprint: kervex::ledger::compute_source_fingerprint(&source).unwrap(),
+        goal: "fixture".into(),
+        summary: "fixture".into(),
+        focus_files: vec![],
+        edits: vec![],
+        tests_passed: true,
+        clippy_passed: true,
+        resulting_core_sha256: record.sha256,
+        twin_generation: record.generation,
+        rebased_history: vec![],
+    }).unwrap();
+    sup.supervise_launch(&[], 5_000).unwrap();
+
+    let ready = tmp.path().join("ready");
+    let invoke = |action: &str| {
+        Command::new(env!("CARGO_BIN_EXE_kervex"))
+            .args(["evolutions", action, entry.id.as_str(), "--ledger"])
+            .arg(&ledger)
+            .env("KERVEX_TWIN_READY_FILE", &ready)
+            .env("KERVEX_TWIN_TOKEN", "test")
+            .output().unwrap()
+    };
+    for (action, status) in [("disable", EvolutionStatus::Disabled), ("enable", EvolutionStatus::Active)] {
+        let output = invoke(action);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(ready.exists());
+        std::fs::remove_file(&ready).unwrap();
+        assert_eq!(store.load_entry(&entry.id).unwrap().status, status);
+    }
+    let path = ledger.join("ledger.json");
+    let valid = std::fs::read_to_string(&path).unwrap();
+    let mismatched = valid.replace(&format!(r#""id":"{}""#, entry.id), r#""id":"evo-0099""#);
+    assert_ne!(mismatched, valid, "must change the embedded entry ID, not the lookup argument");
+    std::fs::write(&path, &mismatched).unwrap();
+    for action in ["disable", "enable"] {
+        let output = invoke(action);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(&format!("evolution entry not found: {}", entry.id)));
+        assert!(!ready.exists());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), mismatched);
+    }
 }
 
 #[test]

@@ -1022,8 +1022,10 @@ pub(crate) fn require_package_version_declaration(raw: &str) -> Result<(), &'sta
             }
             if key == "version" {
                 let value = value.trim();
-                if has_version || value.len() < 2 || !value.starts_with('"') || !value.ends_with('"') {
-                    return Err("[package] version must be a single direct basic string");
+                let direct_string = ['"', '\''].into_iter()
+                    .any(|quote| value.len() >= 2 && value.starts_with(quote) && value.ends_with(quote));
+                if has_version || !direct_string {
+                    return Err("[package] version must be a single direct string");
                 }
                 has_version = true;
             }

@@ -1895,15 +1895,20 @@ fn upgrade_consumes_explicit_source_metadata_in_apply_and_preview() {
         }
     }
     std::fs::write(&cargo, "[package]\nname = \"kervex\"\nversion = \"8.9.1\"\n[workspace]\n").unwrap();
+    let mut sup = TwinSupervisor::open(&state).unwrap();
+    sup.stage_candidate(&core, "already pending", &PreflightPolicy::default().run_self_test(false)).unwrap();
+    assert_eq!(sup.status().pending_slot, Some(CoreSlot::B));
+    let pending = std::fs::read(&manifest).unwrap();
     for preview in [true, false] {
         let out = invoke(preview, None);
         let diagnostic = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "{diagnostic}");
         assert!(diagnostic.contains("--new-source <dir> is required for every upgrade mode"), "{diagnostic}");
         assert!(!ready.exists() && !preflight.exists() && !ledger.exists());
-        assert_eq!(std::fs::read(&manifest).unwrap(), before);
+        assert_eq!(std::fs::read(&manifest).unwrap(), pending);
         assert!(std::fs::read_dir(&user_slots).unwrap().next().is_none());
     }
+    std::fs::write(&manifest, &before).unwrap();
     for (preview, explicit, expected, version) in [
         (true, Some(Path::new(".")), "0.0.0", "version = \"0.0.0\""),
         (false, Some(Path::new(".")), "0.0.0", "version = \"0.0.0\""),
@@ -2043,7 +2048,7 @@ fn upgrade_rejects_options_unused_by_the_resolved_mode() {
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_kervex"))
             .current_dir(tmp.path())
-            .args(["upgrade", "--dry-run", "--home", ".", "--new-source", "."])
+            .args(["upgrade", "--dry-run", "--home", "home", "--new-source", "."])
             .args(options)
             .env("KERVEX_TWIN_READY_FILE", &ready)
             .env("KERVEX_TWIN_TOKEN", "test")

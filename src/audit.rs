@@ -640,6 +640,10 @@ pub(crate) fn import_slot_bundle_checked(
             "unsafe target slot directory name '{custom}'"
         )));
     }
+    if let Some(verify) = &req.verify_gate {
+        crate::paths::validate_output_path(seed, verify.store_dir)
+            .map_err(AuditError::BundleInvalid)?;
+    }
     ready();
 
     // Step 1: Fail-closed integrity check BEFORE touching `slots_dir`.
@@ -728,10 +732,6 @@ pub(crate) fn import_slot_bundle_checked(
     {
         crate::paths::validate_twin_replacement(path).map_err(AuditError::BundleInvalid)?;
         crate::paths::validate_slot_write(seed, &req.slots_dir, path)
-            .map_err(AuditError::BundleInvalid)?;
-    }
-    if let Some(verify) = &req.verify_gate {
-        crate::paths::validate_output_path(seed, verify.store_dir)
             .map_err(AuditError::BundleInvalid)?;
     }
     if replace_existing {
