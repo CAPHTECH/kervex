@@ -672,7 +672,7 @@ impl CoreEvolver {
         require_source_path(&cfg.source_dir)?;
         // Fail fast if Twin Core state is not initialized.
         let _ = TwinSupervisor::open(&cfg.twin_state_dir)?;
-        let ledger = cfg.ledger_dir.as_ref().map(|dir| {
+        let mut ledger = cfg.ledger_dir.as_ref().map(|dir| {
             let store = LedgerStore::open_or_create(dir)?;
             let admitted = store.admit(Some(&cfg.twin_state_dir))?;
             Ok::<_, LedgerError>((store, admitted))
@@ -903,14 +903,16 @@ impl CoreEvolver {
                 cfg.max_iterations,
                 cfg.twin_state_dir.display()
             );
-            let mut sup = TwinSupervisor::open(&cfg.twin_state_dir)?;
-            let ledger_record = if let Some((store, admitted)) = &ledger {
+            let mut sup = match &ledger {
+                Some((_, admitted)) => admitted.open_twin()?,
+                None => TwinSupervisor::open(&cfg.twin_state_dir)?,
+            };
+            let ledger_record = if let Some((store, admitted)) = &mut ledger {
                 let version = source_package_version(&cfg.source_dir, cfg.cargo_timeout_ms)
                     .map_err(EvolveError::Io)?;
                 let fingerprint = compute_source_fingerprint(&cfg.source_dir)?;
                 store.validate_evolve_baseline(&version, &fingerprint)?;
-                admitted.require_current(store)?;
-                store.prepare_stage(&cfg.twin_state_dir)?;
+                admitted.prepare_stage(store)?;
                 Some((store, version, fingerprint))
             } else {
                 None
@@ -944,7 +946,7 @@ impl CoreEvolver {
                     .map(|p| p.to_string_lossy().replace('\\', "/"))
                     .collect();
                 let entry = store.record_evolution(
-                    &cfg.twin_state_dir,
+                    sup.state_dir(),
                     NewEvolutionRecord {
                         base_kervex_version: base_version,
                         base_source_fingerprint: base_fp,

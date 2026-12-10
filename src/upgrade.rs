@@ -25,7 +25,7 @@ use crate::ledger::{
 };
 use crate::overlay::{inspect_all_user_slots, SlotSyncStatus};
 use crate::pal;
-use crate::twin::{CoreSlot, CoreSlotRecord, PreflightPolicy, TwinError, TwinSupervisor};
+use crate::twin::{CoreSlot, CoreSlotRecord, PreflightPolicy, TwinError};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -312,7 +312,7 @@ impl CoreUpgrader {
         let seed = upgrade_seed(cfg);
         let store = LedgerStore::open_or_create(&cfg.ledger_dir)?;
         store.validate_write_path(Some(&seed))?;
-        let admitted = store.admit(Some(&cfg.twin_state_dir))?;
+        let mut admitted = store.admit(Some(&cfg.twin_state_dir))?;
         if let Some(seed) = cfg.seed_slots_dir.as_deref() {
             crate::paths::validate_explicit_seed(seed).map_err(UpgradeError::InvalidConfig)?;
         }
@@ -337,14 +337,18 @@ impl CoreUpgrader {
                 )));
             }
         }
-        let mut sup = if cfg.dry_run { None } else { Some(TwinSupervisor::open(&cfg.twin_state_dir)?) };
+        let mut sup = if cfg.dry_run { None } else { Some(admitted.open_twin()?) };
         if !fast_path {
             crate::paths::validate_output_path(Some(&seed), &cfg.work_dir)
                 .map_err(UpgradeError::InvalidConfig)?;
         }
-        admitted.check_before_ready()?;
+        if !cfg.dry_run {
+            admitted.check_before_ready()?;
+        }
         ready(fast_path)?;
-        admitted.require_current(&store)?;
+        if !cfg.dry_run {
+            admitted.require_current(&store)?;
+        }
         let now_ms = now_unix_ms();
         let mut entry_results = Vec::with_capacity(all_entries.len());
         for entry in &mut all_entries {
@@ -383,8 +387,7 @@ impl CoreUpgrader {
             }
             let sup = sup.as_mut().expect("non-dry-run state was opened");
             let new_bin = cfg.new_bin.as_ref().expect("fast-path binary was validated");
-            admitted.require_current(&store)?;
-            store.prepare_stage(&cfg.twin_state_dir)?;
+            admitted.prepare_stage(&store)?;
             let staged = sup.stage_candidate(
                 new_bin,
                 format!("upstream upgrade ({new_version})"),
@@ -392,7 +395,7 @@ impl CoreUpgrader {
             )?;
 
             store.stage_snapshot(
-                &cfg.twin_state_dir,
+                sup.state_dir(),
                 &staged,
                 &new_version,
                 &new_fp,
@@ -560,8 +563,7 @@ impl CoreUpgrader {
 
         // Stage verified binary into Twin Core standby slot BEFORE committing ledger updates.
         let sup = sup.as_mut().expect("non-dry-run state was opened");
-        admitted.require_current(&store)?;
-        store.prepare_stage(&cfg.twin_state_dir)?;
+        admitted.prepare_stage(&store)?;
         let active_count = pending_updates
             .iter()
             .filter(|e| e.status == EvolutionStatus::Active)
@@ -612,7 +614,7 @@ impl CoreUpgrader {
             })
             .collect();
         store.stage_snapshot(
-            &cfg.twin_state_dir,
+            sup.state_dir(),
             &staged,
             &new_version,
             &new_fp,

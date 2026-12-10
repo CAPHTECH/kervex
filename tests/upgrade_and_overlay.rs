@@ -60,6 +60,7 @@ impl Drop for TempDirGuard {
 struct ScriptedBackend {
     responses: Mutex<Vec<SynthesisResponse>>,
     requests: Mutex<Vec<SynthesisRequest>>,
+    before_turn: Option<Box<dyn Fn(usize) + Send + Sync>>,
 }
 
 impl ScriptedBackend {
@@ -67,6 +68,7 @@ impl ScriptedBackend {
         Self {
             responses: Mutex::new(responses),
             requests: Mutex::new(Vec::new()),
+            before_turn: None,
         }
     }
 
@@ -97,7 +99,14 @@ impl AgentBackend for ScriptedBackend {
         }
     }
     fn synthesize(&self, req: &SynthesisRequest) -> Result<SynthesisResponse, AgentError> {
-        self.requests.lock().unwrap().push(req.clone());
+        let turn = {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(req.clone());
+            requests.len()
+        };
+        if let Some(before_turn) = &self.before_turn {
+            before_turn(turn);
+        }
         let mut q = self.responses.lock().unwrap();
         if q.is_empty() {
             return Err(AgentError::InvalidResponse {
@@ -232,6 +241,54 @@ mod tests {
 }
 "#,
     )
+}
+
+#[test]
+fn first_ledger_evolve_retry_accepts_its_own_write_but_not_an_external_edit() {
+    for external_edit in [false, true] {
+        let tmp = TempDirGuard::new("first-ledger-retry");
+        let source = tmp.path().join("source");
+        let twin = tmp.path().join("twin");
+        let ledger = tmp.path().join("ledger");
+        let ledger_path = ledger.join("ledger.json");
+        let bin = write_synthetic_v1(&source, "0.1.0");
+        TwinSupervisor::init(&twin, &bin, "A").unwrap();
+        let manifest = twin.join("twin_state.json");
+        let before = std::fs::read(&manifest).unwrap();
+        assert!(!ledger_path.exists());
+
+        let mut backend = ScriptedBackend::new(vec![
+            mock_patch("retry", r#"{"summary":"fails self-test","edits":[{"path":"src/main.rs","find":"return ExitCode::SUCCESS;","replace":"return ExitCode::FAILURE;"}]}"#),
+            mock_patch("retry", r#"{"summary":"corrected candidate","edits":[{"path":"src/main.rs","find":"\"base-a\"","replace":"\"corrected-a\""}]}"#),
+        ]);
+        let change_path = ledger_path.clone();
+        backend.before_turn = Some(Box::new(move |turn| {
+            if turn == 2 {
+                let initialized = std::fs::read_to_string(&change_path).expect("first candidate initialized the ledger before preflight");
+                if external_edit {
+                    // Valid JSON and unchanged Twin identity; the bytes were not produced by this evolve.
+                    std::fs::write(&change_path, format!("{initialized}\n")).unwrap();
+                }
+            }
+        }));
+        let outcome = CoreEvolver::evolve(&backend,
+            &CoreEvolveConfig::new(&source, &twin, tmp.path().join("work"), "retry preflight")
+                .ledger_dir(&ledger).max_iterations(2).build_release(false));
+        let requests = backend.seen_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].prior_feedback.as_deref().is_some_and(|text| text.contains("Twin Core preflight failed")));
+        if external_edit {
+            assert!(outcome.unwrap_err().to_string().contains("admitted ledger snapshot changed"));
+            assert_eq!(std::fs::read(&manifest).unwrap(), before);
+            assert!(std::fs::read_to_string(&ledger_path).unwrap().ends_with('\n'));
+        } else {
+            let outcome = outcome.unwrap();
+            assert_eq!(outcome.iterations_used, 2);
+            assert!(outcome.ledger_entry_id.is_some());
+            assert_eq!(TwinSupervisor::open(&twin).unwrap().status().pending_slot, Some(outcome.staged_slot));
+            assert!(std::fs::read_to_string(&ledger_path).unwrap().contains("corrected candidate"));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1923,7 +1980,7 @@ fn import_cannot_replace_populated_twin_storage_or_an_ancestor() {
 }
 
 #[test]
-fn explicitly_named_protected_import_is_rejected_before_ready() {
+fn explicit_import_rejections_leave_ready_and_destination_untouched() {
     let tmp = TempDirGuard::new("import-target-ready");
     let seed_slot = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots/copy_bounded");
     let bundle = export_reference_bundle(tmp.path(), &seed_slot);
@@ -1931,28 +1988,35 @@ fn explicitly_named_protected_import_is_rejected_before_ready() {
     let protected = user.join("protected");
     let core = Path::new(env!("CARGO_BIN_EXE_kervex"));
     TwinSupervisor::init(&protected, core, "protected").unwrap();
+    let existing = user.join("existing");
+    std::fs::create_dir(&existing).unwrap();
+    std::fs::write(existing.join("sentinel"), "unchanged").unwrap();
     let before = tree_bytes(&user);
     let home = tmp.path().join("home");
     let ready = tmp.path().join("ready");
-    let args = ["import-bundle", "--bundle", bundle.to_str().unwrap(), "--home", home.to_str().unwrap(),
-        "--user-slots-dir", user.to_str().unwrap(), "--name", "protected", "--overwrite"];
-    let direct = Command::new(core).args(args)
-        .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test")
-        .output().unwrap();
-    assert!(!direct.status.success());
-    let diagnostic = String::from_utf8_lossy(&direct.stderr);
-    assert!(diagnostic.contains("is inside Twin state directory"), "{diagnostic}");
-    assert!(!ready.exists());
-
     let state = tmp.path().join("supervised");
     let mut sup = TwinSupervisor::init(&state, core, "A").unwrap();
     sup.stage_candidate(core, "B", &PreflightPolicy::default().run_self_test(false)).unwrap();
     let pending = std::fs::read(state.join("twin_state.json")).unwrap();
-    let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
-    let result = sup.supervise_launch(&args, 5_000).unwrap();
-    assert!(matches!(result, kervex::twin::SuperviseOutcome::ActiveRan { exit_code: 1, .. }), "{result:?}");
-    assert_eq!(std::fs::read(state.join("twin_state.json")).unwrap(), pending);
-    assert_eq!(tree_bytes(&user), before);
+    for (name, overwrite, expected) in [
+        ("protected", Some("--overwrite"), "is inside Twin state directory"),
+        ("existing", None, "target slot directory already exists"),
+    ] {
+        let args: Vec<_> = ["import-bundle", "--bundle", bundle.to_str().unwrap(), "--home", home.to_str().unwrap(),
+            "--user-slots-dir", user.to_str().unwrap(), "--name", name]
+            .into_iter().chain(overwrite).map(str::to_owned).collect();
+        let direct = Command::new(core).args(&args)
+            .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test")
+            .output().unwrap();
+        assert!(!direct.status.success());
+        let diagnostic = String::from_utf8_lossy(&direct.stderr);
+        assert!(diagnostic.contains(expected), "{diagnostic}");
+        assert!(!ready.exists());
+        let result = sup.supervise_launch(&args, 5_000).unwrap();
+        assert!(matches!(result, kervex::twin::SuperviseOutcome::ActiveRan { exit_code: 1, .. }), "{result:?}");
+        assert_eq!(std::fs::read(state.join("twin_state.json")).unwrap(), pending);
+        assert_eq!(tree_bytes(&user), before);
+    }
 }
 
 #[test]
@@ -2948,6 +3012,58 @@ fn wait_until(mut condition: impl FnMut() -> bool, millis: u64) -> bool {
 }
 
 #[test]
+fn pending_child_can_preview_but_cannot_apply_an_upgrade_to_its_home() {
+    use kervex::twin::SuperviseOutcome;
+
+    let tmp = TempDirGuard::new("pending-upgrade-preview");
+    let source = tmp.path().join("source");
+    let bin = write_synthetic_v1(&source, "0.2.0");
+    let twin = tmp.path().join("twin");
+    let ledger = tmp.path().join("ledger");
+    let core = Path::new(env!("CARGO_BIN_EXE_kervex"));
+    let mut sup = TwinSupervisor::init(&twin, &bin, "A").unwrap();
+    let outcome = CoreUpgrader::upgrade(None,
+        &UpgradeConfig::new(&twin, &ledger, tmp.path().join("work"))
+            .new_source_dir(&source).new_bin(core)
+            .preflight(PreflightPolicy::default().run_self_test(false)),
+    ).unwrap();
+    let pending = outcome.staged_record.unwrap();
+    let ledger_path = ledger.join("ledger.json");
+    let alias = tmp.path().join("same-twin");
+    std::os::unix::fs::symlink(&twin, &alias).unwrap();
+    let raw = std::fs::read_to_string(&ledger_path).unwrap();
+    let aliased = raw.replace(twin.canonicalize().unwrap().to_str().unwrap(), alias.to_str().unwrap());
+    assert_ne!(raw, aliased);
+    std::fs::write(&ledger_path, &aliased).unwrap();
+    let manifest = twin.join("twin_state.json");
+    let before = std::fs::read(&manifest).unwrap();
+    let args: Vec<_> = ["upgrade", "--home", tmp.path().to_str().unwrap(), "--ledger", ledger.to_str().unwrap(),
+        "--new-source", source.to_str().unwrap()].into_iter().map(str::to_owned).collect();
+
+    let token = tmp.path().join("apply-ready");
+    let applying = Command::new(core).args(&args).arg("--new-bin").arg(core)
+        .env("KERVEX_TWIN_STATE", &alias)
+        .env("KERVEX_TWIN_GENERATION", pending.generation.to_string())
+        .env("KERVEX_TWIN_READY_FILE", &token).env("KERVEX_TWIN_TOKEN", "test")
+        .output().unwrap();
+    let diagnostic = String::from_utf8_lossy(&applying.stderr);
+    assert!(!applying.status.success() && diagnostic.contains("boot awaiting readiness"), "{diagnostic}");
+    assert!(!token.exists());
+    assert_eq!(std::fs::read(&manifest).unwrap(), before);
+    assert_eq!(std::fs::read_to_string(&ledger_path).unwrap(), aliased);
+
+    let mut preview = args;
+    preview.push("--dry-run".into());
+    let result = sup.supervise_launch(&preview, 5_000).unwrap();
+    assert!(matches!(result, SuperviseOutcome::Promoted { slot, generation, exit_code: 0, ref stdout, .. }
+        if slot == pending.slot && generation == pending.generation && stdout.contains("Target Version: 0.2.0")), "{result:?}");
+    let disk = TwinSupervisor::open(&twin).unwrap();
+    assert_eq!(disk.status().active_record().unwrap().sha256, pending.sha256);
+    assert!(disk.status().pending_slot.is_none(), "preview staged another generation");
+    assert_eq!(std::fs::read_to_string(&ledger_path).unwrap(), aliased);
+}
+
+#[test]
 fn cli_selection_writes_only_the_exact_committed_entry_id() {
     use kervex::ledger::{EvolutionStatus, NewEvolutionRecord};
 
@@ -3027,6 +3143,12 @@ fn cli_selection_writes_only_the_exact_committed_entry_id() {
     assert_eq!(std::fs::read(&manifest).unwrap(), pending);
     assert_eq!(std::fs::read(&ledger_path).unwrap(), before);
 
+    let alias = tmp.path().join("same-home");
+    std::os::unix::fs::symlink(&twin, &alias).unwrap();
+    let canonical = std::fs::read_to_string(&ledger_path).unwrap();
+    let aliased = canonical.replace(twin.canonicalize().unwrap().to_str().unwrap(), alias.to_str().unwrap());
+    assert_ne!(aliased, canonical);
+    std::fs::write(&ledger_path, aliased).unwrap();
     let ready = tmp.path().join("ready");
     let invoke = |action: &str| {
         Command::new(env!("CARGO_BIN_EXE_kervex"))

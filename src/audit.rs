@@ -628,7 +628,7 @@ pub fn import_slot_bundle(req: &BundleImportRequest<'_>) -> Result<BundleImportR
     import_slot_bundle_checked(req, None, || {})
 }
 
-/// Notify a supervisor after checking the explicit destination name, before bundle work.
+/// Notify a supervisor after admitting any explicit destination, before bundle work.
 pub(crate) fn import_slot_bundle_checked(
     req: &BundleImportRequest<'_>,
     seed: Option<&Path>,
@@ -641,7 +641,7 @@ pub(crate) fn import_slot_bundle_checked(
         )));
     }
     if let Some(name) = custom_name {
-        validate_import_destination(seed, &req.slots_dir, &req.slots_dir.join(name))?;
+        validate_import_target(seed, req, &req.slots_dir.join(name))?;
     }
     if let Some(verify) = &req.verify_gate {
         crate::paths::validate_output_path(seed, verify.store_dir)
@@ -683,14 +683,6 @@ pub(crate) fn import_slot_bundle_checked(
         custom_name.map_or_else(|| sanitize_slot_dir_name(&manifest.slot_id), str::to_owned);
 
     let target_dir = req.slots_dir.join(&dir_name);
-    let replace_existing = target_dir.exists();
-    if replace_existing && !req.overwrite {
-        return Err(AuditError::BundleInvalid(format!(
-            "target slot directory already exists: {} (enable overwrite to replace)",
-            target_dir.display()
-        )));
-    }
-
     // Parse suite.toml inside the verified bundle to recover exact relative layout.
     let bundle_suite_path = req.bundle_dir.join("suite.toml");
     let suite_meta = parse_suite_metadata(&bundle_suite_path)?;
@@ -729,10 +721,8 @@ pub(crate) fn import_slot_bundle_checked(
     ));
     crate::paths::validate_distribution_write_root(&req.slots_dir)
         .map_err(AuditError::BundleInvalid)?;
-    for path in [&target_dir, &staging_dir]
-        .into_iter()
-        .chain(replace_existing.then_some(&backup_dir))
-    {
+    let replace_existing = validate_import_target(seed, req, &target_dir)?;
+    for path in std::iter::once(&staging_dir).chain(replace_existing.then_some(&backup_dir)) {
         validate_import_destination(seed, &req.slots_dir, path)?;
     }
     if replace_existing {
@@ -905,6 +895,19 @@ fn suite_filename_for_target(target: &str) -> &'static str {
 fn validate_import_destination(seed: Option<&Path>, user: &Path, target: &Path) -> Result<(), AuditError> {
     crate::paths::validate_twin_replacement(target).map_err(AuditError::BundleInvalid)?;
     crate::paths::validate_slot_write(seed, user, target).map_err(AuditError::BundleInvalid)
+}
+
+fn validate_import_target(seed: Option<&Path>, req: &BundleImportRequest<'_>, target: &Path) -> Result<bool, AuditError> {
+    validate_import_destination(seed, &req.slots_dir, target)?;
+    match target.symlink_metadata() {
+        Ok(_) if !req.overwrite => Err(AuditError::BundleInvalid(format!(
+            "target slot directory already exists: {} (enable overwrite to replace)",
+            target.display()
+        ))),
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn sanitize_slot_dir_name(slot_id: &str) -> String {

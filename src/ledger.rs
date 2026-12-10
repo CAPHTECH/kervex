@@ -186,6 +186,13 @@ pub(crate) struct AdmittedLedger {
 }
 
 impl AdmittedLedger {
+    pub(crate) fn open_twin(&self) -> Result<TwinSupervisor, LedgerError> {
+        let dir = self.twin_dir.as_deref().ok_or_else(|| {
+            LedgerError::Parse("staging requires an initialized Twin home".into())
+        })?;
+        TwinSupervisor::open(dir).map_err(twin_error)
+    }
+
     pub(crate) fn entries(&self, upgrade: bool) -> Result<(Vec<EvolutionEntry>, Vec<EvolutionEntry>), LedgerError> {
         let entries = self.snapshot()?.map_or(&[][..], |snapshot| snapshot.entries.as_slice());
         let replay = entries.iter().filter(|entry| {
@@ -212,7 +219,7 @@ impl AdmittedLedger {
             std::env::var_os(ENV_TWIN_READY_FILE).filter(|v| !v.is_empty()),
             std::env::var_os(ENV_TWIN_TOKEN).filter(|v| !v.is_empty()),
         ) {
-            let boot_home = crate::paths::resolved_path(Path::new(&boot_home)).map_err(LedgerError::Io)?;
+            let boot_home = std::fs::canonicalize(boot_home)?;
             if *dir == boot_home {
                 let boot_generation = std::env::var(ENV_TWIN_GENERATION).ok().and_then(|v| v.parse::<u64>().ok());
                 if boot_generation != self.active.as_ref().map(|active| active.generation) {
@@ -230,6 +237,27 @@ impl AdmittedLedger {
             || identity(&self.active) != identity(&current.active)
         {
             return Err(LedgerError::Parse("admitted ledger snapshot changed; refusing to mutate".into()));
+        }
+        Ok(())
+    }
+
+    /// Bind the old committed view before staging and advance the expected
+    /// digest only to bytes this operation wrote successfully.
+    pub(crate) fn prepare_stage(&mut self, store: &LedgerStore) -> Result<(), LedgerError> {
+        self.require_current(store)?;
+        if self.state.twin_dir.is_none() {
+            let (Some(dir), Some(active)) = (&self.twin_dir, &self.active) else {
+                return Err(LedgerError::Parse("staging requires an initialized Twin home".into()));
+            };
+            self.state.twin_dir = Some(dir.clone());
+            self.state.snapshots.push(LedgerSnapshot {
+                generation: active.generation,
+                sha256: active.sha256.clone(),
+                base_kervex_version: String::new(),
+                base_source_fingerprint: String::new(),
+                entries: Vec::new(),
+            });
+            store.write_state(&mut self.state)?;
         }
         Ok(())
     }
@@ -258,7 +286,7 @@ impl LedgerStore {
         crate::paths::validate_output_path(seed, &self.ledger_path()).map_err(LedgerError::Io)
     }
 
-    /// Read-only admission: never stage into a different or unrepresentable Twin home.
+    #[cfg(test)]
     pub(crate) fn validate_binding(&self, twin_dir: &Path) -> Result<(), LedgerError> {
         self.admit(Some(twin_dir)).map(|_| ())
     }
@@ -266,8 +294,14 @@ impl LedgerStore {
     pub(crate) fn admit(&self, twin_dir: Option<&Path>) -> Result<AdmittedLedger, LedgerError> {
         self.validate_write_path(None)?;
         let state = self.read_state()?;
-        let twin_dir = twin_dir.map(crate::paths::resolved_path).transpose().map_err(LedgerError::Io)?
-            .or_else(|| state.twin_dir.clone());
+        let requested = twin_dir.or(state.twin_dir.as_deref());
+        let supervisor = match requested.map(TwinSupervisor::open).transpose() {
+            Ok(sup) => sup,
+            // An unused ledger can be inspected for a preview before Twin is initialized.
+            Err(crate::twin::TwinError::NotInitialized(_)) if state.twin_dir.is_none() => None,
+            Err(err) => return Err(twin_error(err)),
+        };
+        let twin_dir = supervisor.as_ref().map(|sup| sup.state_dir().to_path_buf());
         if twin_dir.as_ref().is_some_and(|dir| dir.to_str().is_none()) {
             return Err(LedgerError::Parse(
                 "Twin state path must be UTF-8".to_string(),
@@ -283,40 +317,15 @@ impl LedgerStore {
                 "ledger belongs to a different Twin state directory".to_string(),
             ));
         }
-        let active = match twin_dir.as_deref().map(TwinSupervisor::open).transpose() {
-            Ok(sup) => sup.as_ref().map(committed_record).transpose()?.cloned(),
-            // An unused ledger can be inspected for a preview before Twin is initialized.
-            Err(crate::twin::TwinError::NotInitialized(_)) if state.twin_dir.is_none() => None,
-            Err(err) => return Err(twin_error(err)),
-        };
+        let active = supervisor.as_ref().map(committed_record).transpose()?.cloned();
         let admitted = AdmittedLedger { state, twin_dir, active };
         admitted.snapshot()?;
         Ok(admitted)
     }
 
-    /// Persist the old committed binding/view BEFORE the first candidate can be published.
+    #[cfg(test)]
     pub(crate) fn prepare_stage(&self, twin_dir: &Path) -> Result<(), LedgerError> {
-        self.validate_binding(twin_dir)?;
-        let mut state = self.read_state()?;
-        if state.twin_dir.is_none() {
-            let sup = TwinSupervisor::open(twin_dir).map_err(twin_error)?;
-            let active = sup.status().active_record().expect("validated Twin record");
-            if active.committed_at_unix_ms.is_none() {
-                return Err(LedgerError::Parse(
-                    "Twin active generation is not committed".to_string(),
-                ));
-            }
-            state.twin_dir = Some(twin_dir.canonicalize()?);
-            state.snapshots.push(LedgerSnapshot {
-                generation: active.generation,
-                sha256: active.sha256.clone(),
-                base_kervex_version: String::new(),
-                base_source_fingerprint: String::new(),
-                entries: Vec::new(),
-            });
-            self.write_state(&mut state)?;
-        }
-        Ok(())
+        self.admit(Some(twin_dir))?.prepare_stage(self)
     }
 
     fn ledger_path(&self) -> PathBuf {
@@ -394,7 +403,7 @@ impl LedgerStore {
         let fingerprint = rec.base_source_fingerprint.clone();
         let entries = self.read_state()?.applied_entries()?.to_vec();
         let added =
-            self.stage_snapshot(twin_dir, record, &version, &fingerprint, entries, vec![rec])?;
+            self.stage_snapshot(sup.state_dir(), record, &version, &fingerprint, entries, vec![rec])?;
         Ok(added.into_iter().next().expect("one new evolution"))
     }
 
@@ -470,9 +479,8 @@ impl LedgerStore {
         mut entries: Vec<EvolutionEntry>,
         new_entries: Vec<NewEvolutionRecord>,
     ) -> Result<Vec<EvolutionEntry>, LedgerError> {
-        self.validate_binding(twin_dir)?;
-        let twin_dir = twin_dir.canonicalize()?;
-        let sup = TwinSupervisor::open(&twin_dir).map_err(twin_error)?;
+        let mut admitted = self.admit(Some(twin_dir))?;
+        let sup = admitted.open_twin()?;
         if sup.status().pending_slot != Some(record.slot)
             || sup.status().active_slot == record.slot
             || record.committed_at_unix_ms.is_some()
@@ -485,8 +493,8 @@ impl LedgerStore {
                 "staged ledger does not match Twin state".to_string(),
             ));
         }
-        let mut state = self.read_state()?;
-        if state.twin_dir.as_ref() != Some(&twin_dir) {
+        let state = &mut admitted.state;
+        if state.twin_dir.as_deref() != Some(sup.state_dir()) {
             return Err(LedgerError::Parse(
                 "ledger belongs to a different Twin state directory".to_string(),
             ));
@@ -530,7 +538,7 @@ impl LedgerStore {
             base_source_fingerprint: fingerprint.to_string(),
             entries,
         });
-        self.write_state(&mut state)?;
+        self.write_state(state)?;
         Ok(added)
     }
 
@@ -540,6 +548,7 @@ impl LedgerStore {
             Ok(metadata) if metadata.is_file() => {
                 let raw = std::fs::read_to_string(&path)?;
                 let mut state = parse_state(&raw)?;
+                state.twin_dir = state.twin_dir.map(std::fs::canonicalize).transpose()?;
                 state.file_digest = Some(sha256_hex(raw.as_bytes()));
                 Ok(state)
             }
@@ -624,11 +633,11 @@ impl LedgerStore {
             ),
         );
         std::fs::create_dir_all(&self.root)?;
-        atomic_write(
-            &self.ledger_path(),
-            JsonValue::Object(map).to_json_string().as_bytes(),
-        )
-        .map_err(|e| LedgerError::Io(e.to_string()))
+        let payload = JsonValue::Object(map).to_json_string();
+        atomic_write(&self.ledger_path(), payload.as_bytes())
+            .map_err(|e| LedgerError::Io(e.to_string()))?;
+        state.file_digest = Some(sha256_hex(payload.as_bytes()));
+        Ok(())
     }
 }
 
