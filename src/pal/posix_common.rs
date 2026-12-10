@@ -1186,9 +1186,10 @@ mod isolation_tests {
         let result = isolated_parent_wait(pid, fd, 0, &IsolatedCallConfig::default(), "test");
         // Observe both resources even before asserting the original error, so a
         // failing pre-fix test cleans up its deliberately created probe child.
-        let fd_closed = unsafe { fcntl(fd, sys::F_GETFL) } < 0;
+        let fd_closed = unsafe { fcntl(fd, sys::F_GETFL) } < 0 && sys::last_errno() == 9;
         let mut status = 0;
-        let reaped = unsafe { waitpid(pid, &mut status, WNOHANG_POSIX) } == -1;
+        let reaped = unsafe { waitpid(pid, &mut status, WNOHANG_POSIX) } == -1
+            && sys::last_errno() == 10;
         if !fd_closed { unsafe { close(fd); } }
         if !reaped { unsafe { kill(pid, SIGKILL_POSIX); waitpid(pid, &mut status, 0); } }
         assert!(matches!(result, Err(PalError::OsError { op: "read", .. })), "{result:?}");
