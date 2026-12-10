@@ -1622,7 +1622,7 @@ mod tests {
         unsafe extern "C" {
             fn fcntl(fd: i32, operation: i32, ...) -> i32;
             fn fork() -> i32;
-            fn read(fd: i32, buf: *mut u8, len: usize) -> isize;
+            fn read(fd: i32, buf: *mut std::ffi::c_void, len: usize) -> isize;
             fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
             fn _exit(status: i32) -> !;
         }
@@ -1638,7 +1638,7 @@ mod tests {
             // Hold the inherited file description until the parent tries reacquisition.
             // The child uses only async-signal-safe calls and does not run Rust drops.
             let mut release = 0u8;
-            unsafe { _exit(if read(child_fd, &mut release, 1) == 1 && release == 1 { 0 } else { 1 }) }
+            unsafe { _exit(if read(child_fd, (&mut release as *mut u8).cast(), 1) == 1 && release == 1 { 0 } else { 1 }) }
         }
         assert!(pid > 0);
         drop(child);
