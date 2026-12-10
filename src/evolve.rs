@@ -676,6 +676,20 @@ impl CoreEvolver {
 
         // Fail fast if Twin Core state is not initialized.
         let _ = TwinSupervisor::open(&cfg.twin_state_dir)?;
+        let prior_entries = cfg.ledger_dir.as_ref()
+            .map(|dir| LedgerStore::open_or_create(dir)?.active_entries())
+            .transpose()?
+            .unwrap_or_default();
+        let focus_paths = cfg.focus_files.iter().map(|path| {
+            let rel = validate_editable_path(path.to_str().ok_or_else(|| {
+                EvolveError::InvalidConfig(format!("focus file {} is not UTF-8", path.display()))
+            })?).map_err(|err| EvolveError::InvalidConfig(format!("focus file {}: {err}", path.display())))?;
+            if rel.components().any(|part| ignored_snapshot_entry(part.as_os_str())) {
+                return Err(EvolveError::InvalidConfig(format!("focus file {} is excluded from the scratch snapshot", rel.display())));
+            }
+            read_focus_file(&cfg.source_dir, &rel)?;
+            Ok::<_, EvolveError>(rel)
+        }).collect::<Result<Vec<_>, _>>()?;
         ready();
 
         // Snapshot source_dir into an isolated scratch directory (NEVER mutates source_dir).
@@ -697,9 +711,7 @@ impl CoreEvolver {
         // scratch snapshot (using a separate backup map so iteration retries
         // preserve stacked prior evolutions).
         let mut stacked_summaries: Vec<String> = Vec::new();
-        if let Some(ref ledger_dir) = cfg.ledger_dir {
-            let store = LedgerStore::open_or_create(ledger_dir)?;
-            let prior_entries = store.active_entries()?;
+        if !prior_entries.is_empty() {
             let mut prior_backups = BTreeMap::new();
             for entry in prior_entries {
                 let patch = CorePatch {
@@ -726,6 +738,12 @@ impl CoreEvolver {
             }
         }
 
+        // Read the admitted paths in the stacked scratch snapshot, not arbitrary
+        // CLI paths. This is fixed across turns, which restore that same baseline.
+        let focus_files = focus_paths.iter().map(|rel| {
+            Ok((rel, read_focus_file(&scratch_dir, rel)?))
+        }).collect::<Result<Vec<_>, EvolveError>>()?;
+
         let mut session_id: Option<String> = None;
         let mut prior_feedback: Option<String> = None;
         let mut last_feedback = String::from("no iterations executed");
@@ -735,7 +753,7 @@ impl CoreEvolver {
             // Reset any edits from a failed previous iteration back to the pristine (base + stacked) snapshot.
             restore_backups(&scratch_dir, &mut modified_backups)?;
 
-            let prompt = build_evolve_prompt(&scratch_dir, cfg, &stacked_summaries);
+            let prompt = build_evolve_prompt(&scratch_dir, cfg, &stacked_summaries, &focus_files);
             let mut req = SynthesisRequest::new(
                 "core.evolve",
                 crate::pal::target_info().mukoz_routine_target,
@@ -1010,7 +1028,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), EvolveError> {
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name == ".mukoz" || name == "target" || name == ".git" {
+        if ignored_snapshot_entry(&name) {
             continue;
         }
         let ty = entry.file_type()?;
@@ -1022,6 +1040,10 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), EvolveError> {
         }
     }
     Ok(())
+}
+
+fn ignored_snapshot_entry(name: &std::ffi::OsStr) -> bool {
+    name == ".mukoz" || name == "target" || name == ".git"
 }
 
 pub(crate) fn restore_backups(
@@ -1038,6 +1060,10 @@ pub(crate) fn restore_backups(
 
 fn editable_file(root: &Path, rel: &Path) -> Result<std::fs::File, EvolveError> {
     validate_editable_path(&rel.to_string_lossy())?;
+    Ok(open_regular(&workspace_member(root, rel)?, true, false)?)
+}
+
+fn workspace_member(root: &Path, rel: &Path) -> Result<PathBuf, EvolveError> {
     let mut path = root.to_path_buf();
     for component in rel.components() {
         let name = component.as_os_str();
@@ -1055,7 +1081,16 @@ fn editable_file(root: &Path, rel: &Path) -> Result<std::fs::File, EvolveError> 
             });
         }
     }
-    Ok(open_regular(&path, true, false)?)
+    Ok(path)
+}
+
+fn read_focus_file(root: &Path, rel: &Path) -> Result<String, EvolveError> {
+    let read = || -> Result<String, EvolveError> {
+        let mut content = String::new();
+        open_regular(&workspace_member(root, rel)?, false, false)?.read_to_string(&mut content)?;
+        Ok(content)
+    };
+    read().map_err(|err| EvolveError::InvalidConfig(format!("focus file {}: {err}", rel.display())))
 }
 
 fn replace_contents(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
@@ -1223,6 +1258,7 @@ fn build_evolve_prompt(
     scratch_dir: &Path,
     cfg: &CoreEvolveConfig,
     stacked_summaries: &[String],
+    focus_files: &[(&PathBuf, String)],
 ) -> String {
     let mut out = String::new();
     out.push_str("You are evolving the Kervex Trusted Core Rust codebase inside an isolated Twin Core scratch workspace.\n\n");
@@ -1258,21 +1294,18 @@ fn build_evolve_prompt(
     out.push_str("Respond with a single `KERVEX_CORE_PATCH:` JSON object containing exact unique search-and-replace hunks:\n");
     out.push_str("KERVEX_CORE_PATCH: {\"summary\":\"short description\",\"edits\":[{\"path\":\"src/example.rs\",\"find\":\"exact existing lines\",\"replace\":\"updated lines\"}]}\n");
 
-    if !cfg.focus_files.is_empty() {
+    if !focus_files.is_empty() {
         out.push_str("\n[Focus Files]\n");
-        for rel in &cfg.focus_files {
-            let abs = scratch_dir.join(rel);
-            if let Ok(content) = std::fs::read_to_string(&abs) {
-                out.push_str(&format!("\n--- {} ---\n", rel.display()));
-                if content.chars().count() > MAX_FOCUS_FILE_CHARS {
-                    let snippet: String = content.chars().take(MAX_FOCUS_FILE_CHARS).collect();
-                    out.push_str(&snippet);
-                    out.push_str("\n...[truncated]...\n");
-                } else {
-                    out.push_str(&content);
-                    if !content.ends_with('\n') {
-                        out.push('\n');
-                    }
+        for (rel, content) in focus_files {
+            out.push_str(&format!("\n--- {} ---\n", rel.display()));
+            if content.chars().count() > MAX_FOCUS_FILE_CHARS {
+                let snippet: String = content.chars().take(MAX_FOCUS_FILE_CHARS).collect();
+                out.push_str(&snippet);
+                out.push_str("\n...[truncated]...\n");
+            } else {
+                out.push_str(content);
+                if !content.ends_with('\n') {
+                    out.push('\n');
                 }
             }
         }

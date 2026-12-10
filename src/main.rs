@@ -216,6 +216,9 @@ fn build_attestation(
     let allowed_path =
         allowed.ok_or_else(|| "--allowed-signers is required with --attest-sig".to_string())?;
     let signer_id = signer.ok_or_else(|| "--signer is required with --attest-sig".to_string())?;
+    if signer_id.trim().is_empty() {
+        return Err("--signer must not be blank".to_string());
+    }
     let json_path = match signed_json {
         Some(p) => p,
         None => {
@@ -869,6 +872,13 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
+    if slot_id.trim().is_empty()
+        || module_name.as_deref().is_some_and(|name| name.trim().is_empty())
+    {
+        eprintln!("Error: --slot and any supplied --module must not be empty");
+        return ExitCode::from(2);
+    }
+
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -907,12 +917,6 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    if slot_id.trim().is_empty()
-        || module_name.as_deref().is_some_and(|name| name.trim().is_empty())
-    {
-        eprintln!("Error: --slot and any supplied --module must not be empty");
-        return ExitCode::from(2);
-    }
     let mut cfg = RewriteConfig::new(&slot_id, &suite_path, &store, &work_path, &prompt)
         .max_iterations(max_iters)
         .enable_optimize(enable_optimize);
@@ -2683,9 +2687,9 @@ fn cmd_evolutions(args: &[String]) -> ExitCode {
     }
     match action {
         "list" => {
-            signal_twin_ready_if_supervised();
             match (store.load_ledger(), store.list_entries()) {
                 (Ok(ledger), Ok(entries)) => {
+                    signal_twin_ready_if_supervised();
                     println!("Kervex Core Evolution Ledger ({})", store.root().display());
                     if !ledger.base_kervex_version.is_empty() {
                         println!(

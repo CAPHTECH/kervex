@@ -313,6 +313,10 @@ fn test_2_multiturn_core_evolve_and_twin_handoff_promotion() {
     // Turn 1 received [Editable Workspace Files] map with line counts and 10-minute default timeout
     let reqs = agent.requests();
     assert_eq!(reqs.len(), 2);
+    for req in &reqs {
+        assert!(req.prompt.contains("[Focus Files]\n\n--- src/main.rs ---\n"));
+        assert!(req.prompt.contains("\"core-v1\""));
+    }
     assert_eq!(DEFAULT_EVOLVE_TURN_TIMEOUT_MS, 600_000);
     assert_eq!(DEFAULT_EVOLVE_CARGO_TIMEOUT_MS, 300_000);
     assert_eq!(reqs[0].timeout_ms, 600_000);

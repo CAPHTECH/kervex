@@ -1603,6 +1603,7 @@ fn invalid_audit_option_combinations_never_signal_or_promote() {
     let manifest = dir.join("twin_state.json");
     let before = std::fs::read(&manifest).unwrap();
     let ready = tmp.path().join("ready");
+    let digest = "a".repeat(64);
     let mut failures = Vec::new();
     for opts in [
         &["--counterexample", "fixture"][..],
@@ -1614,6 +1615,10 @@ fn invalid_audit_option_combinations_never_signal_or_promote() {
             "signers",
             "--signer",
             "fixture",
+        ],
+        &[
+            "--attest-sig", "fixture.sig", "--allowed-signers", "signers",
+            "--signer", "  ", "--expected-digest", &digest,
         ],
     ] {
         let mut args = vec![
@@ -1628,12 +1633,7 @@ fn invalid_audit_option_combinations_never_signal_or_promote() {
             .env("KERVEX_TWIN_TOKEN", "test-token")
             .output()
             .unwrap();
-        assert_eq!(
-            direct.status.code(),
-            Some(2),
-            "{opts:?}: {:?}",
-            direct.stderr
-        );
+        let direct_code = direct.status.code();
         let signalled = ready.exists();
         if signalled {
             std::fs::remove_file(&ready).unwrap();
@@ -1641,7 +1641,7 @@ fn invalid_audit_option_combinations_never_signal_or_promote() {
         let outcome = sup
             .supervise_loop(&args, &SuperviseLoopOptions::default().auto_recover(true))
             .unwrap();
-        if signalled
+        if direct_code != Some(2) || signalled
             || std::fs::read(&manifest).unwrap() != before
             || !matches!(
                 outcome,
@@ -1652,7 +1652,7 @@ fn invalid_audit_option_combinations_never_signal_or_promote() {
                 }
             )
         {
-            failures.push((opts, signalled, outcome));
+            failures.push((opts.to_vec(), direct_code, signalled, outcome));
         }
         // Reset only the isolated fixture state so every invalid combination starts pending.
         std::fs::write(&manifest, &before).unwrap();
@@ -1664,11 +1664,61 @@ fn invalid_audit_option_combinations_never_signal_or_promote() {
 }
 
 #[test]
+fn inadmissible_evolution_inputs_never_signal_or_create_scratch() {
+    let tmp = TempDirGuard::new("evolve-admission");
+    let source = tmp.path().join("source");
+    let state = tmp.path().join("state");
+    let work = tmp.path().join("work");
+    let ledger = tmp.path().join("ledger");
+    let token = tmp.path().join("ready");
+    let sentinel = tmp.path().join("sentinel.rs");
+    let core = env!("CARGO_BIN_EXE_kervex");
+    std::fs::create_dir_all(source.join("src")).unwrap();
+    std::fs::create_dir(&ledger).unwrap();
+    std::fs::write(source.join("Cargo.toml"), "[package]\nname='test'\nversion='0.1.0'\n[workspace]\n").unwrap();
+    std::fs::write(source.join("src/example.rs"), "// valid focus\n").unwrap();
+    std::fs::write(&sentinel, "// harmless sentinel\n").unwrap();
+    std::os::unix::fs::symlink(&sentinel, source.join("src/alias.rs")).unwrap();
+    TwinSupervisor::init(&state, Path::new(core), "initial").unwrap();
+    let invoke = |args: &[&str]| {
+        let out = Command::new(core).current_dir(tmp.path()).args(args)
+            .env("KERVEX_TWIN_READY_FILE", &token).env("KERVEX_TWIN_TOKEN", "test-token")
+            .env("KERVEX_CODEX_BIN", "/usr/bin/false").output().unwrap();
+        if token.exists() { std::fs::remove_file(&token).unwrap(); (out, true) }
+        else { (out, false) }
+    };
+    let evolve = ["evolve-core", "--source-dir", source.to_str().unwrap(), "--twin-state", state.to_str().unwrap(), "--work-dir", work.to_str().unwrap(), "--goal", "test admission", "--max-iters", "1", "--backend", "codex"];
+    let mut failures = Vec::new();
+    for focus in [sentinel.to_str().unwrap(), "../sentinel.rs", "src/missing.rs", "src/alias.rs"] {
+        let (out, signalled) = invoke(&[&evolve[..], &["--file", focus]].concat());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.success() || signalled || !stderr.contains("focus file") || work.exists() {
+            failures.push((focus, signalled, stderr.into_owned()));
+        }
+        if work.exists() { std::fs::remove_dir_all(&work).unwrap(); }
+    }
+    for (bytes, diagnostic) in [("{", "ledger parse error"), (r#"{"entry_ids":["evo-0001"]}"#, "entry not found")] {
+        std::fs::write(ledger.join("ledger.json"), bytes).unwrap();
+        for args in [&evolve[..], &["evolutions", "list"][..]] {
+            let (out, signalled) = invoke(&[args, &["--ledger", ledger.to_str().unwrap()]].concat());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if out.status.success() || signalled || !stderr.contains(diagnostic) || work.exists() {
+                failures.push((args[0], signalled, stderr.into_owned()));
+            }
+            if work.exists() { std::fs::remove_dir_all(&work).unwrap(); }
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "// harmless sentinel\n");
+    assert!(failures.is_empty(), "invalid evolution input signalled or started work: {failures:?}");
+}
+
+#[test]
 fn invalid_arguments_in_other_cli_families_do_not_signal() {
     let tmp = TempDirGuard::new("finite-arguments");
     let ready = tmp.path().join("ready");
     let ledger = tmp.path().join("ledger");
     let ledger = ledger.to_str().unwrap();
+    let rewrite_journal = tmp.path().join("rejected-rewrite-journal");
     let cases: &[(&[&str], &str)] = &[
         (
             &["qualify", "--isa", "invalid", "--mukoz", "/invalid-mukoz"],
@@ -1685,9 +1735,11 @@ fn invalid_arguments_in_other_cli_families_do_not_signal() {
                 "--slot",
                 "slot.fixture",
                 "--suite",
-                "missing",
-                "--module",
-                "",
+                    "missing",
+                    "--module",
+                    "",
+                    "--journal",
+                    rewrite_journal.to_str().unwrap(),
             ],
             "must not be empty",
         ),
@@ -1776,6 +1828,7 @@ fn invalid_arguments_in_other_cli_families_do_not_signal() {
             "{args:?} wrote the ready signal before admission"
         );
     }
+    assert!(!rewrite_journal.exists(), "invalid module initialized a journal");
 }
 
 #[test]

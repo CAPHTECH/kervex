@@ -1206,9 +1206,16 @@ impl TwinSupervisor {
                 .slot_record(standby)
                 .cloned()
                 .filter(|rec| rec.committed_at_unix_ms.is_some())
-                .filter(|rec| verify_slot_sha256_strict(rec).is_ok())
         } else {
             None
+        };
+        let standby_candidate = match standby_candidate {
+            Some(rec) => match verify_slot_sha256_strict(&rec) {
+                Ok(()) => Some(rec),
+                Err(TwinError::DigestMismatch { .. } | TwinError::FallbackFailed(_)) => None,
+                Err(host_error) => return Err(host_error),
+            },
+            None => None,
         };
 
         let ts = now_unix_ms();
@@ -1408,13 +1415,7 @@ impl TwinSupervisor {
         let boot_dir = PrivateDir::new(&self.state_dir, "boot")?;
         let token = random_hex()?;
         let ready_file = boot_dir.0.join("ready");
-        let bytes = verified_slot_bytes(record).map_err(|err| {
-            if self.state.pending_slot == Some(record.slot) && matches!(err, TwinError::Io(_)) {
-                TwinError::FallbackFailed(format!("pending binary unavailable: {err}"))
-            } else {
-                err
-            }
-        })?;
+        let bytes = verified_slot_bytes(record)?;
         let executable = prepare_executable(&bytes, &boot_dir.0)?;
         before_spawn(&executable);
 
@@ -1445,13 +1446,10 @@ impl TwinSupervisor {
         let spawn = cmd.spawn();
         let mut child = spawn.map_err(|e| {
             let message = format!("failed to spawn {}: {e}", record.binary_path.display());
-            // POSIX errno numbers shared by the supported Darwin and Linux targets.
-            const ENOENT: i32 = 2;
-            const ENOEXEC: i32 = 8;
-            const EACCES: i32 = 13;
-            match e.raw_os_error() {
-                Some(ENOENT | ENOEXEC | EACCES) => TwinError::FallbackFailed(message),
-                _ => TwinError::Io(message),
+            if rejected_executable(&e, &bytes) {
+                TwinError::FallbackFailed(message)
+            } else {
+                TwinError::Io(message)
             }
         })?;
 
@@ -1475,15 +1473,14 @@ impl TwinSupervisor {
                 failure = Some(err.into());
                 break;
             }
-            if let Some(content) = read_ready_file(&ready_file) {
-                if content == token {
+            match observe_readiness(&ready_file, &token, record.slot) {
+                Ok(true) => {
                     ready_ok = true;
                     break;
-                } else if !content.is_empty() {
-                    failure = Some(TwinError::FallbackFailed(format!(
-                        "invalid readiness token written by Slot {} (expected '{token}', got '{content}')",
-                        record.slot
-                    )));
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    failure = Some(err);
                     break;
                 }
             }
@@ -1491,15 +1488,9 @@ impl TwinSupervisor {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     // Re-check ready file once in case child wrote it right before exit.
-                    if let Some(content) = read_ready_file(&ready_file) {
-                        if content == token {
-                            ready_ok = true;
-                        } else if !content.is_empty() {
-                            failure = Some(TwinError::FallbackFailed(format!(
-                                "invalid readiness token written by Slot {}",
-                                record.slot
-                            )));
-                        }
+                    match observe_readiness(&ready_file, &token, record.slot) {
+                        Ok(ready) => ready_ok = ready,
+                        Err(err) => failure = Some(err),
                     }
                     exit_status = Some(status);
                     break;
@@ -1623,16 +1614,37 @@ fn is_crash(exit_code: i32) -> bool {
 #[cfg(test)]
 thread_local! {
     static TEST_SPAWN_ERRNO: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    static TEST_SLOT_OPEN_ERRNO: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    static TEST_READY_OPEN_ERRNO: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
 
-fn read_ready_file(path: &Path) -> Option<String> {
-    let file = open_regular(path, false, false).ok()?;
-    let mut content = String::new();
-    file.take(129).read_to_string(&mut content).ok()?;
-    if content.len() > 128 {
-        return Some("oversized readiness payload".into());
+fn observe_readiness(path: &Path, token: &str, slot: CoreSlot) -> Result<bool, TwinError> {
+    #[cfg(test)]
+    let opened = TEST_READY_OPEN_ERRNO.with(|errno| match errno.take() {
+        Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+        None => open_regular(path, false, false),
+    });
+    #[cfg(not(test))]
+    let opened = open_regular(path, false, false);
+    let file = match opened {
+        Ok(file) => file,
+        // Publication can race this open. If the boot directory still exists,
+        // an absent token is the normal not-ready observation; poll again.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && has_real_parent(path) => {
+            return Ok(false);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let mut content = Vec::new();
+    file.take(129).read_to_end(&mut content)?;
+    if content.len() <= 128 {
+        match std::str::from_utf8(&content).map(str::trim) {
+            Ok("") => return Ok(false),
+            Ok(value) if value == token => return Ok(true),
+            _ => {}
+        }
     }
-    Some(content.trim().to_string())
+    Err(TwinError::FallbackFailed(format!("invalid readiness token written by Slot {slot}")))
 }
 
 fn stop_child(child: &mut std::process::Child) {
@@ -1733,7 +1745,16 @@ fn verify_slot_sha256_strict(record: &CoreSlotRecord) -> Result<(), TwinError> {
 }
 
 fn verified_slot_bytes(record: &CoreSlotRecord) -> Result<Vec<u8>, TwinError> {
-    let bytes = read_slot_bytes(record)?;
+    let bytes = read_slot_bytes(record).map_err(|err| {
+        let message = format!("failed to read Core Slot {} binary {}: {err}", record.slot, record.binary_path.display());
+        // Open can report ENOENT for an ancestor. Confirm the slot directory still
+        // exists and the slot entry itself is absent before blaming the candidate.
+        if confirmed_missing(&record.binary_path, &err) {
+            TwinError::FallbackFailed(message)
+        } else {
+            TwinError::Io(message)
+        }
+    })?;
     let actual = sha256_hex(&bytes);
     if actual != record.sha256 {
         return Err(TwinError::DigestMismatch {
@@ -1745,17 +1766,57 @@ fn verified_slot_bytes(record: &CoreSlotRecord) -> Result<Vec<u8>, TwinError> {
     Ok(bytes)
 }
 
-fn read_slot_bytes(record: &CoreSlotRecord) -> Result<Vec<u8>, TwinError> {
+fn confirmed_missing(path: &Path, err: &std::io::Error) -> bool {
+    use std::io::ErrorKind::NotFound;
+    err.kind() == NotFound
+        && has_real_parent(path)
+        && std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == NotFound)
+}
+
+fn has_real_parent(path: &Path) -> bool {
+    path.parent().is_some_and(|dir| {
+        std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_dir())
+    })
+}
+
+fn read_slot_bytes(record: &CoreSlotRecord) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    let mut file = open_regular(&record.binary_path, false, false).map_err(|e| {
-        TwinError::Io(format!(
-            "failed to read Core Slot {} binary {}: {e}",
-            record.slot,
-            record.binary_path.display()
-        ))
-    })?;
+    #[cfg(test)]
+    let opened = TEST_SLOT_OPEN_ERRNO.with(|errno| match errno.take() {
+        Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+        None => open_regular(&record.binary_path, false, false),
+    });
+    #[cfg(not(test))]
+    let opened = open_regular(&record.binary_path, false, false);
+    let mut file = opened?;
     file.read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+fn rejected_executable(err: &std::io::Error, bytes: &[u8]) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    const ENOEXEC: i32 = 8; // Darwin and Linux
+    #[cfg(target_os = "macos")]
+    const EBADARCH: i32 = 86;
+    #[cfg(target_os = "macos")]
+    const EBADMACHO: i32 = 88;
+    match err.raw_os_error() {
+        Some(ENOEXEC) => true,
+        #[cfg(target_os = "macos")]
+        Some(EBADARCH | EBADMACHO) => true,
+        // ENOENT from spawn alone is ambiguous, particularly for native images.
+        // A missing interpreter explicitly named by the verified image is evidence.
+        _ if err.kind() == std::io::ErrorKind::NotFound => bytes
+            .strip_prefix(b"#!")
+            .and_then(|script| script.split(|&b| b == b'\n').next())
+            .and_then(|line| line.split(u8::is_ascii_whitespace).find(|word| !word.is_empty()))
+            .is_some_and(|name| {
+                let path = Path::new(std::ffi::OsStr::from_bytes(name));
+                path.is_absolute()
+                    && std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            }),
+        _ => false,
+    }
 }
 
 fn prepare_executable(bytes: &[u8], boot_dir: &Path) -> Result<PathBuf, TwinError> {
@@ -2248,6 +2309,43 @@ mod tests {
     static HANDOFF_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
     #[test]
+    fn launch_attribution_distinguishes_loader_errors_and_ready_io() {
+        let mut format_errors = vec![8]; // ENOEXEC
+        if cfg!(target_os = "macos") {
+            format_errors.extend([86, 88]); // EBADARCH, EBADMACHO
+        }
+        for pending in [false, true] {
+            for (format_error, errno) in format_errors.iter().map(|&n| (true, n)).chain([(false, 24)]) {
+                let dir = PrivateDir::new(&std::env::temp_dir(), "loader-test").unwrap();
+                let a = dir.0.join("a");
+                let b = dir.0.join("b");
+                let marker = dir.0.join("replacement");
+                write_exec(&a, "#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\ntouch \"$1\"\necho VERIFIED_A\n");
+                write_exec(&b, "#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\nexit 0\n");
+                let mut sup = TwinSupervisor::init(dir.0.join("state"), &a, "A").unwrap();
+                sup.stage_candidate(&b, "B", &PreflightPolicy::default().run_self_test(false)).unwrap();
+                if !pending { sup.supervise_launch(&[], 2000).unwrap(); }
+                let manifest = sup.state_dir().join(STATE_FILENAME);
+                let before = std::fs::read(&manifest).unwrap();
+                let injected = if format_error { &TEST_SPAWN_ERRNO } else { &TEST_READY_OPEN_ERRNO };
+                injected.with(|cell| cell.set(Some(errno)));
+                let out = sup.supervise_loop(&[marker.to_str().unwrap().into()], &SuperviseLoopOptions::default().auto_recover(true));
+                if format_error {
+                    assert!(out.is_ok(), "loader errno {errno}: {out:?}");
+                    assert!(marker.exists());
+                    assert_eq!(sup.status().active_slot, CoreSlot::A);
+                    assert_eq!(sup.status().pending_slot, None);
+                    assert_eq!(sup.status().total_rollbacks, 1);
+                } else {
+                    assert!(matches!(out, Err(TwinError::Io(ref msg)) if msg.contains("os error 24")), "{out:?}");
+                    assert!(!marker.exists());
+                    assert_eq!(std::fs::read(manifest).unwrap(), before);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn host_spawn_failures_preserve_active_and_pending_state() {
         #[cfg(target_os = "macos")]
         const EAGAIN: i32 = 35;
@@ -2256,7 +2354,11 @@ mod tests {
 
         let mut failures = Vec::new();
         for pending in [false, true] {
-            for errno in [EAGAIN, 24, 23, 12] { // EAGAIN, EMFILE, ENFILE, ENOMEM
+            for (at_open, errno) in [
+                (false, EAGAIN), (false, 24), (false, 23), (false, 12),
+                (false, 13), (false, 7), (false, 2), // EACCES, E2BIG, ambiguous ENOENT
+                (true, 24), (true, 23), (true, 13), (true, 2),
+            ] {
                 let dir = PrivateDir::new(&std::env::temp_dir(), "spawn-error-test").unwrap();
                 let marker = dir.0.join("executed");
                 let binary = dir.0.join("source");
@@ -2272,12 +2374,16 @@ mod tests {
                 }
                 let manifest = state_dir.join(STATE_FILENAME);
                 let before = std::fs::read(&manifest).unwrap();
-                TEST_SPAWN_ERRNO.with(|cell| cell.set(Some(errno)));
+                if at_open {
+                    TEST_SLOT_OPEN_ERRNO.with(|cell| cell.set(Some(errno)));
+                } else {
+                    TEST_SPAWN_ERRNO.with(|cell| cell.set(Some(errno)));
+                }
                 let result = sup.supervise_loop(&args, &SuperviseLoopOptions::default().auto_recover(true));
                 let io_matches = matches!(&result, Err(TwinError::Io(msg)) if msg.contains(&std::io::Error::from_raw_os_error(errno).to_string()));
                 let unchanged = std::fs::read(&manifest).unwrap() == before;
                 if !io_matches || !unchanged || marker.exists() {
-                    failures.push((pending, errno, result, unchanged, std::fs::read_to_string(&marker).ok()));
+                    failures.push((pending, at_open, errno, result, unchanged, std::fs::read_to_string(&marker).ok()));
                 }
             }
         }
