@@ -93,6 +93,15 @@ impl SlotOriginMetadata {
             .and_then(JsonValue::as_str)
             .ok_or_else(|| "missing 'seed_dir_name' in .kervex-origin.json".to_string())?
             .to_string();
+        let mut components = Path::new(&seed_dir_name).components();
+        if !matches!(
+            (components.next(), components.next()),
+            (Some(std::path::Component::Normal(name)), None) if name == seed_dir_name.as_str()
+        ) {
+            return Err(format!(
+                "'seed_dir_name' in .kervex-origin.json must be a single directory name: {seed_dir_name:?}"
+            ));
+        }
         let seed_kervex_version = val
             .get("seed_kervex_version")
             .and_then(JsonValue::as_str)
@@ -221,7 +230,7 @@ pub fn materialize_slot_cow(
             let _ = std::fs::remove_dir_all(&stage);
             return Err(err);
         }
-        if let Err(err) = std::fs::rename(&stage, &dest) {
+        if let Err(err) = publish_dir(&stage, &dest, false) {
             let _ = std::fs::remove_dir_all(&stage);
             if !dest.exists() {
                 return Err(format!(
@@ -533,28 +542,83 @@ fn compute_missing_regressions(
     Ok(pending)
 }
 
-/// Move the fully built `staging` directory into place at `target`. With
-/// `replace`, the existing `target` is parked at `backup` and restored if the
-/// final rename fails, so `target` is always either the old or the new tree.
+/// Publish the fully built `staging` directory at `target` (see [`publish_dir`]).
+/// `_backup` is unused: replacement is a single atomic exchange, never a park-and-move.
 pub(crate) fn install_staged_dir(
     staging: &Path,
     target: &Path,
-    backup: &Path,
+    _backup: &Path,
     replace: bool,
 ) -> Result<(), String> {
-    if !replace {
-        return std::fs::rename(staging, target)
-            .map_err(|e| format!("failed to install slot into '{}': {e}", target.display()));
+    publish_dir(staging, target, replace)
+        .map_err(|e| format!("failed to install slot into '{}': {e}", target.display()))
+}
+
+/// Durably publish `staging` at `target`. Every file and directory in `staging` is
+/// fsynced before publication and the parent directory after it, so a crash never
+/// exposes a published tree with missing data. Without `replace` this is a rename;
+/// with `replace` the old and new trees are exchanged in one atomic call, so
+/// `target` is always the complete old or new tree, even across a crash. The old
+/// tree is then removed from `staging`; an interrupted removal leaves only that
+/// dot-prefixed directory, which slot discovery ignores.
+fn publish_dir(staging: &Path, target: &Path, replace: bool) -> std::io::Result<()> {
+    sync_tree(staging)?;
+    if replace {
+        exchange_paths(staging, target)?;
+    } else {
+        std::fs::rename(staging, target)?;
     }
-    std::fs::rename(target, backup).map_err(|e| {
-        format!("failed to back up existing slot dir '{}': {e}", target.display())
-    })?;
-    if let Err(err) = std::fs::rename(staging, target) {
-        let _ = std::fs::rename(backup, target);
-        return Err(format!("failed to install slot into '{}': {err}", target.display()));
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::File::open(parent)?.sync_all()?;
+    if replace {
+        // Best-effort cleanup: `target` is already the complete new tree.
+        let _ = std::fs::remove_dir_all(staging);
     }
-    let _ = std::fs::remove_dir_all(backup);
     Ok(())
+}
+
+fn sync_tree(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            sync_tree(&entry.path())?;
+        } else {
+            std::fs::File::open(entry.path())?.sync_all()?;
+        }
+    }
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// Atomically swap two existing paths on the same filesystem.
+fn exchange_paths(a: &Path, b: &Path) -> std::io::Result<()> {
+    use std::ffi::{c_char, c_int, c_uint, CString};
+    use std::os::unix::ffi::OsStrExt;
+    let a = CString::new(a.as_os_str().as_bytes())?;
+    let b = CString::new(b.as_os_str().as_bytes())?;
+    #[cfg(target_os = "macos")]
+    let rc = {
+        extern "C" {
+            fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+        }
+        const RENAME_SWAP: c_uint = 0x2;
+        // SAFETY: both arguments are valid NUL-terminated paths for the call's duration.
+        unsafe { renamex_np(a.as_ptr(), b.as_ptr(), RENAME_SWAP) }
+    };
+    #[cfg(target_os = "linux")]
+    let rc = {
+        extern "C" {
+            fn renameat2(old_dir: c_int, old: *const c_char, new_dir: c_int, new: *const c_char, flags: c_uint) -> c_int;
+        }
+        const AT_FDCWD: c_int = -100;
+        const RENAME_EXCHANGE: c_uint = 2;
+        // SAFETY: both arguments are valid NUL-terminated paths for the call's duration.
+        unsafe { renameat2(AT_FDCWD, a.as_ptr(), AT_FDCWD, b.as_ptr(), RENAME_EXCHANGE) }
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 pub(crate) fn copy_slot_dir_exclusive(src: &Path, dst: &Path) -> Result<(), String> {
@@ -577,9 +641,14 @@ fn copy_slot_contents(src: &Path, dst: &Path) -> Result<(), String> {
         }
         let src_path = entry.path();
         let dst_path = dst.join(&name);
-        if src_path.is_dir() {
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("failed to inspect '{}': {e}", src_path.display()))?;
+        if file_type.is_symlink() {
+            return Err(format!("refusing to copy symlink in slot: {}", src_path.display()));
+        } else if file_type.is_dir() {
             copy_slot_dir_exclusive(&src_path, &dst_path)?;
-        } else if src_path.is_file() {
+        } else if file_type.is_file() {
             crate::gate::copy_regular_file(&src_path, &dst_path).map_err(|e| {
                 format!(
                     "failed to copy '{}' -> '{}': {e}",
@@ -634,6 +703,54 @@ mod tests {
             .unwrap()
             .is_symlink());
         assert!(stale.join("sentinel").is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn slot_copy_refuses_symlinks_instead_of_following_them() {
+        let root = std::env::temp_dir().join(format!("kervex-cow-symlink-{}", std::process::id()));
+        let seed = root.join("seed/example");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&seed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "outside the seed").unwrap();
+        std::fs::write(seed.join("suite.toml"), "schema = \"mukoz.suite/1\"\n").unwrap();
+        symlink(&outside, seed.join("linked")).unwrap();
+        let user = root.join("user");
+        let err = materialize_slot_cow(&seed, &user, "suite.toml", None).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!user.join("example").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn origin_seed_dir_name_must_be_one_directory_name() {
+        for name in ["../escape", "a/b", "/abs", ".", "..", "", "x/"] {
+            let raw = format!("{{\"seed_dir_name\":{}}}", JsonValue::String(name.into()).to_json_string());
+            assert!(SlotOriginMetadata::from_json_str(&raw).is_err(), "accepted {name:?}");
+        }
+        let meta = SlotOriginMetadata::from_json_str("{\"seed_dir_name\":\"copy_bounded\"}").unwrap();
+        assert_eq!(meta.seed_dir_name, "copy_bounded");
+    }
+
+    #[test]
+    fn replacing_install_is_one_exchange_without_a_backup_tree() {
+        let root = std::env::temp_dir().join(format!("kervex-install-swap-{}", std::process::id()));
+        let target = root.join("slot");
+        let staging = root.join(".kervex-import-slot");
+        let backup = root.join(".kervex-import-bak-slot");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(target.join("old"), "old").unwrap();
+        std::fs::write(staging.join("new"), "new").unwrap();
+        install_staged_dir(&staging, &target, &backup, true).unwrap();
+        assert_eq!(std::fs::read_to_string(target.join("new")).unwrap(), "new");
+        assert!(!target.join("old").exists());
+        assert!(!staging.exists() && !backup.exists());
+        // A missing target is never created by a replacing install.
+        std::fs::create_dir_all(&staging).unwrap();
+        assert!(install_staged_dir(&staging, &root.join("missing"), &backup, true).is_err());
+        assert!(staging.is_dir() && !root.join("missing").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 }
