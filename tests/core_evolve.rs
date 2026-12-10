@@ -134,7 +134,7 @@ fn create_synthetic_core_project(dir: &Path) {
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::write(
         dir.join("Cargo.toml"),
-        "[package]\nname = \"kervex\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "[package]\nname = \"kervex\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
     )
     .unwrap();
     std::fs::write(

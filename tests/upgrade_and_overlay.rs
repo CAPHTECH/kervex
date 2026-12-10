@@ -176,7 +176,7 @@ fn build_synthetic_project(dir: &Path, version: &str, main_rs: &str) -> PathBuf 
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::write(
         dir.join("Cargo.toml"),
-        format!("[package]\nname = \"kervex\"\nversion = \"{version}\"\nedition = \"2021\"\n"),
+        format!("[package]\nname = \"kervex\"\nversion = \"{version}\"\nedition = \"2021\"\n\n[workspace]\n"),
     )
     .unwrap();
     std::fs::write(dir.join("src/main.rs"), main_rs).unwrap();

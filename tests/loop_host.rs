@@ -615,7 +615,7 @@ fn offline_natural_language_evolve_core_routes_to_core_evolver_with_focus_files(
     std::fs::create_dir_all(src_dir.join("src")).expect("mkdir src");
     std::fs::write(
         src_dir.join("Cargo.toml"),
-        "[package]\nname = \"kervex\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "[package]\nname = \"kervex\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
     )
     .expect("write Cargo.toml");
     std::fs::write(
