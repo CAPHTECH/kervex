@@ -1333,8 +1333,7 @@ fn offline_multiturn_reject_repair_and_promote() {
 
     // Live W^X dispatch succeeds with promoted Generation 1
     let mut out = [0u8; 32];
-    let (n, _hc) = core
-        .dispatch_with_hostcalls("slot.rewrite_mock", b"repaired!", &mut out, 500)
+    let (n, _hc) = unsafe { core.dispatch_with_hostcalls("slot.rewrite_mock", b"repaired!", &mut out, 500) }
         .expect("live dispatch after rewrite");
     assert_eq!(n, 9);
     assert_eq!(&out[..9], b"repaired!");
@@ -1454,8 +1453,7 @@ fn offline_real_native_hostcall_e2e() {
 
     let mut out = [0u8; 16];
     let payload = b"hello\x07\nworld";
-    let (ret, hc) = core
-        .dispatch_with_hostcalls("slot.hc", payload, &mut out, 500)
+    let (ret, hc) = unsafe { core.dispatch_with_hostcalls("slot.hc", payload, &mut out, 500) }
         .expect("dispatch_with_hostcalls must succeed");
 
     // Verify get_generation() returned 1 and was written to out_buf[0..8]
@@ -1501,8 +1499,8 @@ fn offline_runtime_trap_rolls_back_and_captures_suite_regression() {
 
     let trigger_input = [0xde, 0xad, 0xbe, 0xef];
     let mut out = [0u8; 16];
-    let err = core
-        .dispatch_with_regression_capture(
+    let err = unsafe {
+        core.dispatch_with_regression_capture(
             "slot.cap",
             &suite_path,
             "src",
@@ -1510,7 +1508,8 @@ fn offline_runtime_trap_rolls_back_and_captures_suite_regression() {
             &mut out,
             500,
         )
-        .expect_err("trapping gen2 must roll back and capture regression");
+    }
+    .expect_err("trapping gen2 must roll back and capture regression");
 
     match err {
         CoreError::Dispatch(DispatchError::TrappedAndRolledBack {
@@ -1533,8 +1532,7 @@ fn offline_runtime_trap_rolls_back_and_captures_suite_regression() {
     assert!(updated.contains("\"deadbeef\""));
 
     // Verify rolled-back Gen 1 still dispatches cleanly
-    let (n, _hc) = core
-        .dispatch_with_hostcalls("slot.cap", b"safe", &mut out, 500)
+    let (n, _hc) = unsafe { core.dispatch_with_hostcalls("slot.cap", b"safe", &mut out, 500) }
         .expect("gen1 healthy after rollback");
     assert_eq!(n, 4);
     assert_eq!(&out[..4], b"safe");
@@ -1740,8 +1738,7 @@ fn live_mukoz_multiturn_rewrite_optimize_and_regression_capture() {
     // Live W^X dispatch succeeds on newly promoted Generation 1
     let mut ctx = HostCtx::empty();
     let mut out = [0xAAu8; 16];
-    let n = core
-        .dispatch("slot.copy_bounded", &mut ctx, b"phase3!", &mut out, 500)
+    let n = unsafe { core.dispatch("slot.copy_bounded", &mut ctx, b"phase3!", &mut out, 500) }
         .expect("live dispatch promoted copy_bounded");
     assert_eq!(n, 7);
     assert_eq!(&out[..7], b"phase3!");
@@ -1751,15 +1748,14 @@ fn live_mukoz_multiturn_rewrite_optimize_and_regression_capture() {
         .expect("stage trapping gen2");
 
     let fault_input = [0xde, 0xad, 0xbe, 0xef];
-    let err = core
-        .dispatch_with_regression_capture(
+    let err = unsafe { core.dispatch_with_regression_capture(
             "slot.copy_bounded",
             &suite_path,
             "src",
             &fault_input,
             &mut out,
             500,
-        )
+        ) }
         .expect_err("SIGILL gen2 must trap, roll back, and append regression");
     assert!(matches!(
         err,

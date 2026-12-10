@@ -6,7 +6,7 @@ The Kervex **Platform Abstraction Layer (PAL)** is the bedrock beneath the **App
 
 Design constraints for the PAL:
 
-- **Minimal Surface Area:** Five small subsystems (`pal_mem`, `pal_abi`, `pal_trap`, `pal_proc`, `pal_fs`) with zero hidden global state.
+- **Minimal Surface Area:** Five small subsystems (`pal_mem`, `pal_abi`, `pal_trap`, `pal_proc`, `pal_fs`). Trap handling installs process-wide signal handlers and a TLS key, with per-thread alternate stacks and invocation frames; isolated children have a process-local result descriptor.
 - **Language-Agnostic C-ABI Boundary:** Every primitive is defined with simple C-ABI types (`stdint.h` integers, pointers, lengths, status codes), making the core equally natural to implement in Rust, C, or Zig.
 - **Zero-Overhead Native Execution:** Verified peripheral artifacts execute directly at native CPU speed inside strict `W^X` memory regions and ABI trampolines.
 - **Alignment with `mukoz` Platform Axes:** Kervex adopts the `mukoz` `<isa>/<format>/<abi>/<os>` target model so that both primary targets share identical Core logic and identical slot `contract.toml` specifications, differing only in their PAL backend and target-specific `binding.toml`.
@@ -68,7 +68,13 @@ int pal_mem_free(pal_code_region_t* region);
 - **`linux-x86_64`:**
   - Use `mmap` with `PROT_READ | PROT_WRITE`, `MAP_PRIVATE | MAP_ANONYMOUS` (and `MAP_FIXED_NOREPLACE` when `hint_addr != 0` to fail safely rather than clobbering existing mappings).
   - Transition strictly to `mprotect(region->base, region->size, PROT_READ | PROT_EXEC)` in `pal_mem_seal_rx`.
-  - Surround slot regions with unmapped guard pages (`PROT_NONE`) so sequential overruns fault cleanly.
+  - Relocatable code regions have leading/trailing `PROT_NONE` guard pages around the page-rounded mapping. Fixed-address code regions do **not** reserve guards; neither do macOS `MAP_JIT` regions. Guards do not detect accesses within page padding or jumps across them.
+
+#### Native memory contract (not an in-process sandbox)
+
+The ABI passes lengths; it does not enforce guest loads/stores. In-process input/output buffers are ordinary Rust slices, not guarded guest memory. A guest store beyond `out_cap`, or an arbitrary store elsewhere in the Core, can silently corrupt writable Core memory without causing a trap. Callee-saved registers and stack discipline are also obligations of admitted code, not dynamically checked by the trampoline (Linux explicitly clears DF on return).
+
+Verification must check the artifact's declared ABI and memory contract, including input/output region bounds and permitted mutation, for the intended runtime inputs. For example, `slots/copy_bounded/contract.toml` permits mutation only of `dst`; its bindings declare readable `src`, writable `dst`, and pass their lengths. `ACCEPT_WITHIN_SCOPE` covers the enumerated verification cases, not all possible runtime inputs or arbitrary native memory accesses. Direct staging APIs do not run the gate. Callers must supply code satisfying these contracts; in-process trap containment cannot make arbitrary native bytes memory-safe. Use worker mode when guest writes must not affect parent memory.
 
 ---
 
@@ -115,7 +121,7 @@ int pal_abi_call(
 
 ### 3. `pal_trap` — Fault Containment & Execution Timeout
 
-Contains synchronous hardware faults and bounded execution overruns inside peripheral calls so they cannot terminate the Trusted Core.
+Recovers from guest hardware faults and watchdog timeouts. In-process recovery is not a memory sandbox or permission boundary; host Rust faults are not reclassified as guest faults.
 
 ```c
 typedef enum {
@@ -148,17 +154,30 @@ int pal_trap_run(
 - **In-Process Containment Mode (Fast Path):**
   - Installs `SA_SIGINFO | SA_ONSTACK` signal handlers on a dedicated `sigaltstack` for `SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, and `SIGTRAP`, extracting `fault_addr` (`si_addr`) and `fault_pc` (`__ss.__pc` on `macos-aarch64`, `RIP` on `linux-x86_64`).
   - On `macos-aarch64`, catching signals via `SA_ONSTACK` (and recording/exiting cleanly) also prevents macOS from writing crash reports into `~/Library/Logs/DiagnosticReports/` on every trapped peripheral fault.
-  - Watchdog timing uses `timer_create` + `SIGEV_THREAD_ID` / monotonic checks on `linux-x86_64` and a dedicated watchdog thread / `pthread_kill` (or `RLIMIT_CPU` in forked workers) on `macos-aarch64`.
+  - Both targets use a watchdog thread with `pthread_kill(SIGUSR2)`. **`trap_run` is an unsafe native-guest API, not a safe arbitrary-Rust closure runner.** The protected body must not unwind/panic (including panic hooks/destructors), own resources longjmp could abandon, or modify signal state. Drop alone cannot prevent a timeout during a Rust panic hook/unwind. That former safe API/ordinary panic-cleanup promise is withdrawn; supplied hostcallbacks catch panic only while recovery is disarmed.
+  - Nested recovery and entry with any of the five supported synchronous fault signals blocked are rejected before frame allocation/watchdog setup. SIGUSR2 is reserved to Kervex: setup and teardown block it. After sender join, teardown checks the specific pending SIGUSR2 while blocked and repeats inactive-handler delivery until `sigpending` confirms it is absent; a single unmask does not guarantee delivery of that particular signal. Then TLS is cleared and the exact caller mask restored. No external producer, handler replacement or guest mask mutation is supported.
+  - Hostcall Rust runs disarmed; expired deadlines are delivered only after callback panic hooks, temporaries and destructors finish. Supplied callbacks compare `user_data` with the current registration's address (not an address-reuse-resistant token). After capping length, log reads resolve an offset against the live input/output borrow and derive a new view from that registered base, never from the guest pointer. Mismatched contexts and out-of-range buffers return an error without retry. Genuine Core faults follow the Core/default path. This is not protection against arbitrary native writes.
+  - Registering unchecked baseline functions and invoking in-process slot code (including through default hostcalls or regression capture) require an explicit unsafe caller contract. Both linked invocation ABIs are unsafe; the caller must attest the chosen symbol and imports. The built-in baseline registration and isolated worker entry remain safe API paths; a custom baseline used by the isolated API is trusted only through its unsafe registration contract.
+  - **F8 boundary qualification:** setjmp/longjmp's returns-twice landing point now resides in small target-native assembly, not an ordinary Rust foreign call. Rust resource owners remain above that native frame; mutable closure/output storage is heap-owned, and handler jump-buffer mutation uses UnsafeCell without an exclusive reference to the interrupted frame. Nevertheless `pthread_getspecific` in each signal handler is **not guaranteed async-signal-safe by POSIX**. Its initialized target-libpthread lookup behavior remains an unproved embedding precondition; this is not a complete soundness sign-off of in-process recovery. Use workers where that precondition cannot be established.
+  - Disarming is the first source operation after the protected callback returns, but return and disarm remain separate instructions: a SIGUSR2 in that interval can still discard success as Timeout (R10a). Removing the safe arbitrary-Rust API does not eliminate this distinct instruction window.
 - **Isolated Worker Mode (`pal::trap::isolated_call`, Implemented — aligned with `mukoz` `host::run`):**
-  - Forks an async-signal-safe isolated child process with an `FD_CLOEXEC` result pipe back to the parent, closes all non-essential FDs (`>= 3`), scrubs environment variables, applies resource limits (`RLIMIT_CPU` + `RLIMIT_FSIZE` + `RLIMIT_CORE` on `macos-aarch64` avoiding `RLIMIT_AS` `EINVAL`; adds `RLIMIT_NOFILE` on `linux-x86_64`), installs 128 KiB `SA_ONSTACK` signal handlers, and enforces a parent `poll` + `SIGKILL` watchdog (`IsolatedCallConfig`, `IsolationStatus`, `IsolatedCallOutcome`).
+  - Forks a child with a CLOEXEC result pipe, attempts to close inherited descriptors other than that pipe (including standard descriptors), removes the environment enumeration, applies resource limits (`RLIMIT_CPU` + `RLIMIT_FSIZE` + `RLIMIT_CORE` on macOS; adds `RLIMIT_NOFILE` on Linux), installs alternate-stack signal handlers, and uses a parent `poll` + `SIGKILL` watchdog. `timeout_ms == 0` is rejected before fork: worker setup as well as guest execution must have a finite parent deadline. The parent owns a cleanup guard that closes its pipe and kills/reaps the child on errors, including result-read failures.
+  - **Reaping precondition (F7):** Kervex must exclusively own reaping of its worker children. SIGCHLD must not be ignored or use SA_NOCLDWAIT, and no independent waitpid(-1)/process-wide reaper may consume them. The guard's saved numeric PID is not an OS-owned lifetime token: an external reaper could permit PID reuse before cleanup sends SIGKILL. Clearing a PID after observing ECHILD is not a race-free fix for that unsupported embedding. No pidfd/private-platform redesign is claimed.
+  - **Fault containment, not confidentiality:** the child inherits a copy of the entire Core address space, including heap/stack data and environment strings. Replacing `environ`/calling `clearenv` is not memory erasure. Native guest code can read inherited secrets and return them as output. Copy-on-write prevents child memory writes from modifying the parent, but this is not protection against disclosure, forged worker results, or side effects through surviving descriptors. Inspect `IsolationStatus`; `require_sandbox` fails closed when the sandbox cannot be entered.
+  - Worker hostcalls are unsupported: a child-local valid context/table rejects any attempted callback with an explicit error, without classifying it as a guest SEGV or rolling back a healthy generation. There is no static hostcall-use inference from raw bytes and no fallback to in-process execution.
+  - The worker PAL guarantee is distinct from Core's trusted-baseline optimization: `TrustedCore::dispatch_isolated` runs a retained baseline in-process only with `require_sandbox=false`; `require_sandbox=true` rejects that baseline before execution.
+  - Linux uses atomic `pipe2(O_CLOEXEC)` and `close_range` (requires Linux >=5.9) on both sides of the preserved result descriptor. There is no capped-FD/old-kernel fallback; failed closure is reported as `fds_closed=false`. macOS sets and checks CLOEXEC immediately after `pipe`, but lacks `pipe2`: an unrelated concurrent spawn can still inherit an end in that interval, delaying EOF until the finite parent timeout. A local worker mutex would not coordinate all process spawns, so no such guarantee is claimed.
+  - SIGXCPU is classified as Timeout. The configured CPU soft and hard limits are equal; a hard-limit SIGKILL cannot be distinguished from seccomp or another SIGKILL solely by wait status and remains a generic trap when no frame was produced.
   - **`linux-x86_64`:** Maps `W^X` code, applies `prctl(PR_SET_NO_NEW_PRIVS, 1, ...)` + `prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT, ...)` (`read`, `write`, `_exit`, `sigreturn` only) right before calling `SlotEntryFn`, writes results to the pipe, and terminates via raw `SYS_exit` (`60`).
   - **`macos-aarch64`:** Maps `W^X` code (`mmap(RW)` -> `mprotect(RX)` -> `sys_icache_invalidate`), enters a Seatbelt deny-default profile via `sandbox_init("(version 1)(deny default)", ...)` (`seatbelt_deny_default`) before invoking `SlotEntryFn` (note: Seatbelt returns `EPERM` on forbidden operations rather than killing the process, and `sandbox_init` returns `EPERM` when already inside a nested Seatbelt sandbox, surfaced honestly in `IsolationStatus.sandbox_applied`).
+    - Public `sandbox_init`/`sandbox_free_error` are **not guaranteed async-signal-safe after multithreaded fork**. Raw mapping setup avoids Rust allocation, but cannot make Seatbelt setup allocation/lock-free. An inherited allocator lock may deadlock setup; the nonzero parent deadline bounds waiting, not this API's soundness. A setup hang is still returned as Timeout and may trigger generation rollback even though guest code never ran. No private Seatbelt APIs or exec-based worker redesign are implemented.
+  - Linux `clearenv` also lacks a POSIX async-signal-safety guarantee and may acquire libc environment locks or free storage. A Linux setup hang can likewise time out and blame healthy guest code. The finite parent deadline is mitigation, not proof of safe post-fork setup (F9).
 
 ---
 
 ### 4. `pal_proc` — Verifier Subprocess & Persistent Worker Execution
 
-Executes `mukoz` CLI checks cleanly with explicit resource limits and deterministic JSON capture, or interfaces with `mukoz::api::check` (which manages the persistent `mukoz-emu-icicle` worker child).
+Executes `mukoz` CLI checks with allowlisted environment, bounded capture and parent deadlines, or interfaces with `mukoz::api::check` (which manages the persistent `mukoz-emu-icicle` worker child).
 
 ```c
 typedef struct {
@@ -185,8 +204,7 @@ int pal_proc_run(const pal_proc_spec_t* spec, pal_proc_result_t* out_result);
 #### Target Implementation Notes
 
 - Clears inherited environment variables except an explicit allowlist (`PATH`, `MUKOZ_EMU` if configured by the Core). Never leak host credentials, SSH agent sockets, or `HOME` secrets.
-- **`macos-aarch64`:** Uses `posix_spawn` with `POSIX_SPAWN_CLOEXEC_DEFAULT` and `poll`/`kqueue` deadline enforcement.
-- **`linux-x86_64`:** Uses `fork`/`execve` (or `posix_spawn`) with `CLOEXEC` pipes, `setrlimit` bounds, and `poll`/`epoll` deadline enforcement.
+- **Both targets:** The Rust implementation uses `std::process::Command` with explicit stdio, an allowlisted environment, bounded capture, and parent `poll` deadline enforcement. The standard library selects its spawning mechanism; this runner does not explicitly set `POSIX_SPAWN_CLOEXEC_DEFAULT` or child rlimits. Do not confuse these verifier subprocesses with the separately hardened fork-worker path.
 - **Rust Library Fast Path (`mukoz::api::check`):** When the Core is built in Rust and links `mukoz`, `mukoz::api::check(suite, artifact, store)` reuses a persistent `mukoz-emu-icicle` child process (~0.34–0.55 ms p50 warm vs ~100 ms cold SLEIGH compile), while still keeping the emulator isolated in its own OS process.
 
 ---

@@ -223,10 +223,19 @@ pub fn audit_journal(
 
     // Track (slot_id, generation) -> staged sha256 and latest active generation per slot.
     let mut staged_digests: HashMap<(String, u64), String> = HashMap::new();
-    let mut latest_active: HashMap<String, (u64, String)> = HashMap::new();
+    // Missing entry = initial baseline; explicit None = current generation faulted
+    // without a subsequent eligible rollback or activation.
+    let mut latest_active: HashMap<String, Option<(u64, String)>> = HashMap::new();
+    let baseline = |id: &str| (0, sha256_hex(format!("kervex:baseline:{id}").as_bytes()));
 
     for rec in &records {
         match &rec.event {
+            JournalEvent::SlotRegistered { slot_id } => {
+                // Generation numbers restart at registration; no older staged
+                // digest or fault state is evidence for this lifetime.
+                staged_digests.retain(|(id, _), _| id != slot_id);
+                latest_active.insert(slot_id.clone(), Some(baseline(slot_id)));
+            }
             JournalEvent::VerificationRecorded {
                 slot_id,
                 artifact_sha256,
@@ -284,7 +293,7 @@ pub fn audit_journal(
                         }
                     }
                 }
-                latest_active.insert(slot_id.clone(), (*generation, artifact_sha256.clone()));
+                latest_active.insert(slot_id.clone(), Some((*generation, artifact_sha256.clone())));
             }
             JournalEvent::SlotRolledBack {
                 slot_id,
@@ -293,36 +302,52 @@ pub fn audit_journal(
             } => {
                 rollbacks_seen += 1;
                 if let Some(staged_sha) = staged_digests.get(&(slot_id.clone(), *to_generation)) {
-                    latest_active.insert(slot_id.clone(), (*to_generation, staged_sha.clone()));
+                    latest_active.insert(slot_id.clone(), Some((*to_generation, staged_sha.clone())));
                 } else if *to_generation == 0 {
-                    let baseline_sha = sha256_hex(format!("kervex:baseline:{slot_id}").as_bytes());
-                    latest_active.insert(slot_id.clone(), (0, baseline_sha));
+                    latest_active.insert(slot_id.clone(), Some(baseline(slot_id)));
                 }
             }
-            JournalEvent::SlotTrapFault { .. } => {}
+            JournalEvent::SlotTrapFault { slot_id, generation, .. } => {
+                let current = match latest_active.get(slot_id) {
+                    Some(active) => active.as_ref().map(|(id, _)| *id),
+                    None => Some(0),
+                };
+                if current == Some(*generation) {
+                    latest_active.insert(slot_id.clone(), None);
+                }
+            }
         }
     }
 
     // Cross-check persisted manifest snapshot (if present) against journal trail.
     if let Some(manifest) = journal.load_manifest()? {
         for entry in &manifest.slots {
-            if let Some((expected_gen, expected_sha)) = latest_active.get(&entry.slot_id) {
-                if entry.active_generation != *expected_gen || &entry.active_sha256 != expected_sha
-                {
-                    ok = false;
-                    findings.push(AuditFinding::new(
-                        AuditSeverity::Error,
-                        "MANIFEST_JOURNAL_MISMATCH",
-                        format!(
-                            "manifest slot '{}' reports gen-{} ({}) but journal ends at gen-{} ({})",
-                            entry.slot_id,
-                            entry.active_generation,
-                            entry.active_sha256,
-                            expected_gen,
-                            expected_sha
-                        ),
-                    ));
-                }
+            let (dispatchable, (expected_gen, expected_sha)) = match latest_active.get(&entry.slot_id) {
+                Some(Some(active)) => (true, active.clone()),
+                Some(None) => (false, baseline(&entry.slot_id)),
+                None => (true, baseline(&entry.slot_id)),
+            };
+            if entry.dispatchable != dispatchable
+                || entry.active_generation != expected_gen
+                || entry.active_sha256 != expected_sha
+                || (!dispatchable && entry.fallback_generation != 0)
+            {
+                ok = false;
+                findings.push(AuditFinding::new(
+                    AuditSeverity::Error,
+                    "MANIFEST_JOURNAL_MISMATCH",
+                    format!(
+                        "manifest slot '{}' reports dispatchable={}, gen-{} ({}), fallback gen-{} but journal expects dispatchable={}, gen-{} ({})",
+                        entry.slot_id,
+                        entry.dispatchable,
+                        entry.active_generation,
+                        entry.active_sha256,
+                        entry.fallback_generation,
+                        dispatchable,
+                        expected_gen,
+                        expected_sha
+                    ),
+                ));
             }
         }
     }

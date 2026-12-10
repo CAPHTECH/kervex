@@ -32,6 +32,17 @@ compile_error!("Kervex PAL currently supports only macos-aarch64 and linux-x86_6
 mod posix_common;
 
 pub use posix_common::PalChild;
+pub(crate) use posix_common::hostcall as run_hostcall;
+#[cfg(test)]
+pub(crate) use posix_common::TestHook;
+#[cfg(test)]
+pub(crate) use posix_common::probe_child;
+#[cfg(test)]
+pub(crate) use posix_common::FAIL_APPEND_SYNC;
+#[cfg(test)]
+pub(crate) use posix_common::BEFORE_APPEND_SYNC;
+#[cfg(test)]
+pub(crate) use posix_common::{probe_child_exit, HOST_FAULT_EXIT};
 
 #[allow(dead_code)]
 pub(crate) const REGION_FLAG_GUARDED: i32 = 1 << 0;
@@ -57,6 +68,7 @@ pub struct PalTargetInfo {
 /// Errors returned by PAL primitives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PalError {
+    Trap(TrapInfo),
     InvalidArgument(&'static str),
     OutOfBounds {
         offset: usize,
@@ -92,6 +104,7 @@ pub enum PalError {
 impl fmt::Display for PalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            PalError::Trap(info) => write!(f, "guest trap: {info}"),
             PalError::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
             PalError::OutOfBounds {
                 offset,
@@ -258,6 +271,8 @@ impl CodeRegion {
     }
 
     /// Obtain a C-ABI entry function pointer at `offset` inside a sealed executable region.
+    /// Sealing does not establish the entry's calling convention or memory contract;
+    /// invocation of the returned pointer is unsafe.
     pub fn entry_fn_at(&self, offset: usize) -> Result<SlotEntryFn, PalError> {
         if !self.executable || self.writable || self.base.is_null() {
             return Err(PalError::NotExecutable);
@@ -434,6 +449,10 @@ impl Default for HostCtx {
 }
 
 /// Uniform C-ABI entry signature for every verified Kervex peripheral slot.
+/// Recovery additionally requires non-unwinding native execution: entries must
+/// not invoke Rust panic machinery or allocating/locking Rust callbacks while
+/// armed. Only the supplied suspended/validated hostcall path provides that
+/// host-Rust transition; arbitrary custom Rust tables are not automatically safe.
 pub type SlotEntryFn = unsafe extern "C" fn(
     ctx: *mut HostCtx,
     in_ptr: *const u8,
@@ -578,7 +597,7 @@ impl fmt::Display for TrapInfo {
 /// Configuration for OS-isolated worker execution via [`trap::isolated_call`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IsolatedCallConfig {
-    /// Parent wall-clock watchdog timeout in milliseconds (`0` disables timeout).
+    /// Required nonzero parent wall-clock watchdog timeout in milliseconds.
     pub timeout_ms: u64,
     /// Hard `RLIMIT_CPU` budget in seconds applied inside the worker child.
     pub cpu_limit_secs: u64,
@@ -587,6 +606,15 @@ pub struct IsolatedCallConfig {
     /// Fail closed (`Err(PalError)`) if the OS sandbox (`sandbox_init` / `SECCOMP_MODE_STRICT`)
     /// cannot be applied (for example when already nested inside an outer Seatbelt sandbox).
     pub require_sandbox: bool,
+}
+
+impl IsolatedCallConfig {
+    pub(crate) fn validate(&self) -> Result<(), PalError> {
+        if self.timeout_ms == 0 {
+            return Err(PalError::InvalidArgument("isolated_call requires a nonzero timeout"));
+        }
+        Ok(())
+    }
 }
 
 impl Default for IsolatedCallConfig {
@@ -628,17 +656,32 @@ pub mod trap {
     /// Execute `f` under synchronous hardware trap (`SIGSEGV`/`SIGBUS`/`SIGILL`/`SIGFPE`/`SIGTRAP`)
     /// and optional watchdog timeout (`timeout_ms > 0`) containment.
     ///
-    /// On trap or timeout, recovers cleanly via `siglongjmp` without terminating the
-    /// Trusted Core and returns `Err(TrapInfo)`.
-    pub fn trap_run<F, T>(timeout_ms: u64, f: F) -> Result<T, TrapInfo>
+    /// Returns `PalError::Trap` for a recovered guest fault. Nested recovery
+    /// is rejected before resource-owning setup. SIGUSR2 is temporarily
+    /// unblocked only for the guest, then pending sends are drained and the exact
+    /// caller mask is restored.
+    /// Entry with any supported synchronous fault signal blocked is rejected.
+    ///
+    /// # Safety
+    /// This is a native guest boundary, NOT a safe arbitrary-Rust closure API.
+    /// `f` must not panic/unwind (including hooks/destructors), own resources that
+    /// longjmp could abandon, or change signal masks/handlers. Guest callbacks
+    /// must suspend recovery before host Rust. SIGUSR2 is reserved to Kervex.
+    /// A signal between return and disarm can still discard success (R10a).
+    /// Native assembly owns setjmp's landing point; target TLS signal-safety
+    /// remains an embedding precondition, not a portable POSIX guarantee.
+    /// ```compile_fail
+    /// let _: Result<(), _> = kervex::pal::trap::trap_run(100, || panic!("Rust unwind is unsupported"));
+    /// ```
+    pub unsafe fn trap_run<F, T>(timeout_ms: u64, f: F) -> Result<T, PalError>
     where
         F: FnOnce() -> T,
     {
-        sys::trap_run(timeout_ms, f)
+        super::posix_common::trap_run(timeout_ms, f)
     }
 
     /// Execute raw peripheral machine code inside an OS-isolated forked worker child
-    /// (closed FDs, scrubbed env, rlimits, `SA_ONSTACK` trap handler, and Seatbelt
+    /// (attempted FD closure, removed environment enumeration, rlimits, trap handler, and Seatbelt
     /// deny-default on `macos-aarch64` or `SECCOMP_MODE_STRICT` on `linux-x86_64`).
     ///
     /// - `Ok(Ok(outcome))`: peripheral returned cleanly with `status`, `output`, and `isolation`.
@@ -647,12 +690,19 @@ pub mod trap {
     ///   the Trusted Core process.
     /// - `Err(pal_err)`: worker setup failed (or `cfg.require_sandbox` was requested and the
     ///   OS sandbox could not be entered).
+    ///
+    /// `cfg.timeout_ms` must be nonzero. Workers inherit Core memory: this is fault
+    /// containment, not confidentiality, and environment removal is not erasure.
+    /// Hostcall attempts are explicitly rejected with an error, without rollback.
+    /// macOS Seatbelt setup after multithreaded fork can still deadlock; the parent
+    /// deadline bounds waiting but cannot distinguish setup hangs from guest timeouts.
     pub fn isolated_call(
         code_bytes: &[u8],
         input: &[u8],
         out_cap: usize,
         cfg: &IsolatedCallConfig,
     ) -> Result<Result<IsolatedCallOutcome, TrapInfo>, PalError> {
+        cfg.validate()?;
         sys::isolated_call(code_bytes, input, out_cap, cfg)
     }
 }
@@ -822,8 +872,8 @@ pub mod tty {
         sys::is_stdin_tty()
     }
 
-    /// RAII guard that disables `ICANON` and `ECHO` (keeping `ISIG` enabled so Ctrl-C
-    /// works normally, with `VMIN = 1`, `VTIME = 0`) and unconditionally restores the
+    /// RAII guard that disables `ICANON`, `ECHO`, and `ISIG` (control bytes such as
+    /// Ctrl-C reach the line reader, with `VMIN = 1`, `VTIME = 0`) and restores the
     /// saved `termios` state on [`Drop`].
     #[derive(Debug)]
     pub struct RawModeGuard {
@@ -863,6 +913,13 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn trapped<T: fmt::Debug>(result: Result<T, PalError>) -> TrapInfo {
+        match result {
+            Err(PalError::Trap(info)) => info,
+            other => panic!("expected a guest trap, got {other:?}"),
+        }
+    }
 
     fn temp_test_dir(tag: &str) -> std::path::PathBuf {
         let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -982,9 +1039,14 @@ mod tests {
 
         // Guard page fault test (only when guarded relocatable mapping)
         if region.has_guard_pages() {
-            let guard_ptr = unsafe { region.base().add(region.size()) };
-            let res = trap::trap_run(0, || unsafe { std::ptr::read_volatile(guard_ptr) });
-            let trap_info = res.expect_err("reading trailing guard page must fault");
+            let guard_ptr = region.base().wrapping_add(region.size());
+            let res = unsafe { trap::trap_run(0, || {
+                #[cfg(target_arch = "aarch64")]
+                core::arch::asm!("ldrb wzr, [{addr}]", addr = in(reg) guard_ptr, options(nostack));
+                #[cfg(target_arch = "x86_64")]
+                core::arch::asm!("mov al, byte ptr [{addr}]", addr = in(reg) guard_ptr, out("al") _, options(nostack));
+            }) };
+            let trap_info = trapped(res);
             assert!(
                 matches!(trap_info.kind, TrapKind::Segv | TrapKind::Bus),
                 "expected SEGV or BUS on guard page, got {:?}",
@@ -1041,10 +1103,9 @@ mod tests {
         for _ in 0..3 {
             let mut ctx = HostCtx::empty();
             let mut out = [0u8; 8];
-            let err = trap::trap_run(500, || unsafe {
+            let err = trapped(unsafe { trap::trap_run(500, || {
                 abi::call_region(&ill_region, &mut ctx, b"", &mut out)
-            })
-            .expect_err("SIGILL must be trapped");
+            }) });
             assert_eq!(err.kind, TrapKind::Ill);
             assert_ne!(err.fault_pc, 0);
         }
@@ -1057,10 +1118,9 @@ mod tests {
         for _ in 0..3 {
             let mut ctx = HostCtx::empty();
             let mut out = [0u8; 8];
-            let err = trap::trap_run(500, || unsafe {
+            let err = trapped(unsafe { trap::trap_run(500, || {
                 abi::call_region(&segv_region, &mut ctx, b"", &mut out)
-            })
-            .expect_err("null deref must be trapped");
+            }) });
             assert!(
                 matches!(err.kind, TrapKind::Segv | TrapKind::Bus),
                 "expected Segv or Bus, got {:?}",
@@ -1079,10 +1139,9 @@ mod tests {
 
         let mut ctx = HostCtx::empty();
         let mut out = [0u8; 8];
-        let err = trap::trap_run(60, || unsafe {
+        let err = trapped(unsafe { trap::trap_run(60, || {
             abi::call_region(&loop_region, &mut ctx, b"", &mut out)
-        })
-        .expect_err("infinite loop must time out");
+        }) });
         assert_eq!(err.kind, TrapKind::Timeout);
 
         // 4. Concurrent multi-threaded trap containment
@@ -1093,10 +1152,9 @@ mod tests {
                 std::thread::spawn(move || {
                     let mut c = HostCtx::empty();
                     let mut b = [0u8; 4];
-                    let e = trap::trap_run(200, || unsafe {
+                    let e = trapped(unsafe { trap::trap_run(200, || {
                         abi::call_region(&r, &mut c, b"", &mut b)
-                    })
-                    .expect_err("thread SIGILL trapped");
+                    }) });
                     assert_eq!(e.kind, TrapKind::Ill);
                 })
             })
@@ -1242,6 +1300,54 @@ mod tests {
     }
 
     #[test]
+    fn raw_mode_clears_isig_and_restores_original_termios() {
+        use std::os::fd::FromRawFd;
+        extern "C" {
+            fn openpty(master: *mut i32, slave: *mut i32, name: *mut u8,
+                term: *const c_void, size: *const c_void) -> i32;
+            fn tcgetattr(fd: i32, term: *mut sys::Termios) -> i32;
+        }
+        if !posix_common::probe_child("pal::tests::raw_mode_clears_isig_and_restores_original_termios", |command| {
+            let (mut master, mut slave) = (-1, -1);
+            assert_eq!(unsafe { openpty(&mut master, &mut slave, ptr::null_mut(), ptr::null(), ptr::null()) }, 0);
+            let master = unsafe { std::fs::File::from_raw_fd(master) };
+            let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+            command.stdin(slave);
+            Some(master)
+        }) {
+            return;
+        }
+        let read = || {
+            let mut value = std::mem::MaybeUninit::<sys::Termios>::uninit();
+            assert_eq!(unsafe { tcgetattr(0, value.as_mut_ptr()) }, 0);
+            unsafe { value.assume_init() }
+        };
+        let before = read();
+        let guard = tty::enter_raw_mode().unwrap().unwrap();
+        let raw = read();
+        #[cfg(target_os = "macos")]
+        let mask = 0x188;
+        #[cfg(target_os = "linux")]
+        let mask = 0xb;
+        assert_eq!(raw.c_lflag & mask, 0, "ISIG/ICANON/ECHO must all be clear");
+        drop(guard);
+        let restored = read();
+        // Darwin sets kernel-managed PENDIN when restoring canonical mode; it
+        // describes reprocessing pending input, not a changed user raw-mode flag.
+        #[cfg(target_os = "macos")]
+        let kernel_pending = 0x2000_0000;
+        #[cfg(target_os = "linux")]
+        let kernel_pending = 0;
+        assert_eq!(restored.c_lflag & !kernel_pending, before.c_lflag & !kernel_pending);
+        assert_eq!(restored.c_iflag, before.c_iflag);
+        assert_eq!(restored.c_oflag, before.c_oflag);
+        assert_eq!(restored.c_cflag, before.c_cflag);
+        assert_eq!(restored.c_cc, before.c_cc);
+        assert_eq!(restored.c_ispeed, before.c_ispeed);
+        assert_eq!(restored.c_ospeed, before.c_ospeed);
+    }
+
+    #[test]
     fn test_pal_mem_data_region_fixed_ro_and_unseal() {
         let info = target_info();
         let fixed_addr = info.default_code_base + 32 * info.page_size;
@@ -1261,8 +1367,12 @@ mod tests {
 
         // Hardware write to RO page must fault cleanly under pal_trap
         let ro_ptr = data.base() as *mut u8;
-        let trap = trap::trap_run(0, || unsafe { std::ptr::write_volatile(ro_ptr, 0x99) })
-            .expect_err("writing sealed RO DataRegion must fault");
+        let trap = trapped(unsafe { trap::trap_run(0, || {
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!("strb wzr, [{addr}]", addr = in(reg) ro_ptr, options(nostack));
+            #[cfg(target_arch = "x86_64")]
+            core::arch::asm!("mov byte ptr [{addr}], 0", addr = in(reg) ro_ptr, options(nostack));
+        }) });
         assert!(matches!(trap.kind, TrapKind::Segv | TrapKind::Bus));
 
         // Controlled unseal -> rewrite -> reseal works cleanly

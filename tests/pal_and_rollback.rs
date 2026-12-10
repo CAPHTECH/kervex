@@ -198,8 +198,7 @@ fn test_1_stage_seal_wx_and_dispatch_gen1() {
     // Safe-mode baseline (gen-0) works before any custom code is staged.
     let mut ctx = HostCtx::empty();
     let mut out = [0u8; 32];
-    let baseline_ret = core
-        .dispatch(slot_id, &mut ctx, b"abc", &mut out, 500)
+    let baseline_ret = unsafe { core.dispatch(slot_id, &mut ctx, b"abc", &mut out, 500) }
         .expect("baseline dispatch");
     assert_eq!(baseline_ret, 0);
 
@@ -225,16 +224,14 @@ fn test_1_stage_seal_wx_and_dispatch_gen1() {
 
     // Dispatch exact copy
     let input = b"Hello, Kervex!";
-    let written = core
-        .dispatch(slot_id, &mut ctx, input, &mut out, 500)
+    let written = unsafe { core.dispatch(slot_id, &mut ctx, input, &mut out, 500) }
         .expect("dispatch gen1");
     assert_eq!(written, input.len() as i64);
     assert_eq!(&out[..input.len()], input);
 
     // Dispatch respects bounded out_cap < in_len
     let mut small = [0u8; 5];
-    let bounded = core
-        .dispatch(slot_id, &mut ctx, input, &mut small, 500)
+    let bounded = unsafe { core.dispatch(slot_id, &mut ctx, input, &mut small, 500) }
         .expect("dispatch gen1 bounded");
     assert_eq!(bounded, 5);
     assert_eq!(&small, b"Hello");
@@ -261,8 +258,7 @@ fn test_2_atomic_swap_to_gen2_and_journal() {
     let g1 = core
         .stage_and_activate(slot_id, &g1_bytes, "gen1 copy")
         .expect("gen1");
-    let n1 = core
-        .dispatch(slot_id, &mut ctx, input, &mut out, 500)
+    let n1 = unsafe { core.dispatch(slot_id, &mut ctx, input, &mut out, 500) }
         .expect("dispatch gen1");
     assert_eq!(n1, 4);
     assert_eq!(&out[..4], b"ABCD");
@@ -290,15 +286,16 @@ fn test_2_atomic_swap_to_gen2_and_journal() {
     assert_eq!(status.fallback_generation, GenerationId::new(1));
 
     out.fill(0);
-    let n2 = core
-        .dispatch(slot_id, &mut ctx, input, &mut out, 500)
+    let n2 = unsafe { core.dispatch(slot_id, &mut ctx, input, &mut out, 500) }
         .expect("dispatch gen2");
     assert_eq!(n2, 4);
     assert_eq!(&out[..4], b"BCDE");
 
     // Verify journal recorded staging, verification, and activation
     let records = core.journal().records_for_slot(slot_id);
-    assert_eq!(records.len(), 5);
+    assert_eq!(records.len(), 6);
+    let (registration, records) = records.split_first().unwrap();
+    assert!(matches!(&registration.event, JournalEvent::SlotRegistered { slot_id: id } if id == slot_id));
     assert!(matches!(
         &records[0].event,
         JournalEvent::SlotStaged { generation: 1, artifact_sha256, .. }
@@ -343,8 +340,7 @@ fn test_3_fault_injection_sigill_rolls_back_to_gen2() {
     let input = b"kervex";
     let mut out = [0u8; 16];
 
-    let err = core
-        .dispatch(slot_id, &mut ctx, input, &mut out, 500)
+    let err = unsafe { core.dispatch(slot_id, &mut ctx, input, &mut out, 500) }
         .expect_err("SIGILL generation must trap and roll back");
 
     match err {
@@ -370,8 +366,7 @@ fn test_3_fault_injection_sigill_rolls_back_to_gen2() {
 
     // Subsequent dispatch succeeds with Generation 2 (+1 transform)
     out.fill(0);
-    let written = core
-        .dispatch(slot_id, &mut ctx, input, &mut out, 500)
+    let written = unsafe { core.dispatch(slot_id, &mut ctx, input, &mut out, 500) }
         .expect("post-rollback dispatch must succeed with gen2");
     assert_eq!(written, input.len() as i64);
     assert_eq!(&out[..input.len()], b"lfswfy");
@@ -407,8 +402,7 @@ fn test_4_fault_injection_sigsegv_rolls_back_to_gen2() {
     let input = b"abc";
     let mut out = [0u8; 16];
 
-    let err = core
-        .dispatch(slot_id, &mut ctx, input, &mut out, 500)
+    let err = unsafe { core.dispatch(slot_id, &mut ctx, input, &mut out, 500) }
         .expect_err("null deref must trap and roll back");
 
     match err {
@@ -437,8 +431,7 @@ fn test_4_fault_injection_sigsegv_rolls_back_to_gen2() {
     );
 
     // Subsequent dispatch succeeds with Generation 2
-    let written = core
-        .dispatch(slot_id, &mut ctx, input, &mut out, 500)
+    let written = unsafe { core.dispatch(slot_id, &mut ctx, input, &mut out, 500) }
         .expect("post-rollback dispatch must succeed with gen2");
     assert_eq!(written, 3);
     assert_eq!(&out[..3], b"bcd");
@@ -463,8 +456,7 @@ fn test_5_fault_injection_timeout_rolls_back_to_gen2() {
     let input = b"xyz";
     let mut out = [0u8; 16];
 
-    let err = core
-        .dispatch(slot_id, &mut ctx, input, &mut out, 100)
+    let err = unsafe { core.dispatch(slot_id, &mut ctx, input, &mut out, 100) }
         .expect_err("infinite loop must trigger watchdog timeout and roll back");
 
     match err {
@@ -489,8 +481,7 @@ fn test_5_fault_injection_timeout_rolls_back_to_gen2() {
     );
 
     // Subsequent dispatch succeeds with Generation 2
-    let written = core
-        .dispatch(slot_id, &mut ctx, input, &mut out, 500)
+    let written = unsafe { core.dispatch(slot_id, &mut ctx, input, &mut out, 500) }
         .expect("post-timeout rollback dispatch must succeed with gen2");
     assert_eq!(written, 3);
     assert_eq!(&out[..3], b"yz{");
@@ -513,23 +504,22 @@ fn test_6_reload_audit_journal_and_verify_provenance_and_rollbacks() {
     let g3_sha = sha256_hex(&g3_code);
     core.stage_and_activate(slot_id, &g3_code, "gen3 sigill")
         .expect("gen3");
-    assert!(core.dispatch(slot_id, &mut ctx, b"a", &mut out, 200).is_err());
+    assert!(unsafe { core.dispatch(slot_id, &mut ctx, b"a", &mut out, 200) }.is_err());
 
     let g4_code = code_fault_sigsegv();
     let g4_sha = sha256_hex(&g4_code);
     core.stage_and_activate(slot_id, &g4_code, "gen4 sigsegv")
         .expect("gen4");
-    assert!(core.dispatch(slot_id, &mut ctx, b"a", &mut out, 200).is_err());
+    assert!(unsafe { core.dispatch(slot_id, &mut ctx, b"a", &mut out, 200) }.is_err());
 
     let g5_code = code_fault_timeout();
     let g5_sha = sha256_hex(&g5_code);
     core.stage_and_activate(slot_id, &g5_code, "gen5 timeout")
         .expect("gen5");
-    assert!(core.dispatch(slot_id, &mut ctx, b"a", &mut out, 100).is_err());
+    assert!(unsafe { core.dispatch(slot_id, &mut ctx, b"a", &mut out, 100) }.is_err());
 
     // Confirm live Gen 2 dispatch still works after 3 consecutive fault rollbacks
-    let n = core
-        .dispatch(slot_id, &mut ctx, b"123", &mut out, 500)
+    let n = unsafe { core.dispatch(slot_id, &mut ctx, b"123", &mut out, 500) }
         .expect("gen2 healthy after 3 rollbacks");
     assert_eq!(n, 3);
     assert_eq!(&out[..3], b"234");

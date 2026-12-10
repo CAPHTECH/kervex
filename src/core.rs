@@ -463,7 +463,15 @@ impl TrustedCore {
     }
 
     /// Register a Peripheral Slot with a custom safe-mode baseline (`gen-0`).
-    pub fn register_slot_with_baseline(
+    /// # Safety
+    /// The supplied function must meet [`SlotRegistry::register_slot_with_baseline`]'s
+    /// native, non-unwinding contract, including for isolated baseline dispatch.
+    /// ```compile_fail,E0133
+    /// # use kervex::{core::TrustedCore, pal::HostCtx};
+    /// extern "C" fn unchecked(_: *mut HostCtx, _: *const u8, _: usize, _: *mut u8, _: usize) -> i64 { 0 }
+    /// fn register(core: &TrustedCore) { let _ = core.register_slot_with_baseline("slot", unchecked, "unchecked"); }
+    /// ```
+    pub unsafe fn register_slot_with_baseline(
         &self,
         slot_id: impl Into<String>,
         baseline_fn: SlotEntryFn,
@@ -521,8 +529,19 @@ impl TrustedCore {
     }
 
     /// Execute the active generation of `slot_id` inside `pal_trap` + `pal_abi`.
-    /// On any hardware fault or timeout, atomically rolls back to last-known-good.
-    pub fn dispatch(
+    /// A fault selects an eligible older generation only if this snapshot is
+    /// still active; otherwise reports superseded/disabled state explicitly.
+    ///
+    /// # Safety
+    /// The caller must uphold [`SlotRegistry::dispatch`]'s native ABI, memory,
+    /// and callback contract for the chosen image (including across activation).
+    /// ```compile_fail,E0133
+    /// # use kervex::{core::TrustedCore, pal::HostCtx};
+    /// fn invoke(core: &TrustedCore, ctx: &mut HostCtx) {
+    ///     let _ = core.dispatch("slot", ctx, &[], &mut [], 100);
+    /// }
+    /// ```
+    pub unsafe fn dispatch(
         &self,
         slot_id: &str,
         ctx: &mut HostCtx,
@@ -537,9 +556,11 @@ impl TrustedCore {
     /// (`pal::trap::isolated_call`: Seatbelt deny-default on `macos-aarch64`,
     /// `seccomp` strict mode on `linux-x86_64`, closed FDs, rlimits, and watchdog).
     ///
-    /// On any hardware trap or watchdog timeout, atomically rolls back the slot to
-    /// its last-known-good generation and logs `SlotTrapFault` + `SlotRolledBack`
-    /// to the `AuditJournal`.
+    /// Worker faults use SlotRegistry recovery: record the fault, select an
+    /// eligible older generation, and emit SlotRolledBack only for a real switch.
+    /// A stale fault is reported as superseded; absence of an eligible generation
+    /// disables dispatch. A trusted baseline runs in-process only when
+    /// `require_sandbox` is false; requesting sandboxing rejects it before execution.
     pub fn dispatch_isolated(
         &self,
         slot_id: &str,
@@ -547,14 +568,25 @@ impl TrustedCore {
         out_cap: usize,
         cfg: &IsolatedCallConfig,
     ) -> Result<IsolatedCallOutcome, CoreError> {
+        cfg.validate()
+            .map_err(|e| CoreError::Slot(SlotError::Pal(e)))?;
         let active_gen = self.slots.active_generation(slot_id)?;
         let Some(code_bytes) = active_gen.raw_bytes() else {
+            if cfg.require_sandbox {
+                return Err(CoreError::Slot(SlotError::Pal(pal::PalError::InvalidArgument(
+                    "trusted baseline executes in-process and cannot satisfy require_sandbox",
+                ))));
+            }
             // Safe-mode baseline (gen-0) is a Trusted Core function, not raw untrusted code.
             let mut ctx = HostCtx::empty();
             let mut buf = vec![0u8; out_cap.min(cfg.max_output_bytes)];
-            let status = self
+            // SAFETY: registration either installed the known built-in baseline
+            // or required the caller to attest the custom baseline contract.
+            let status = unsafe { self
                 .slots
-                .dispatch(slot_id, &mut ctx, input, &mut buf, cfg.timeout_ms)
+                .dispatch_snapshot(
+                    slot_id, active_gen, &mut ctx, (input, buf.as_mut_slice()), cfg.timeout_ms,
+                ) }
                 .map_err(CoreError::Dispatch)?;
             let out_len = if status > 0 {
                 (status as usize).min(buf.len())
@@ -592,28 +624,34 @@ impl TrustedCore {
     /// Execute the active generation of `slot_id` with a bounded [`HostcallContext`]
     /// wired into `HostCtx`, returning both the slot's return status and any captured
     /// sanitized hostcall logs and metrics.
-    pub fn dispatch_with_hostcalls(
+    ///
+    /// # Safety
+    /// The caller must ensure the selected native image satisfies the ABI,
+    /// memory and non-unwinding trap contract. This method supplies and validates
+    /// the default hostcall context and buffers, not the machine code itself.
+    pub unsafe fn dispatch_with_hostcalls(
         &self,
         slot_id: &str,
         input: &[u8],
         out_buf: &mut [u8],
         timeout_ms: u64,
     ) -> Result<(i64, HostcallContext), CoreError> {
-        let status = self.slots.slot_status(slot_id)?;
-        let mut hc = HostcallContext::new(status.active_generation.as_u64());
-        let mut host_ctx = hc.as_host_ctx();
-        let ret = self
-            .slots
-            .dispatch(slot_id, &mut host_ctx, input, out_buf, timeout_ms)
-            .map_err(CoreError::Dispatch)?;
+        let generation = self.slots.active_generation(slot_id)?;
+        let mut hc = HostcallContext::new(generation.id.as_u64());
+        let ret = crate::hostcall::with_invocation(&mut hc, input, out_buf, |host_ctx, out_buf| {
+            self.slots.dispatch_snapshot(slot_id, generation, host_ctx, (input, out_buf), timeout_ms)
+        }).map_err(CoreError::Dispatch)?;
         Ok((ret, hc))
     }
 
     /// Execute the active generation of `slot_id` with a bounded [`HostcallContext`],
-    /// and on any runtime trap/timeout rollback (`DispatchError::TrappedAndRolledBack`),
+    /// and on every actual runtime fault (rollback, superseded or no-fallback),
     /// monotonically append `input` into `[generate.vars.<var_name>] values` in `suite_path`
     /// via `pal::fs::atomic_write` before returning the structured rollback error.
-    pub fn dispatch_with_regression_capture(
+    ///
+    /// # Safety
+    /// Same image requirements as [`Self::dispatch_with_hostcalls`].
+    pub unsafe fn dispatch_with_regression_capture(
         &self,
         slot_id: &str,
         suite_path: &Path,
@@ -624,7 +662,7 @@ impl TrustedCore {
     ) -> Result<(i64, HostcallContext), CoreError> {
         match self.dispatch_with_hostcalls(slot_id, input, out_buf, timeout_ms) {
             Ok(ok) => Ok(ok),
-            Err(CoreError::Dispatch(err @ DispatchError::TrappedAndRolledBack { .. })) => {
+            Err(CoreError::Dispatch(err)) if err.is_runtime_fault() => {
                 append_suite_regression(
                     suite_path,
                     var_name,
@@ -690,6 +728,107 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    fn native_seven() -> &'static [u8] {
+        #[cfg(target_arch = "aarch64")]
+        { &[0xe0, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6] }
+        #[cfg(target_arch = "x86_64")]
+        { &[0xb8, 7, 0, 0, 0, 0xc3] }
+    }
+
+    #[test]
+    fn deterministic_snapshot_handoff_covers_hostcalls_and_isolated_baseline() {
+        for isolated in [false, true] {
+            let dir = temp_state_dir("snapshot-handoff");
+            let core = Arc::new(TrustedCore::new(&dir).unwrap());
+            core.register_slot("test").unwrap();
+            let generation = core.stage_generation("test", native_seven(), "seven").unwrap();
+            let activate = core.clone();
+            crate::slot::AFTER_SNAPSHOT.with(|hook| hook.set(move || {
+                activate.activate_generation("test", generation.id).unwrap();
+            }));
+            if isolated {
+                let result = core.dispatch_isolated("test", &[], 0, &Default::default()).unwrap();
+                assert_eq!(result.status, 0, "must execute retained baseline, not new gen-1");
+                assert!(!result.isolation.worker_process);
+            } else {
+                let (status, context) = unsafe { core.dispatch_with_hostcalls("test", &[], &mut [], 100) }.unwrap();
+                assert_eq!(status, 0);
+                assert_eq!(context.generation_id(), 0);
+            }
+            assert_eq!(core.slot_status("test").unwrap().active_generation.0, 1);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn staging_wait_does_not_hold_dispatch_or_recovery_locks() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = temp_state_dir("staging-availability");
+        let core = Arc::new(TrustedCore::new(&dir).unwrap());
+        core.register_slot("test").unwrap();
+        core.stage_and_activate("test", native_seven(), "active").unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let writer = core.clone();
+        let staging = std::thread::spawn(move || {
+            // Pause inside the actual append, after its write and before sync.
+            pal::BEFORE_APPEND_SYNC.with(|hook| hook.set(move || {
+                entered_tx.send(()).unwrap();
+                resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            }));
+            writer.stage_generation("test", native_seven(), "pending").unwrap();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (progress_tx, progress_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let reader = core.clone();
+        let dispatch = std::thread::spawn(move || {
+            let value = unsafe { reader.dispatch("test", &mut HostCtx::empty(), &[], &mut [], 100) }.unwrap();
+            let observer = reader.clone();
+            crate::slot::AFTER_FAULT_PUBLICATION.with(|hook| hook.set(move || {
+                let status = observer.slot_status("test").unwrap();
+                progress_tx.send((value, status.active_generation)).unwrap();
+            }));
+            let error = reader.slots().rollback_on_external_trap("test", GenerationId(1), pal::TrapInfo {
+                kind: pal::TrapKind::Ill, fault_addr: 0, fault_pc: 1,
+            });
+            done_tx.send(error).unwrap();
+        });
+        let progress = progress_rx.recv_timeout(Duration::from_secs(2));
+        let still_journaling = matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        // Always release/join probes before asserting, including on an old locking bug.
+        resume_tx.send(()).unwrap();
+        staging.join().unwrap(); dispatch.join().unwrap();
+        assert_eq!(progress.expect("without a competing transition, staging must not hold publication locks"), (7, GenerationId::BASELINE));
+        assert!(still_journaling, "publication is distinct from completion of the fault append");
+        assert!(matches!(done_rx.recv().unwrap(), DispatchError::TrappedAndRolledBack { .. }));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn post_write_sync_failure_is_an_indeterminate_intent_not_publication() {
+        let dir = temp_state_dir("post-write-error");
+        let core = Arc::new(TrustedCore::new(&dir).unwrap());
+        core.register_slot("test").unwrap();
+        let generation = core.stage_generation("test", native_seven(), "seven").unwrap();
+        let observed = Arc::new(AtomicU64::new(u64::MAX));
+        let observer = core.clone();
+        let seen = observed.clone();
+        pal::BEFORE_APPEND_SYNC.with(|hook| hook.set(move || {
+            seen.store(observer.slot_status("test").unwrap().active_generation.0, Ordering::SeqCst);
+        }));
+        pal::FAIL_APPEND_SYNC.with(|flag| flag.set(true));
+        let error = core.activate_generation("test", generation.id).unwrap_err();
+        let written = std::fs::read_to_string(core.journal().journal_path()).unwrap();
+        assert!(written.contains("SlotActivated"), "a complete intent escaped before sync failed");
+        assert!(error.to_string().contains("may have been written"));
+        assert_eq!(observed.load(Ordering::SeqCst), 0, "no transient publication while sync is pending");
+        assert_eq!(core.slot_status("test").unwrap().active_generation.0, 0);
+        // Disk-sequence/tail recovery belongs to the journal owner (F6 pending merge).
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

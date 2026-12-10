@@ -192,8 +192,7 @@ fn inproc_matches_cli_on_copy_bounded_and_promotes_live() {
 
     let mut ctx = HostCtx::empty();
     let mut out = [0xAAu8; 10];
-    let ret = core
-        .dispatch("slot.copy_bounded", &mut ctx, b"kervex", &mut out, 500)
+    let ret = unsafe { core.dispatch("slot.copy_bounded", &mut ctx, b"kervex", &mut out, 500) }
         .expect("live dispatch copy_bounded");
     assert_eq!(ret, 6);
     assert_eq!(&out[..6], b"kervex");
@@ -345,8 +344,7 @@ fn inproc_matches_cli_on_slot_surgery_and_promotes_live() {
     let mut ctx = HostCtx::empty();
     let input = b"kervex";
     let mut out = [0xCCu8; 8];
-    let ret = core
-        .dispatch("slot.xor_transform", &mut ctx, input, &mut out, 500)
+    let ret = unsafe { core.dispatch("slot.xor_transform", &mut ctx, input, &mut out, 500) }
         .expect("live dispatch slot_surgery");
     assert_eq!(ret, 6);
     let expected: Vec<u8> = input.iter().map(|b| b ^ 0x0f).collect();

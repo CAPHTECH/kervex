@@ -10,22 +10,20 @@
 //!   `sigsetjmp`/`siglongjmp` + per-thread watchdog via `pthread_kill(..., SIGUSR2)`.
 //! - `pal_fs`: `fcntl(fd, F_FULLFSYNC)` with `fsync` fallback + parent directory sync.
 
-use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_void, CString};
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{compiler_fence, AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Once};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::sync::atomic::{compiler_fence, AtomicI32, AtomicUsize, Ordering};
+use std::sync::Once;
+use super::posix_common::TrapFrame;
 
 #[cfg(not(feature = "macos-hardened-jit"))]
 use super::REGION_FLAG_GUARDED;
 use super::posix_common::{
     encode_isolated_ok_header, encode_isolated_setup_err_header, encode_isolated_trap_header,
-    isolated_parent_wait, raw_write_all, ISO_FLAG_FDS_CLOSED, ISO_FLAG_RLIMITS_APPLIED,
+    isolated_parent_wait, isolated_host_ctx, raw_write_all, ISO_FLAG_FDS_CLOSED, ISO_FLAG_RLIMITS_APPLIED,
     ISO_FLAG_SANDBOX_APPLIED,
 };
 use super::{
@@ -96,7 +94,8 @@ const SIGFPE: i32 = 8;
 const SIGBUS: i32 = 10;
 const SIGSEGV: i32 = 11;
 const SIGALRM: i32 = 14;
-const SIGUSR2: i32 = 31;
+pub(crate) const SIGUSR2: i32 = 31;
+pub(crate) const FAULT_SIGNALS: [i32; 5] = [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP];
 
 const SA_ONSTACK: i32 = 0x0001;
 const SA_SIGINFO: i32 = 0x0040;
@@ -116,7 +115,10 @@ const MCONTEXT_SS_PC_OFFSET: usize = 16 + 256;
 type MachPort = u32;
 type PthreadT = usize;
 type PthreadKey = usize;
-type SigSet = u32;
+pub(crate) type SigSet = u32;
+pub(crate) const SIG_BLOCK: i32 = 1;
+pub(crate) const SIG_UNBLOCK: i32 = 2;
+pub(crate) const SIG_SETMASK: i32 = 3;
 
 // sizeof(sigjmp_buf) == 196 on macOS arm64; 200 bytes (8-byte aligned) safely holds it.
 type SigJmpBuf = [u64; 25];
@@ -213,11 +215,17 @@ extern "C" {
 
     fn sigaction(sig: i32, act: *const SigAction, oact: *mut SigAction) -> i32;
     fn sigaltstack(ss: *const StackT, oss: *mut StackT) -> i32;
-    fn sigsetjmp(env: *mut SigJmpBuf, savemask: i32) -> i32;
-    fn siglongjmp(env: *mut SigJmpBuf, val: i32) -> !;
+    pub(crate) fn siglongjmp(env: *mut SigJmpBuf, val: i32) -> !;
+    pub(crate) fn pthread_sigmask(how: i32, set: *const SigSet, old: *mut SigSet) -> i32;
+    pub(crate) fn sigemptyset(set: *mut SigSet) -> i32;
+    pub(crate) fn sigaddset(set: *mut SigSet, sig: i32) -> i32;
+    pub(crate) fn sigdelset(set: *mut SigSet, sig: i32) -> i32;
+    pub(crate) fn sigismember(set: *const SigSet, sig: i32) -> i32;
+    pub(crate) fn sigpending(set: *mut SigSet) -> i32;
+    pub(crate) fn kervex_trap_boundary(env: *mut SigJmpBuf, invoke: unsafe extern "C" fn(*mut c_void), context: *mut c_void) -> i32;
 
-    fn pthread_self() -> PthreadT;
-    fn pthread_kill(thread: PthreadT, sig: i32) -> i32;
+    pub(crate) fn pthread_self() -> PthreadT;
+    pub(crate) fn pthread_kill(thread: PthreadT, sig: i32) -> i32;
     fn pthread_key_create(
         key: *mut PthreadKey,
         destructor: Option<unsafe extern "C" fn(*mut c_void)>,
@@ -225,6 +233,17 @@ extern "C" {
     fn pthread_setspecific(key: PthreadKey, value: *const c_void) -> i32;
     fn pthread_getspecific(key: PthreadKey) -> *mut c_void;
 }
+
+// Only this native frame returns twice. Rust resource owners stay above it;
+// callback frames may be abandoned only under trap_run's non-unwinding contract.
+core::arch::global_asm!(
+    ".text", ".p2align 2", ".globl _kervex_trap_boundary",
+    "_kervex_trap_boundary:",
+    "stp x29, x30, [sp, #-32]!", "stp x19, x20, [sp, #16]",
+    "mov x29, sp", "mov x19, x1", "mov x20, x2", "mov w1, #0",
+    "bl _sigsetjmp", "cbnz w0, 2f", "mov x0, x20", "blr x19", "mov w0, #0",
+    "2:", "ldp x19, x20, [sp, #16]", "ldp x29, x30, [sp], #32", "ret",
+);
 
 #[inline]
 pub fn last_errno() -> i32 {
@@ -661,14 +680,14 @@ pub unsafe fn abi_call_trampoline(
 static TRAP_INIT: Once = Once::new();
 static TRAP_TLS_KEY: AtomicUsize = AtomicUsize::new(0);
 
-#[repr(C)]
-struct TrapFrame {
-    jmp_buf: SigJmpBuf,
-    active: AtomicBool,
-    trap_kind: AtomicU32,
-    fault_addr: AtomicUsize,
-    fault_pc: AtomicUsize,
-    prev: *mut TrapFrame,
+pub(crate) fn current_trap_frame() -> *mut TrapFrame {
+    if !TRAP_INIT.is_completed() { return ptr::null_mut(); }
+    unsafe { pthread_getspecific(TRAP_TLS_KEY.load(Ordering::Acquire) as PthreadKey) as *mut TrapFrame }
+}
+
+pub(crate) unsafe fn set_trap_frame(frame: *mut TrapFrame) {
+    let rc = pthread_setspecific(TRAP_TLS_KEY.load(Ordering::Acquire) as PthreadKey, frame.cast());
+    assert_eq!(rc, 0, "pthread_setspecific failed");
 }
 
 struct AltStackGuard {
@@ -720,7 +739,7 @@ pub(crate) fn signal_to_trap_kind(sig: i32) -> TrapKind {
         SIGILL => TrapKind::Ill,
         SIGFPE => TrapKind::Fpe,
         SIGTRAP => TrapKind::Trap,
-        SIGUSR2 | SIGALRM => TrapKind::Timeout,
+        SIGUSR2 | SIGALRM | 24 /* SIGXCPU */ => TrapKind::Timeout,
         _ => TrapKind::None,
     }
 }
@@ -752,10 +771,12 @@ unsafe extern "C" fn trap_signal_handler(
     ucontext: *const c_void,
 ) {
     let key = TRAP_TLS_KEY.load(Ordering::Acquire) as PthreadKey;
+    // Target embedding assumption, not a POSIX guarantee: initialized libpthread
+    // TLS lookup must be usable in a signal handler. See F8 residual in PAL docs.
     let frame_ptr = pthread_getspecific(key) as *mut TrapFrame;
 
     if !frame_ptr.is_null() {
-        let frame = &mut *frame_ptr;
+        let frame = &*frame_ptr;
         if frame
             .active
             .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
@@ -769,7 +790,7 @@ unsafe extern "C" fn trap_signal_handler(
             frame.fault_addr.store(fault_addr, Ordering::SeqCst);
             frame.fault_pc.store(fault_pc, Ordering::SeqCst);
 
-            siglongjmp(&mut frame.jmp_buf as *mut SigJmpBuf, 1);
+            siglongjmp(frame.jmp_buf.get(), 1);
         }
     }
 
@@ -777,6 +798,8 @@ unsafe extern "C" fn trap_signal_handler(
     if sig == SIGUSR2 {
         return;
     }
+    #[cfg(test)]
+    super::posix_common::exit_on_host_fault_probe();
 
     // Genuine fault outside trap_run: restore default action and let the OS terminate cleanly.
     let dfl = SigAction {
@@ -787,7 +810,7 @@ unsafe extern "C" fn trap_signal_handler(
     let _ = sigaction(sig, &dfl, ptr::null_mut());
 }
 
-fn ensure_trap_runtime_initialized() {
+pub(crate) fn ensure_trap_runtime_initialized() {
     TRAP_INIT.call_once(|| {
         let mut key: PthreadKey = 0;
         let kr = unsafe { pthread_key_create(&mut key, None) };
@@ -799,7 +822,7 @@ fn ensure_trap_runtime_initialized() {
             sa_mask: 0,
             sa_flags: SA_SIGINFO | SA_ONSTACK,
         };
-        for sig in [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGUSR2] {
+        for sig in FAULT_SIGNALS.into_iter().chain([SIGUSR2]) {
             let rc = unsafe { sigaction(sig, &act, ptr::null_mut()) };
             assert_eq!(rc, 0, "sigaction install failed for signal {sig}");
         }
@@ -807,128 +830,6 @@ fn ensure_trap_runtime_initialized() {
 
     // Ensure current thread has its 128 KiB sigaltstack installed.
     THREAD_ALT_STACK.with(|_| {});
-}
-
-#[inline(never)]
-unsafe fn invoke_trapped<F, T>(
-    frame: *mut TrapFrame,
-    timeout_ms: u64,
-    watchdog_state: &Arc<(Mutex<bool>, Condvar)>,
-    watchdog_handle: *mut Option<JoinHandle<()>>,
-    f_slot: *mut Option<F>,
-    out_slot: *mut MaybeUninit<T>,
-) where
-    F: FnOnce() -> T,
-{
-    if timeout_ms > 0 {
-        let target_tid = pthread_self();
-        let state = Arc::clone(watchdog_state);
-        let handle = thread::spawn(move || {
-            let (lock, cvar) = &*state;
-            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let (mut guard, _) = cvar
-                .wait_timeout_while(guard, Duration::from_millis(timeout_ms), |done| !*done)
-                .unwrap_or_else(|e| e.into_inner());
-            while !*guard {
-                drop(guard);
-                let _ = pthread_kill(target_tid, SIGUSR2);
-                let g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                let (g2, _) = cvar
-                    .wait_timeout_while(g, Duration::from_millis(5), |done| !*done)
-                    .unwrap_or_else(|e| e.into_inner());
-                guard = g2;
-            }
-        });
-        ptr::write_volatile(watchdog_handle, Some(handle));
-    }
-
-    (*frame).active.store(true, Ordering::SeqCst);
-    compiler_fence(Ordering::SeqCst);
-
-    let f = (*f_slot).take().expect("trapped closure present");
-    let val = f();
-
-    compiler_fence(Ordering::SeqCst);
-    (*frame).active.store(false, Ordering::SeqCst);
-    (*out_slot).write(val);
-}
-
-#[inline(never)]
-pub fn trap_run<F, T>(timeout_ms: u64, f: F) -> Result<T, TrapInfo>
-where
-    F: FnOnce() -> T,
-{
-    ensure_trap_runtime_initialized();
-
-    let key = TRAP_TLS_KEY.load(Ordering::Acquire) as PthreadKey;
-    let prev = unsafe { pthread_getspecific(key) as *mut TrapFrame };
-
-    let mut frame = Box::new(TrapFrame {
-        jmp_buf: [0u64; 25],
-        active: AtomicBool::new(false),
-        trap_kind: AtomicU32::new(TrapKind::None as u32),
-        fault_addr: AtomicUsize::new(0),
-        fault_pc: AtomicUsize::new(0),
-        prev,
-    });
-    let frame_ptr: *mut TrapFrame = &mut *frame;
-
-    let watchdog_state = Arc::new((Mutex::new(false), Condvar::new()));
-    let watchdog_handle = UnsafeCell::new(None::<JoinHandle<()>>);
-    let mut f_slot = Some(f);
-    let mut out_slot = MaybeUninit::<T>::uninit();
-
-    unsafe {
-        let rc = pthread_setspecific(key, frame_ptr as *const c_void);
-        assert_eq!(rc, 0, "pthread_setspecific failed");
-    }
-
-    compiler_fence(Ordering::SeqCst);
-    let jumped = unsafe { sigsetjmp(&mut (*frame_ptr).jmp_buf as *mut SigJmpBuf, 1) };
-    compiler_fence(Ordering::SeqCst);
-
-    if jumped == 0 {
-        unsafe {
-            invoke_trapped(
-                frame_ptr,
-                timeout_ms,
-                &watchdog_state,
-                watchdog_handle.get(),
-                &mut f_slot,
-                &mut out_slot,
-            );
-        }
-    }
-
-    // Disarm frame and restore previous trap frame before joining watchdog.
-    unsafe {
-        (*frame_ptr).active.store(false, Ordering::SeqCst);
-        let _ = pthread_setspecific(key, (*frame_ptr).prev as *const c_void);
-    }
-
-    // Always stop and join watchdog so no stale SIGUSR2 can fire later.
-    {
-        let (lock, cvar) = &*watchdog_state;
-        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *done = true;
-        cvar.notify_all();
-    }
-    if let Some(handle) = unsafe { (*watchdog_handle.get()).take() } {
-        let _ = handle.join();
-    }
-
-    if jumped == 0 {
-        Ok(unsafe { out_slot.assume_init() })
-    } else {
-        let kind = TrapKind::from_u32(frame.trap_kind.load(Ordering::SeqCst));
-        let fault_addr = frame.fault_addr.load(Ordering::SeqCst);
-        let fault_pc = frame.fault_pc.load(Ordering::SeqCst);
-        Err(TrapInfo {
-            kind,
-            fault_addr,
-            fault_pc,
-        })
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -979,6 +880,8 @@ pub fn sync_parent_dir(path: &Path) -> Result<(), PalError> {
 // ---------------------------------------------------------------------------
 
 static ISOLATED_CHILD_PIPE_FD: AtomicI32 = AtomicI32::new(-1);
+
+pub(crate) unsafe fn raw_sys_exit(code: usize) -> ! { _exit(code as i32) }
 
 unsafe extern "C" fn isolated_child_trap_handler(
     sig: i32,
@@ -1071,9 +974,13 @@ pub fn isolated_call(
     let pipe_rd = fds[0];
     let pipe_wr = fds[1];
 
-    unsafe {
-        let _ = fcntl(pipe_rd, F_SETFD, FD_CLOEXEC);
-        let _ = fcntl(pipe_wr, F_SETFD, FD_CLOEXEC);
+    // macOS has no pipe2: minimize, but cannot eliminate, the concurrent-spawn
+    // inheritance window between pipe and CLOEXEC. Parent timeout remains bounded.
+    if unsafe { fcntl(pipe_rd, F_SETFD, FD_CLOEXEC) } < 0
+        || unsafe { fcntl(pipe_wr, F_SETFD, FD_CLOEXEC) } < 0 {
+        let errno = last_errno();
+        unsafe { close(pipe_rd); close(pipe_wr); }
+        return Err(PalError::OsError { op: "fcntl(CLOEXEC isolated pipe)", errno });
     }
 
     let pid = unsafe { fork() };
@@ -1090,7 +997,8 @@ pub fn isolated_call(
     }
 
     if pid == 0 {
-        // Child worker: zero heap allocations, zero locks (async-signal-safe after fork).
+        // Raw mapping/setup avoids Rust allocation, but public sandbox_init below
+        // is not async-signal-safe after a multithreaded fork. Parent deadline bounds hangs.
         unsafe {
             let _ = close(pipe_rd);
             let fds_closed = child_close_fds_except(pipe_wr);
@@ -1210,9 +1118,10 @@ pub fn isolated_call(
             } else {
                 input.as_ptr()
             };
+            let mut host_ctx = isolated_host_ctx(pipe_wr);
             let status = abi_call_trampoline(
                 entry,
-                ptr::null_mut(),
+                &mut host_ctx,
                 in_ptr,
                 input.len(),
                 out_ptr,
@@ -1274,8 +1183,7 @@ pub(crate) fn tty_enter_raw_mode() -> Result<Option<Termios>, PalError> {
     }
     let orig = unsafe { orig.assume_init() };
     let mut raw = orig;
-    raw.c_lflag &= !(TTY_ICANON | TTY_ECHO);
-    raw.c_lflag |= TTY_ISIG;
+    raw.c_lflag &= !(TTY_ICANON | TTY_ECHO | TTY_ISIG);
     raw.c_cc[TTY_VMIN] = 1;
     raw.c_cc[TTY_VTIME] = 0;
 

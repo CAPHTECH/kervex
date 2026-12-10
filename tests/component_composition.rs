@@ -318,8 +318,7 @@ fn test_1_export_import_bundle_roundtrip_discover_promote_and_dispatch() {
     assert_eq!(promo.generation.sha256, expected_sha);
 
     let mut out = [0u8; 32];
-    let (ret, _) = core2
-        .dispatch_with_hostcalls("slot.xor_transform", b"kervex", &mut out, 500)
+    let (ret, _) = unsafe { core2.dispatch_with_hostcalls("slot.xor_transform", b"kervex", &mut out, 500) }
         .expect("dispatch imported slot");
     assert_eq!(ret, 6);
     assert_eq!(&out[..6], b"dj}yjw");
@@ -428,8 +427,7 @@ fn test_4_linked_assembly_native_execution_and_live_module_hot_swap() {
         .to_string();
 
     // Baseline pipeline: 2 * 21 + 1 = 43
-    let r1 = assembly
-        .call_u64_1("main.run", 21, 500)
+    let r1 = unsafe { assembly.call_u64_1("main.run", 21, 500) }
         .expect("call baseline main.run(21)");
     assert_eq!(r1, 43);
 
@@ -445,8 +443,7 @@ fn test_4_linked_assembly_native_execution_and_live_module_hot_swap() {
     );
 
     // Evolved pipeline: 3 * 21 + 1 = 64
-    let r2 = assembly
-        .call_u64_1("main.run", 21, 500)
+    let r2 = unsafe { assembly.call_u64_1("main.run", 21, 500) }
         .expect("call hot-swapped main.run(21)");
     assert_eq!(r2, 64);
 }
@@ -552,14 +549,12 @@ fn test_5_live_mukoz_verified_linked_pipeline_executes_natively() {
     );
 
     assert_eq!(
-        assembly
-            .call_u64_1("main.run", 21, 500)
+        unsafe { assembly.call_u64_1("main.run", 21, 500) }
             .expect("native main.run(21)"),
         43
     );
     assert_eq!(
-        assembly
-            .call_u64_1("main.run", 0, 500)
+        unsafe { assembly.call_u64_1("main.run", 0, 500) }
             .expect("native main.run(0)"),
         1
     );
