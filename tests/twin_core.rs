@@ -1713,6 +1713,181 @@ fn inadmissible_evolution_inputs_never_signal_or_create_scratch() {
 }
 
 #[test]
+fn unused_verification_options_and_unknown_modules_are_not_admitted() {
+    use kervex::audit::{export_slot_bundle, BundleExportRequest};
+    use kervex::journal::AuditJournal;
+
+    let tmp = TempDirGuard::new("orphan-options");
+    let core = PathBuf::from(env!("CARGO_BIN_EXE_kervex"));
+    let journal = tmp.path().join("journal");
+    AuditJournal::open(&journal).unwrap();
+    let state = tmp.path().join("state");
+    let mut sup = TwinSupervisor::init(&state, &core, "active").unwrap();
+    sup.stage_candidate(&core, "pending", &PreflightPolicy::default().run_self_test(false)).unwrap();
+    let manifest = state.join("twin_state.json");
+    let pending = std::fs::read(&manifest).unwrap();
+    let ready = tmp.path().join("ready");
+    let store = tmp.path().join("store");
+    let destination = tmp.path().join("imported");
+    let bundle = tmp.path().join("bundle");
+    let suite = tmp.path().join("suite.toml");
+    let artifact = tmp.path().join("artifact.bin");
+    std::fs::write(&suite, "schema = \"mukoz.suite/1\"\n").unwrap();
+    std::fs::write(&artifact, b"fixture bytes").unwrap();
+    export_slot_bundle(&BundleExportRequest {
+        slot_id: "slot.fixture".into(), suite_path: suite, artifact_path: artifact.clone(),
+        journal_dir: journal.clone(), out_dir: bundle.clone(),
+    }).unwrap();
+
+    let linked = Path::new(env!("CARGO_MANIFEST_DIR")).join("slots/linked_pipeline");
+    let arch = if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" };
+    let link_path = linked.join(format!("link.{arch}.toml"));
+    let linked_suite = linked.join(format!("suite.{arch}.toml"));
+    let link = kervex::linked::parse_link_manifest(&link_path).unwrap();
+    let transform = link.modules.iter().find(|m| m.name == "transform").unwrap();
+    let unknown = format!("typo={}", transform.path.display());
+    let known = format!("transform={}", transform.path.display());
+    let journal = journal.to_str().unwrap();
+    let store = store.to_str().unwrap();
+    let audit = ["audit", "--journal", journal];
+    let import = ["import-bundle", "--bundle", bundle.to_str().unwrap(), "--slots-dir", destination.to_str().unwrap()];
+    let run = ["run-linked", "--link", link_path.to_str().unwrap(), "--entry", "main.run", "--arg-u64", "20"];
+    let rewrite = ["rewrite", "--slot", "slot.fixture", "--suite", linked_suite.to_str().unwrap(), "--backend", "codex", "--max-iters", "1"];
+    let gate = ["gate-check", "--suite", linked_suite.to_str().unwrap(), "--mukoz", "/usr/bin/false", "--fail-fast"];
+    let digest = "a".repeat(64);
+    let cli = |args: &[&str]| {
+        Command::new(&core).args(args).current_dir(tmp.path())
+            .env("KERVEX_HOME", tmp.path().join("home"))
+            .env("KERVEX_CODEX_BIN", "/usr/bin/false")
+            .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test")
+            .output().unwrap()
+    };
+    let cases: &[(&[&str], &[&str], &str)] = &[
+        (&audit, &["--replay-store", store, "--artifact", artifact.to_str().unwrap()], "require --counterexample"),
+        (&audit, &["--replay-store", store], "require --counterexample"),
+        (&audit, &["--artifact", artifact.to_str().unwrap()], "require --counterexample"),
+        (&audit, &["--mukoz", "/usr/bin/false"], "require --counterexample"),
+        (&audit, &["--counterexample", " ", "--replay-store", store, "--mukoz", "/usr/bin/false"], "--counterexample must not be blank"),
+        (&audit, &["--attest-sig", "input.sig", "--allowed-signers", "signers", "--signer", "fixture", "--expected-digest", &digest, "--expected-target", " "], "--expected-target must not be blank"),
+        (&import, &["--store", store, "--mukoz", "/usr/bin/false"], "require --verify"),
+        (&import, &["--store", store], "require --verify"),
+        (&import, &["--mukoz", "/usr/bin/false"], "require --verify"),
+        (&run, &["--module", &unknown], "unknown module"),
+        (&run, &["--module", &known, "--module", &known], "duplicate module override"),
+        // Do not launch a real synthesis backend in a red test.
+        (&rewrite, &["--module", "typo"], "unknown module"),
+        (&rewrite, &["--module", "transform", "--optimize"], "--optimize"),
+        (&rewrite, &["--contract", "missing"], "--contract must name a file"),
+        (&rewrite, &["--binding", "missing"], "--binding must name a file"),
+        (&gate, &["--attest-sig", "input.sig", "--allowed-signers", "signers", "--signer", "fixture"], "--fail-fast"),
+        (&["upgrade", "--dry-run", "--home", "."], &["--backend", "codex"], "require AI rebase"),
+        (&["upgrade", "--dry-run", "--home", "."], &["--max-iters", "3"], "require AI rebase"),
+        (&["upgrade", "--dry-run", "--home", "."], &["--evolve-timeout-ms", "600000"], "require AI rebase"),
+    ];
+    let mut failures = Vec::new();
+    for (base, flags, diagnostic) in cases {
+        let args = [*base, *flags].concat();
+        let direct = cli(&args);
+        let signalled = ready.exists();
+        if signalled { std::fs::remove_file(&ready).unwrap(); }
+        let installed = destination.exists();
+        if installed { std::fs::remove_dir_all(&destination).unwrap(); }
+        let outcome = if matches!(base[0], "audit" | "import-bundle" | "run-linked") {
+            let supervised: Vec<_> = args.iter().map(|s| (*s).to_owned()).collect();
+            Some(sup.supervise_launch(&supervised, 5000).unwrap())
+        } else { None };
+        let stderr = String::from_utf8_lossy(&direct.stderr);
+        if direct.status.code() != Some(2) || !stderr.contains(diagnostic) || signalled
+            || !direct.stdout.is_empty() || installed || destination.exists()
+            || std::fs::read(&manifest).unwrap() != pending
+            || outcome.as_ref().is_some_and(|r| !matches!(r, SuperviseOutcome::ActiveRan { slot: CoreSlot::B, exit_code: 2, stdout, .. } if stdout.is_empty()))
+        {
+            failures.push((args, direct.status.code(), signalled, installed, outcome, stderr.into_owned()));
+        }
+        if destination.exists() { std::fs::remove_dir_all(&destination).unwrap(); }
+        std::fs::write(&manifest, &pending).unwrap();
+    }
+    for args in [&audit[..], &import, &[&run[..], &["--module", &known]].concat()] {
+        let out = cli(args);
+        assert!(out.status.success(), "{args:?}: {:?}", out.stderr);
+        assert!(ready.exists(), "{args:?} should retain ordinary readiness");
+        std::fs::remove_file(&ready).unwrap();
+    }
+    assert!(destination.is_dir(), "ordinary import must still install the bundle");
+    assert!(failures.is_empty(), "invalid CLI request admitted: {failures:?}");
+}
+
+#[test]
+fn upgrade_rejects_options_unused_by_the_resolved_mode() {
+    let tmp = TempDirGuard::new("upgrade-option-mode");
+    let ready = tmp.path().join("ready");
+    let mut failures = Vec::new();
+    for (options, diagnostic) in [
+        (&["--work-dir", "unused"][..], "--work-dir requires"),
+        (&["--new-bin", "unused"][..], "--new-bin requires"),
+        (&["--twin-state", "unused"][..], "--twin-state requires"),
+        (&["--debug-build"][..], "rebase build options require"),
+        (&["--skip-clippy"][..], "rebase build options require"),
+        (&["--no-tests"][..], "rebase build options require"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_kervex"))
+            .current_dir(tmp.path())
+            .args(["upgrade", "--dry-run", "--home", "."])
+            .args(options)
+            .env("KERVEX_TWIN_READY_FILE", &ready)
+            .env("KERVEX_TWIN_TOKEN", "test")
+            .output().unwrap();
+        let signalled = ready.exists();
+        if signalled { std::fs::remove_file(&ready).unwrap(); }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.success() || signalled || !stderr.contains(diagnostic) {
+            failures.push((options, out.status.code(), signalled, stderr.into_owned()));
+        }
+    }
+    assert!(failures.is_empty(), "inapplicable upgrade options passed: {failures:?}");
+}
+
+#[test]
+fn supervisor_rejects_budget_and_stage_options_without_their_modes() {
+    let tmp = TempDirGuard::new("supervisor-option-mode");
+    let performed = tmp.path().join("launched");
+    let core = write_exec_script(tmp.path(), "core", &format!(
+        "#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\ntouch '{}'\n", performed.display()
+    ));
+    let mut failures = Vec::new();
+    for (idx, (subcommand, flags, diagnostic)) in [
+        ("stage", &["--skip-self-test", "--attest-namespace", "namespace"][..], "attestation requires"),
+        ("stage", &["--skip-self-test", "--self-test-timeout-ms", "5000"], "requires self-test"),
+        ("launch", &["--max-handoffs", "10"], "--max-handoffs requires"),
+        ("launch", &["--max-restarts", "5"], "--max-restarts requires"),
+        ("start", &["--no-follow-handoff", "--max-handoffs", "10"], "--max-handoffs requires"),
+        ("start", &["--no-auto-recover", "--max-restarts", "5"], "--max-restarts requires"),
+    ].iter().enumerate() {
+        let state = tmp.path().join(format!("state-{idx}"));
+        TwinSupervisor::init(&state, &core, "active").unwrap();
+        let manifest = state.join("twin_state.json");
+        let before = std::fs::read(&manifest).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kervex-supervisor"));
+        cmd.args([*subcommand, "--state-dir", state.to_str().unwrap()]).args(*flags);
+        match *subcommand {
+            "stage" => { cmd.arg("--candidate").arg(&core); }
+            "start" => { cmd.arg("--core-bin").arg(&core); }
+            _ => {}
+        }
+        let out = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() != Some(2) || !stderr.contains(diagnostic) || performed.exists()
+            || std::fs::read(&manifest).unwrap() != before
+            || std::fs::read_to_string(state.join("twin_journal.jsonl")).unwrap().contains("BootStarted")
+        {
+            failures.push((*subcommand, flags.to_vec(), out.status.code(), stderr.into_owned()));
+        }
+        if performed.exists() { std::fs::remove_file(&performed).unwrap(); }
+    }
+    assert!(failures.is_empty(), "orphaned supervisor options passed: {failures:?}");
+}
+
+#[test]
 fn invalid_arguments_in_other_cli_families_do_not_signal() {
     let tmp = TempDirGuard::new("finite-arguments");
     let ready = tmp.path().join("ready");

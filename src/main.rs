@@ -27,12 +27,12 @@ use kervex::audit::{
 use kervex::core::{CoreError, TrustedCore};
 use kervex::evolve::{CoreEvolveConfig, CoreEvolver, DEFAULT_EVOLVE_TURN_TIMEOUT_MS};
 use kervex::gate::{
-    Admission, AttestationRequirement, CliMukozDriver, GateError, GateReport, GateRequest,
+    parse_suite_metadata, Admission, AttestationRequirement, CliMukozDriver, GateError, GateReport, GateRequest,
     VerificationGate,
 };
 use kervex::journal::{AuditJournal, JournalEvent};
 use kervex::ledger::{EvolutionStatus, LedgerStore};
-use kervex::linked::{parse_link_manifest, LinkedAssembly};
+use kervex::linked::{parse_link_manifest, LinkManifest, LinkedAssembly};
 use kervex::loop_host::{AgentLoopHost, LoopHostConfig, SlotCatalog};
 use kervex::overlay::inspect_all_user_slots;
 use kervex::pal::{self, HostCtx, TrapKind};
@@ -441,7 +441,7 @@ fn cmd_gate_check(args: &[String]) -> ExitCode {
             },
             "-h" | "--help" => {
                 println!(
-                    "USAGE: kervex gate-check --suite <suite.toml> --artifact <file> [--store <dir>] [--mukoz <bin>] [--fail-fast] [--attest-sig <sig> --allowed-signers <file> --signer <id> [--signed-json <file>]]"
+                    "USAGE: kervex gate-check --suite <suite.toml> [--artifact <file>] [--store <dir>] [--mukoz <bin>] [--policy <file>]\nUse either diagnostic-only --fail-fast or attestation options: --attest-sig <sig> --allowed-signers <file> --signer <id> [--signed-json <file>]."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -466,6 +466,10 @@ fn cmd_gate_check(args: &[String]) -> ExitCode {
         }
     };
 
+    if fail_fast && attestation.is_some() {
+        eprintln!("Error: attestation options cannot be used with diagnostic-only --fail-fast");
+        return ExitCode::from(2);
+    }
     let mut req = GateRequest::new(suite_path, store);
     if let Some(art) = artifact {
         req = req.artifact(art);
@@ -877,6 +881,28 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
     {
         eprintln!("Error: --slot and any supplied --module must not be empty");
         return ExitCode::from(2);
+    }
+    for (option, path) in [("--contract", contract.as_deref()), ("--binding", binding.as_deref())] {
+        if path.is_some_and(|path| !path.is_file()) {
+            eprintln!("Error: {option} must name a file");
+            return ExitCode::from(2);
+        }
+    }
+    if let Some(name) = module_name.as_deref() {
+        if enable_optimize {
+            eprintln!("Error: --optimize is unavailable in --module mode");
+            return ExitCode::from(2);
+        }
+        let module = (|| {
+            let meta = parse_suite_metadata(&suite_path).map_err(|err| err.to_string())?;
+            let link = meta.link_path.ok_or("--module requires a linked suite")?;
+            let manifest = parse_link_manifest(&link).map_err(|err| err.to_string())?;
+            require_link_module(&manifest, name.trim())
+        })();
+        if let Err(err) = module {
+            eprintln!("Error: {err}");
+            return ExitCode::from(2);
+        }
     }
 
     let nonce = SystemTime::now()
@@ -1711,7 +1737,7 @@ fn cmd_audit(args: &[String]) -> ExitCode {
             },
             "-h" | "--help" => {
                 println!(
-                    "USAGE: kervex audit --journal <dir> [--twin-state <dir>] [--replay-store <dir> --counterexample <id>... [--artifact <file>]] [--mukoz <bin>] [--attest-sig <sig> --allowed-signers <file> --signer <id> --signed-json <file> --expected-digest <hex> --expected-target <tuple>]"
+                    "USAGE: kervex audit --journal <dir> [--twin-state <dir>] [--replay-store <dir> --counterexample <id>... [--artifact <file>] [--mukoz <bin>]] [--attest-sig <sig> --allowed-signers <file> --signer <id> [--signed-json <file>] --expected-digest <hex> [--expected-target <tuple>]]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -1744,6 +1770,10 @@ fn cmd_audit(args: &[String]) -> ExitCode {
             eprintln!("Error: --expected-digest must be a lowercase SHA-256 hex digest");
             return ExitCode::from(2);
         }
+        if expected_target.as_deref().is_some_and(|target| target.trim().is_empty()) {
+            eprintln!("Error: --expected-target must not be blank");
+            return ExitCode::from(2);
+        }
         let exp_target = expected_target
             .unwrap_or_else(|| pal::target_info().mukoz_routine_target.to_string());
         Some((att_req, exp_digest, exp_target))
@@ -1755,12 +1785,20 @@ fn cmd_audit(args: &[String]) -> ExitCode {
         None
     };
     let replay = if counterexamples.is_empty() {
+        if replay_store.is_some() || artifact.is_some() || mukoz_bin.is_some() {
+            eprintln!("Error: --replay-store, --artifact and --mukoz require --counterexample");
+            return ExitCode::from(2);
+        }
         None
     } else {
         let Some(store) = replay_store else {
             eprintln!("Error: --replay-store <dir> is required with --counterexample");
             return ExitCode::from(2);
         };
+        if counterexamples.iter().any(|id| id.trim().is_empty()) {
+            eprintln!("Error: --counterexample must not be blank");
+            return ExitCode::from(2);
+        }
         Some((make_cli_gate(mukoz_bin.as_deref()), store))
     };
 
@@ -2033,7 +2071,7 @@ fn cmd_import_bundle(args: &[String]) -> ExitCode {
             },
             "-h" | "--help" => {
                 println!(
-                    "USAGE: kervex import-bundle --bundle <dir> --slots-dir <dir> [--name <slot_dir>] [--verify --store <dir> [--mukoz <bin>]] [--overwrite]"
+                    "USAGE: kervex import-bundle --bundle <dir> --slots-dir <dir> [--name <slot_dir>] [--verify [--store <dir>] [--mukoz <bin>]] [--overwrite]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -2049,6 +2087,11 @@ fn cmd_import_bundle(args: &[String]) -> ExitCode {
         eprintln!("Error: --bundle <dir> and --slots-dir <dir> are required");
         return ExitCode::from(2);
     };
+
+    if !run_verify && (store.is_some() || mukoz_bin.is_some()) {
+        eprintln!("Error: --store and --mukoz require --verify");
+        return ExitCode::from(2);
+    }
 
     let gate_holder = if run_verify {
         Some(make_cli_gate(mukoz_bin.as_deref()))
@@ -2105,6 +2148,14 @@ fn parse_u64_dec_or_hex(raw: &str) -> Result<u64, String> {
         trimmed
             .parse::<u64>()
             .map_err(|e| format!("invalid u64 '{raw}': {e}"))
+    }
+}
+
+fn require_link_module(manifest: &LinkManifest, name: &str) -> Result<(), String> {
+    if manifest.modules.iter().any(|module| module.name == name) {
+        Ok(())
+    } else {
+        Err(format!("unknown module '{name}' in link manifest"))
     }
 }
 
@@ -2203,6 +2254,14 @@ fn cmd_run_linked(args: &[String]) -> ExitCode {
 
     let mut overrides = BTreeMap::new();
     for (name, path) in &module_override_paths {
+        if let Err(err) = require_link_module(&manifest, name) {
+            eprintln!("Error: {err}");
+            return ExitCode::from(2);
+        }
+        if overrides.contains_key(name) {
+            eprintln!("Error: duplicate module override '{name}'");
+            return ExitCode::from(2);
+        }
         match std::fs::read(path) {
             Ok(bytes) => {
                 overrides.insert(name.clone(), bytes);
@@ -2433,8 +2492,8 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
     let mut build_release = true;
     let mut skip_clippy = false;
     let mut run_tests = true;
-    let mut max_iters: usize = 3;
-    let mut timeout_ms: u64 = DEFAULT_EVOLVE_TURN_TIMEOUT_MS;
+    let mut max_iters = None;
+    let mut timeout_ms = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -2509,7 +2568,7 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
             "--no-tests" => run_tests = false,
             "--max-iters" => match next_arg(args, &mut i, "--max-iters") {
                 Ok(v) => match v.parse::<usize>() {
-                    Ok(n) if n > 0 => max_iters = n,
+                    Ok(n) if n > 0 => max_iters = Some(n),
                     _ => {
                         eprintln!("Error: --max-iters must be a positive integer");
                         return ExitCode::from(2);
@@ -2522,7 +2581,7 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
             },
             "--evolve-timeout-ms" => match next_arg(args, &mut i, "--evolve-timeout-ms") {
                 Ok(v) => match v.parse::<u64>() {
-                    Ok(ms) if ms > 0 => timeout_ms = ms,
+                    Ok(ms) if ms > 0 => timeout_ms = Some(ms),
                     _ => {
                         eprintln!("Error: --evolve-timeout-ms must be a positive integer");
                         return ExitCode::from(2);
@@ -2535,7 +2594,7 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
             },
             "-h" | "--help" => {
                 println!(
-                    "USAGE: kervex upgrade [--home <dir>] [--twin-state <dir>] [--ledger <dir>] [--work-dir <dir>] [--new-bin <path>] [--new-source <dir>] [--seed-slots <dir>] [--user-slots <dir>] [--backend auto|codex|claude|agy] [--no-ai] [--dry-run] [--debug-build] [--skip-clippy] [--no-tests] [--max-iters N]"
+                    "USAGE: kervex upgrade [--home <dir>] [--ledger <dir>] [--new-source <dir>] [--seed-slots <dir>] [--user-slots <dir>] [--no-ai] [--dry-run]\nApplying only: [--twin-state <dir>]. Applying binary path: --new-bin <path>.\nSource rebase: [--work-dir <dir>]. Applying source rebase: [--debug-build] [--skip-clippy] [--no-tests].\nAI-enabled applying source rebase: [--backend auto|codex|claude|agy] [--max-iters N] [--evolve-timeout-ms <ms>]."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -2547,6 +2606,15 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
         i += 1;
     }
 
+    let ai_options = backend_opt.is_some() || max_iters.is_some() || timeout_ms.is_some();
+    if ai_options && (no_ai || dry_run) {
+        eprintln!("Error: --backend, --max-iters and --evolve-timeout-ms require AI rebase (no --no-ai or --dry-run)");
+        return ExitCode::from(2);
+    }
+    let explicit_twin = twin_opt.is_some();
+    let explicit_work = work_opt.is_some();
+    let explicit_binary = new_bin_opt.is_some();
+    let build_options = !build_release || skip_clippy || !run_tests;
     let paths = KervexPaths::from_home(resolve_home(home_opt.as_deref()));
     let twin_dir = twin_opt.unwrap_or_else(|| paths.twin_dir.clone());
     let ledger_dir = ledger_opt.unwrap_or_else(|| paths.evolutions_dir.clone());
@@ -2561,8 +2629,8 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
         .build_release(build_release)
         .skip_clippy(skip_clippy)
         .run_tests(run_tests)
-        .max_rebase_iterations(max_iters)
-        .per_turn_timeout_ms(timeout_ms)
+        .max_rebase_iterations(max_iters.unwrap_or(3))
+        .per_turn_timeout_ms(timeout_ms.unwrap_or(DEFAULT_EVOLVE_TURN_TIMEOUT_MS))
         .user_slots_dir(user_slots);
     if let Some(bin) = new_bin_opt {
         cfg = cfg.new_bin(bin);
@@ -2591,7 +2659,27 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
         None
     };
 
-    match CoreUpgrader::upgrade_with_ready(backend_box.as_deref(), &cfg, signal_twin_ready_if_supervised) {
+    let admit = |fast_path: bool| {
+        let unused = if dry_run && explicit_twin {
+            Some("--twin-state requires an applying upgrade")
+        } else if explicit_binary && (dry_run || !fast_path) {
+            Some("--new-bin requires an applying binary upgrade")
+        } else if explicit_work && fast_path {
+            Some("--work-dir requires a source rebase")
+        } else if build_options && (dry_run || fast_path) {
+            Some("rebase build options require an applying source rebase")
+        } else if ai_options && fast_path {
+            Some("--backend, --max-iters and --evolve-timeout-ms require AI rebase")
+        } else {
+            None
+        };
+        if let Some(reason) = unused {
+            return Err(kervex::upgrade::UpgradeError::InvalidConfig(reason.into()));
+        }
+        signal_twin_ready_if_supervised();
+        Ok(())
+    };
+    match CoreUpgrader::upgrade_with_ready(backend_box.as_deref(), &cfg, admit) {
         Ok(outcome) => {
             println!("Kervex Upgrade Result");
             println!("  Mode:           {}", outcome.mode);

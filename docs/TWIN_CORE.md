@@ -177,10 +177,8 @@ kervex-supervisor launch \
   --state-dir /tmp/kervex-twin \
   --boot-timeout-ms 5000 \
   [--interactive] \
-  [--follow-handoff] \
-  [--max-handoffs 4] \
-  [--auto-recover] \
-  [--max-restarts 3] \
+  [--follow-handoff [--max-handoffs 4]] \
+  [--auto-recover [--max-restarts 3]] \
   -- twin-status
 
 # Discard pending if present; otherwise flip to the previously committed standby
@@ -193,6 +191,8 @@ kervex-supervisor journal --state-dir /tmp/kervex-twin --limit 20
 ### `kervex twin-status` (Core Introspection)
 
 Inside a supervised Core process, `kervex twin-status` prints the active Twin Core metadata inherited from the Micro-Supervisor (`KERVEX_TWIN_SLOT`, `KERVEX_TWIN_GENERATION`, `KERVEX_TWIN_STATE`), or reports `unsupervised` when invoked directly outside `kervex-supervisor`.
+
+The Core rejects inapplicable explicit options before it signals readiness. For example, `audit` replay settings require `--counterexample`, and `--counterexample` requires `--replay-store`. Import `--store`/`--mukoz` require explicit `--verify`; they do not enable verification on their own. `run-linked` requires every override name to identify a declared module and rejects duplicate overrides. The supervisor likewise rejects handoff/restart budgets for disabled modes and stage settings for disabled or incomplete preflight groups.
 
 ---
 

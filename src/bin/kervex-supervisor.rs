@@ -36,8 +36,8 @@ USAGE:
                           [--attest-sig <sig> --allowed-signers <file> --signer <id>
                            [--attest-namespace <ns>]]
   kervex-supervisor launch [--state-dir <dir>] [--boot-timeout-ms <ms>]
-                           [--interactive] [--follow-handoff] [--max-handoffs <n>]
-                           [--auto-recover] [--max-restarts <n>]
+                           [--interactive] [--follow-handoff [--max-handoffs <n>]]
+                           [--auto-recover [--max-restarts <n>]]
                            [--] [core-args...]
   kervex-supervisor rollback [--state-dir <dir>]
   kervex-supervisor journal [--state-dir <dir>] [--limit <n>]
@@ -92,8 +92,8 @@ fn cmd_start(args: &[String]) -> Result<u8, String> {
     let mut state_dir: Option<PathBuf> = None;
     let mut core_bin: Option<PathBuf> = None;
     let mut boot_timeout_ms = DEFAULT_BOOT_TIMEOUT_MS;
-    let mut max_handoffs = DEFAULT_MAX_HANDOFFS;
-    let mut max_restarts = DEFAULT_MAX_RESTARTS;
+    let mut max_handoffs = None;
+    let mut max_restarts = None;
     let mut interactive = true;
     let mut follow_handoff = true;
     let mut auto_recover = true;
@@ -117,11 +117,11 @@ fn cmd_start(args: &[String]) -> Result<u8, String> {
             }
             "--max-handoffs" => {
                 let raw = next_value(args, &mut i, "--max-handoffs")?;
-                max_handoffs = parse_usize(raw, "--max-handoffs")?;
+                max_handoffs = Some(parse_usize(raw, "--max-handoffs")?);
             }
             "--max-restarts" => {
                 let raw = next_value(args, &mut i, "--max-restarts")?;
-                max_restarts = parse_usize(raw, "--max-restarts")?;
+                max_restarts = Some(parse_usize(raw, "--max-restarts")?);
             }
             "--no-interactive" => interactive = false,
             "--no-follow-handoff" => follow_handoff = false,
@@ -157,6 +157,7 @@ fn cmd_start(args: &[String]) -> Result<u8, String> {
         }
     }
 
+    let (max_handoffs, max_restarts) = admit_budgets(follow_handoff, max_handoffs, auto_recover, max_restarts)?;
     let state_dir = state_dir.unwrap_or_else(|| default_state_dir(home_opt.as_deref()));
     let core_bin = match core_bin {
         Some(p) => p,
@@ -213,6 +214,21 @@ fn parse_u64(raw: &str, flag: &str) -> Result<u64, String> {
 fn parse_usize(raw: &str, flag: &str) -> Result<usize, String> {
     raw.parse::<usize>()
         .map_err(|_| format!("{flag} expects a non-negative integer, got `{raw}`"))
+}
+
+fn admit_budgets(
+    follow: bool,
+    handoffs: Option<usize>,
+    recover: bool,
+    restarts: Option<usize>,
+) -> Result<(usize, usize), String> {
+    if !follow && handoffs.is_some() {
+        return Err("--max-handoffs requires handoff following".into());
+    }
+    if !recover && restarts.is_some() {
+        return Err("--max-restarts requires auto-recovery".into());
+    }
+    Ok((handoffs.unwrap_or(DEFAULT_MAX_HANDOFFS), restarts.unwrap_or(DEFAULT_MAX_RESTARTS)))
 }
 
 fn cmd_init(args: &[String]) -> Result<u8, String> {
@@ -321,11 +337,11 @@ fn cmd_stage(args: &[String]) -> Result<u8, String> {
     let mut candidate: Option<PathBuf> = None;
     let mut desc = "staged candidate".to_string();
     let mut skip_self_test = false;
-    let mut self_test_timeout_ms = DEFAULT_SELF_TEST_TIMEOUT_MS;
+    let mut self_test_timeout_ms = None;
     let mut attest_sig: Option<PathBuf> = None;
     let mut allowed_signers: Option<PathBuf> = None;
     let mut signer: Option<String> = None;
-    let mut attest_namespace = DEFAULT_CORE_ATTESTATION_NAMESPACE.to_string();
+    let mut attest_namespace = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -340,7 +356,7 @@ fn cmd_stage(args: &[String]) -> Result<u8, String> {
             "--skip-self-test" => skip_self_test = true,
             "--self-test-timeout-ms" => {
                 let raw = next_value(args, &mut i, "--self-test-timeout-ms")?;
-                self_test_timeout_ms = parse_u64(raw, "--self-test-timeout-ms")?;
+                self_test_timeout_ms = Some(parse_u64(raw, "--self-test-timeout-ms")?);
             }
             "--attest-sig" => {
                 attest_sig = Some(PathBuf::from(next_value(args, &mut i, "--attest-sig")?));
@@ -354,7 +370,7 @@ fn cmd_stage(args: &[String]) -> Result<u8, String> {
             }
             "--signer" => signer = Some(next_value(args, &mut i, "--signer")?.to_string()),
             "--attest-namespace" => {
-                attest_namespace = next_value(args, &mut i, "--attest-namespace")?.to_string();
+                attest_namespace = Some(next_value(args, &mut i, "--attest-namespace")?);
             }
             other => return Err(format!("unknown option for stage: `{other}`")),
         }
@@ -364,10 +380,17 @@ fn cmd_stage(args: &[String]) -> Result<u8, String> {
     let state_dir = state_dir.unwrap_or_else(|| default_state_dir(None));
     let candidate = candidate.ok_or("stage requires --candidate <path>")?;
 
+    if skip_self_test && self_test_timeout_ms.is_some() {
+        return Err("--self-test-timeout-ms requires self-test (no --skip-self-test)".into());
+    }
     let attestation = match (attest_sig, allowed_signers, signer) {
-        (None, None, None) => None,
+        (None, None, None) if attest_namespace.is_none() => None,
         (Some(sig), Some(allowed), Some(id)) => {
-            Some(CoreAttestationSpec::new(sig, allowed, id).namespace(attest_namespace))
+            let namespace = attest_namespace.unwrap_or(DEFAULT_CORE_ATTESTATION_NAMESPACE);
+            if id.trim().is_empty() || namespace.trim().is_empty() {
+                return Err("--signer and --attest-namespace must not be blank".into());
+            }
+            Some(CoreAttestationSpec::new(sig, allowed, id).namespace(namespace))
         }
         _ => {
             return Err(
@@ -379,7 +402,7 @@ fn cmd_stage(args: &[String]) -> Result<u8, String> {
 
     let mut policy = PreflightPolicy::default()
         .run_self_test(!skip_self_test)
-        .self_test_timeout_ms(self_test_timeout_ms);
+        .self_test_timeout_ms(self_test_timeout_ms.unwrap_or(DEFAULT_SELF_TEST_TIMEOUT_MS));
     if let Some(att) = attestation {
         policy = policy.attestation(att);
     }
@@ -403,9 +426,9 @@ fn cmd_launch(args: &[String]) -> Result<u8, String> {
     let mut boot_timeout_ms = DEFAULT_BOOT_TIMEOUT_MS;
     let mut interactive = false;
     let mut follow_handoff = false;
-    let mut max_handoffs = DEFAULT_MAX_HANDOFFS;
+    let mut max_handoffs = None;
     let mut auto_recover = false;
-    let mut max_restarts = DEFAULT_MAX_RESTARTS;
+    let mut max_restarts = None;
     let mut core_args: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -424,12 +447,12 @@ fn cmd_launch(args: &[String]) -> Result<u8, String> {
             "--follow-handoff" => follow_handoff = true,
             "--max-handoffs" => {
                 let raw = next_value(args, &mut i, "--max-handoffs")?;
-                max_handoffs = parse_usize(raw, "--max-handoffs")?;
+                max_handoffs = Some(parse_usize(raw, "--max-handoffs")?);
             }
             "--auto-recover" => auto_recover = true,
             "--max-restarts" => {
                 let raw = next_value(args, &mut i, "--max-restarts")?;
-                max_restarts = parse_usize(raw, "--max-restarts")?;
+                max_restarts = Some(parse_usize(raw, "--max-restarts")?);
             }
             "--" => {
                 core_args.extend_from_slice(&args[i + 1..]);
@@ -448,6 +471,7 @@ fn cmd_launch(args: &[String]) -> Result<u8, String> {
         i += 1;
     }
 
+    let (max_handoffs, max_restarts) = admit_budgets(follow_handoff, max_handoffs, auto_recover, max_restarts)?;
     let state_dir = state_dir.unwrap_or_else(|| default_state_dir(None));
     let mut sup = TwinSupervisor::open(&state_dir).map_err(|e| e.to_string())?;
     let opts = SuperviseLoopOptions::default()

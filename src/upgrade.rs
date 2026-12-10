@@ -290,14 +290,15 @@ impl CoreUpgrader {
         backend: Option<&dyn AgentBackend>,
         cfg: &UpgradeConfig,
     ) -> Result<UpgradeOutcome, UpgradeError> {
-        Self::upgrade_with_ready(backend, cfg, || {})
+        Self::upgrade_with_ready(backend, cfg, |_| Ok(()))
     }
 
-    /// Notify a supervisor after the selected mode admits its inputs, before mutation.
+    /// Admit CLI options and signal readiness after mode selection, before mutation.
+    /// The callback receives `true` for the binary fast path (no active evolutions).
     pub fn upgrade_with_ready(
         backend: Option<&dyn AgentBackend>,
         cfg: &UpgradeConfig,
-        ready: impl FnOnce(),
+        ready: impl FnOnce(bool) -> Result<(), UpgradeError>,
     ) -> Result<UpgradeOutcome, UpgradeError> {
         let store = LedgerStore::open_or_create(&cfg.ledger_dir)?;
         let active_entries = store.active_entries()?;
@@ -340,7 +341,7 @@ impl CoreUpgrader {
         } else {
             Some(TwinSupervisor::open(&cfg.twin_state_dir)?)
         };
-        ready();
+        ready(fast_path)?;
 
         let slot_syncs = match (cfg.seed_slots_dir.as_deref(), cfg.user_slots_dir.as_deref()) {
             (Some(seed), Some(user)) if seed != user => {
