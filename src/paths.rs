@@ -23,6 +23,8 @@ pub struct KervexPaths {
     pub journal_dir: PathBuf,
     pub work_dir: PathBuf,
     pub mukoz_store: PathBuf,
+    pub user_slots_dir: PathBuf,
+    pub evolutions_dir: PathBuf,
 }
 
 impl KervexPaths {
@@ -32,12 +34,16 @@ impl KervexPaths {
         let journal_dir = home.join("journal");
         let work_dir = home.join("work");
         let mukoz_store = home.join("mukoz");
+        let user_slots_dir = home.join("slots");
+        let evolutions_dir = home.join("evolutions");
         Self {
             home,
             twin_dir,
             journal_dir,
             work_dir,
             mukoz_store,
+            user_slots_dir,
+            evolutions_dir,
         }
     }
 }
@@ -129,6 +135,46 @@ pub fn resolve_slots_dir(explicit: Option<&Path>, home: &Path) -> PathBuf {
         }
     }
     home_slots
+}
+
+/// Resolves the read-only Seed Slots directory distributed with Kervex.
+///
+/// Checks `explicit`, `./slots`, ancestors of `current_exe()` (`exe_dir`,
+/// `exe_dir/..`, `exe_dir/../..`), and `CARGO_MANIFEST_DIR/slots`.
+pub fn resolve_seed_slots_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = explicit {
+        return Some(dir.to_path_buf());
+    }
+    if let Ok(cwd) = env::current_dir() {
+        let cwd_slots = cwd.join("slots");
+        if cwd_slots.is_dir() {
+            return Some(cwd_slots);
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            for candidate_root in [
+                Some(exe_dir),
+                exe_dir.parent(),
+                exe_dir.parent().and_then(Path::parent),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let slots = candidate_root.join("slots");
+                if slots.is_dir() {
+                    return Some(slots);
+                }
+            }
+        }
+    }
+    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
+        let manifest_slots = Path::new(manifest_dir).join("slots");
+        if manifest_slots.is_dir() {
+            return Some(manifest_slots);
+        }
+    }
+    None
 }
 
 /// Returns `true` when `dir` looks like a Kervex Rust source root (`src/lib.rs` + `Cargo.toml`).
@@ -265,6 +311,11 @@ mod tests {
         assert_eq!(p.journal_dir, PathBuf::from("/tmp/kervex-home-test/journal"));
         assert_eq!(p.work_dir, PathBuf::from("/tmp/kervex-home-test/work"));
         assert_eq!(p.mukoz_store, PathBuf::from("/tmp/kervex-home-test/mukoz"));
+        assert_eq!(p.user_slots_dir, PathBuf::from("/tmp/kervex-home-test/slots"));
+        assert_eq!(
+            p.evolutions_dir,
+            PathBuf::from("/tmp/kervex-home-test/evolutions")
+        );
     }
 
     #[test]

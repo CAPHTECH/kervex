@@ -18,6 +18,7 @@
 //!    optional `ssh-keygen` attestation).
 
 use crate::agent::{AgentBackend, AgentError, SynthesisRequest, SynthesisResponse};
+use crate::ledger::{compute_source_fingerprint, LedgerError, LedgerStore, NewEvolutionRecord};
 use crate::pal::fs::atomic_write;
 use crate::pal::proc::{proc_run, ProcSpec};
 use crate::rewrite::sanitize_untrusted_text;
@@ -65,6 +66,7 @@ pub enum EvolveError {
     },
     Agent(AgentError),
     Twin(TwinError),
+    Ledger(LedgerError),
     Io(String),
     MaxIterationsExceeded {
         max_iterations: usize,
@@ -85,6 +87,7 @@ impl fmt::Display for EvolveError {
             }
             EvolveError::Agent(err) => write!(f, "agent backend error: {err}"),
             EvolveError::Twin(err) => write!(f, "twin supervisor error: {err}"),
+            EvolveError::Ledger(err) => write!(f, "evolution ledger error: {err}"),
             EvolveError::Io(msg) => write!(f, "evolve I/O error: {msg}"),
             EvolveError::MaxIterationsExceeded {
                 max_iterations,
@@ -108,6 +111,12 @@ impl From<AgentError> for EvolveError {
 impl From<TwinError> for EvolveError {
     fn from(err: TwinError) -> Self {
         EvolveError::Twin(err)
+    }
+}
+
+impl From<LedgerError> for EvolveError {
+    fn from(err: LedgerError) -> Self {
+        EvolveError::Ledger(err)
     }
 }
 
@@ -404,6 +413,7 @@ pub struct CoreEvolveConfig {
     pub source_dir: PathBuf,
     pub twin_state_dir: PathBuf,
     pub work_dir: PathBuf,
+    pub ledger_dir: Option<PathBuf>,
     pub goal: String,
     pub focus_files: Vec<PathBuf>,
     pub max_iterations: usize,
@@ -427,6 +437,7 @@ impl CoreEvolveConfig {
             source_dir: source_dir.into(),
             twin_state_dir: twin_state_dir.into(),
             work_dir: work_dir.into(),
+            ledger_dir: None,
             goal: goal.into(),
             focus_files: Vec::new(),
             max_iterations: DEFAULT_EVOLVE_MAX_ITERATIONS,
@@ -493,6 +504,11 @@ impl CoreEvolveConfig {
         self.developer_dir = dir;
         self
     }
+
+    pub fn ledger_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.ledger_dir = Some(dir.into());
+        self
+    }
 }
 
 /// Successful outcome of [`CoreEvolver::evolve`] after building, testing, and
@@ -505,6 +521,8 @@ pub struct CoreEvolveOutcome {
     pub summary: String,
     pub scratch_dir: PathBuf,
     pub edited_files: Vec<PathBuf>,
+    pub applied_patch: CorePatch,
+    pub ledger_entry_id: Option<String>,
 }
 
 /// Isolated Core Self-Evolution orchestrator.
@@ -553,16 +571,49 @@ impl CoreEvolver {
             scratch_dir.display()
         );
 
+        // Stack all prior active evolutions from the Evolution Ledger onto the
+        // scratch snapshot (using a separate backup map so iteration retries
+        // preserve stacked prior evolutions).
+        let mut stacked_summaries: Vec<String> = Vec::new();
+        if let Some(ref ledger_dir) = cfg.ledger_dir {
+            let store = LedgerStore::open_or_create(ledger_dir)?;
+            let prior_entries = store.active_entries()?;
+            let mut prior_backups = BTreeMap::new();
+            for entry in prior_entries {
+                let patch = CorePatch {
+                    summary: entry.summary.clone(),
+                    edits: entry.edits.clone(),
+                };
+                if let Err(err) = apply_patch_in_scratch(&scratch_dir, &patch, &mut prior_backups) {
+                    return Err(EvolveError::PatchApplyFailed {
+                        path: entry.id.clone(),
+                        detail: format!(
+                            "prior evolution '{}' no longer applies cleanly to {}; run `kervex upgrade` to rebase evolutions first ({err})",
+                            entry.id,
+                            cfg.source_dir.display()
+                        ),
+                    });
+                }
+                stacked_summaries.push(format!("{}: {}", entry.id, entry.goal));
+            }
+            if !stacked_summaries.is_empty() {
+                eprintln!(
+                    "[evolve] stacked {} prior evolution(s) onto scratch workspace",
+                    stacked_summaries.len()
+                );
+            }
+        }
+
         let mut session_id: Option<String> = None;
         let mut prior_feedback: Option<String> = None;
         let mut last_feedback = String::from("no iterations executed");
         let mut modified_backups: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
 
         for iter in 1..=cfg.max_iterations {
-            // Reset any edits from a failed previous iteration back to the pristine snapshot.
+            // Reset any edits from a failed previous iteration back to the pristine (base + stacked) snapshot.
             restore_backups(&scratch_dir, &mut modified_backups)?;
 
-            let prompt = build_evolve_prompt(&scratch_dir, cfg);
+            let prompt = build_evolve_prompt(&scratch_dir, cfg, &stacked_summaries);
             let mut req = SynthesisRequest::new(
                 "core.evolve",
                 crate::pal::target_info().mukoz_routine_target,
@@ -726,13 +777,41 @@ impl CoreEvolver {
             );
             let _ = atomic_write(&scratch_dir.join("verified_patch.json"), summary_json.as_bytes());
 
+            let ledger_entry_id = if let Some(ref ledger_dir) = cfg.ledger_dir {
+                let store = LedgerStore::open_or_create(ledger_dir)?;
+                let base_version = read_package_version(&cfg.source_dir);
+                let base_fp = compute_source_fingerprint(&cfg.source_dir)?;
+                let focus_strs: Vec<String> = cfg
+                    .focus_files
+                    .iter()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .collect();
+                let entry = store.record_evolution(NewEvolutionRecord {
+                    base_kervex_version: base_version,
+                    base_source_fingerprint: base_fp,
+                    goal: cfg.goal.clone(),
+                    summary: patch.summary.clone(),
+                    focus_files: focus_strs,
+                    edits: patch.edits.clone(),
+                    tests_passed: cfg.run_tests,
+                    clippy_passed: !cfg.skip_clippy,
+                    resulting_core_sha256: staged_record.sha256.clone(),
+                    twin_generation: staged_record.generation,
+                })?;
+                Some(entry.id)
+            } else {
+                None
+            };
+
             return Ok(CoreEvolveOutcome {
                 staged_slot: staged_record.slot,
                 staged_record,
                 iterations_used: iter,
-                summary: patch.summary,
+                summary: patch.summary.clone(),
                 scratch_dir,
                 edited_files,
+                applied_patch: patch,
+                ledger_entry_id,
             });
         }
 
@@ -743,7 +822,7 @@ impl CoreEvolver {
     }
 }
 
-fn detect_default_developer_dir() -> Option<PathBuf> {
+pub(crate) fn detect_default_developer_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("DEVELOPER_DIR") {
         if !dir.is_empty() {
             return Some(PathBuf::from(dir));
@@ -759,7 +838,34 @@ fn detect_default_developer_dir() -> Option<PathBuf> {
     None
 }
 
-fn snapshot_source_tree(source_dir: &Path, scratch_dir: &Path) -> Result<(), EvolveError> {
+pub(crate) fn read_package_version(source_dir: &Path) -> String {
+    let cargo_toml = source_dir.join("Cargo.toml");
+    let Ok(raw) = std::fs::read_to_string(cargo_toml) else {
+        return env!("CARGO_PKG_VERSION").to_string();
+    };
+    let mut in_pkg = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_pkg = trimmed == "[package]";
+            continue;
+        }
+        if in_pkg {
+            if let Some(rest) = trimmed.strip_prefix("version") {
+                let rest = rest.trim_start();
+                if let Some(val_part) = rest.strip_prefix('=') {
+                    let v = val_part.trim().trim_matches('"');
+                    if !v.is_empty() {
+                        return v.to_string();
+                    }
+                }
+            }
+        }
+    }
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+pub(crate) fn snapshot_source_tree(source_dir: &Path, scratch_dir: &Path) -> Result<(), EvolveError> {
     std::fs::create_dir_all(scratch_dir)?;
 
     for file_name in ["Cargo.toml", "Cargo.lock", "LICENSE", "README.md"] {
@@ -796,7 +902,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), EvolveError> {
     Ok(())
 }
 
-fn restore_backups(
+pub(crate) fn restore_backups(
     scratch_dir: &Path,
     backups: &mut BTreeMap<PathBuf, Vec<u8>>,
 ) -> Result<(), EvolveError> {
@@ -807,7 +913,7 @@ fn restore_backups(
     Ok(())
 }
 
-fn apply_patch_in_scratch(
+pub(crate) fn apply_patch_in_scratch(
     scratch_dir: &Path,
     patch: &CorePatch,
     backups: &mut BTreeMap<PathBuf, Vec<u8>>,
@@ -858,7 +964,7 @@ fn apply_patch_in_scratch(
     Ok(edited.into_iter().collect())
 }
 
-fn run_cargo(
+pub(crate) fn run_cargo(
     scratch_dir: &Path,
     args: &[&str],
     timeout_ms: u64,
@@ -942,11 +1048,21 @@ fn collect_rs_files_recursive(base: &Path, dir: &Path, out: &mut Vec<(String, us
     }
 }
 
-fn build_evolve_prompt(scratch_dir: &Path, cfg: &CoreEvolveConfig) -> String {
+fn build_evolve_prompt(
+    scratch_dir: &Path,
+    cfg: &CoreEvolveConfig,
+    stacked_summaries: &[String],
+) -> String {
     let mut out = String::new();
     out.push_str("You are evolving the Kervex Trusted Core Rust codebase inside an isolated Twin Core scratch workspace.\n\n");
     out.push_str("[Evolution Goal]\n");
     out.push_str(cfg.goal.trim());
+    if !stacked_summaries.is_empty() {
+        out.push_str("\n\n[Stacked Prior User Evolutions Already Applied in This Scratch]\n");
+        for item in stacked_summaries {
+            out.push_str(&format!("- {item}\n"));
+        }
+    }
     out.push_str("\n\n[Immutable Boundary Rules]\n");
     out.push_str("- You may ONLY edit existing `.rs` files under `src/` or `tests/`.\n");
     out.push_str("- NEVER edit `src/bin/kervex-supervisor.rs`, `src/twin.rs`, `Cargo.toml`, `Cargo.lock`, `build.rs`, `slots/**`, or `crates/**`.\n");

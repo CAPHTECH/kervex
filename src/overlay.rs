@@ -1,0 +1,440 @@
+//! Two-layer Periphery Overlay (Read-Only Seed Layer + Writable User Layer)
+//! with Copy-on-Write (CoW) materialization and monotonic suite sync.
+//!
+//! Ensures upstream Kervex updates never overwrite user-grown peripheral slots,
+//! imported bundles, or runtime-captured regression test cases in `suite.toml`.
+
+use crate::gate::json::{parse_json, JsonValue};
+use crate::gate::parse_suite_metadata;
+use crate::journal::{now_unix_ms, sha256_hex};
+use crate::pal::fs::atomic_write;
+use crate::regression::{append_suite_regression_raw, extract_suite_var_values};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub const ORIGIN_FILENAME: &str = ".kervex-origin.json";
+pub const ORIGIN_SCHEMA_VERSION: u32 = 1;
+
+static COW_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Provenance layer of a discovered Peripheral Slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotOrigin {
+    /// Read-only slot from the distributed Seed `slots/` directory.
+    Seed,
+    /// User-created or imported slot living exclusively in `<home>/slots/`.
+    User,
+    /// Seed slot materialized Copy-on-Write into `<home>/slots/` and shadowing Seed.
+    UserOverride,
+}
+
+impl fmt::Display for SlotOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SlotOrigin::Seed => f.write_str("seed"),
+            SlotOrigin::User => f.write_str("user"),
+            SlotOrigin::UserOverride => f.write_str("user-override"),
+        }
+    }
+}
+
+/// Origin provenance recorded inside `<user_slot>/.kervex-origin.json` when a
+/// Seed slot is materialized Copy-on-Write into `<home>/slots/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotOriginMetadata {
+    pub schema_version: u32,
+    pub seed_dir_name: String,
+    pub seed_kervex_version: String,
+    pub seed_contract_sha256: String,
+    pub seed_suite_sha256: String,
+    pub materialized_at_unix_ms: u64,
+}
+
+impl SlotOriginMetadata {
+    pub fn to_json_string(&self) -> String {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "schema_version".to_string(),
+            JsonValue::Number(self.schema_version.to_string()),
+        );
+        map.insert(
+            "seed_dir_name".to_string(),
+            JsonValue::String(self.seed_dir_name.clone()),
+        );
+        map.insert(
+            "seed_kervex_version".to_string(),
+            JsonValue::String(self.seed_kervex_version.clone()),
+        );
+        map.insert(
+            "seed_contract_sha256".to_string(),
+            JsonValue::String(self.seed_contract_sha256.clone()),
+        );
+        map.insert(
+            "seed_suite_sha256".to_string(),
+            JsonValue::String(self.seed_suite_sha256.clone()),
+        );
+        map.insert(
+            "materialized_at_unix_ms".to_string(),
+            JsonValue::Number(self.materialized_at_unix_ms.to_string()),
+        );
+        let mut out = JsonValue::Object(map).to_json_string();
+        out.push('\n');
+        out
+    }
+
+    pub fn from_json_str(raw: &str) -> Result<Self, String> {
+        let val = parse_json(raw)?;
+        let schema_version = val
+            .get("schema_version")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(ORIGIN_SCHEMA_VERSION as u64) as u32;
+        let seed_dir_name = val
+            .get("seed_dir_name")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| "missing 'seed_dir_name' in .kervex-origin.json".to_string())?
+            .to_string();
+        let seed_kervex_version = val
+            .get("seed_kervex_version")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("0.0.0")
+            .to_string();
+        let seed_contract_sha256 = val
+            .get("seed_contract_sha256")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string();
+        let seed_suite_sha256 = val
+            .get("seed_suite_sha256")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string();
+        let materialized_at_unix_ms = val
+            .get("materialized_at_unix_ms")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+
+        Ok(Self {
+            schema_version,
+            seed_dir_name,
+            seed_kervex_version,
+            seed_contract_sha256,
+            seed_suite_sha256,
+            materialized_at_unix_ms,
+        })
+    }
+}
+
+/// Sync result comparing a User Layer slot against its Seed origin after an upgrade.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotSyncStatus {
+    UpToDate,
+    MergedRegressions(Vec<String>),
+    ContractChanged {
+        seed_sha256: String,
+        origin_sha256: String,
+    },
+    SeedMissing,
+    NotFromSeed,
+}
+
+impl fmt::Display for SlotSyncStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SlotSyncStatus::UpToDate => f.write_str("up-to-date"),
+            SlotSyncStatus::MergedRegressions(items) => {
+                write!(f, "merged {} regression(s)", items.len())
+            }
+            SlotSyncStatus::ContractChanged {
+                seed_sha256,
+                origin_sha256,
+            } => write!(
+                f,
+                "contract changed (origin={}.., seed={}..); user slot preserved",
+                &origin_sha256[..origin_sha256.len().min(12)],
+                &seed_sha256[..seed_sha256.len().min(12)],
+            ),
+            SlotSyncStatus::SeedMissing => f.write_str("seed-missing (user slot preserved)"),
+            SlotSyncStatus::NotFromSeed => f.write_str("user-native"),
+        }
+    }
+}
+
+/// Copy-on-Write materialize `seed_slot_dir` into `user_slots_dir/<dir_name>` and
+/// record `.kervex-origin.json` provenance if not already materialized.
+pub fn materialize_slot_cow(
+    seed_slot_dir: &Path,
+    user_slots_dir: &Path,
+    suite_filename: &str,
+    contract_path: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if !seed_slot_dir.is_dir() {
+        return Err(format!(
+            "seed slot directory does not exist: {}",
+            seed_slot_dir.display()
+        ));
+    }
+    let dir_name = seed_slot_dir
+        .file_name()
+        .ok_or_else(|| {
+            format!(
+                "seed slot directory missing directory name: {}",
+                seed_slot_dir.display()
+            )
+        })?;
+    let dest = user_slots_dir.join(dir_name);
+    std::fs::create_dir_all(user_slots_dir).map_err(|e| {
+        format!(
+            "failed to create user slots dir '{}': {e}",
+            user_slots_dir.display()
+        )
+    })?;
+
+    if !dest.exists() {
+        let seq = COW_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage = user_slots_dir.join(format!(
+            ".{}.cow.{}.{}",
+            dir_name.to_string_lossy(),
+            std::process::id(),
+            seq
+        ));
+        if let Err(err) = copy_slot_dir_recursive(seed_slot_dir, &stage) {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&stage, &dest) {
+            let _ = std::fs::remove_dir_all(&stage);
+            if !dest.exists() {
+                return Err(format!(
+                    "failed to finalize CoW slot '{}': {err}",
+                    dest.display()
+                ));
+            }
+        }
+    }
+
+    let origin_path = dest.join(ORIGIN_FILENAME);
+    if !origin_path.is_file() {
+        let contract_sha = contract_path
+            .and_then(|p| std::fs::read(p).ok())
+            .map(|b| sha256_hex(&b))
+            .unwrap_or_default();
+        let suite_sha = std::fs::read(seed_slot_dir.join(suite_filename))
+            .map(|b| sha256_hex(&b))
+            .unwrap_or_default();
+        let meta = SlotOriginMetadata {
+            schema_version: ORIGIN_SCHEMA_VERSION,
+            seed_dir_name: dir_name.to_string_lossy().into_owned(),
+            seed_kervex_version: env!("CARGO_PKG_VERSION").to_string(),
+            seed_contract_sha256: contract_sha,
+            seed_suite_sha256: suite_sha,
+            materialized_at_unix_ms: now_unix_ms(),
+        };
+        atomic_write(&origin_path, meta.to_json_string().as_bytes())
+            .map_err(|e| format!("failed to write {}: {e}", origin_path.display()))?;
+    }
+
+    Ok(dest)
+}
+
+/// Monotonically append any new `[generate.vars.*] values` entries from `seed_suite_path`
+/// into `user_suite_path` without removing or overwriting existing user regressions.
+pub fn merge_seed_suite_regressions(
+    seed_suite_path: &Path,
+    user_suite_path: &Path,
+) -> Result<Vec<String>, String> {
+    let seed_text = std::fs::read_to_string(seed_suite_path).map_err(|e| {
+        format!(
+            "failed to read seed suite '{}': {e}",
+            seed_suite_path.display()
+        )
+    })?;
+    let seed_vars = extract_suite_var_values(&seed_text);
+    let mut added = Vec::new();
+    for (var, vals) in seed_vars {
+        for val in vals {
+            let outcome = append_suite_regression_raw(user_suite_path, &var, &val)
+                .map_err(|e| format!("failed to merge regression '{var}={val}': {e}"))?;
+            if outcome.appended {
+                added.push(format!("{var}={val}"));
+            }
+        }
+    }
+    Ok(added)
+}
+
+/// Inspect (and optionally monotonically merge) a single User Layer slot against its Seed source.
+pub fn inspect_or_sync_user_slot(
+    seed_slots_dir: &Path,
+    user_slot_dir: &Path,
+    suite_filename: &str,
+    apply_safe_merge: bool,
+) -> Result<SlotSyncStatus, String> {
+    let origin_path = user_slot_dir.join(ORIGIN_FILENAME);
+    if !origin_path.is_file() {
+        return Ok(SlotSyncStatus::NotFromSeed);
+    }
+    let origin_raw = std::fs::read_to_string(&origin_path)
+        .map_err(|e| format!("failed to read '{}': {e}", origin_path.display()))?;
+    let mut meta = SlotOriginMetadata::from_json_str(&origin_raw)?;
+
+    let seed_dir = seed_slots_dir.join(&meta.seed_dir_name);
+    if !seed_dir.is_dir() {
+        return Ok(SlotSyncStatus::SeedMissing);
+    }
+
+    let seed_suite = seed_dir.join(suite_filename);
+    if !seed_suite.is_file() {
+        return Ok(SlotSyncStatus::SeedMissing);
+    }
+
+    let seed_contract_path = parse_suite_metadata(&seed_suite)
+        .ok()
+        .and_then(|m| m.contract)
+        .unwrap_or_else(|| seed_dir.join("contract.toml"));
+    if seed_contract_path.is_file() && !meta.seed_contract_sha256.is_empty() {
+        let bytes = std::fs::read(&seed_contract_path)
+            .map_err(|e| format!("failed to read '{}': {e}", seed_contract_path.display()))?;
+        let current_contract_sha = sha256_hex(&bytes);
+        if current_contract_sha != meta.seed_contract_sha256 {
+            return Ok(SlotSyncStatus::ContractChanged {
+                seed_sha256: current_contract_sha,
+                origin_sha256: meta.seed_contract_sha256,
+            });
+        }
+    }
+
+    let seed_suite_bytes = std::fs::read(&seed_suite)
+        .map_err(|e| format!("failed to read '{}': {e}", seed_suite.display()))?;
+    let current_suite_sha = sha256_hex(&seed_suite_bytes);
+    if !meta.seed_suite_sha256.is_empty() && current_suite_sha == meta.seed_suite_sha256 {
+        return Ok(SlotSyncStatus::UpToDate);
+    }
+
+    let user_suite = user_slot_dir.join(suite_filename);
+    if !user_suite.is_file() {
+        return Ok(SlotSyncStatus::UpToDate);
+    }
+
+    if apply_safe_merge {
+        let added = merge_seed_suite_regressions(&seed_suite, &user_suite)?;
+        meta.seed_suite_sha256 = current_suite_sha;
+        meta.seed_kervex_version = env!("CARGO_PKG_VERSION").to_string();
+        atomic_write(&origin_path, meta.to_json_string().as_bytes())
+            .map_err(|e| format!("failed to update '{}': {e}", origin_path.display()))?;
+        if added.is_empty() {
+            Ok(SlotSyncStatus::UpToDate)
+        } else {
+            Ok(SlotSyncStatus::MergedRegressions(added))
+        }
+    } else {
+        let pending = compute_missing_regressions(&seed_suite, &user_suite)?;
+        if pending.is_empty() {
+            Ok(SlotSyncStatus::UpToDate)
+        } else {
+            Ok(SlotSyncStatus::MergedRegressions(pending))
+        }
+    }
+}
+
+/// Inspect (and optionally sync) every User Layer slot directory under `user_slots_dir`.
+pub fn inspect_all_user_slots(
+    seed_slots_dir: &Path,
+    user_slots_dir: &Path,
+    host_pal_id: &str,
+    apply_safe_merge: bool,
+) -> Result<Vec<(String, SlotSyncStatus)>, String> {
+    if !user_slots_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let preferred_suite = match host_pal_id {
+        "macos-aarch64" => "suite.aarch64.toml",
+        "linux-x86_64" => "suite.x86_64.toml",
+        _ => "suite.toml",
+    };
+
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(user_slots_dir)
+        .map_err(|e| format!("failed to read '{}': {e}", user_slots_dir.display()))?
+        .filter_map(|e| e.ok().map(|ent| ent.path()))
+        .filter(|p| {
+            p.is_dir()
+                && !p
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+        })
+        .collect();
+    dirs.sort();
+
+    let mut results = Vec::new();
+    for dir in dirs {
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let suite_filename = if dir.join(preferred_suite).is_file() {
+            preferred_suite
+        } else if dir.join("suite.toml").is_file() {
+            "suite.toml"
+        } else {
+            continue;
+        };
+        let status = inspect_or_sync_user_slot(seed_slots_dir, &dir, suite_filename, apply_safe_merge)?;
+        results.push((name, status));
+    }
+    Ok(results)
+}
+
+fn compute_missing_regressions(
+    seed_suite_path: &Path,
+    user_suite_path: &Path,
+) -> Result<Vec<String>, String> {
+    let seed_text = std::fs::read_to_string(seed_suite_path)
+        .map_err(|e| format!("failed to read '{}': {e}", seed_suite_path.display()))?;
+    let user_text = std::fs::read_to_string(user_suite_path)
+        .map_err(|e| format!("failed to read '{}': {e}", user_suite_path.display()))?;
+    let user_vars = extract_suite_var_values(&user_text);
+    let mut existing: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (var, vals) in user_vars {
+        existing.entry(var).or_default().extend(vals);
+    }
+
+    let mut pending = Vec::new();
+    for (var, vals) in extract_suite_var_values(&seed_text) {
+        let seen = existing.get(&var);
+        for val in vals {
+            if !seen.is_some_and(|set| set.contains(&val)) {
+                pending.push(format!("{var}={val}"));
+            }
+        }
+    }
+    Ok(pending)
+}
+
+fn copy_slot_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst)
+        .map_err(|e| format!("failed to create '{}': {e}", dst.display()))?;
+    let entries =
+        std::fs::read_dir(src).map_err(|e| format!("failed to read '{}': {e}", src.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read_dir entry error: {e}"))?;
+        let name = entry.file_name();
+        if name == ".git" || name == ".mukoz" || name == "target" {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        if src_path.is_dir() {
+            copy_slot_dir_recursive(&src_path, &dst_path)?;
+        } else if src_path.is_file() {
+            std::fs::copy(&src_path, &dst_path).map_err(|e| {
+                format!(
+                    "failed to copy '{}' -> '{}': {e}",
+                    src_path.display(),
+                    dst_path.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}

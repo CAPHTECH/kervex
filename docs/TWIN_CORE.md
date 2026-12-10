@@ -256,6 +256,42 @@ kervex-supervisor launch \
 
 ---
 
+## Core Evolution Ledger & Upstream Upgrades (`kervex evolutions` / `kervex upgrade`)
+
+When a user customizes the Core via `/evolve-core` (with `<home>/evolutions/` configured), Kervex records each verified patch in an append-oriented **Evolution Ledger**:
+
+- **`<home>/evolutions/ledger.json`**: baseline upstream version/source fingerprint (`compute_source_fingerprint`), sequence counter, and ordered entry list.
+- **`<home>/evolutions/entries/evo-NNNN.json`**: immutable evolution record storing `goal`, `summary`, `focus_files`, exact `FileEdit` hunks, verification status, `status` (`active`, `absorbed_by_upstream`, `disabled`), and `rebased_history`.
+
+### Cumulative Evolution Stacking
+
+Subsequent `/evolve-core` runs snapshot `source_dir` into an isolated scratch directory and **replay all `active` ledger entries in order before invoking the synthesis agent**. Users can also inspect or toggle individual entries cleanly with `kervex evolutions list`, `kervex evolutions show <id>`, and `kervex evolutions disable|enable <id>`.
+
+### Upstream Upgrade Flow (`CoreUpgrader::upgrade` / `kervex upgrade`)
+
+```text
+  kervex upgrade [--new-bin <bin>] [--new-source <dir>] [--dry-run] [--no-ai]
+        |
+        +--> 0 active evolutions? --> Fast Path: stage --new-bin into standby Twin Core slot
+        |
+        +--> 1+ active evolutions? -> Rebase Path on isolated snapshot of --new-source:
+               For each active entry (evo-0001..N):
+                 1. Absorbed upstream (`replace` present, `find` gone) -> mark absorbed_by_upstream
+                 2. Clean apply (`find` uniquely matches)               -> apply with zero LLM calls
+                 3. Conflict:
+                      - `--dry-run`: report ConflictNeedsAi with zero disk mutation
+                      - `--no-ai`:   fail-closed with ConflictRequiresAi
+                      - AI rebase:   prompt with original `goal`, `summary`, old `edits`, and new file
+                                     under `validate_editable_path` (Immutable Boundary Guard)
+               -> Verify offline (`cargo test`, `cargo clippy -- -D warnings`, `cargo build`)
+               -> Stage candidate into standby Twin Core slot (`self-test` preflight)
+               -> Atomically commit updated ledger entries & baseline version only AFTER stage passes
+```
+
+Meanwhile, peripheral slots use a matching **Two-Layer Overlay** (`src/overlay.rs`): bundled `slots/` remains read-only (`SlotOrigin::Seed`), while `/rewrite`, `/import-bundle`, and runtime-trap regression captures materialize Copy-on-Write copies in `<home>/slots/` (`SlotOrigin::UserOverride` + `.kervex-origin.json`) and safely merge non-breaking upstream test additions via `kervex slots sync`.
+
+---
+
 ## Three-Layer Crash Containment
 
 Twin Core completes Kervex's defense-in-depth containment stack so neither peripheral faults, Core panics, nor uncatchable Core crashes can leave the App Seed unresponsive:

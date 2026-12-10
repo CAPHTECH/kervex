@@ -31,12 +31,14 @@ use kervex::gate::{
     VerificationGate,
 };
 use kervex::journal::{AuditJournal, JournalEvent};
+use kervex::ledger::{EvolutionStatus, LedgerStore};
 use kervex::linked::{parse_link_manifest, LinkedAssembly};
 use kervex::loop_host::{AgentLoopHost, LoopHostConfig, SlotCatalog};
+use kervex::overlay::inspect_all_user_slots;
 use kervex::pal::{self, HostCtx, TrapKind};
 use kervex::paths::{
     auto_detect_backend, detect_source_dir, find_sibling_or_path_binary, resolve_home,
-    resolve_slots_dir, KervexPaths,
+    resolve_seed_slots_dir, resolve_slots_dir, KervexPaths,
 };
 use kervex::rewrite::{RewriteConfig, RewriteError, RewriteOutcome, SelfRewritingLoop};
 use kervex::slot::{DispatchError, GenerationId};
@@ -44,6 +46,7 @@ use kervex::twin::{
     TwinSupervisor, ENV_TWIN_GENERATION, ENV_TWIN_READY_FILE, ENV_TWIN_SLOT, ENV_TWIN_STATE,
     ENV_TWIN_TOKEN, TWIN_HANDOFF_EXIT_CODE,
 };
+use kervex::upgrade::{CoreUpgrader, UpgradeConfig};
 
 const TWIN_HANDOFF_EXIT_U8: u8 = TWIN_HANDOFF_EXIT_CODE as u8;
 use std::collections::BTreeMap;
@@ -103,6 +106,9 @@ fn main() -> ExitCode {
         "import-bundle" => cmd_import_bundle(args.get(1..).unwrap_or(&[])),
         "run-linked" => cmd_run_linked(args.get(1..).unwrap_or(&[])),
         "evolve-core" => cmd_evolve_core(args.get(1..).unwrap_or(&[])),
+        "upgrade" => cmd_upgrade(args.get(1..).unwrap_or(&[])),
+        "evolutions" => cmd_evolutions(args.get(1..).unwrap_or(&[])),
+        "slots" => cmd_slots(args.get(1..).unwrap_or(&[])),
         "-V" | "--version" => {
             println!("kervex {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -151,6 +157,9 @@ fn print_usage() {
          TWIN CORE, AUDIT & BUNDLES:\n\
          \x20 twin-status    Show Twin Core supervision slot, generation, and state directory\n\
          \x20 evolve-core    Propose, test, build, and stage a verified Twin Core upgrade\n\
+         \x20 upgrade        Upgrade Kervex safely while preserving User Layer slots & Core evolutions\n\
+         \x20 evolutions     List, inspect, disable, or enable entries in the Core Evolution Ledger\n\
+         \x20 slots          Inspect or safely merge Seed/User layered peripheral slots\n\
          \x20 audit          Audit journal, Twin Core binaries, attestation, and counterexample replay\n\
          \x20 export-bundle  Export a reproducible SHA-256-sealed slot audit bundle\n\
          \x20 verify-bundle  Verify integrity of an exported slot audit bundle\n\
@@ -1138,9 +1147,26 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
     let paths = KervexPaths::from_home(resolve_home(home_opt.as_deref()));
     let slots_dir = resolve_slots_dir(slots_opt.as_deref(), &paths.home);
     let source_dir = detect_source_dir(source_opt.as_deref());
-    let slot_count = SlotCatalog::discover(&slots_dir, target.pal_id)
+    let user_slot_count = SlotCatalog::discover(&paths.user_slots_dir, target.pal_id)
         .map(|c| c.len())
         .unwrap_or(0);
+    let slot_count = SlotCatalog::discover_layered(
+        Some(&slots_dir),
+        Some(&paths.user_slots_dir),
+        target.pal_id,
+    )
+    .map(|c| c.len())
+    .unwrap_or(0);
+    let evo_counts = LedgerStore::open_or_create(&paths.evolutions_dir)
+        .and_then(|s| s.list_entries())
+        .map(|entries| {
+            let active = entries
+                .iter()
+                .filter(|e| e.status == EvolutionStatus::Active)
+                .count();
+            (active, entries.len())
+        })
+        .unwrap_or((0, 0));
 
     let sup_bin = find_sibling_or_path_binary("kervex-supervisor");
     let driver = match mukoz_opt.as_deref() {
@@ -1176,6 +1202,17 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
             slots_dir.display()
         );
     }
+    println!(
+        "  [OK] User Slots: {} ({} user/CoW slot(s))",
+        paths.user_slots_dir.display(),
+        user_slot_count
+    );
+    println!(
+        "  [OK] Evolutions: {} ({} active / {} total)",
+        paths.evolutions_dir.display(),
+        evo_counts.0,
+        evo_counts.1
+    );
     match TwinSupervisor::open(&paths.twin_dir) {
         Ok(sup) => {
             let st = sup.status();
@@ -1261,6 +1298,7 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
 fn cmd_run(args: &[String]) -> ExitCode {
     let mut home_opt: Option<PathBuf> = None;
     let mut slots_dir_opt: Option<PathBuf> = None;
+    let mut user_slots_opt: Option<PathBuf> = None;
     let mut backend_opt: Option<String> = None;
     let mut store_opt: Option<PathBuf> = None;
     let mut journal_dir: Option<PathBuf> = None;
@@ -1291,6 +1329,13 @@ fn cmd_run(args: &[String]) -> ExitCode {
             "--ephemeral" => ephemeral = true,
             "--slots-dir" => match next_arg(args, &mut i, "--slots-dir") {
                 Ok(v) => slots_dir_opt = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--user-slots-dir" => match next_arg(args, &mut i, "--user-slots-dir") {
+                Ok(v) => user_slots_opt = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
@@ -1382,7 +1427,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
             },
             "-h" | "--help" => {
                 println!(
-                    "USAGE: kervex run [--home <dir>] [--slots-dir <dir>] [--backend auto|codex|claude|agy] [--store <dir>] [--journal <dir>] [--work-dir <dir>] [--ephemeral] [--source-dir <dir>] [--twin-state <dir>] [--evolve-timeout-ms <ms>] [--mukoz <bin>] [--max-iters N] [--optimize] [--auto-load] [--once \"<instruction>\"]"
+                    "USAGE: kervex run [--home <dir>] [--slots-dir <dir>] [--user-slots-dir <dir>] [--backend auto|codex|claude|agy] [--store <dir>] [--journal <dir>] [--work-dir <dir>] [--ephemeral] [--source-dir <dir>] [--twin-state <dir>] [--evolve-timeout-ms <ms>] [--mukoz <bin>] [--max-iters N] [--optimize] [--auto-load] [--once \"<instruction>\"]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -1395,7 +1440,14 @@ fn cmd_run(args: &[String]) -> ExitCode {
     }
 
     let paths = KervexPaths::from_home(resolve_home(home_opt.as_deref()));
-    let slots_dir = resolve_slots_dir(slots_dir_opt.as_deref(), &paths.home);
+    let (slots_dir, effective_user_slots_dir) = match slots_dir_opt {
+        Some(explicit_seed) => (explicit_seed, user_slots_opt),
+        None => {
+            let user_dir = user_slots_opt.unwrap_or_else(|| paths.user_slots_dir.clone());
+            let seed_dir = resolve_seed_slots_dir(None).unwrap_or_else(|| user_dir.clone());
+            (seed_dir, Some(user_dir))
+        }
+    };
     let store = store_opt.unwrap_or_else(|| paths.mukoz_store.clone());
     let source_dir = detect_source_dir(source_dir_opt.as_deref());
     let (backend, backend_available) = auto_detect_backend(backend_opt.as_deref());
@@ -1449,7 +1501,11 @@ fn cmd_run(args: &[String]) -> ExitCode {
         .max_iterations(max_iters)
         .enable_optimize(enable_optimize)
         .auto_load(auto_load)
-        .evolve_turn_timeout_ms(evolve_timeout_ms);
+        .evolve_turn_timeout_ms(evolve_timeout_ms)
+        .evolutions_dir(&paths.evolutions_dir);
+    if let Some(ref user_slots) = effective_user_slots_dir {
+        cfg = cfg.user_slots_dir(user_slots);
+    }
     if let Some(src) = source_dir {
         cfg = cfg.source_dir(src);
     }
@@ -2159,6 +2215,7 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     let mut work_dir: Option<PathBuf> = None;
+    let mut ledger_dir: Option<PathBuf> = None;
     let mut backend_name = "codex".to_string();
     let mut focus_files: Vec<PathBuf> = Vec::new();
     let mut max_iters: usize = 3;
@@ -2186,6 +2243,13 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
             },
             "--work-dir" => match next_arg(args, &mut i, "--work-dir") {
                 Ok(v) => work_dir = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--ledger" => match next_arg(args, &mut i, "--ledger") {
+                Ok(v) => ledger_dir = Some(PathBuf::from(v)),
                 Err(e) => {
                     eprintln!("Error: {e}");
                     return ExitCode::from(2);
@@ -2242,7 +2306,7 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
             },
             "-h" | "--help" => {
                 println!(
-                    "USAGE: kervex evolve-core --source-dir <dir> --twin-state <dir> --work-dir <dir> [--backend codex|claude|agy] [--file <rel_path>]... [--max-iters N] [--evolve-timeout-ms <ms>] [--debug-build] [--skip-clippy] --goal \"<text>\""
+                    "USAGE: kervex evolve-core --source-dir <dir> --twin-state <dir> --work-dir <dir> [--ledger <dir>] [--backend codex|claude|agy] [--file <rel_path>]... [--max-iters N] [--evolve-timeout-ms <ms>] [--debug-build] [--skip-clippy] --goal \"<text>\""
                 );
                 return ExitCode::SUCCESS;
             }
@@ -2272,12 +2336,15 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
         }
     };
 
-    let cfg = CoreEvolveConfig::new(source_dir, twin_state, work_dir, goal)
+    let mut cfg = CoreEvolveConfig::new(source_dir, twin_state, work_dir, goal)
         .focus_files(focus_files)
         .max_iterations(max_iters)
         .per_turn_timeout_ms(evolve_timeout_ms)
         .build_release(build_release)
         .skip_clippy(skip_clippy);
+    if let Some(ref ldir) = ledger_dir {
+        cfg = cfg.ledger_dir(ldir);
+    }
 
     match CoreEvolver::evolve(backend.as_ref(), &cfg) {
         Ok(outcome) => {
@@ -2288,6 +2355,9 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
                 outcome.staged_record.sha256,
                 outcome.iterations_used
             );
+            if let Some(ref eid) = outcome.ledger_entry_id {
+                println!("Ledger Entry: {eid}");
+            }
             println!("Summary:      {}", outcome.summary);
             println!("Scratch Dir:  {}", outcome.scratch_dir.display());
             ExitCode::SUCCESS
@@ -2297,6 +2367,476 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn cmd_upgrade(args: &[String]) -> ExitCode {
+    let mut home_opt: Option<PathBuf> = None;
+    let mut twin_opt: Option<PathBuf> = None;
+    let mut ledger_opt: Option<PathBuf> = None;
+    let mut work_opt: Option<PathBuf> = None;
+    let mut new_bin_opt: Option<PathBuf> = None;
+    let mut new_source_opt: Option<PathBuf> = None;
+    let mut seed_slots_opt: Option<PathBuf> = None;
+    let mut user_slots_opt: Option<PathBuf> = None;
+    let mut backend_opt: Option<String> = None;
+    let mut no_ai = false;
+    let mut dry_run = false;
+    let mut build_release = true;
+    let mut skip_clippy = false;
+    let mut run_tests = true;
+    let mut max_iters: usize = 3;
+    let mut timeout_ms: u64 = DEFAULT_EVOLVE_TURN_TIMEOUT_MS;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--home" => match next_arg(args, &mut i, "--home") {
+                Ok(v) => home_opt = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--twin-state" => match next_arg(args, &mut i, "--twin-state") {
+                Ok(v) => twin_opt = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--ledger" => match next_arg(args, &mut i, "--ledger") {
+                Ok(v) => ledger_opt = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--work-dir" => match next_arg(args, &mut i, "--work-dir") {
+                Ok(v) => work_opt = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--new-bin" => match next_arg(args, &mut i, "--new-bin") {
+                Ok(v) => new_bin_opt = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--new-source" => match next_arg(args, &mut i, "--new-source") {
+                Ok(v) => new_source_opt = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--seed-slots" => match next_arg(args, &mut i, "--seed-slots") {
+                Ok(v) => seed_slots_opt = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--user-slots" => match next_arg(args, &mut i, "--user-slots") {
+                Ok(v) => user_slots_opt = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--backend" => match next_arg(args, &mut i, "--backend") {
+                Ok(v) => backend_opt = Some(v.to_string()),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--no-ai" => no_ai = true,
+            "--dry-run" => dry_run = true,
+            "--debug-build" => build_release = false,
+            "--skip-clippy" => skip_clippy = true,
+            "--no-tests" => run_tests = false,
+            "--max-iters" => match next_arg(args, &mut i, "--max-iters") {
+                Ok(v) => match v.parse::<usize>() {
+                    Ok(n) if n > 0 => max_iters = n,
+                    _ => {
+                        eprintln!("Error: --max-iters must be a positive integer");
+                        return ExitCode::from(2);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--evolve-timeout-ms" => match next_arg(args, &mut i, "--evolve-timeout-ms") {
+                Ok(v) => match v.parse::<u64>() {
+                    Ok(ms) if ms > 0 => timeout_ms = ms,
+                    _ => {
+                        eprintln!("Error: --evolve-timeout-ms must be a positive integer");
+                        return ExitCode::from(2);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: kervex upgrade [--home <dir>] [--twin-state <dir>] [--ledger <dir>] [--work-dir <dir>] [--new-bin <path>] [--new-source <dir>] [--seed-slots <dir>] [--user-slots <dir>] [--backend auto|codex|claude|agy] [--no-ai] [--dry-run] [--debug-build] [--skip-clippy] [--no-tests] [--max-iters N]"
+                );
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("Unknown option for upgrade: '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let paths = KervexPaths::from_home(resolve_home(home_opt.as_deref()));
+    let twin_dir = twin_opt.unwrap_or_else(|| paths.twin_dir.clone());
+    let ledger_dir = ledger_opt.unwrap_or_else(|| paths.evolutions_dir.clone());
+    let work_dir = work_opt.unwrap_or_else(|| paths.work_dir.join("upgrade"));
+    let seed_slots = resolve_seed_slots_dir(seed_slots_opt.as_deref());
+    let user_slots = user_slots_opt.unwrap_or_else(|| paths.user_slots_dir.clone());
+    let new_source = new_source_opt.or_else(|| detect_source_dir(None));
+
+    let mut cfg = UpgradeConfig::new(twin_dir, ledger_dir, work_dir)
+        .allow_ai_rebase(!no_ai)
+        .dry_run(dry_run)
+        .build_release(build_release)
+        .skip_clippy(skip_clippy)
+        .run_tests(run_tests)
+        .max_rebase_iterations(max_iters)
+        .per_turn_timeout_ms(timeout_ms)
+        .user_slots_dir(user_slots);
+    if let Some(bin) = new_bin_opt {
+        cfg = cfg.new_bin(bin);
+    }
+    if let Some(src) = new_source {
+        cfg = cfg.new_source_dir(src);
+    }
+    if let Some(seed) = seed_slots {
+        cfg = cfg.seed_slots_dir(seed);
+    }
+
+    let backend_box = if !no_ai && !dry_run {
+        let (name, avail) = auto_detect_backend(backend_opt.as_deref());
+        if avail || backend_opt.is_some() {
+            match BackendRegistry::new().create_by_name(&name) {
+                Ok(b) => Some(b),
+                Err(err) => {
+                    eprintln!("[FAIL] invalid backend '{name}': {err}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    match CoreUpgrader::upgrade(backend_box.as_deref(), &cfg) {
+        Ok(outcome) => {
+            println!("Kervex Upgrade Result");
+            println!("  Mode:           {}", outcome.mode);
+            println!("  Target Version: {}", outcome.new_version);
+            if let (Some(slot), Some(rec)) = (outcome.staged_slot, outcome.staged_record.as_ref()) {
+                println!(
+                    "  Staged Core:    Slot {} (gen-{}, sha256={}..)",
+                    slot,
+                    rec.generation,
+                    &rec.sha256[..12.min(rec.sha256.len())]
+                );
+            }
+            if !outcome.entries.is_empty() {
+                println!("  Evolutions ({}):", outcome.entries.len());
+                for e in &outcome.entries {
+                    println!("    - {} [{}] {}", e.id, e.action, e.goal);
+                }
+            }
+            if !outcome.slot_syncs.is_empty() {
+                println!("  User Slot Sync ({}):", outcome.slot_syncs.len());
+                for (name, st) in &outcome.slot_syncs {
+                    println!("    - {}: {}", name, st);
+                }
+            }
+            if let Some(ref sdir) = outcome.scratch_dir {
+                println!("  Scratch Dir:    {}", sdir.display());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("[FAIL] upgrade failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn cmd_evolutions(args: &[String]) -> ExitCode {
+    let mut home_opt: Option<PathBuf> = None;
+    let mut ledger_opt: Option<PathBuf> = None;
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--home" => match next_arg(args, &mut i, "--home") {
+                Ok(v) => home_opt = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--ledger" => match next_arg(args, &mut i, "--ledger") {
+                Ok(v) => ledger_opt = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: kervex evolutions [list | show <id> | disable <id> | enable <id>] [--home <dir>] [--ledger <dir>]"
+                );
+                return ExitCode::SUCCESS;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("Unknown option for evolutions: '{other}'");
+                return ExitCode::from(2);
+            }
+            other => positional.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let paths = KervexPaths::from_home(resolve_home(home_opt.as_deref()));
+    let ledger_dir = ledger_opt.unwrap_or_else(|| paths.evolutions_dir.clone());
+    let store = match LedgerStore::open_or_create(&ledger_dir) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("[FAIL] could not open ledger: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let action = positional.first().map(String::as_str).unwrap_or("list");
+    match action {
+        "list" => match (store.load_ledger(), store.list_entries()) {
+            (Ok(ledger), Ok(entries)) => {
+                println!("Kervex Core Evolution Ledger ({})", store.root().display());
+                if !ledger.base_kervex_version.is_empty() {
+                    println!(
+                        "  Baseline: v{} ({}..)",
+                        ledger.base_kervex_version,
+                        &ledger.base_source_fingerprint
+                            [..12.min(ledger.base_source_fingerprint.len())]
+                    );
+                }
+                if entries.is_empty() {
+                    println!("  (no recorded Core evolutions)");
+                } else {
+                    for e in entries {
+                        println!(
+                            "  - {} [{}] edits={} rebased={} | {}",
+                            e.id,
+                            e.status,
+                            e.edits.len(),
+                            e.rebased_history.len(),
+                            e.goal
+                        );
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            (Err(err), _) | (_, Err(err)) => {
+                eprintln!("[FAIL] could not read evolution ledger: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        "show" => {
+            let Some(id) = positional.get(1) else {
+                eprintln!("Error: `evolutions show <id>` requires an entry ID");
+                return ExitCode::from(2);
+            };
+            match store.load_entry(id) {
+                Ok(e) => {
+                    println!("Evolution {}", e.id);
+                    println!("  Status:       {}", e.status);
+                    println!("  Base Version: v{}", e.base_kervex_version);
+                    println!("  Twin Gen:     {}", e.twin_generation);
+                    println!("  Goal:         {}", e.goal);
+                    println!("  Summary:      {}", e.summary);
+                    if !e.focus_files.is_empty() {
+                        println!("  Focus Files:  {}", e.focus_files.join(", "));
+                    }
+                    println!("  Edits:        {}", e.edits.len());
+                    for (idx, edit) in e.edits.iter().enumerate() {
+                        println!("    [{}] {}", idx + 1, edit.path);
+                    }
+                    if !e.rebased_history.is_empty() {
+                        println!("  Rebase History ({}):", e.rebased_history.len());
+                        for r in &e.rebased_history {
+                            println!(
+                                "    - v{} [{}]: {}",
+                                r.target_kervex_version, r.method, r.summary
+                            );
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("[FAIL] {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "disable" | "enable" => {
+            let Some(id) = positional.get(1) else {
+                eprintln!("Error: `evolutions {action} <id>` requires an entry ID");
+                return ExitCode::from(2);
+            };
+            let new_status = if action == "disable" {
+                EvolutionStatus::Disabled
+            } else {
+                EvolutionStatus::Active
+            };
+            match store.set_status(id, new_status) {
+                Ok(e) => {
+                    println!("[OK] Evolution {} is now {}", e.id, e.status);
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("[FAIL] {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        other => {
+            eprintln!("Unknown action for evolutions: '{other}' (expected list|show|disable|enable)");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn cmd_slots(args: &[String]) -> ExitCode {
+    let mut home_opt: Option<PathBuf> = None;
+    let mut slots_opt: Option<PathBuf> = None;
+    let mut user_slots_opt: Option<PathBuf> = None;
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--home" => match next_arg(args, &mut i, "--home") {
+                Ok(v) => home_opt = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--slots-dir" => match next_arg(args, &mut i, "--slots-dir") {
+                Ok(v) => slots_opt = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--user-slots-dir" => match next_arg(args, &mut i, "--user-slots-dir") {
+                Ok(v) => user_slots_opt = Some(PathBuf::from(v)),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: kervex slots [status | sync] [--home <dir>] [--slots-dir <dir>] [--user-slots-dir <dir>]"
+                );
+                return ExitCode::SUCCESS;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("Unknown option for slots: '{other}'");
+                return ExitCode::from(2);
+            }
+            other => positional.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let target = pal::target_info();
+    let paths = KervexPaths::from_home(resolve_home(home_opt.as_deref()));
+    let seed_dir = resolve_seed_slots_dir(slots_opt.as_deref());
+    let user_dir = user_slots_opt.unwrap_or_else(|| paths.user_slots_dir.clone());
+    let action = positional.first().map(String::as_str).unwrap_or("status");
+
+    let apply_sync = match action {
+        "status" => false,
+        "sync" => true,
+        other => {
+            eprintln!("Unknown action for slots: '{other}' (expected status|sync)");
+            return ExitCode::from(2);
+        }
+    };
+
+    let catalog = match SlotCatalog::discover_layered(
+        seed_dir.as_deref(),
+        Some(&user_dir),
+        target.pal_id,
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("[FAIL] slot discovery failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!("Kervex Layered Peripheral Slots ({})", target.pal_id);
+    println!(
+        "  Seed Layer: {}",
+        seed_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "none".to_string())
+    );
+    println!("  User Layer: {}", user_dir.display());
+    println!("  Discovered ({}):", catalog.len());
+    for slot in catalog.slots() {
+        println!(
+            "    - {:<20} origin={:<13} suite={}",
+            slot.slot_id,
+            slot.origin.to_string(),
+            slot.suite_path.display()
+        );
+    }
+
+    if let Some(ref seed) = seed_dir {
+        match inspect_all_user_slots(seed, &user_dir, target.pal_id, apply_sync) {
+            Ok(syncs) if !syncs.is_empty() => {
+                println!(
+                    "  User Layer {} ({}):",
+                    if apply_sync { "Sync" } else { "Status" },
+                    syncs.len()
+                );
+                for (name, st) in &syncs {
+                    println!("    - {}: {}", name, st);
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                eprintln!("[FAIL] user slot inspection failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    ExitCode::SUCCESS
 }
 
 fn cmd_twin_status() {

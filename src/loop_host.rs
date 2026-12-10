@@ -23,6 +23,8 @@ use crate::evolve::{
 use crate::gate::{parse_suite_metadata, GateRequest, SuiteMetadata, VerificationGate};
 use crate::journal::{hex_encode, sha256_hex, JournalEvent};
 use crate::linked::{default_import_table_addr, parse_link_manifest, LinkedAssembly, LinkedError};
+use crate::overlay::{materialize_slot_cow, SlotOrigin};
+use crate::regression::{append_suite_regression, RegressionValue};
 use crate::rewrite::{
     sanitize_untrusted_text, RewriteConfig, RewriteOutcome, SelfRewritingLoop,
 };
@@ -83,6 +85,7 @@ pub struct SlotRuntimeStats {
 #[derive(Debug, Clone)]
 pub struct CatalogSlot {
     pub slot_id: String,
+    pub origin: SlotOrigin,
     pub suite_path: PathBuf,
     pub contract_path: Option<PathBuf>,
     pub binding_path: Option<PathBuf>,
@@ -108,9 +111,46 @@ impl SlotCatalog {
     /// Scan `<slots_dir>/*/` for host-compatible `suite.<isa>.toml` files using
     /// [`parse_suite_metadata`].
     pub fn discover(slots_dir: &Path, host_pal_id: &str) -> Result<Self, LoopHostError> {
+        Self::discover_layered(Some(slots_dir), None, host_pal_id)
+    }
+
+    /// Discover slots from an optional read-only Seed directory overlaid by an
+    /// optional writable User Layer directory (`user_slots_dir`).
+    ///
+    /// Slots in `user_slots_dir` shadow matching `slot_id`s from `seed_slots_dir`
+    /// (`SlotOrigin::UserOverride`) or add new user-only slots (`SlotOrigin::User`).
+    pub fn discover_layered(
+        seed_slots_dir: Option<&Path>,
+        user_slots_dir: Option<&Path>,
+        host_pal_id: &str,
+    ) -> Result<Self, LoopHostError> {
         let mut slots = BTreeMap::new();
+        if let Some(seed_dir) = seed_slots_dir {
+            Self::scan_dir_into(seed_dir, host_pal_id, SlotOrigin::Seed, &mut slots)?;
+        }
+        if let Some(user_dir) = user_slots_dir {
+            if seed_slots_dir != Some(user_dir) {
+                let mut user_slots = BTreeMap::new();
+                Self::scan_dir_into(user_dir, host_pal_id, SlotOrigin::User, &mut user_slots)?;
+                for (slot_id, mut entry) in user_slots {
+                    if slots.contains_key(&slot_id) {
+                        entry.origin = SlotOrigin::UserOverride;
+                    }
+                    slots.insert(slot_id, entry);
+                }
+            }
+        }
+        Ok(Self { slots })
+    }
+
+    fn scan_dir_into(
+        slots_dir: &Path,
+        host_pal_id: &str,
+        origin: SlotOrigin,
+        slots: &mut BTreeMap<String, CatalogSlot>,
+    ) -> Result<(), LoopHostError> {
         if !slots_dir.exists() {
-            return Ok(Self { slots });
+            return Ok(());
         }
         if !slots_dir.is_dir() {
             return Err(LoopHostError::Catalog(format!(
@@ -127,7 +167,12 @@ impl SlotCatalog {
 
         let mut dirs: Vec<PathBuf> = std::fs::read_dir(slots_dir)?
             .filter_map(|e| e.ok().map(|ent| ent.path()))
-            .filter(|p| p.is_dir())
+            .filter(|p| {
+                p.is_dir()
+                    && !p
+                        .file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+            })
             .collect();
         dirs.sort();
 
@@ -208,6 +253,7 @@ impl SlotCatalog {
 
             let entry = CatalogSlot {
                 slot_id: slot_id.clone(),
+                origin,
                 suite_path,
                 contract_path: metadata.contract.clone(),
                 binding_path: metadata.binding.clone(),
@@ -225,7 +271,7 @@ impl SlotCatalog {
             slots.insert(slot_id, entry);
         }
 
-        Ok(Self { slots })
+        Ok(())
     }
 
     pub fn slots(&self) -> impl Iterator<Item = &CatalogSlot> {
@@ -255,7 +301,18 @@ impl SlotCatalog {
         slots_dir: &Path,
         host_pal_id: &str,
     ) -> Result<Vec<String>, LoopHostError> {
-        let mut fresh = Self::discover(slots_dir, host_pal_id)?;
+        self.reload_layered(Some(slots_dir), None, host_pal_id)
+    }
+
+    /// Re-scan Seed + User Layer slot directories, preserving runtime stats
+    /// for existing slots and returning newly discovered slot IDs.
+    pub fn reload_layered(
+        &mut self,
+        seed_slots_dir: Option<&Path>,
+        user_slots_dir: Option<&Path>,
+        host_pal_id: &str,
+    ) -> Result<Vec<String>, LoopHostError> {
+        let mut fresh = Self::discover_layered(seed_slots_dir, user_slots_dir, host_pal_id)?;
         let mut newly_discovered = Vec::new();
         for (slot_id, slot) in &mut fresh.slots {
             if let Some(prev) = self.slots.get(slot_id) {
@@ -518,6 +575,8 @@ fn extract_balanced_json_object(s: &str) -> Option<&str> {
 #[derive(Debug, Clone)]
 pub struct LoopHostConfig {
     pub slots_dir: PathBuf,
+    pub user_slots_dir: Option<PathBuf>,
+    pub evolutions_dir: Option<PathBuf>,
     pub store_dir: PathBuf,
     pub work_dir: PathBuf,
     pub max_iterations: usize,
@@ -541,6 +600,8 @@ impl LoopHostConfig {
     ) -> Self {
         Self {
             slots_dir: slots_dir.into(),
+            user_slots_dir: None,
+            evolutions_dir: None,
             store_dir: store_dir.into(),
             work_dir: work_dir.into(),
             max_iterations: 5,
@@ -611,6 +672,16 @@ impl LoopHostConfig {
         self.twin_state_dir = Some(dir.into());
         self
     }
+
+    pub fn user_slots_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.user_slots_dir = Some(dir.into());
+        self
+    }
+
+    pub fn evolutions_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.evolutions_dir = Some(dir.into());
+        self
+    }
 }
 
 /// Structured report returned by [`AgentLoopHost::handle_line`].
@@ -677,7 +748,11 @@ impl AgentLoopHost {
         gate: VerificationGate,
         config: LoopHostConfig,
     ) -> Result<Self, LoopHostError> {
-        let mut catalog = SlotCatalog::discover(&config.slots_dir, core.target().pal_id)?;
+        let mut catalog = SlotCatalog::discover_layered(
+            Some(&config.slots_dir),
+            config.user_slots_dir.as_deref(),
+            core.target().pal_id,
+        )?;
 
         let slot_ids: Vec<String> = catalog.slots().map(|s| s.slot_id.clone()).collect();
         for slot_id in &slot_ids {
@@ -1187,16 +1262,28 @@ impl AgentLoopHost {
             }
         }
 
-        // Dispatch under pal_trap + hostcalls + monotonic regression capture.
+        // Dispatch under pal_trap + hostcalls + monotonic regression capture
+        // (Copy-on-Write materializing Seed slots into user_slots_dir before writing).
         let mut out_buf = vec![0u8; self.config.dispatch_out_cap];
-        match self.core.dispatch_with_regression_capture(
-            slot_id,
-            &slot_info.suite_path,
-            &slot_info.regression_var,
-            input_bytes,
-            &mut out_buf,
-            self.config.dispatch_timeout_ms,
-        ) {
+        let dispatch_res = if self.config.user_slots_dir.is_some() {
+            self.core.dispatch_with_hostcalls(
+                slot_id,
+                input_bytes,
+                &mut out_buf,
+                self.config.dispatch_timeout_ms,
+            )
+        } else {
+            self.core.dispatch_with_regression_capture(
+                slot_id,
+                &slot_info.suite_path,
+                &slot_info.regression_var,
+                input_bytes,
+                &mut out_buf,
+                self.config.dispatch_timeout_ms,
+            )
+        };
+
+        match dispatch_res {
             Ok((ret, hc)) => {
                 if let Some(s) = self.catalog.get_mut(slot_id) {
                     s.stats.dispatches += 1;
@@ -1227,6 +1314,35 @@ impl AgentLoopHost {
                     s.stats.dispatches += 1;
                     s.stats.faults += 1;
                     s.stats.last_error = Some(trap_err.to_string());
+                }
+
+                let mut recorded_suite_path = slot_info.suite_path.clone();
+                if self.config.user_slots_dir.is_some() {
+                    match self.ensure_writable_slot(slot_id) {
+                        Ok(writable) => {
+                            if let Err(reg_err) = append_suite_regression(
+                                &writable.suite_path,
+                                &writable.regression_var,
+                                &RegressionValue::Bytes(input_bytes.to_vec()),
+                            ) {
+                                return LoopTurnReport::err(
+                                    "call_trapped",
+                                    format!(
+                                        "{heal_note}[TRAPPED & ROLLED BACK] {trap_err} (failed to capture regression: {reg_err})"
+                                    ),
+                                );
+                            }
+                            recorded_suite_path = writable.suite_path;
+                        }
+                        Err(cow_err) => {
+                            return LoopTurnReport::err(
+                                "call_trapped",
+                                format!(
+                                    "{heal_note}[TRAPPED & ROLLED BACK] {trap_err} (failed to materialize writable slot: {cow_err})"
+                                ),
+                            );
+                        }
+                    }
                 }
 
                 if allow_auto_heal && promoted_gen.is_none() {
@@ -1271,7 +1387,7 @@ impl AgentLoopHost {
                     "call_trapped",
                     format!(
                         "{heal_note}[TRAPPED & ROLLED BACK] {trap_err} (regression input recorded in {})",
-                        slot_info.suite_path.display()
+                        recorded_suite_path.display()
                     ),
                 )
             }
@@ -1284,16 +1400,61 @@ impl AgentLoopHost {
         }
     }
 
-    /// Re-scan `config.slots_dir` and register any newly discovered slots in `TrustedCore`.
+    /// Re-scan `config.slots_dir` (and optional `config.user_slots_dir`) and
+    /// register any newly discovered slots in `TrustedCore`.
     pub fn reload_slots(&mut self) -> Result<Vec<String>, LoopHostError> {
         let host_pal = self.core.target().pal_id;
-        let newly_discovered = self.catalog.reload(&self.config.slots_dir, host_pal)?;
+        let newly_discovered = self.catalog.reload_layered(
+            Some(&self.config.slots_dir),
+            self.config.user_slots_dir.as_deref(),
+            host_pal,
+        )?;
         for slot in self.catalog.slots() {
             if self.core.slot_status(&slot.slot_id).is_err() {
                 self.core.register_slot(&slot.slot_id)?;
             }
         }
         Ok(newly_discovered)
+    }
+
+    fn ensure_writable_slot(&mut self, slot_id: &str) -> Result<CatalogSlot, String> {
+        let slot = self
+            .catalog
+            .get(slot_id)
+            .ok_or_else(|| format!("slot '{slot_id}' not found"))?
+            .clone();
+
+        if slot.origin == SlotOrigin::Seed {
+            if let Some(ref user_dir) = self.config.user_slots_dir {
+                if user_dir != &self.config.slots_dir {
+                    let seed_slot_dir = slot.suite_path.parent().ok_or_else(|| {
+                        format!(
+                            "seed suite '{}' missing parent dir",
+                            slot.suite_path.display()
+                        )
+                    })?;
+                    let suite_filename = slot
+                        .suite_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "suite.toml".to_string());
+                    let _ = materialize_slot_cow(
+                        seed_slot_dir,
+                        user_dir,
+                        &suite_filename,
+                        slot.contract_path.as_deref(),
+                    )?;
+                    self.reload_slots().map_err(|e| e.to_string())?;
+                    return self
+                        .catalog
+                        .get(slot_id)
+                        .cloned()
+                        .ok_or_else(|| format!("slot '{slot_id}' vanished after CoW reload"));
+                }
+            }
+        }
+
+        Ok(slot)
     }
 
     fn execute_import_bundle(&mut self, rest: &str) -> LoopTurnReport {
@@ -1343,7 +1504,11 @@ impl AgentLoopHost {
 
         let req = BundleImportRequest {
             bundle_dir: PathBuf::from(bundle_dir),
-            slots_dir: self.config.slots_dir.clone(),
+            slots_dir: self
+                .config
+                .user_slots_dir
+                .clone()
+                .unwrap_or_else(|| self.config.slots_dir.clone()),
             slot_dir_name,
             overwrite,
             verify_gate,
@@ -1418,10 +1583,13 @@ impl AgentLoopHost {
         };
 
         let evolve_work = self.config.work_dir.join("evolve_core");
-        let cfg = CoreEvolveConfig::new(source_dir, twin_state_dir, evolve_work, goal)
+        let mut cfg = CoreEvolveConfig::new(source_dir, twin_state_dir, evolve_work, goal)
             .focus_files(focus_files.iter().cloned())
             .max_iterations(self.config.max_iterations)
             .per_turn_timeout_ms(self.config.evolve_turn_timeout_ms);
+        if let Some(ref ledger_dir) = self.config.evolutions_dir {
+            cfg = cfg.ledger_dir(ledger_dir);
+        }
 
         match CoreEvolver::evolve(self.core.agent(), &cfg) {
             Ok(outcome) => {
@@ -1638,6 +1806,13 @@ impl AgentLoopHost {
             );
         }
 
+        let writable_slot = match self.ensure_writable_slot(slot_id) {
+            Ok(s) => s,
+            Err(err) => {
+                return LoopTurnReport::err("rewrite", format!("[DENIED] CoW materialize failed: {err}"));
+            }
+        };
+
         let turn_work = self.config.work_dir.join(format!(
             "turn_{}_{}_{}",
             self.turn_counter,
@@ -1647,7 +1822,7 @@ impl AgentLoopHost {
 
         let mut rw_cfg = RewriteConfig::new(
             slot_id,
-            &slot_info.suite_path,
+            &writable_slot.suite_path,
             &self.config.store_dir,
             &turn_work,
             objective,
@@ -1657,10 +1832,10 @@ impl AgentLoopHost {
         .enable_optimize(self.config.enable_optimize)
         .optimize_budget(self.config.optimize_budget);
 
-        if let Some(ref cp) = slot_info.contract_path {
+        if let Some(ref cp) = writable_slot.contract_path {
             rw_cfg = rw_cfg.contract_path(cp);
         }
-        if let Some(ref bp) = slot_info.binding_path {
+        if let Some(ref bp) = writable_slot.binding_path {
             rw_cfg = rw_cfg.binding_path(bp);
         }
 
@@ -1686,7 +1861,7 @@ impl AgentLoopHost {
         );
 
         let swapped_sha = {
-            let assembly = match self.ensure_linked_assembly(slot_info) {
+            let assembly = match self.ensure_linked_assembly(&writable_slot) {
                 Ok(a) => a,
                 Err(err) => {
                     if let Some(s) = self.catalog.get_mut(slot_id) {
@@ -1723,7 +1898,7 @@ impl AgentLoopHost {
         let mut report = LoopTurnReport::ok("rewrite", "");
 
         if let Some(input_bytes) = verify_input {
-            let disp = self.execute_linked_dispatch(slot_info, input_bytes);
+            let disp = self.execute_linked_dispatch(&writable_slot, input_bytes);
             if disp.ok {
                 msg.push_str("\n[verify-dispatch] ");
                 msg.push_str(&disp.output);
@@ -1744,11 +1919,7 @@ impl AgentLoopHost {
         slot_id: &str,
         objective: &str,
     ) -> Result<(u64, usize), String> {
-        let slot = self
-            .catalog
-            .get(slot_id)
-            .ok_or_else(|| format!("slot '{slot_id}' not found"))?
-            .clone();
+        let slot = self.ensure_writable_slot(slot_id)?;
 
         let turn_work = self.config.work_dir.join(format!(
             "turn_{}_{}",
@@ -1935,8 +2106,9 @@ impl AgentLoopHost {
                     "lazy"
                 };
                 out.push_str(&format!(
-                    "  - {:<20} type=linked({loaded_tag}) entry={entry} import_table={imp_addr} dispatches={} faults={} rewrites={}",
+                    "  - {:<20} origin={} type=linked({loaded_tag}) entry={entry} import_table={imp_addr} dispatches={} faults={} rewrites={}",
                     slot.slot_id,
+                    slot.origin,
                     slot.stats.dispatches,
                     slot.stats.faults,
                     slot.stats.rewrites
@@ -1985,8 +2157,9 @@ impl AgentLoopHost {
                 None => ("none".to_string(), "none".to_string(), "-".to_string()),
             };
             out.push_str(&format!(
-                "  - {:<20} active={:<6} fallback={:<6} sha={}.. dispatches={} faults={} rewrites={}",
+                "  - {:<20} origin={} active={:<6} fallback={:<6} sha={}.. dispatches={} faults={} rewrites={}",
                 slot.slot_id,
+                slot.origin,
                 active,
                 fallback,
                 sha,

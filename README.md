@@ -112,7 +112,7 @@ You can also run `cargo run` directly (`kervex` is configured as `default-run`),
 
 **What `kervex` configures automatically:**
 - **Twin Core A/B Supervision:** Locates `kervex-supervisor` next to the binary or on `$PATH`, initializes Twin Core A/B state if needed, and enables TTY pass-through (`--interactive`), live Core handoffs (`--follow-handoff`), and post-boot crash recovery (`--auto-recover`). Pass `--no-supervisor` to run unsupervised.
-- **Persistent Home:** Defaults to `./.kervex` when inside a Kervex checkout/project, or `$XDG_DATA_HOME/kervex` / `$HOME/.kervex` otherwise (override with `--home <dir>` or `$KERVEX_HOME`; pass `--ephemeral` for a temporary session).
+- **Persistent Home & Growth Isolation:** Defaults to `./.kervex` when inside a Kervex checkout/project, or `$XDG_DATA_HOME/kervex` / `$HOME/.kervex` otherwise (override with `--home <dir>` or `$KERVEX_HOME`; pass `--ephemeral` for a temporary session). User slot rewrites, imported bundles, and runtime regression captures live in `<home>/slots/` via Copy-on-Write (`UserOverride`) over read-only Seed `slots/`, and verified Core self-evolutions are recorded in `<home>/evolutions/` (`ledger.json`) for upstream-safe upgrades (`kervex upgrade`).
 - **Auto-Discovery:** Detects `slots/`, the Rust `source_dir` for `/evolve-core`, the `mukoz` verification gate (`--mukoz`, `$MUKOZ_BIN`, sibling `../mukoz`, `$HOME/.kervex/bin/mukoz`, or `$PATH`), and the first installed AI synthesis backend (`codex` -> `claude` -> `agy`, overrideable via `--backend` or `$KERVEX_BACKEND`).
 
 ### Inside the REPL
@@ -250,6 +250,27 @@ cargo run --bin kervex -- run-linked \
   --link slots/linked_pipeline/link.aarch64.toml \
   --entry main.run \
   --arg-u64 21
+```
+
+### Upstream Upgrades & Growth Isolation (`upgrade`, `evolutions`, `slots`)
+
+Kervex keeps distributed **Seed** assets strictly separate from **User Growth** under `<home>` so pulling or installing a newer Kervex release never clobbers user-evolved capabilities:
+
+- **Periphery Two-Layer Overlay (`kervex slots`):** Distributed `slots/` stays read-only (`origin=seed`). Rewrites, `/import-bundle`, and runtime-fault regression captures Copy-on-Write materialize the slot into `<home>/slots/` (`origin=user-override` + `.kervex-origin.json`). Run `kervex slots status` to inspect origins/drift or `kervex slots sync` to monotonically merge safe upstream test additions while preserving private regressions and warning on breaking contract changes.
+- **Core Evolution Ledger & Intent-Based Rebase (`kervex evolutions`, `kervex upgrade`):** Verified `/evolve-core` patches are stored in `<home>/evolutions/` (`ledger.json` + `entries/evo-NNNN.json`) and cumulatively stacked on subsequent `/evolve-core` runs. When upgrading Kervex:
+
+```sh
+# Inspect layered Seed/User peripheral slots and Evolution Ledger entries
+kervex slots status
+kervex evolutions list
+
+# Preview an upstream upgrade without modifying Twin Core or Ledger
+kervex upgrade --dry-run [--new-source /path/to/new-kervex]
+
+# Upgrade: Fast-Path binary stage if no evolutions are active, or cumulative rebase
+# (absorbs upstream duplicates cleanly, clean-applies non-conflicting patches, and
+#  uses AI intent-based rebase under Immutable Boundary Guard for conflicts)
+kervex upgrade --new-source /path/to/new-kervex [--new-bin /path/to/new-kervex-bin] [--no-ai]
 ```
 
 ### Optional In-Process `mukoz::api` Fast Path

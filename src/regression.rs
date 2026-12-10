@@ -109,17 +109,27 @@ pub fn append_suite_regression(
     var_name: &str,
     value: &RegressionValue,
 ) -> Result<RegressionAppendOutcome, RegressionError> {
+    append_suite_regression_raw(suite_path, var_name, &value.to_mukoz_value_string())
+}
+
+/// Monotonically append a pre-formatted `raw_value` string to
+/// `[generate.vars.<var_name>] values` inside `suite_path`.
+pub fn append_suite_regression_raw(
+    suite_path: &Path,
+    var_name: &str,
+    raw_value: &str,
+) -> Result<RegressionAppendOutcome, RegressionError> {
     if !is_valid_var_name(var_name) {
         return Err(RegressionError::InvalidVarName(var_name.to_string()));
     }
 
     let original = std::fs::read_to_string(suite_path)?;
-    let formatted = value.to_mukoz_value_string();
-    let literal = value.to_toml_literal();
+    let escaped = raw_value.replace('\\', "\\\\").replace('"', "\\\"");
+    let literal = format!("\"{escaped}\"");
     let target_header = format!("[generate.vars.{var_name}]");
 
     let (updated, appended, section_created) =
-        rewrite_suite_toml(&original, &target_header, &formatted, &literal, suite_path)?;
+        rewrite_suite_toml(&original, &target_header, raw_value, &literal, suite_path)?;
 
     if appended {
         pal::fs::atomic_write(suite_path, updated.as_bytes())?;
@@ -128,10 +138,42 @@ pub fn append_suite_regression(
     Ok(RegressionAppendOutcome {
         suite_path: suite_path.to_path_buf(),
         var_name: var_name.to_string(),
-        formatted_value: formatted,
+        formatted_value: raw_value.to_string(),
         appended,
         section_created,
     })
+}
+
+/// Extract all `(var_name, values)` pairs from `[generate.vars.<var_name>]` sections in `content`.
+pub fn extract_suite_var_values(content: &str) -> Vec<(String, Vec<String>)> {
+    let mut headers = Vec::new();
+    for segment in content.split_inclusive('\n') {
+        let code = strip_toml_comment(segment.trim_end_matches(['\r', '\n'])).trim();
+        if let Some(inner) = code
+            .strip_prefix("[generate.vars.")
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            if is_valid_var_name(inner) && !headers.iter().any(|h| h == inner) {
+                headers.push(inner.to_string());
+            }
+        }
+    }
+
+    let dummy_path = Path::new("suite.toml");
+    let mut out = Vec::new();
+    for var_name in headers {
+        let header = format!("[generate.vars.{var_name}]");
+        if let Some((body_start, section_end)) = find_section_bounds(content, &header) {
+            if let Ok(Some(open_bracket)) =
+                find_values_array_open(content, body_start, section_end, dummy_path)
+            {
+                if let Ok((_, vals)) = scan_toml_array(content, open_bracket, dummy_path) {
+                    out.push((var_name, vals));
+                }
+            }
+        }
+    }
+    out
 }
 
 fn strip_toml_comment(line: &str) -> &str {
@@ -668,6 +710,44 @@ wall_ms_per_case = 1000
         let err = append_suite_regression(&path, "bad]\n[evil", &RegressionValue::Bv64(1))
             .expect_err("must reject invalid var name");
         assert!(matches!(err, RegressionError::InvalidVarName(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_extract_and_append_raw_var_values() {
+        let initial = "\
+schema = \"mukoz.suite/1\"
+
+[generate.vars.src]
+values = [\"00\", \"ff\"]
+
+[generate.vars.n]
+values = [\"0x1\", \"0x2\"]
+";
+        let (dir, path) = temp_suite("extract-raw", initial);
+        let parsed = extract_suite_var_values(initial);
+        assert_eq!(
+            parsed,
+            vec![
+                ("src".to_string(), vec!["00".to_string(), "ff".to_string()]),
+                ("n".to_string(), vec!["0x1".to_string(), "0x2".to_string()]),
+            ]
+        );
+
+        let r1 = append_suite_regression_raw(&path, "src", "aa55").expect("append raw");
+        assert!(r1.appended);
+        let r2 = append_suite_regression_raw(&path, "src", "ff").expect("dedup raw");
+        assert!(!r2.appended);
+
+        let updated = std::fs::read_to_string(&path).unwrap();
+        let after = extract_suite_var_values(&updated);
+        assert_eq!(
+            after[0],
+            (
+                "src".to_string(),
+                vec!["00".to_string(), "ff".to_string(), "aa55".to_string()]
+            )
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
