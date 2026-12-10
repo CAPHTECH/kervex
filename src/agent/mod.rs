@@ -1333,6 +1333,8 @@ pub(crate) mod proc_util {
             };
             let root = PathBuf::from(root);
             let listener = UnixListener::bind(root.join("socket")).unwrap();
+            // The filesystem socket can appear during bind, before listen completes.
+            std::fs::File::create(root.join("listening")).unwrap();
             let (mut release, _) = listener.accept().unwrap();
             let mut ready = std::fs::File::create(root.join("child-pid")).unwrap();
             let mut cmd = Command::new("/bin/sh");
@@ -1388,7 +1390,7 @@ pub(crate) mod proc_util {
                 &root,
             );
             let mut fixture = Fixture { host, root };
-            assert!(wait_for(|| fixture.root.join("socket").exists()));
+            assert!(wait_for(|| fixture.root.join("listening").exists()));
             let mut release = UnixStream::connect(fixture.root.join("socket")).unwrap();
             assert!(wait_for(|| std::fs::metadata(
                 fixture.root.join("child-pid")
