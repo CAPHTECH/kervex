@@ -305,6 +305,11 @@ fn offline_audit_journal_and_twin_core_detects_tamper() {
     let mut bytes = std::fs::read(&slot_b_bin).unwrap();
     let last = bytes.len() - 1;
     bytes[last] ^= 0xFF;
+    // Model an owner-level attacker: installed slots are deliberately read-only.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&slot_b_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     std::fs::write(&slot_b_bin, &bytes).unwrap();
 
     let tampered_report = audit_journal(&journal_dir, Some(&twin_dir)).expect("audit tampered");

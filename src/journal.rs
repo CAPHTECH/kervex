@@ -12,12 +12,69 @@
 use crate::pal::{self, PalError};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const JOURNAL_FILENAME: &str = "audit_journal.jsonl";
 const MANIFEST_FILENAME: &str = "slot_manifest.json";
+
+#[cfg(target_os = "macos")]
+pub(crate) const NOFOLLOW: i32 = 0x100;
+#[cfg(target_os = "linux")]
+pub(crate) const NOFOLLOW: i32 = 0x20000;
+
+/// Advisory process lock. Keep the file descriptor alive for the entire transaction.
+/// Lock files are never unlinked: doing so would create independent lock domains.
+pub(crate) struct FileLock {
+    _file: File,
+}
+
+impl FileLock {
+    pub(crate) fn acquire(path: &Path, wait: bool) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(NOFOLLOW)
+            .open(path)?;
+        if wait {
+            file.lock()?;
+        } else {
+            file.try_lock().map_err(|err| match err {
+                std::fs::TryLockError::WouldBlock => io::Error::from(io::ErrorKind::WouldBlock),
+                std::fs::TryLockError::Error(err) => err,
+            })?;
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+pub(crate) fn random_hex() -> io::Result<String> {
+    let mut bytes = [0u8; 32];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(hex_encode(&bytes))
+}
+
+/// Private, unpredictable temporary storage, shared by boot and verification paths.
+pub(crate) struct PrivateDir(pub(crate) PathBuf);
+impl PrivateDir {
+    pub(crate) fn new(parent: &Path, prefix: &str) -> io::Result<Self> {
+        let path = parent.join(format!(".{prefix}-{}", random_hex()?));
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self(path))
+    }
+}
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Pure-Rust SHA-256 (FIPS 180-4)
@@ -193,7 +250,7 @@ impl fmt::Display for JournalError {
             JournalError::Pal(err) => write!(f, "PAL error: {err}"),
             JournalError::Io(msg) => write!(f, "journal I/O error: {msg}"),
             JournalError::InvalidFormat { line, detail } => {
-                write!(f, "invalid journal record at line {line}: {detail}")
+                write!(f, "corrupt complete journal record at line {line} (possible tampering): {detail}")
             }
             JournalError::SequenceMismatch {
                 line,
@@ -201,11 +258,11 @@ impl fmt::Display for JournalError {
                 found,
             } => write!(
                 f,
-                "journal sequence mismatch at line {line}: expected {expected}, found {found}"
+                "corrupt complete journal sequence at line {line} (possible tampering): expected {expected}, found {found}"
             ),
             JournalError::InvalidDigest { line, field, value } => write!(
                 f,
-                "invalid SHA-256 digest for '{field}' at line {line}: '{value}'"
+                "corrupt complete journal digest for '{field}' at line {line} (possible tampering): '{value}'"
             ),
         }
     }
@@ -633,6 +690,43 @@ struct JournalState {
     next_seq: u64,
 }
 
+/// Caller holds audit.lock. Validate the durable prefix before repairing a torn tail.
+fn load_journal(path: &Path) -> Result<JournalState, JournalError> {
+    let mut records = Vec::new();
+    let mut next_seq = 1;
+    if path.exists() {
+        let bytes = std::fs::read(path)?;
+        let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let content =
+            std::str::from_utf8(&bytes[..end]).map_err(|e| JournalError::InvalidFormat {
+                line: 1,
+                detail: e.to_string(),
+            })?;
+        for (idx, line) in content.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let record = JournalRecord::from_json_line(idx + 1, line.trim())?;
+            if record.seq != next_seq {
+                return Err(JournalError::SequenceMismatch {
+                    line: idx + 1,
+                    expected: next_seq,
+                    found: record.seq,
+                });
+            }
+            next_seq = next_seq.saturating_add(1);
+            records.push(record);
+        }
+        if end != bytes.len() {
+            let file = OpenOptions::new().write(true).open(path)?;
+            file.set_len(end as u64)?;
+            file.sync_all()?;
+            eprintln!("[kervex-journal] recovered torn final line in {}: truncated at byte {end}, discarded {} bytes", path.display(), bytes.len() - end);
+        }
+    }
+    Ok(JournalState { records, next_seq })
+}
+
 /// Crash-safe, thread-safe append-only Audit & Rollback Journal.
 pub struct AuditJournal {
     state_dir: PathBuf,
@@ -651,38 +745,14 @@ impl AuditJournal {
         let journal_path = state_dir.join(JOURNAL_FILENAME);
         let manifest_path = state_dir.join(MANIFEST_FILENAME);
 
-        let mut records = Vec::new();
-        let mut expected_seq: u64 = 1;
-
-        if journal_path.exists() {
-            let content = std::fs::read_to_string(&journal_path)?;
-            for (idx, raw_line) in content.lines().enumerate() {
-                let line_no = idx + 1;
-                let trimmed = raw_line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let record = JournalRecord::from_json_line(line_no, trimmed)?;
-                if record.seq != expected_seq {
-                    return Err(JournalError::SequenceMismatch {
-                        line: line_no,
-                        expected: expected_seq,
-                        found: record.seq,
-                    });
-                }
-                expected_seq = expected_seq.saturating_add(1);
-                records.push(record);
-            }
-        }
+        let _lock = FileLock::acquire(&state_dir.join("audit.lock"), true)?;
+        let state = load_journal(&journal_path)?;
 
         Ok(Self {
             state_dir,
             journal_path,
             manifest_path,
-            state: Mutex::new(JournalState {
-                records,
-                next_seq: expected_seq,
-            }),
+            state: Mutex::new(state),
         })
     }
 
@@ -706,6 +776,8 @@ impl AuditJournal {
     /// Append a structured event to the journal using `pal::fs::append_sync`.
     pub fn append(&self, event: JournalEvent) -> Result<JournalRecord, JournalError> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = FileLock::acquire(&self.state_dir.join("audit.lock"), true)?;
+        *guard = load_journal(&self.journal_path)?;
         let seq = guard.next_seq;
         event.validate_digests(seq as usize)?;
 

@@ -66,14 +66,12 @@ fn signal_twin_ready_if_supervised() {
 }
 
 fn main() -> ExitCode {
-    signal_twin_ready_if_supervised();
-
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(first) = args.first().map(String::as_str) else {
         return cmd_start(&[]);
     };
 
-    match first {
+    let code = match first {
         "start" => cmd_start(&args[1..]),
         "doctor" => cmd_doctor(&args[1..]),
         "status" => {
@@ -123,7 +121,11 @@ fn main() -> ExitCode {
             print_usage();
             ExitCode::from(2)
         }
+    };
+    if code == ExitCode::SUCCESS {
+        signal_twin_ready_if_supervised();
     }
+    code
 }
 
 fn print_usage() {
@@ -1515,6 +1517,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
 
     let code = match AgentLoopHost::new(core, gate, cfg) {
         Ok(mut host) => {
+            signal_twin_ready_if_supervised();
             if let Some(instr) = once {
                 let report = host.handle_line(&instr);
                 if !report.output.is_empty() {

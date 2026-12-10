@@ -5,19 +5,20 @@
 //! working tree or weakening the immutable Layer 0.5 Micro-Supervisor boundary:
 //! 1. Snapshots `source_dir` into an isolated scratch directory.
 //! 2. Enforces a fail-closed Immutable Boundary Guard (`validate_editable_path`)
-//!    rejecting edits to `src/bin/kervex-supervisor.rs`, `src/twin.rs`,
-//!    `Cargo.toml`, `Cargo.lock`, `build.rs`, `slots/**`, `crates/**`, and
-//!    path traversals.
+//!    protecting itself, supervisor/state/hash/PAL/module/path implementation,
+//!    manifests, contracts, and path traversals. It is not a same-UID sandbox.
 //! 3. Parses structured `KERVEX_CORE_PATCH` search-and-replace hunks from the
 //!    active `AgentBackend` (preferring `proposed_summary` over `raw_output`).
 //! 4. Runs `cargo test --offline`, `cargo clippy --offline -- -D warnings`, and
 //!    `cargo build` inside the scratch snapshot, feeding compiler/test errors
-//!    back to the agent across turns with session preservation.
+//!    back to the agent across turns with session preservation. Cargo uses a private
+//!    throwaway runtime HOME/env; native tests still have same-UID filesystem access.
 //! 5. Stages the verified binary into the standby Twin Core slot via
 //!    `TwinSupervisor::stage_candidate` (running `<candidate> self-test` +
 //!    optional `ssh-keygen` attestation).
 
 use crate::agent::{AgentBackend, AgentError, SynthesisRequest, SynthesisResponse};
+use crate::journal::PrivateDir;
 use crate::ledger::{compute_source_fingerprint, LedgerError, LedgerStore, NewEvolutionRecord};
 use crate::pal::fs::atomic_write;
 use crate::pal::proc::{proc_run, ProcSpec};
@@ -41,6 +42,10 @@ static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(1);
 const FORBIDDEN_EXACT_PATHS: &[&str] = &[
     "src/bin/kervex-supervisor.rs",
     "src/twin.rs",
+    "src/evolve.rs",
+    "src/journal.rs",
+    "src/lib.rs",
+    "src/paths.rs",
     "Cargo.toml",
     "Cargo.lock",
     "build.rs",
@@ -48,8 +53,54 @@ const FORBIDDEN_EXACT_PATHS: &[&str] = &[
     ".gitignore",
 ];
 
+#[cfg(test)]
+mod environment_tests {
+    use super::*;
+
+    #[test]
+    fn candidate_cargo_uses_throwaway_runtime_home() {
+        let scratch = std::env::temp_dir().join(format!("cargo-env-{}", std::process::id()));
+        std::fs::create_dir_all(scratch.join("src")).unwrap();
+        std::fs::write(
+            scratch.join("Cargo.toml"),
+            "[package]\nname=\"env-probe\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[workspace]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            scratch.join("src/lib.rs"),
+            r#"
+#[test]
+fn isolated_home() {
+    let cwd = std::env::current_dir().unwrap();
+    for name in ["HOME", "KERVEX_HOME", "KERVEX_TWIN_STATE", "TMPDIR"] {
+        let path = std::path::PathBuf::from(std::env::var(name).unwrap());
+        assert!(path.starts_with(&cwd), "{name} must stay in scratch: {}", path.display());
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("probe"), name).unwrap();
+    }
+    assert!(std::env::var("KERVEX_TWIN_TOKEN").is_err());
+    assert!(std::env::var("KERVEX_TWIN_READY_FILE").is_err());
+    std::fs::write(cwd.join("environment-checked"), "ok").unwrap();
+}
+"#,
+        )
+        .unwrap();
+        let result = run_cargo(&scratch, &["test", "--offline"], 60_000, None);
+        assert!(result.is_ok(), "{result:?}");
+        assert!(scratch.join("environment-checked").exists());
+        assert!(!std::fs::read_dir(&scratch).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".verify-home-")));
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+}
+
 /// Forbidden top-level directories (contracts, companion crates, Git metadata).
-const FORBIDDEN_PREFIXES: &[&str] = &[".git/", "slots/", "crates/", "docs/", ".github/"];
+const FORBIDDEN_PREFIXES: &[&str] = &[
+    ".git/", "slots/", "crates/", "docs/", ".github/", "src/pal/",
+];
 
 /// Errors returned by [`CoreEvolver`], [`validate_editable_path`], or [`parse_core_patch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -970,23 +1021,41 @@ pub(crate) fn run_cargo(
     timeout_ms: u64,
     developer_dir: Option<&Path>,
 ) -> Result<(), String> {
+    let scratch_dir = std::fs::canonicalize(scratch_dir).map_err(|e| e.to_string())?;
+    let home = PrivateDir::new(&scratch_dir, "verify-home").map_err(|e| e.to_string())?;
+    let original_home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut tool_homes = Vec::new();
+    for (key, default) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
+        if let Some(path) = std::env::var_os(key)
+            .map(PathBuf::from)
+            .or_else(|| original_home.as_ref().map(|h| h.join(default)))
+        {
+            tool_homes.push((key, path));
+        }
+    }
     let mut spec = ProcSpec::new("cargo")
         .args(args.iter().copied())
-        .working_dir(scratch_dir)
-        .env_allowlist([
-            "PATH",
-            "HOME",
-            "USER",
-            "TMPDIR",
-            "RUSTUP_HOME",
-            "CARGO_HOME",
-            "DEVELOPER_DIR",
-            "SDKROOT",
+        .working_dir(&scratch_dir)
+        .env_allowlist(["PATH", "USER", "DEVELOPER_DIR", "SDKROOT"])
+        .env("HOME", home.0.to_string_lossy())
+        .env("KERVEX_HOME", home.0.join("kervex").to_string_lossy())
+        .env(
+            "KERVEX_TWIN_STATE",
+            home.0.join("kervex/twin").to_string_lossy(),
+        )
+        .env("TMPDIR", home.0.to_string_lossy())
+        .env(
             "CARGO_TARGET_DIR",
-        ])
+            scratch_dir.join("target").to_string_lossy(),
+        )
+        .env("CARGO_NET_OFFLINE", "true")
         .timeout_ms(timeout_ms)
         .max_stdout_bytes(2 * 1024 * 1024)
         .max_stderr_bytes(2 * 1024 * 1024);
+
+    for (key, path) in tool_homes {
+        spec = spec.env(key, path.to_string_lossy());
+    }
 
     if let Some(dev_dir) = developer_dir {
         spec = spec.env("DEVELOPER_DIR", dev_dir.to_string_lossy().into_owned());
@@ -1065,7 +1134,10 @@ fn build_evolve_prompt(
     }
     out.push_str("\n\n[Immutable Boundary Rules]\n");
     out.push_str("- You may ONLY edit existing `.rs` files under `src/` or `tests/`.\n");
-    out.push_str("- NEVER edit `src/bin/kervex-supervisor.rs`, `src/twin.rs`, `Cargo.toml`, `Cargo.lock`, `build.rs`, `slots/**`, or `crates/**`.\n");
+    out.push_str(&format!(
+        "- NEVER edit protected files: {}; protected directories: {}.\n",
+        FORBIDDEN_EXACT_PATHS.join(", "), FORBIDDEN_PREFIXES.join(", ")
+    ));
     out.push_str("- Keep zero external crate dependencies (`std` only) and zero `clippy -D warnings` issues.\n\n");
     out.push_str("[Execution Guidance]\n");
     out.push_str("- Your working directory (`cwd`) is the isolated scratch copy of the repository.\n");

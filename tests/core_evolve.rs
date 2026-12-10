@@ -195,6 +195,12 @@ mod tests {
 #[test]
 fn test_1_immutable_boundary_guard_and_patch_parser() {
     let forbidden = [
+        "src/evolve.rs",
+        "src/journal.rs",
+        "src/pal/mod.rs",
+        "src/pal/posix_common.rs",
+        "src/lib.rs",
+        "src/paths.rs",
         "src/bin/kervex-supervisor.rs",
         "src/twin.rs",
         "Cargo.toml",

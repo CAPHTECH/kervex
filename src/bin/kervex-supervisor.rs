@@ -1,7 +1,9 @@
 //! Immutable Micro-Supervisor CLI for the Kervex Verified Self-Growing App Seed
 //! (Twin Core A/B Handoff).
 //!
-//! Deliberately minimal, zero-LLM-dependency binary owning ONLY Twin Core A/B state,
+//! Separate executable linking the kervex library and sharing Twin Core A/B state
+//! operations with cooperating Core writers. Host permissions must protect this binary.
+//! Coordinates
 //! preflight gating (`self-test` + optional `ssh-keygen -Y verify`), pre-exec TOCTOU
 //! SHA-256 verification, boot readiness watchdogs, atomic promotion, and deterministic
 //! rollback to the last-known-good Core slot.
@@ -546,7 +548,7 @@ fn cmd_rollback(args: &[String]) -> Result<u8, String> {
     let mut sup = TwinSupervisor::open(&state_dir).map_err(|e| e.to_string())?;
     let rec = sup.manual_rollback().map_err(|e| e.to_string())?;
 
-    println!("Twin Core rolled back:");
+    println!("Twin Core rollback: {}", sup.status().last_event);
     println!("  active:     slot {} (gen {})", rec.slot, rec.generation);
     println!("  binary:     {}", rec.binary_path.display());
     println!("  sha256:     {}", rec.sha256);
