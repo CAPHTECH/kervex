@@ -328,6 +328,7 @@ fn cmd_qualify(args: &[String]) -> ExitCode {
     }
 
     let gate = make_cli_gate(mukoz_bin.as_deref());
+    signal_twin_ready_if_supervised();
     match gate.ensure_qualified(&isa, &store) {
         Ok(rep) => {
             println!(
@@ -464,6 +465,7 @@ fn cmd_gate_check(args: &[String]) -> ExitCode {
     }
 
     let gate = make_cli_gate(mukoz_bin.as_deref());
+    signal_twin_ready_if_supervised();
     if fail_fast {
         match gate.diagnose_fast(&req) {
             Ok(report) => {
@@ -670,6 +672,7 @@ fn run_promote(
     }
 
     let gate = make_cli_gate(mukoz_bin);
+    signal_twin_ready_if_supervised();
     match core.verify_and_promote_slot(slot_id, &gate, &req) {
         Ok(promo) => {
             assert_eq!(promo.report.admission, Admission::AcceptWithinScope);
@@ -911,6 +914,7 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
     }
 
     let gate = make_cli_gate(mukoz_bin.as_deref());
+    signal_twin_ready_if_supervised();
     let code = if module_name.is_some() {
         match SelfRewritingLoop::run_module(core.agent(), &gate, &cfg) {
             Ok(outcome) => {
@@ -1149,6 +1153,7 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
     let paths = KervexPaths::from_home(resolve_home(home_opt.as_deref()));
     let slots_dir = resolve_slots_dir(slots_opt.as_deref(), &paths.home);
     let source_dir = detect_source_dir(source_opt.as_deref());
+    signal_twin_ready_if_supervised();
     let user_slot_count = SlotCatalog::discover(&paths.user_slots_dir, target.pal_id)
         .map(|c| c.len())
         .unwrap_or(0);
@@ -1703,6 +1708,7 @@ fn cmd_audit(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
+    signal_twin_ready_if_supervised();
     let mut report = match audit_journal(&journal_dir, twin_state.as_deref()) {
         Ok(r) => r,
         Err(err) => {
@@ -1867,6 +1873,7 @@ fn cmd_export_bundle(args: &[String]) -> ExitCode {
         out_dir,
     };
 
+    signal_twin_ready_if_supervised();
     match export_slot_bundle(&req) {
         Ok(manifest) => {
             println!(
@@ -1917,6 +1924,7 @@ fn cmd_verify_bundle(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
+    signal_twin_ready_if_supervised();
     match verify_slot_bundle(&bundle_dir) {
         Ok(report) => {
             println!(
@@ -2028,6 +2036,7 @@ fn cmd_import_bundle(args: &[String]) -> ExitCode {
         verify_gate,
     };
 
+    signal_twin_ready_if_supervised();
     match import_slot_bundle(&req) {
         Ok(report) => {
             println!("[OK] Imported slot bundle '{}'", report.slot_id);
@@ -2184,6 +2193,7 @@ fn cmd_run_linked(args: &[String]) -> ExitCode {
         }
     };
 
+    signal_twin_ready_if_supervised();
     match assembly.call_u64_1(&entry, arg_u64, timeout_ms) {
         Ok(result) => {
             println!("Link Manifest:  {}", link_path.display());
@@ -2349,6 +2359,7 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
         cfg = cfg.ledger_dir(ldir);
     }
 
+    signal_twin_ready_if_supervised();
     match CoreEvolver::evolve(backend.as_ref(), &cfg) {
         Ok(outcome) => {
             println!(
@@ -2545,6 +2556,7 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
         None
     };
 
+    signal_twin_ready_if_supervised();
     match CoreUpgrader::upgrade(backend_box.as_deref(), &cfg) {
         Ok(outcome) => {
             println!("Kervex Upgrade Result");
@@ -2631,36 +2643,39 @@ fn cmd_evolutions(args: &[String]) -> ExitCode {
 
     let action = positional.first().map(String::as_str).unwrap_or("list");
     match action {
-        "list" => match (store.load_ledger(), store.list_entries()) {
-            (Ok(ledger), Ok(entries)) => {
-                println!("Kervex Core Evolution Ledger ({})", store.root().display());
-                if !ledger.base_kervex_version.is_empty() {
-                    println!(
-                        "  Baseline: v{} ({}..)",
-                        ledger.base_kervex_version,
-                        &ledger.base_source_fingerprint
-                            [..12.min(ledger.base_source_fingerprint.len())]
-                    );
-                }
-                if entries.is_empty() {
-                    println!("  (no recorded Core evolutions)");
-                } else {
-                    for e in entries {
+        "list" => {
+            signal_twin_ready_if_supervised();
+            match (store.load_ledger(), store.list_entries()) {
+                (Ok(ledger), Ok(entries)) => {
+                    println!("Kervex Core Evolution Ledger ({})", store.root().display());
+                    if !ledger.base_kervex_version.is_empty() {
                         println!(
-                            "  - {} [{}] edits={} rebased={} | {}",
-                            e.id,
-                            e.status,
-                            e.edits.len(),
-                            e.rebased_history.len(),
-                            e.goal
+                            "  Baseline: v{} ({}..)",
+                            ledger.base_kervex_version,
+                            &ledger.base_source_fingerprint
+                                [..12.min(ledger.base_source_fingerprint.len())]
                         );
                     }
+                    if entries.is_empty() {
+                        println!("  (no recorded Core evolutions)");
+                    } else {
+                        for e in entries {
+                            println!(
+                                "  - {} [{}] edits={} rebased={} | {}",
+                                e.id,
+                                e.status,
+                                e.edits.len(),
+                                e.rebased_history.len(),
+                                e.goal
+                            );
+                        }
+                    }
+                    ExitCode::SUCCESS
                 }
-                ExitCode::SUCCESS
-            }
-            (Err(err), _) | (_, Err(err)) => {
-                eprintln!("[FAIL] could not read evolution ledger: {err}");
-                ExitCode::FAILURE
+                (Err(err), _) | (_, Err(err)) => {
+                    eprintln!("[FAIL] could not read evolution ledger: {err}");
+                    ExitCode::FAILURE
+                }
             }
         },
         "show" => {
@@ -2668,6 +2683,7 @@ fn cmd_evolutions(args: &[String]) -> ExitCode {
                 eprintln!("Error: `evolutions show <id>` requires an entry ID");
                 return ExitCode::from(2);
             };
+            signal_twin_ready_if_supervised();
             match store.load_entry(id) {
                 Ok(e) => {
                     println!("Evolution {}", e.id);
@@ -2710,6 +2726,7 @@ fn cmd_evolutions(args: &[String]) -> ExitCode {
             } else {
                 EvolutionStatus::Active
             };
+            signal_twin_ready_if_supervised();
             match store.set_status(id, new_status) {
                 Ok(e) => {
                     println!("[OK] Evolution {} is now {}", e.id, e.status);
@@ -2800,6 +2817,7 @@ fn cmd_slots(args: &[String]) -> ExitCode {
         }
     };
 
+    signal_twin_ready_if_supervised();
     println!("Kervex Layered Peripheral Slots ({})", target.pal_id);
     println!(
         "  Seed Layer: {}",
@@ -3035,6 +3053,7 @@ fn run_self_test(state_dir: &Path, pal_id: &str) -> Result<(), String> {
     let core = TrustedCore::new(state_dir).map_err(|e| e.to_string())?;
     let slot_id = "slot.selftest";
     core.register_slot(slot_id).map_err(|e| e.to_string())?;
+    signal_twin_ready_if_supervised();
 
     let mut ctx = HostCtx::empty();
     let input = b"kervex";

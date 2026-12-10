@@ -16,9 +16,10 @@
 //! - Host permissions must protect the installed supervisor; this is not a same-UID sandbox.
 
 use crate::journal::{
-    is_valid_sha256_hex, now_unix_ms, random_hex, sha256_hex, FileLock, PrivateDir, NOFOLLOW,
+    append_sync_file, is_valid_sha256_hex, now_unix_ms, open_append, open_regular, random_hex,
+    sha256_hex, FileLock, PrivateDir, NONBLOCK,
 };
-use crate::pal::fs::{append_sync, atomic_write};
+use crate::pal::fs::atomic_write;
 use crate::pal::proc::{proc_run, ProcSpec};
 use crate::pal::PalError;
 use std::collections::BTreeMap;
@@ -591,7 +592,10 @@ impl fmt::Display for TwinError {
                 "TOCTOU SHA-256 mismatch on Core Slot {slot}: expected={expected}, actual={actual}"
             ),
             TwinError::NoStandbySlot => {
-                write!(f, "no previously committed standby Core slot available for rollback")
+                write!(
+                    f,
+                    "no previously committed standby Core slot available for rollback"
+                )
             }
             TwinError::FallbackFailed(msg) => {
                 write!(f, "fallback launch of active Core slot failed: {msg}")
@@ -932,7 +936,7 @@ impl TwinSupervisor {
         interactive: bool,
     ) -> Result<SuperviseOutcome, TwinError> {
         let _lease = self.execution_lease()?;
-        self.supervise_launch_inner(args, boot_timeout_ms, interactive)
+        self.supervise_launch_inner(args, boot_timeout_ms, interactive, None)
     }
 
     fn execution_lease(&self) -> Result<FileLock, TwinError> {
@@ -945,11 +949,11 @@ impl TwinSupervisor {
         })
     }
 
-    fn commit_ready(&mut self, record: &CoreSlotRecord) -> Result<(), TwinError> {
+    fn commit_ready(&mut self, record: &CoreSlotRecord) -> Result<Option<TwinError>, TwinError> {
         let _lock = FileLock::acquire(&self.state_dir.join("state.lock"), true)?;
         self.reload_state()?;
         if self.state.pending_slot != Some(record.slot) {
-            return Ok(());
+            return Ok(None);
         }
         if self.state.slot_record(record.slot) != Some(record) {
             return Err(TwinError::StateCorrupt(
@@ -968,12 +972,14 @@ impl TwinSupervisor {
             record.slot, record.generation
         );
         self.save_state()?;
-        self.append_journal(&TwinJournalEvent::BootCommitted {
-            slot: record.slot,
-            generation: record.generation,
-            previous_slot,
-            sha256: record.sha256.clone(),
-        })
+        Ok(self
+            .append_journal(&TwinJournalEvent::BootCommitted {
+                slot: record.slot,
+                generation: record.generation,
+                previous_slot,
+                sha256: record.sha256.clone(),
+            })
+            .err())
     }
 
     fn supervise_launch_inner(
@@ -981,9 +987,15 @@ impl TwinSupervisor {
         args: &[String],
         boot_timeout_ms: u64,
         interactive: bool,
+        restart: Option<CoreSlotRecord>,
     ) -> Result<SuperviseOutcome, TwinError> {
         self.reload_state()?;
-        if let Some(pending) = self.state.pending_slot {
+        let pending = if restart.is_none() {
+            self.state.pending_slot
+        } else {
+            None
+        };
+        if let Some(pending) = pending {
             let pending_rec = self.state.slot_record(pending).cloned().ok_or_else(|| {
                 TwinError::StateCorrupt(format!("pending_slot {pending} missing record"))
             })?;
@@ -1030,20 +1042,24 @@ impl TwinSupervisor {
                         interactive,
                     )
                 }
-                Err(err @ TwinError::StateCorrupt(_)) => Err(err),
-                Err(reason) => self.rollback_and_launch_active(
-                    pending,
-                    &reason.to_string(),
-                    args,
-                    boot_timeout_ms,
-                    interactive,
-                ),
+                Err(reason @ (TwinError::DigestMismatch { .. } | TwinError::FallbackFailed(_))) => {
+                    self.rollback_and_launch_active(
+                        pending,
+                        &reason.to_string(),
+                        args,
+                        boot_timeout_ms,
+                        interactive,
+                    )
+                }
+                Err(err) => Err(err),
             }
         } else {
             let active = self.state.active_slot;
-            let active_rec = self.state.active_record().cloned().ok_or_else(|| {
-                TwinError::StateCorrupt(format!("active_slot {active} missing record"))
-            })?;
+            let active_rec = restart
+                .or_else(|| self.state.active_record().cloned())
+                .ok_or_else(|| {
+                    TwinError::StateCorrupt(format!("active_slot {active} missing record"))
+                })?;
 
             self.append_journal(&TwinJournalEvent::BootStarted {
                 slot: active,
@@ -1087,13 +1103,23 @@ impl TwinSupervisor {
         let mut handoffs = 0usize;
         let mut restarts = 0usize;
         let mut crashed_slots = [false; 2];
+        let mut restart = None;
 
         loop {
-            match self.supervise_launch_inner(args, opts.boot_timeout_ms, opts.interactive) {
+            match self.supervise_launch_inner(
+                args,
+                opts.boot_timeout_ms,
+                opts.interactive,
+                restart.take(),
+            ) {
                 Ok(outcome) => {
                     let (exit_code, ran_slot) = match &outcome {
-                        SuperviseOutcome::ActiveRan { exit_code, slot, .. }
-                        | SuperviseOutcome::Promoted { exit_code, slot, .. } => (*exit_code, *slot),
+                        SuperviseOutcome::ActiveRan {
+                            exit_code, slot, ..
+                        }
+                        | SuperviseOutcome::Promoted {
+                            exit_code, slot, ..
+                        } => (*exit_code, *slot),
                         SuperviseOutcome::RolledBackToActive {
                             fallback_exit_code,
                             active_slot,
@@ -1119,35 +1145,40 @@ impl TwinSupervisor {
 
                     if is_crash(exit_code) && opts.auto_recover && restarts < opts.max_restarts {
                         restarts += 1;
-                        self.recover_after_runtime_crash(exit_code, restarts, &mut crashed_slots)?;
+                        restart = Some(self.recover_after_runtime_crash(
+                            exit_code,
+                            restarts,
+                            &mut crashed_slots,
+                            None,
+                        )?);
                         continue;
                     }
 
                     return Ok(outcome);
                 }
                 Err(TwinError::FallbackFailed(reason))
-                    if opts.auto_recover
-                        && restarts < opts.max_restarts
-                        && self.state.pending_slot.is_none() =>
+                    if opts.auto_recover && restarts < opts.max_restarts =>
                 {
                     let _ = reason;
                     restarts += 1;
-                    self.recover_after_runtime_crash(-1, restarts, &mut crashed_slots)?;
+                    restart = Some(self.recover_after_runtime_crash(
+                        -1,
+                        restarts,
+                        &mut crashed_slots,
+                        None,
+                    )?);
                     continue;
                 }
                 Err(err @ TwinError::DigestMismatch { .. })
-                    if opts.auto_recover
-                        && restarts < opts.max_restarts
-                        && self.state.pending_slot.is_none() =>
+                    if opts.auto_recover && restarts < opts.max_restarts =>
                 {
-                    let standby = self.state.standby_slot();
-                    if !self.state.slot_record(standby).is_some_and(|rec| {
-                        rec.committed_at_unix_ms.is_some() && verify_slot_sha256_strict(rec).is_ok()
-                    }) {
-                        return Err(err);
-                    }
                     restarts += 1;
-                    self.recover_after_runtime_crash(-1, restarts, &mut crashed_slots)?;
+                    restart = Some(self.recover_after_runtime_crash(
+                        -1,
+                        restarts,
+                        &mut crashed_slots,
+                        Some(err),
+                    )?);
                 }
                 Err(err) => return Err(err),
             }
@@ -1159,7 +1190,8 @@ impl TwinSupervisor {
         exit_code: i32,
         restart_count: usize,
         crashed_slots: &mut [bool; 2],
-    ) -> Result<(), TwinError> {
+        integrity_failure: Option<TwinError>,
+    ) -> Result<CoreSlotRecord, TwinError> {
         let _lock = FileLock::acquire(&self.state_dir.join("state.lock"), true)?;
         self.reload_state()?;
         let active = self.state.active_slot;
@@ -1180,7 +1212,7 @@ impl TwinSupervisor {
         };
 
         let ts = now_unix_ms();
-        if let Some(standby_rec) = standby_candidate {
+        let target = if let Some(standby_rec) = standby_candidate {
             self.state.active_slot = standby;
             self.state.pending_slot = None;
             self.state.total_rollbacks = self.state.total_rollbacks.saturating_add(1);
@@ -1196,7 +1228,11 @@ impl TwinSupervisor {
                 restart_count,
                 timestamp_unix_ms: ts,
             })?;
+            standby_rec
         } else {
+            if let Some(err) = integrity_failure {
+                return Err(err);
+            }
             self.state.last_event = format!(
                 "RuntimeCrashRestarted Slot {active} (exit={exit_code}, restart={restart_count})"
             );
@@ -1207,9 +1243,13 @@ impl TwinSupervisor {
                 restart_count,
                 timestamp_unix_ms: ts,
             })?;
-        }
+            self.state
+                .active_record()
+                .cloned()
+                .ok_or_else(|| TwinError::StateCorrupt("active record missing".into()))?
+        };
 
-        Ok(())
+        Ok(target)
     }
 
     /// Launch under supervision and automatically follow A/B handoffs when a running
@@ -1354,10 +1394,29 @@ impl TwinSupervisor {
         boot_timeout_ms: u64,
         interactive: bool,
     ) -> Result<MonitoredOutput, TwinError> {
+        self.run_monitored_child_at_spawn(record, args, boot_timeout_ms, interactive, |_| {})
+    }
+
+    fn run_monitored_child_at_spawn(
+        &mut self,
+        record: &CoreSlotRecord,
+        args: &[String],
+        boot_timeout_ms: u64,
+        interactive: bool,
+        before_spawn: impl FnOnce(&Path),
+    ) -> Result<MonitoredOutput, TwinError> {
         let boot_dir = PrivateDir::new(&self.state_dir, "boot")?;
         let token = random_hex()?;
         let ready_file = boot_dir.0.join("ready");
-        let executable = prepare_executable(record, &boot_dir.0)?;
+        let bytes = verified_slot_bytes(record).map_err(|err| {
+            if self.state.pending_slot == Some(record.slot) && matches!(err, TwinError::Io(_)) {
+                TwinError::FallbackFailed(format!("pending binary unavailable: {err}"))
+            } else {
+                err
+            }
+        })?;
+        let executable = prepare_executable(&bytes, &boot_dir.0)?;
+        before_spawn(&executable);
 
         let mut cmd = Command::new(&executable);
         cmd.args(args)
@@ -1378,42 +1437,41 @@ impl TwinSupervisor {
         }
 
         let mut child = cmd.spawn().map_err(|e| {
-            TwinError::Io(format!(
+            TwinError::FallbackFailed(format!(
                 "failed to spawn {}: {e}",
                 record.binary_path.display()
             ))
         })?;
 
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-        let stdout_handle = thread::spawn(move || {
-            stdout_pipe
-                .map(|p| read_capped(p, MAX_CAPTURE_BYTES))
-                .unwrap_or_default()
-        });
-        let stderr_handle = thread::spawn(move || {
-            stderr_pipe
-                .map(|p| read_capped(p, MAX_CAPTURE_BYTES))
-                .unwrap_or_default()
-        });
+        let mut capture = match ChildCapture::new(&mut child) {
+            Ok(capture) => capture,
+            Err(err) => {
+                stop_child(&mut child);
+                return Err(err.into());
+            }
+        };
 
         let timeout_ms = boot_timeout_ms.max(1);
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let mut ready_ok = false;
         let mut exit_status = None;
-        let mut failure_reason: Option<String> = None;
+        let mut failure: Option<TwinError> = None;
 
         // Phase 1: Wait for valid readiness token within `boot_timeout_ms` (or early exit).
         loop {
+            if let Err(err) = capture.drain() {
+                failure = Some(err.into());
+                break;
+            }
             if let Some(content) = read_ready_file(&ready_file) {
                 if content == token {
                     ready_ok = true;
                     break;
                 } else if !content.is_empty() {
-                    failure_reason = Some(format!(
+                    failure = Some(TwinError::FallbackFailed(format!(
                         "invalid readiness token written by Slot {} (expected '{token}', got '{content}')",
                         record.slot
-                    ));
+                    )));
                     break;
                 }
             }
@@ -1425,10 +1483,10 @@ impl TwinSupervisor {
                         if content == token {
                             ready_ok = true;
                         } else if !content.is_empty() {
-                            failure_reason = Some(format!(
+                            failure = Some(TwinError::FallbackFailed(format!(
                                 "invalid readiness token written by Slot {}",
                                 record.slot
-                            ));
+                            )));
                         }
                     }
                     exit_status = Some(status);
@@ -1436,60 +1494,76 @@ impl TwinSupervisor {
                 }
                 Ok(None) => {
                     if Instant::now() >= deadline {
-                        failure_reason = Some(format!(
+                        failure = Some(TwinError::FallbackFailed(format!(
                             "boot readiness watchdog timed out after {timeout_ms} ms on Slot {}",
                             record.slot
-                        ));
+                        )));
                         break;
                     }
                     thread::sleep(Duration::from_millis(5));
                 }
                 Err(err) => {
-                    failure_reason = Some(format!("wait error on Slot {}: {err}", record.slot));
+                    failure = Some(TwinError::Io(format!(
+                        "wait error on Slot {}: {err}",
+                        record.slot
+                    )));
                     break;
                 }
             }
         }
 
-        if let Some(reason) = failure_reason {
-            let _ = child.kill();
-            let _ = child.wait();
-            drop(stdout_handle);
-            drop(stderr_handle);
-            let _ = std::fs::remove_file(&ready_file);
-            return Err(TwinError::FallbackFailed(reason));
+        if let Some(err) = failure {
+            stop_child(&mut child);
+            return Err(err);
         }
 
+        let mut committed_log_error = None;
         if ready_ok {
-            if let Err(err) = self.commit_ready(record) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(err);
+            match self.commit_ready(record) {
+                Ok(log_error) => committed_log_error = log_error,
+                Err(err) => {
+                    stop_child(&mut child);
+                    return Err(err);
+                }
             }
         }
 
         // Phase 2: Readiness verified; wait for process exit.
         let final_status = match exit_status {
             Some(st) => st,
-            None => child.wait().map_err(|e| {
-                TwinError::Io(format!("failed waiting on Core Slot {}: {e}", record.slot))
-            })?,
+            None => loop {
+                if let Err(err) = capture.drain() {
+                    stop_child(&mut child);
+                    return Err(err.into());
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) => thread::sleep(Duration::from_millis(5)),
+                    Err(err) => {
+                        stop_child(&mut child);
+                        return Err(err.into());
+                    }
+                }
+            },
         };
 
         let _ = std::fs::remove_file(&ready_file);
-        let stdout_bytes = stdout_handle.join().unwrap_or_default();
-        let stderr_bytes = stderr_handle.join().unwrap_or_default();
+        capture.drain()?;
+        if let Some(err) = committed_log_error {
+            return Err(err);
+        }
         if !ready_ok && final_status.success() {
             return Err(TwinError::FallbackFailed(format!(
-                "Core Slot {} exited without boot readiness", record.slot
+                "Core Slot {} exited without boot readiness",
+                record.slot
             )));
         }
 
         Ok(MonitoredOutput {
             ready: ready_ok,
             exit_code: final_status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+            stdout: String::from_utf8_lossy(&capture.stdout_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&capture.stderr_bytes).into_owned(),
         })
     }
 
@@ -1502,7 +1576,9 @@ impl TwinSupervisor {
     fn append_journal(&self, event: &TwinJournalEvent) -> Result<(), TwinError> {
         let mut line = event.to_json_line(now_unix_ms());
         line.push('\n');
-        append_sync(&self.state_dir.join(JOURNAL_FILENAME), line.as_bytes())?;
+        let path = self.state_dir.join(JOURNAL_FILENAME);
+        let mut file = open_append(&path)?;
+        append_sync_file(&mut file, &path, line.as_bytes())?;
         Ok(())
     }
 }
@@ -1526,27 +1602,82 @@ fn is_crash(exit_code: i32) -> bool {
 }
 
 fn read_ready_file(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_string())
+    let file = open_regular(path, false, false).ok()?;
+    let mut content = String::new();
+    file.take(129).read_to_string(&mut content).ok()?;
+    if content.len() > 128 {
+        return Some("oversized readiness payload".into());
+    }
+    Some(content.trim().to_string())
 }
 
-fn read_capped<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
-    let mut buf = Vec::new();
+fn stop_child(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+struct ChildCapture {
+    stdout: Option<std::process::ChildStdout>,
+    stderr: Option<std::process::ChildStderr>,
+    stdout_bytes: Vec<u8>,
+    stderr_bytes: Vec<u8>,
+}
+
+impl ChildCapture {
+    fn new(child: &mut std::process::Child) -> std::io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        let capture = Self {
+            stdout: child.stdout.take(),
+            stderr: child.stderr.take(),
+            stdout_bytes: Vec::new(),
+            stderr_bytes: Vec::new(),
+        };
+        for fd in [
+            capture.stdout.as_ref().map(AsRawFd::as_raw_fd),
+            capture.stderr.as_ref().map(AsRawFd::as_raw_fd),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            extern "C" {
+                fn fcntl(fd: i32, command: i32, ...) -> i32;
+            }
+            // F_GETFL/F_SETFL operate on these still-owned pipe descriptors.
+            let flags = unsafe { fcntl(fd, 3) };
+            if flags < 0 || unsafe { fcntl(fd, 4, flags | NONBLOCK) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(capture)
+    }
+
+    fn drain(&mut self) -> std::io::Result<()> {
+        drain_pipe(self.stdout.as_mut(), &mut self.stdout_bytes)?;
+        drain_pipe(self.stderr.as_mut(), &mut self.stderr_bytes)
+    }
+}
+
+fn drain_pipe<R: Read>(reader: Option<&mut R>, buf: &mut Vec<u8>) -> std::io::Result<()> {
+    let Some(reader) = reader else {
+        return Ok(());
+    };
     let mut chunk = [0u8; 4096];
-    loop {
+    // Bound each drain even if a descendant continuously writes after its parent exits.
+    for _ in 0..(MAX_CAPTURE_BYTES / chunk.len()) {
         match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                let rem = limit.saturating_sub(buf.len());
+                let rem = MAX_CAPTURE_BYTES.saturating_sub(buf.len());
                 if rem > 0 {
                     buf.extend_from_slice(&chunk[..n.min(rem)]);
                 }
             }
-            Err(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
         }
     }
-    buf
+    Ok(())
 }
 
 fn install_executable_binary(src: &Path, dest: &Path) -> Result<String, TwinError> {
@@ -1587,33 +1718,27 @@ fn verified_slot_bytes(record: &CoreSlotRecord) -> Result<Vec<u8>, TwinError> {
 }
 
 fn read_slot_bytes(record: &CoreSlotRecord) -> Result<Vec<u8>, TwinError> {
-    use std::os::unix::fs::OpenOptionsExt;
     let mut bytes = Vec::new();
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(NOFOLLOW)
-        .open(&record.binary_path)
-        .map_err(|e| {
-            TwinError::Io(format!(
-                "failed to read Core Slot {} binary {}: {e}",
-                record.slot,
-                record.binary_path.display()
-            ))
-        })?;
+    let mut file = open_regular(&record.binary_path, false, false).map_err(|e| {
+        TwinError::Io(format!(
+            "failed to read Core Slot {} binary {}: {e}",
+            record.slot,
+            record.binary_path.display()
+        ))
+    })?;
     file.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
-fn prepare_executable(record: &CoreSlotRecord, boot_dir: &Path) -> Result<PathBuf, TwinError> {
+fn prepare_executable(bytes: &[u8], boot_dir: &Path) -> Result<PathBuf, TwinError> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let bytes = verified_slot_bytes(record)?;
     let path = boot_dir.join("core");
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o500)
         .open(&path)?;
-    file.write_all(&bytes)?;
+    file.write_all(bytes)?;
     file.set_permissions(std::fs::Permissions::from_mode(0o500))?;
     file.sync_all()?;
     Ok(path)
@@ -1748,7 +1873,16 @@ fn load_twin_state(state_dir: &Path) -> Result<TwinCoreState, TwinError> {
         return Err(TwinError::NotInitialized(state_dir.to_path_buf()));
     }
     let mut state = parse_twin_state(&std::fs::read_to_string(path)?)?;
-    if state.active_record().is_none() || state.pending_slot == Some(state.active_slot) {
+    if state
+        .active_record()
+        .is_none_or(|r| r.committed_at_unix_ms.is_none())
+        || state.pending_slot == Some(state.active_slot)
+        || state.pending_slot.is_some_and(|slot| {
+            state
+                .slot_record(slot)
+                .is_some_and(|r| r.committed_at_unix_ms.is_some())
+        })
+    {
         return Err(TwinError::StateCorrupt(
             "invalid active/pending slot relationship".into(),
         ));
@@ -2065,8 +2199,8 @@ impl<'a> JsonParser<'a> {
                 }
                 c if c < 0x20 => return Err("unescaped control".to_string()),
                 _ => {
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                        .map_err(|_| "invalid utf8")?;
+                    let rest =
+                        std::str::from_utf8(&self.bytes[self.pos..]).map_err(|_| "invalid utf8")?;
                     let ch = rest.chars().next().ok_or("eof")?;
                     out.push(ch);
                     self.pos += ch.len_utf8();
@@ -2086,24 +2220,92 @@ mod tests {
     static HANDOFF_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
     #[test]
+    fn integrity_recovery_selects_once_from_locked_current_state() {
+        let dir = temp_dir("integrity-selection");
+        let source = dir.join("source");
+        write_exec(
+            &source,
+            "#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\nexit 0\n",
+        );
+        let mut sup = TwinSupervisor::init(dir.join("state"), &source, "initial").unwrap();
+        sup.stage_candidate(
+            &source,
+            "B",
+            &PreflightPolicy::default().run_self_test(false),
+        )
+        .unwrap();
+        sup.supervise_launch(&[], 1000).unwrap();
+        let b = sup.state.active_record().unwrap().clone();
+        std::fs::remove_file(&b.binary_path).unwrap();
+        write_exec(&b.binary_path, "#!/bin/sh\nexit 2\n");
+        let failure = verify_slot_sha256_strict(&b).unwrap_err();
+        assert!(verify_slot_sha256_strict(sup.state.slot_record(CoreSlot::A).unwrap()).is_ok());
+        let mut stager = TwinSupervisor::open(&sup.state_dir).unwrap();
+        stager
+            .stage_candidate(
+                &source,
+                "uncommitted A",
+                &PreflightPolicy::default().run_self_test(false),
+            )
+            .unwrap();
+        let before = std::fs::read(sup.state_dir.join(STATE_FILENAME)).unwrap();
+        let out = sup.recover_after_runtime_crash(-1, 1, &mut [false; 2], Some(failure.clone()));
+        assert_eq!(out.unwrap_err(), failure);
+        assert_eq!(
+            std::fs::read(sup.state_dir.join(STATE_FILENAME)).unwrap(),
+            before
+        );
+        assert_eq!(sup.state.pending_slot, Some(CoreSlot::A));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn state_admission_rejects_uncommitted_active_and_committed_pending() {
+        let dir = temp_dir("commit-admission");
+        let binary = dir.join("source");
+        write_exec(&binary, "#!/bin/sh\nexit 0\n");
+        let mut sup = TwinSupervisor::init(dir.join("state"), &binary, "initial").unwrap();
+        sup.stage_candidate(
+            &binary,
+            "pending",
+            &PreflightPolicy::default().run_self_test(false),
+        )
+        .unwrap();
+        let original = sup.state.clone();
+        let mut defects = Vec::new();
+        for active_defect in [true, false] {
+            sup.state = original.clone();
+            if active_defect {
+                sup.state.active_slot = CoreSlot::B;
+                sup.state.pending_slot = None;
+            } else {
+                sup.state.slot_b.as_mut().unwrap().committed_at_unix_ms = Some(1);
+            }
+            sup.save_state().unwrap();
+            if TwinSupervisor::open(&sup.state_dir).is_ok() || sup.reload_state().is_ok() {
+                defects.push(active_defect);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(
+            defects.is_empty(),
+            "admitted invalid commit states: {defects:?}"
+        );
+    }
+
+    #[test]
     fn launch_snapshot_survives_source_slot_replacement() {
         let dir = temp_dir("snapshot");
         let source = dir.join("source");
-        write_exec(&source, "#!/bin/sh\necho VERIFIED\n");
-        let record = CoreSlotRecord {
-            slot: CoreSlot::A,
-            binary_path: source.clone(),
-            sha256: sha256_hex(&std::fs::read(&source).unwrap()),
-            generation: 1,
-            staged_at_unix_ms: 0,
-            committed_at_unix_ms: Some(0),
-            description: String::new(),
-        };
-        let executable = prepare_executable(&record, &dir).unwrap();
-        std::fs::remove_file(&source).unwrap();
-        write_exec(&source, "#!/bin/sh\necho UNVERIFIED\n");
-        let output = Command::new(executable).output().unwrap();
-        assert_eq!(String::from_utf8(output.stdout).unwrap(), "VERIFIED\n");
+        write_exec(&source, "#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\necho VERIFIED\n");
+        let mut sup = TwinSupervisor::init(dir.join("state"), &source, "initial").unwrap();
+        let record = sup.state.active_record().unwrap().clone();
+        let output = sup.run_monitored_child_at_spawn(&record, &[], 1000, false, |executable| {
+            assert_ne!(executable, record.binary_path);
+            std::fs::remove_file(&record.binary_path).unwrap();
+            write_exec(&record.binary_path, "#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\necho UNVERIFIED\n");
+        }).unwrap();
+        assert_eq!(output.stdout, "VERIFIED\n");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

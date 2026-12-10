@@ -18,7 +18,7 @@
 //!    optional `ssh-keygen` attestation).
 
 use crate::agent::{AgentBackend, AgentError, SynthesisRequest, SynthesisResponse};
-use crate::journal::PrivateDir;
+use crate::journal::{open_regular, PrivateDir};
 use crate::ledger::{compute_source_fingerprint, LedgerError, LedgerStore, NewEvolutionRecord};
 use crate::pal::fs::atomic_write;
 use crate::pal::proc::{proc_run, ProcSpec};
@@ -26,6 +26,7 @@ use crate::rewrite::sanitize_untrusted_text;
 use crate::twin::{CoreSlot, CoreSlotRecord, PreflightPolicy, TwinError, TwinSupervisor};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -56,6 +57,65 @@ const FORBIDDEN_EXACT_PATHS: &[&str] = &[
 #[cfg(test)]
 mod environment_tests {
     use super::*;
+
+    #[test]
+    fn protected_case_aliases_cannot_modify_scratch_files() {
+        let scratch = std::env::temp_dir().join(format!("guard-alias-{}", std::process::id()));
+        std::fs::create_dir_all(scratch.join("src/pal")).unwrap();
+        std::fs::write(scratch.join("src/evolve.rs"), "guard").unwrap();
+        std::fs::write(scratch.join("src/allowed.rs"), "before").unwrap();
+        let alias = "src/Evolve.rs";
+        println!(
+            "case-insensitive scratch volume: {}",
+            scratch.join(alias).exists()
+        );
+        let patch = |path: &str, find: &str| CorePatch {
+            summary: "test".into(),
+            edits: vec![FileEdit {
+                path: path.into(),
+                find: find.into(),
+                replace: "after".into(),
+            }],
+        };
+        let mut backups = BTreeMap::new();
+        let rejected =
+            apply_patch_in_scratch(&scratch, &patch(alias, "guard"), &mut backups).is_err();
+        let unchanged = std::fs::read_to_string(scratch.join("src/evolve.rs")).unwrap() == "guard";
+        apply_patch_in_scratch(
+            &scratch,
+            &patch("src/allowed.rs", "before"),
+            &mut BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(scratch.join("src/allowed.rs")).unwrap(),
+            "after"
+        );
+        std::fs::remove_dir_all(scratch).unwrap();
+        assert!(rejected && unchanged, "case alias edited protected bytes");
+    }
+
+    #[test]
+    fn every_protected_rust_path_rejects_case_variants() {
+        let aliases: Vec<_> = FORBIDDEN_EXACT_PATHS
+            .iter()
+            .filter(|p| p.ends_with(".rs"))
+            .map(|p| {
+                let (parent, name) = p.rsplit_once('/').unwrap_or(("", p));
+                let name = format!("{}{}", name[..1].to_ascii_uppercase(), &name[1..]);
+                if parent.is_empty() { name } else { format!("{parent}/{name}") }
+            })
+            .chain(["src/Pal/mod.rs".into(), "src/PAL/posix_common.rs".into()])
+            .collect();
+        let accepted: Vec<_> = aliases
+            .iter()
+            .filter(|p| validate_editable_path(p).is_ok())
+            .collect();
+        assert!(
+            accepted.is_empty(),
+            "accepted protected aliases: {accepted:?}"
+        );
+    }
 
     #[test]
     fn candidate_cargo_uses_throwaway_runtime_home() {
@@ -230,14 +290,15 @@ pub fn validate_editable_path(rel_path: &str) -> Result<PathBuf, EvolveError> {
     }
 
     let norm_str = normalized.to_string_lossy().into_owned();
-    if FORBIDDEN_EXACT_PATHS.contains(&norm_str.as_str()) {
+    let folded = norm_str.to_ascii_lowercase();
+    if FORBIDDEN_EXACT_PATHS.contains(&folded.as_str()) {
         return Err(EvolveError::ForbiddenPath {
             path: norm_str,
             reason: "protected immutable TCB/supervisor/manifest file".to_string(),
         });
     }
     for prefix in FORBIDDEN_PREFIXES {
-        if norm_str.starts_with(prefix) {
+        if folded.starts_with(prefix) {
             return Err(EvolveError::ForbiddenPath {
                 path: norm_str,
                 reason: format!("directory '{prefix}' is immutable during core evolution"),
@@ -958,10 +1019,39 @@ pub(crate) fn restore_backups(
     backups: &mut BTreeMap<PathBuf, Vec<u8>>,
 ) -> Result<(), EvolveError> {
     for (rel, bytes) in backups.iter() {
-        std::fs::write(scratch_dir.join(rel), bytes)?;
+        let mut file = editable_file(scratch_dir, rel)?;
+        replace_contents(&mut file, bytes)?;
     }
     backups.clear();
     Ok(())
+}
+
+fn editable_file(root: &Path, rel: &Path) -> Result<std::fs::File, EvolveError> {
+    validate_editable_path(&rel.to_string_lossy())?;
+    let mut path = root.to_path_buf();
+    for component in rel.components() {
+        let name = component.as_os_str();
+        if !std::fs::read_dir(&path)?.any(|entry| entry.is_ok_and(|e| e.file_name() == name)) {
+            return Err(EvolveError::ForbiddenPath {
+                path: rel.display().to_string(),
+                reason: "path must use exact enumerated on-disk spelling".into(),
+            });
+        }
+        path.push(name);
+        if std::fs::symlink_metadata(&path)?.file_type().is_symlink() {
+            return Err(EvolveError::ForbiddenPath {
+                path: rel.display().to_string(),
+                reason: "source symlink redirection is forbidden".into(),
+            });
+        }
+    }
+    Ok(open_regular(&path, true, false)?)
+}
+
+fn replace_contents(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(bytes)?;
+    file.set_len(bytes.len() as u64)
 }
 
 pub(crate) fn apply_patch_in_scratch(
@@ -981,7 +1071,9 @@ pub(crate) fn apply_patch_in_scratch(
             });
         }
 
-        let original_bytes = std::fs::read(&abs)?;
+        let mut file = editable_file(scratch_dir, &rel)?;
+        let mut original_bytes = Vec::new();
+        file.read_to_end(&mut original_bytes)?;
         backups
             .entry(rel.clone())
             .or_insert_with(|| original_bytes.clone());
@@ -1008,7 +1100,7 @@ pub(crate) fn apply_patch_in_scratch(
         }
 
         let updated = text.replacen(&edit.find, &edit.replace, 1);
-        std::fs::write(&abs, updated.as_bytes())?;
+        replace_contents(&mut file, updated.as_bytes())?;
         edited.insert(rel);
     }
 

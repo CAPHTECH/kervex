@@ -81,6 +81,11 @@ fn audit_process_worker() {
     };
     let journal = AuditJournal::open(PathBuf::from(dir)).unwrap();
     if let Some(gate) = std::env::var_os("JOURNAL_TEST_GATE") {
+        std::fs::write(
+            std::path::Path::new(&gate).with_file_name(format!("ready-{}", std::process::id())),
+            b"ready",
+        )
+        .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !std::path::Path::new(&gate).exists() {
             assert!(std::time::Instant::now() < deadline);
@@ -111,6 +116,19 @@ fn audit_separate_process_appenders_are_serialized() {
         .env("JOURNAL_TEST_GATE", &gate)
         .spawn()
         .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !tmp.0.join(format!("ready-{}", first.id())).exists()
+        || !tmp.0.join(format!("ready-{}", second.id())).exists()
+    {
+        if std::time::Instant::now() >= deadline {
+            let _ = first.kill();
+            let _ = second.kill();
+            let _ = first.wait();
+            let _ = second.wait();
+            panic!("both appenders must reach the pre-contention gate");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     std::fs::write(gate, b"go").unwrap();
     assert!(first.wait().unwrap().success());
     assert!(second.wait().unwrap().success());
@@ -133,4 +151,131 @@ fn audit_tail_recovery_reports_discarded_bytes() {
         stderr.contains("recovered torn final line") && stderr.contains("discarded 4 bytes"),
         "{stderr}"
     );
+}
+
+#[test]
+fn journal_redirection_never_repairs_or_appends_to_external_sentinel() {
+    for hard_link in [false, true] {
+        let tmp = Temp::new();
+        let runtime = tmp.0.join("runtime");
+        let sentinel = tmp.0.join("sentinel");
+        let bytes = b"unrelated owner file without newline";
+        std::fs::write(&sentinel, bytes).unwrap();
+        let existing = AuditJournal::open(&runtime).unwrap();
+        let path = runtime.join("audit_journal.jsonl");
+        if path.exists() {
+            std::fs::remove_file(&path).unwrap();
+        }
+        if hard_link {
+            std::fs::hard_link(&sentinel, &path).unwrap();
+        } else {
+            std::os::unix::fs::symlink(&sentinel, &path).unwrap();
+        }
+        let startup_rejected = AuditJournal::open(&runtime).is_err();
+        let inspection_rejected = AuditJournal::reload(&runtime).is_err();
+        let append_rejected = existing.append(event()).is_err();
+        assert_eq!(
+            std::fs::read(&sentinel).unwrap(),
+            bytes,
+            "external sentinel changed"
+        );
+        assert!(startup_rejected && inspection_rejected && append_rejected);
+    }
+}
+
+#[test]
+fn audit_inspection_is_read_only_and_does_not_repair() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = Temp::new();
+    let journal = AuditJournal::open(&tmp.0).unwrap();
+    journal.append(event()).unwrap();
+    let lock = tmp.0.join("audit.lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::set_permissions(
+        journal.journal_path(),
+        std::fs::Permissions::from_mode(0o444),
+    )
+    .unwrap();
+    std::fs::set_permissions(&tmp.0, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let result = kervex::audit::audit_journal(&tmp.0, None);
+    std::fs::set_permissions(&tmp.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(
+        journal.journal_path(),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    assert!(
+        result.is_ok(),
+        "read-only evidence must be inspectable: {result:?}"
+    );
+    assert!(!lock.exists());
+    let mut bytes = std::fs::read(journal.journal_path()).unwrap();
+    bytes.extend_from_slice(b"torn");
+    std::fs::write(journal.journal_path(), &bytes).unwrap();
+    assert!(
+        AuditJournal::reload(&tmp.0).is_err(),
+        "inspection must report, not repair, a torn tail"
+    );
+    assert_eq!(std::fs::read(journal.journal_path()).unwrap(), bytes);
+    assert!(!lock.exists());
+}
+
+#[test]
+fn journal_non_regular_input_is_rejected_without_blocking() {
+    for fifo in [false, true] {
+        let tmp = Temp::new();
+        let path = tmp.0.join("audit_journal.jsonl");
+        if fifo {
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success());
+        } else {
+            std::fs::create_dir(&path).unwrap();
+        }
+        assert!(AuditJournal::reload(&tmp.0).is_err());
+        let mut child = worker(&tmp.0)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(!status.success());
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("journal open blocked on non-regular input");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+#[test]
+fn journal_directory_redirection_is_rejected_on_all_open_paths() {
+    let tmp = Temp::new();
+    let runtime = tmp.0.join("runtime");
+    let external = tmp.0.join("external");
+    std::fs::create_dir(&external).unwrap();
+    let sentinel = external.join("audit_journal.jsonl");
+    std::fs::write(&sentinel, b"unrelated").unwrap();
+    let journal = AuditJournal::open(&runtime).unwrap();
+    std::fs::rename(&runtime, tmp.0.join("original")).unwrap();
+    std::os::unix::fs::symlink(&external, &runtime).unwrap();
+    for alias in [
+        runtime.clone(),
+        runtime.join("."),
+        PathBuf::from(format!("{}/", runtime.display())),
+    ] {
+        assert!(AuditJournal::open(&alias).is_err());
+        assert!(AuditJournal::reload(&alias).is_err());
+    }
+    assert!(journal.append(event()).is_err());
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"unrelated");
+    assert!(!external.join("audit.lock").exists());
 }
