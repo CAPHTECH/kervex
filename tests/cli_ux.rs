@@ -5,6 +5,7 @@
 use kervex::paths::{detect_source_dir, resolve_home, resolve_slots_dir, KervexPaths};
 use kervex::twin::TwinSupervisor;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -228,4 +229,77 @@ fn test_kervex_doctor_and_version() {
             "doctor output missing '{section}':\n{doc_stdout}"
         );
     }
+}
+
+fn assert_mukoz_selection(selection: &str, directory: &str, marker: &str) {
+    let tmp = TempDir::new("kervex-ux-verifier");
+    let cwd = tmp.path().canonicalize().unwrap();
+    fs::create_dir(cwd.join("path-bin")).unwrap();
+    for (directory, marker) in [(".", "local"), ("path-bin", "path")] {
+        let script = cwd.join(directory).join("fixture-mukoz");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+printf '%s %s\n' '{marker}' "$0" >> invoked
+printf '%s\n' '{{"api_version":"mukoz/1","ok":true,"data":{{"passed":true}}}}'
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(script, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let expected = cwd.join(directory).join("fixture-mukoz");
+    for from_env in [false, true] {
+        fs::write(cwd.join("invoked"), []).unwrap();
+        let command = |subcommand: &str| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_kervex"));
+            cmd.arg(subcommand)
+                .current_dir(&cwd)
+                .env("HOME", &cwd)
+                .env("PATH", "path-bin")
+                .env_remove("MUKOZ_BIN");
+            if from_env {
+                cmd.env("MUKOZ_BIN", selection);
+            } else {
+                cmd.args(["--mukoz", selection]);
+            }
+            cmd
+        };
+        let doctor = command("doctor").args(["--home", "home"]).output().unwrap();
+        let qualify = command("qualify").output().unwrap();
+        for output in [&doctor, &qualify] {
+            assert!(
+                output.status.success(),
+                "stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let stdout = String::from_utf8(doctor.stdout).unwrap();
+        let reported = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("  [OK] mukoz: "))
+            .unwrap();
+        let invoked = fs::read_to_string(cwd.join("invoked")).unwrap();
+        assert_eq!(
+            (reported, invoked.as_str()),
+            (
+                expected.to_str().unwrap(),
+                format!("{marker} {}\n", expected.display()).repeat(2).as_str(),
+            ),
+            "selection={selection}, MUKOZ_BIN={from_env}"
+        );
+    }
+}
+
+#[test]
+fn mukoz_bare_selection_matches_doctor() {
+    assert_mukoz_selection("fixture-mukoz", "path-bin", "path");
+}
+
+#[test]
+fn mukoz_dotted_selection_matches_doctor() {
+    assert_mukoz_selection("./fixture-mukoz", "", "local");
 }

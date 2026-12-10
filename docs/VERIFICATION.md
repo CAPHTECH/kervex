@@ -191,7 +191,7 @@ Kervex implements a **hybrid Verification Gate** (`src/gate/`) behind the `Mukoz
   mukoz check <suite.toml> --artifact <candidate.bin> --store <store_dir> --gate
   ```
   `mukoz` writes one JSON envelope to stdout: `{"api_version": "mukoz/1", "command": "check", "ok": ..., "data": ..., "errors": [...]}`.
-  - The CLI driver requires `api_version = "mukoz/1"` and searches the explicit `--mukoz` or `MUKOZ_BIN` selection first, then `PATH`, `~/bin`, and the executable directory.
+  - The CLI driver requires `api_version = "mukoz/1"`. `--mukoz` overrides a nonempty `MUKOZ_BIN`; a bare selection uses `PATH` only and a selection containing `/` uses that exact path (including `./`). If neither is set, the driver looks for `mukoz` on `PATH`, then in `~/bin`, then beside the Kervex executable. It executes the resolved absolute path, which is also what `kervex doctor` reports for the same selection and environment.
   - **`ok: true` means the tool completed, NOT that the binary passed.** Always inspect `data.assessment.admission` (and note `data.assessment.release_authorized` is always `false`).
   - **Exit Codes under `--gate`:**
     - `0`: `ACCEPT_WITHIN_SCOPE`

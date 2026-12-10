@@ -180,12 +180,15 @@ fn host_isa() -> &'static str {
     }
 }
 
+fn make_cli_driver(mukoz_bin: Option<&Path>) -> CliMukozDriver {
+    mukoz_bin.map_or_else(
+        CliMukozDriver::from_env_or_default,
+        CliMukozDriver::with_binary,
+    )
+}
+
 fn make_cli_gate(mukoz_bin: Option<&Path>) -> VerificationGate {
-    let driver = match mukoz_bin {
-        Some(bin) => CliMukozDriver::with_binary(bin),
-        None => CliMukozDriver::from_env_or_default(),
-    };
-    VerificationGate::with_cli(driver)
+    VerificationGate::with_cli(make_cli_driver(mukoz_bin))
 }
 
 fn next_arg<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str, String> {
@@ -1170,11 +1173,7 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
         .unwrap_or((0, 0));
 
     let sup_bin = find_sibling_or_path_binary("kervex-supervisor");
-    let driver = match mukoz_opt.as_deref() {
-        Some(bin) => CliMukozDriver::with_binary(bin),
-        None => CliMukozDriver::from_env_or_default(),
-    };
-    let mukoz_res = driver.resolve_binary();
+    let mukoz_res = make_cli_driver(mukoz_opt.as_deref()).resolve_binary();
     let mukoz_ok = mukoz_res.is_ok();
 
     let registry = BackendRegistry::new();
@@ -1491,10 +1490,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     };
 
-    let driver = match mukoz_bin.as_deref() {
-        Some(bin) => CliMukozDriver::with_binary(bin),
-        None => CliMukozDriver::from_env_or_default(),
-    };
+    let driver = make_cli_driver(mukoz_bin.as_deref());
     let mukoz_available = driver.resolve_binary().is_ok();
     let gate = VerificationGate::with_cli(driver);
 

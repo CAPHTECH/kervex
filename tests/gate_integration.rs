@@ -30,6 +30,9 @@ use kervex::pal::{self, HostCtx};
 use kervex::slot::GenerationId;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+mod common;
+use common::find_live_mukoz_bin;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -712,42 +715,6 @@ fn offline_real_ssh_keygen_attestation_passes_and_detects_tamper() {
 // ---------------------------------------------------------------------------
 // 2. Real Live `mukoz` E2E Tests (CLI driver against `slots/*`)
 // ---------------------------------------------------------------------------
-
-fn is_executable_and_runnable(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    Command::new(path)
-        .arg("--help")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-fn find_live_mukoz_bin() -> Option<PathBuf> {
-    if let Ok(env_bin) = std::env::var("MUKOZ_BIN") {
-        let p = PathBuf::from(env_bin);
-        if is_executable_and_runnable(&p) {
-            return Some(p);
-        }
-    }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let sibling = manifest_dir.join("../mukoz/target/release/mukoz");
-    if is_executable_and_runnable(&sibling) {
-        return Some(sibling);
-    }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("mukoz");
-            if is_executable_and_runnable(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
 
 fn host_isa() -> &'static str {
     #[cfg(target_arch = "aarch64")]

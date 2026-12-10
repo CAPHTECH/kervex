@@ -38,7 +38,8 @@ use kervex::twin::TwinSupervisor;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+mod common;
+use common::find_live_mukoz_bin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -1090,41 +1091,6 @@ fn offline_repl_recovers_from_invalid_data_read_error() {
 // ---------------------------------------------------------------------------
 // 2. Real Live `mukoz` E2E Test
 // ---------------------------------------------------------------------------
-
-fn is_executable_and_runnable(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    Command::new(path)
-        .arg("--help")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-fn find_live_mukoz_bin() -> Option<PathBuf> {
-    if let Ok(env_bin) = std::env::var("MUKOZ_BIN") {
-        let p = PathBuf::from(env_bin);
-        if is_executable_and_runnable(&p) {
-            return Some(p);
-        }
-    }
-    let sibling = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../mukoz/target/release/mukoz");
-    if is_executable_and_runnable(&sibling) {
-        return Some(sibling);
-    }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("mukoz");
-            if is_executable_and_runnable(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
 
 #[test]
 fn live_mukoz_loop_host_natural_language_auto_heal_slot_surgery() {

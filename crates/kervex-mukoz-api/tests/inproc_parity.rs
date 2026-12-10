@@ -51,20 +51,17 @@ fn kervex_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn sibling_mukoz_bin() -> PathBuf {
-    if let Ok(env_bin) = std::env::var("MUKOZ_BIN") {
-        let p = PathBuf::from(env_bin);
-        if p.is_file() {
-            return p;
-        }
-    }
+#[path = "../../../tests/common/mukoz.rs"]
+mod mukoz_fixture;
+
+fn live_mukoz_bin() -> PathBuf {
     let root = kervex_root();
-    let workspace = root.parent().expect("workspace parent");
-    let rel = workspace.join("mukoz/target/release/mukoz");
-    if rel.is_file() {
-        return rel;
-    }
-    workspace.join("mukoz/target/debug/mukoz")
+    let target = root.join("../mukoz/target");
+    mukoz_fixture::resolve_live_mukoz_bin([
+        target.join("release/mukoz"),
+        target.join("debug/mukoz"),
+    ])
+    .expect("runnable mukoz binary required for parity; set MUKOZ_BIN")
 }
 
 fn host_isa() -> &'static str {
@@ -134,7 +131,7 @@ fn inproc_matches_cli_on_copy_bounded_and_promotes_live() {
     let mut_wrong = bind_dir.join("mut_wrong_result.bin");
     let mut_loop = bind_dir.join("mut_infinite_loop.bin");
 
-    let cli_gate = VerificationGate::with_cli(CliMukozDriver::with_binary(sibling_mukoz_bin()));
+    let cli_gate = VerificationGate::with_cli(CliMukozDriver::with_binary(live_mukoz_bin()));
     let inproc_gate = inproc_gate_from_env_or_default();
 
     cli_gate
@@ -289,7 +286,7 @@ fn inproc_matches_cli_on_slot_surgery_and_promotes_live() {
     let good_slot = bind_dir.join("good_slot.bin");
     let bad_outside = bind_dir.join("bad_outside_slot.bin");
 
-    let cli_gate = VerificationGate::with_cli(CliMukozDriver::with_binary(sibling_mukoz_bin()));
+    let cli_gate = VerificationGate::with_cli(CliMukozDriver::with_binary(live_mukoz_bin()));
     let inproc_gate = inproc_gate_from_env_or_default();
 
     cli_gate
@@ -389,7 +386,7 @@ fn inproc_and_cli_optimize_candidate_parity_on_copy_bounded() {
     let cli_out = tmp.path().join("cli_opt.bin");
     let inproc_out = tmp.path().join("inproc_opt.bin");
 
-    let cli_gate = VerificationGate::with_cli(CliMukozDriver::with_binary(sibling_mukoz_bin()));
+    let cli_gate = VerificationGate::with_cli(CliMukozDriver::with_binary(live_mukoz_bin()));
     let inproc_gate = inproc_gate_from_env_or_default();
 
     cli_gate

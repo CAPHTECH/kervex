@@ -715,7 +715,8 @@ pub mod trap {
 /// bounded stdout/stderr capture, and deadline enforcement.
 #[derive(Debug, Clone)]
 pub struct ProcSpec {
-    pub program: String,
+    /// Native OS string so an executable path need not be valid UTF-8.
+    pub program: std::ffi::OsString,
     pub args: Vec<String>,
     pub working_dir: Option<std::path::PathBuf>,
     /// Ambient environment variable names permitted to pass through (default: `PATH`, `MUKOZ_EMU`).
@@ -731,7 +732,7 @@ pub struct ProcSpec {
 }
 
 impl ProcSpec {
-    pub fn new(program: impl Into<String>) -> Self {
+    pub fn new(program: impl Into<std::ffi::OsString>) -> Self {
         Self {
             program: program.into(),
             args: Vec::new(),

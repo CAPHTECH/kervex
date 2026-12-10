@@ -1,6 +1,8 @@
 //! Default zero-dependency CLI driver invoking the `mukoz` binary via `pal::proc::proc_run`.
 
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{self, Path, PathBuf};
 
 use crate::pal::proc::{proc_run, ProcSpec};
 
@@ -17,7 +19,7 @@ const DEFAULT_MAX_STDERR_BYTES: usize = 4 * 1024 * 1024;
 /// Configuration for [`CliMukozDriver`].
 #[derive(Debug, Clone)]
 pub struct CliMukozConfig {
-    /// Explicit path to the `mukoz` executable (overrides environment and discovery).
+    /// Explicit `mukoz` executable name or path (overrides environment and discovery).
     pub mukoz_bin: Option<PathBuf>,
     /// Optional explicit path to `mukoz-emu-icicle` passed via `MUKOZ_EMU`.
     pub emu_bin: Option<PathBuf>,
@@ -67,42 +69,30 @@ impl CliMukozDriver {
         &self.config
     }
 
-    /// Resolve the `mukoz` executable path using deterministic precedence:
+    /// Resolve the absolute `mukoz` executable path using deterministic precedence:
     /// 1. Explicit `config.mukoz_bin`
     /// 2. `$MUKOZ_BIN`
     /// 3. `mukoz` on `$PATH`, then `~/bin`, then executable-adjacent
+    ///
+    /// Explicit selections without a slash are looked up only in PATH. A
+    /// selection containing a slash (including `./`) names just that path.
     pub fn resolve_binary(&self) -> Result<PathBuf, GateError> {
         if let Some(ref explicit) = self.config.mukoz_bin {
-            if explicit.is_file() {
-                return Ok(explicit.clone());
-            }
-            if explicit.components().count() == 1 {
-                if let Some(found) = find_in_path(&explicit.to_string_lossy()) {
-                    return Ok(found);
-                }
-            }
-            return Err(GateError::BinaryNotFound(format!(
-                "configured mukoz binary not found: {}",
-                explicit.display()
-            )));
+            return resolve_selection(explicit.as_os_str()).ok_or_else(|| {
+                GateError::BinaryNotFound(format!(
+                    "configured mukoz binary not found or not executable: {}",
+                    explicit.display()
+                ))
+            });
         }
 
-        if let Ok(env_bin) = std::env::var("MUKOZ_BIN") {
-            let trimmed = env_bin.trim();
-            if !trimmed.is_empty() {
-                let p = PathBuf::from(trimmed);
-                if p.is_file() {
-                    return Ok(p);
-                }
-                if p.components().count() == 1 {
-                    if let Some(found) = find_in_path(trimmed) {
-                        return Ok(found);
-                    }
-                }
-                return Err(GateError::BinaryNotFound(format!(
-                    "MUKOZ_BIN points to missing binary: {trimmed}"
-                )));
-            }
+        if let Some(env_bin) = std::env::var_os("MUKOZ_BIN").filter(|value| !value.is_empty()) {
+            return resolve_selection(&env_bin).ok_or_else(|| {
+                GateError::BinaryNotFound(format!(
+                    "MUKOZ_BIN binary not found or not executable: {}",
+                    Path::new(&env_bin).display()
+                ))
+            });
         }
 
         discover_binary("mukoz").ok_or_else(|| {
@@ -126,7 +116,7 @@ impl CliMukozDriver {
             self.config.default_timeout_ms
         };
 
-        let mut spec = ProcSpec::new(bin.to_string_lossy().into_owned())
+        let mut spec = ProcSpec::new(bin)
             .args(args)
             .env_allowlist(["PATH", "MUKOZ_EMU"])
             .timeout_ms(effective_timeout)
@@ -455,32 +445,48 @@ fn extract_envelope_error(
     )
 }
 
+fn resolve_selection(selection: &OsStr) -> Option<PathBuf> {
+    if selection.as_encoded_bytes().contains(&b'/') {
+        executable_path(Path::new(selection))
+    } else {
+        find_in_path(selection)
+    }
+}
+
 /// Look for a verifier executable in PATH, home/bin, then beside this executable.
+/// Returns an absolute path without resolving symlinks.
 pub fn discover_binary(binary: &str) -> Option<PathBuf> {
-    find_in_path(binary)
+    find_in_path(OsStr::new(binary))
         .or_else(|| {
             std::env::var_os("HOME")
-                .map(|home| PathBuf::from(home).join("bin").join(binary))
-                .filter(|p| p.is_file())
+                .and_then(|home| executable_path(PathBuf::from(home).join("bin").join(binary)))
         })
         .or_else(|| {
-            std::env::current_exe().ok().and_then(|exe| {
-                exe.parent()
-                    .map(|dir| dir.join(binary))
-                    .filter(|p| p.is_file())
-            })
+            let exe = std::env::current_exe().ok()?;
+            executable_path(exe.parent()?.join(binary))
         })
 }
 
-fn find_in_path(binary: &str) -> Option<PathBuf> {
+fn find_in_path(binary: &OsStr) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(binary);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
+    std::env::split_paths(&path_var).find_map(|dir| executable_path(dir.join(binary)))
+}
+
+fn executable_path(candidate: impl AsRef<Path>) -> Option<PathBuf> {
+    let candidate = candidate.as_ref();
+    let path = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(candidate)
+    };
+    // Check the spelling the operator supplied before normalizing `.`. For
+    // example, a regular file named `tool` cannot be selected as `tool/.`.
+    let metadata = path.metadata().ok()?;
+    if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 {
+        path::absolute(path).ok()
+    } else {
+        None
     }
-    None
 }
 
 #[cfg(test)]
@@ -500,8 +506,20 @@ mod tests {
                 CliMukozDriver::with_binary(&expected)
                     .resolve_binary()
                     .unwrap(),
-                PathBuf::from(expected)
+                PathBuf::from(&expected)
             );
+            assert!(matches!(
+                CliMukozDriver::with_binary("local-only").resolve_binary(),
+                Err(GateError::BinaryNotFound(_))
+            ));
+            assert!(matches!(
+                CliMukozDriver::with_binary("./mukoz").resolve_binary(),
+                Err(GateError::BinaryNotFound(_))
+            ));
+            assert!(matches!(
+                CliMukozDriver::with_binary(Path::new(&expected).join(".")).resolve_binary(),
+                Err(GateError::BinaryNotFound(_))
+            ));
             return;
         }
         let dir = super::super::tests::temp_dir("discovery");
@@ -511,8 +529,13 @@ mod tests {
         std::fs::create_dir(&bin).unwrap();
         let development = dir.join("mukoz/target/release");
         std::fs::create_dir_all(&development).unwrap();
-        std::fs::write(development.join("mukoz"), []).unwrap();
-        std::fs::write(bin.join("mukoz"), []).unwrap();
+        let non_executable = dir.join("non-executable");
+        std::fs::create_dir(&non_executable).unwrap();
+        std::fs::write(non_executable.join("mukoz"), []).unwrap();
+        for path in [bin.join("mukoz"), cwd.join("local-only"), development.join("mukoz")] {
+            std::fs::write(&path, []).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -520,7 +543,7 @@ mod tests {
             ])
             .current_dir(cwd)
             .env_remove("MUKOZ_BIN")
-            .env("PATH", &bin)
+            .env("PATH", std::env::join_paths([non_executable, bin.clone()]).unwrap())
             .env("HOME", &dir)
             .env("KERVEX_TEST_EXPECTED_MUKOZ", bin.join("mukoz"))
             .status()
@@ -531,7 +554,6 @@ mod tests {
 
     #[test]
     fn diagnostic_ids_are_positional_after_delimiter() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = super::super::tests::temp_dir("diagnostic_argv");
         let verifier = dir.join("mock-verifier");
         std::fs::write(
