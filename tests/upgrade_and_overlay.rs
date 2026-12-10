@@ -2926,15 +2926,25 @@ fn review_duplicate_trap_requires_no_materialization() {
 
 #[test]
 fn trap_records_seed_duplicate_under_published_override_input_name() {
-    trap_records_under_published_override_input_name("dup");
+    trap_records_under_published_override_input_name("dup", false);
 }
 
 #[test]
 fn trap_records_new_value_under_published_override_input_name() {
-    trap_records_under_published_override_input_name("new");
+    trap_records_under_published_override_input_name("new", false);
 }
 
-fn trap_records_under_published_override_input_name(input: &str) {
+#[test]
+fn trap_records_seed_duplicate_under_differently_named_import() {
+    trap_records_under_published_override_input_name("dup", true);
+}
+
+#[test]
+fn trap_records_new_value_under_differently_named_import() {
+    trap_records_under_published_override_input_name("new", true);
+}
+
+fn trap_records_under_published_override_input_name(input: &str, import_bundle: bool) {
     let tmp = TempDirGuard::new("published-cow");
     let seed = tmp.path().join("seed");
     let seed_slot = seed.join("copy_bounded");
@@ -2962,8 +2972,14 @@ fn trap_records_under_published_override_input_name(input: &str) {
     assert_eq!(entry.origin, SlotOrigin::Seed);
     assert_eq!(entry.regression_var, "src");
 
-    // Publish a same-ID CoW override after the host cached its Seed entry.
-    let dest = materialize_slot_cow(&seed_slot, &user, suite_name, Some(&seed_slot.join("contract.toml"))).unwrap();
+    // Prepare a same-ID override after the host cached its Seed entry.
+    let dest = if import_bundle {
+        let source = tmp.path().join("import-source");
+        copy_dir_all(&seed_slot, &source);
+        source
+    } else {
+        materialize_slot_cow(&seed_slot, &user, suite_name, Some(&seed_slot.join("contract.toml"))).unwrap()
+    };
     let contract = dest.join("contract.toml");
     let text = std::fs::read_to_string(&contract).unwrap();
     std::fs::write(&contract, text.replace("src", "payload")).unwrap();
@@ -2973,14 +2989,32 @@ fn trap_records_under_published_override_input_name(input: &str) {
     let user_suite = dest.join(suite_name);
     std::fs::write(&user_suite, original_suite).unwrap();
     append_suite_regression_raw(&user_suite, "payload", "dead").unwrap();
+    let user_suite = if import_bundle {
+        let bundle_dir = export_reference_bundle(tmp.path(), &dest);
+        let installed = kervex::overlay::import_user_bundle(Some(&seed), &kervex::audit::BundleImportRequest {
+            bundle_dir,
+            slots_dir: user.clone(),
+            slot_dir_name: None,
+            overwrite: false,
+            verify_gate: None,
+        }).unwrap();
+        assert_eq!(installed.installed_dir, user.join("slot_copy_bounded"));
+        installed.suite_path
+    } else {
+        user_suite
+    };
 
     let report = host.handle_line(&format!("/call {id} {input}"));
     assert_eq!(report.action_taken, "call_trapped");
+    if import_bundle {
+        assert!(!user.join("copy_bounded").exists(), "must not materialize a second user slot: {}", report.output);
+    }
     let values = extract_suite_var_values(&std::fs::read_to_string(&user_suite).unwrap()).unwrap();
     assert_eq!(values, vec![("payload".into(), vec!["dead".into(), kervex::journal::hex_encode(input.as_bytes())])], "{}", report.output);
     assert_eq!(tree_bytes(&seed), before);
     let entry = host.catalog().get(id).unwrap();
     assert_eq!(entry.origin, SlotOrigin::UserOverride);
+    assert_eq!(entry.suite_path, user_suite);
     assert_eq!(entry.regression_var, "payload");
     assert_eq!(entry.stats.faults, 1);
 }

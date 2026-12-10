@@ -24,7 +24,7 @@ use crate::evolve::{
 use crate::gate::{parse_suite_metadata, GateRequest, SuiteMetadata, VerificationGate};
 use crate::journal::{hex_encode, sha256_hex, JournalEvent};
 use crate::linked::{default_import_table_addr, parse_link_manifest, LinkedAssembly, LinkedError};
-use crate::overlay::{materialize_slot_cow_if, SlotOrigin};
+use crate::overlay::{materialize_slot_cow, SlotOrigin};
 use crate::regression::{capture_trap_regression, edit_suite_regression, RegressionError, TrapRegressionTarget};
 use crate::rewrite::{
     sanitize_untrusted_text, RewriteConfig, RewriteOutcome, SelfRewritingLoop,
@@ -1350,16 +1350,25 @@ impl AgentLoopHost {
         slot.stats.dispatches += 1;
         slot.stats.faults += 1;
         slot.stats.last_error = Some(err.to_string());
-        let suite = slot.suite_path.clone();
-        let var = slot.regression_var.clone();
         capture_trap_regression(input, |value| {
-            let writable = self.ensure_writable_slot(slot_id, value).map_err(|err| {
+            // Another process may have published a same-ID user slot under
+            // any directory name since this host last discovered the layers.
+            self.reload_slots().map_err(|err| {
+                RegressionError::Io(format!("failed to refresh slot catalog: {err}"))
+            })?;
+            let slot = self.catalog.get(slot_id).cloned().ok_or_else(|| {
+                RegressionError::Io(format!("slot '{slot_id}' vanished after catalog reload"))
+            })?;
+            if slot.origin == SlotOrigin::Seed {
+                let mut preview = crate::gate::read_regular_text(&slot.suite_path)?;
+                if !edit_suite_regression(&mut preview, &slot.suite_path, &slot.regression_var, value)?.0 {
+                    return Ok(TrapRegressionTarget::AlreadyPresent(slot.suite_path, slot.regression_var));
+                }
+            }
+            let writable = self.ensure_writable_slot(slot).map_err(|err| {
                 RegressionError::Io(format!("failed to materialize writable slot: {err}"))
             })?;
-            Ok(match writable {
-                Some(writable) => TrapRegressionTarget::Writable(writable.suite_path, writable.regression_var),
-                None => TrapRegressionTarget::AlreadyPresent(suite, var),
-            })
+            Ok(TrapRegressionTarget::Writable(writable.suite_path, writable.regression_var))
         })
     }
 
@@ -1380,66 +1389,27 @@ impl AgentLoopHost {
         Ok(newly_discovered)
     }
 
-    /// `None` means there was no existing CoW destination and no Seed edit was needed.
-    fn ensure_writable_slot(&mut self, slot_id: &str, value: &str) -> Result<Option<CatalogSlot>, String> {
-        let slot = self
-            .catalog
-            .get(slot_id)
-            .ok_or_else(|| format!("slot '{slot_id}' not found"))?
-            .clone();
-
+    fn ensure_writable_slot(&mut self, mut slot: CatalogSlot) -> Result<CatalogSlot, String> {
+        let user = self.config.writable_dir()
+            .ok_or_else(|| "no writable user slot layer configured".to_string())?.to_path_buf();
+        crate::paths::validate_distribution_write_root(&user)?;
         if slot.origin == SlotOrigin::Seed {
-            if let Some(user_dir) = self.config.user_slots_dir.clone() {
-                {
-                    let seed_slot_dir = slot.suite_path.parent().ok_or_else(|| {
-                        format!(
-                            "seed suite '{}' missing parent dir",
-                            slot.suite_path.display()
-                        )
-                    })?;
-                    let suite_filename = slot
-                        .suite_path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "suite.toml".to_string());
-                    let Some(destination) = materialize_slot_cow_if(
-                        seed_slot_dir,
-                        &user_dir,
-                        &suite_filename,
-                        slot.contract_path.as_deref(),
-                        || {
-                            let mut preview = crate::gate::read_regular_text(&slot.suite_path)
-                                .map_err(|e| format!("failed to read '{}': {e}", slot.suite_path.display()))?;
-                            edit_suite_regression(&mut preview, &slot.suite_path, &slot.regression_var, value)
-                                .map(|(appended, _)| appended)
-                                .map_err(|e| e.to_string())
-                        },
-                    )? else {
-                        return Ok(None);
-                    };
-                    self.reload_slots().map_err(|e| e.to_string())?;
-                    let writable = self
-                        .catalog
-                        .get(slot_id)
-                        .cloned()
-                        .ok_or_else(|| format!("slot '{slot_id}' vanished after CoW reload"))?;
-                    if writable.origin == SlotOrigin::Seed
-                        || writable.suite_path.parent() != Some(destination.as_path())
-                    {
-                        return Err(format!(
-                            "slot '{slot_id}' did not resolve to its CoW destination"
-                        ));
-                    }
-                    crate::paths::validate_slot_write(self.config.seed_dir(), &user_dir, &writable.suite_path)?;
-                    return Ok(Some(writable));
-                }
+            let seed_slot_dir = slot.suite_path.parent().ok_or_else(|| {
+                format!("seed suite '{}' missing parent dir", slot.suite_path.display())
+            })?;
+            let suite_filename = slot.suite_path.file_name().and_then(|name| name.to_str())
+                .ok_or_else(|| format!("invalid seed suite filename: '{}'", slot.suite_path.display()))?;
+            materialize_slot_cow(seed_slot_dir, &user, suite_filename, slot.contract_path.as_deref())?;
+            self.reload_slots().map_err(|e| e.to_string())?;
+            let slot_id = &slot.slot_id;
+            slot = self.catalog.get(slot_id).cloned()
+                .ok_or_else(|| format!("slot '{slot_id}' vanished after CoW reload"))?;
+            if slot.origin == SlotOrigin::Seed {
+                return Err(format!("slot '{}' did not resolve to a writable catalog entry", slot.slot_id));
             }
         }
-
-        let user = self.config.writable_dir().ok_or_else(|| "no writable user slot layer configured".to_string())?;
-        crate::paths::validate_distribution_write_root(user)?;
-        crate::paths::validate_slot_write(self.config.seed_dir(), user, &slot.suite_path)?;
-        Ok(Some(slot))
+        crate::paths::validate_slot_write(self.config.seed_dir(), &user, &slot.suite_path)?;
+        Ok(slot)
     }
 
     fn execute_import_bundle(&mut self, rest: &str) -> LoopTurnReport {
