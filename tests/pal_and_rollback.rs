@@ -293,7 +293,9 @@ fn test_2_atomic_swap_to_gen2_and_journal() {
 
     // Verify journal recorded staging, verification, and activation
     let records = core.journal().records_for_slot(slot_id);
-    assert_eq!(records.len(), 5);
+    assert_eq!(records.len(), 6);
+    let (registration, records) = records.split_first().unwrap();
+    assert!(matches!(&registration.event, JournalEvent::SlotRegistered { slot_id: id } if id == slot_id));
     assert!(matches!(
         &records[0].event,
         JournalEvent::SlotStaged { generation: 1, artifact_sha256, .. }

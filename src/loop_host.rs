@@ -2190,6 +2190,7 @@ impl AgentLoopHost {
         );
         for rec in &records[start..] {
             let summary = match &rec.event {
+                JournalEvent::SlotRegistered { slot_id } => format!("SlotRegistered slot={slot_id} baseline=gen-0"),
                 JournalEvent::SlotStaged {
                     slot_id,
                     generation,

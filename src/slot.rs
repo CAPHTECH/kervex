@@ -421,6 +421,11 @@ impl SlotRegistry {
             if slots.contains_key(&id) {
                 return Err(SlotError::SlotAlreadyExists(id));
             }
+            // A new registry can reuse this name and generation IDs. Make the
+            // lifetime boundary durable before publishing its fresh baseline.
+            self.journal
+                .append(JournalEvent::SlotRegistered { slot_id: id.clone() })
+                .map_err(SlotError::JournalIntent)?;
             slots.insert(id, entry);
         }
 

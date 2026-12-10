@@ -293,7 +293,9 @@ fn offline_accept_promotes_executes_and_logs_full_provenance() {
     // Reload Audit Journal and confirm VerificationRecorded + SlotStaged + SlotActivated
     let reloaded = AuditJournal::reload(&state_dir).expect("reload journal");
     let recs = reloaded.records_for_slot("slot.mock");
-    assert_eq!(recs.len(), 3);
+    assert_eq!(recs.len(), 4);
+    let (registration, recs) = recs.split_first().unwrap();
+    assert!(matches!(&registration.event, JournalEvent::SlotRegistered { slot_id } if slot_id == "slot.mock"));
     assert!(matches!(
         &recs[0].event,
         JournalEvent::VerificationRecorded {
@@ -370,7 +372,9 @@ fn offline_tampered_artifact_digest_blocked_before_pal_mem() {
     assert_eq!(status.generation_count, 1);
 
     let recs = core.journal().records_for_slot("slot.tamper");
-    assert_eq!(recs.len(), 1);
+    assert_eq!(recs.len(), 2);
+    let (registration, recs) = recs.split_first().unwrap();
+    assert!(matches!(&registration.event, JournalEvent::SlotRegistered { slot_id } if slot_id == "slot.tamper"));
     assert!(matches!(
         &recs[0].event,
         JournalEvent::VerificationRecorded { admission, .. } if admission == "DIGEST_MISMATCH"
@@ -509,7 +513,9 @@ fn offline_reject_hold_load_errors_and_fail_fast_all_block_promotion() {
     assert_eq!(status.generation_count, 1);
 
     let recs = core.journal().records_for_slot("slot.deny");
-    assert_eq!(recs.len(), 6);
+    assert_eq!(recs.len(), 7);
+    let (registration, recs) = recs.split_first().unwrap();
+    assert!(matches!(&registration.event, JournalEvent::SlotRegistered { slot_id } if slot_id == "slot.deny"));
     let admissions: Vec<&str> = recs
         .iter()
         .map(|r| match &r.event {

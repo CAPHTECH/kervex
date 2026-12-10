@@ -228,6 +228,8 @@ impl From<std::io::Error> for JournalError {
 /// Structured lifecycle events persisted in the append-only Audit & Rollback Journal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JournalEvent {
+    /// Start a new in-memory lifetime for this slot name at baseline generation 0.
+    SlotRegistered { slot_id: String },
     SlotStaged {
         slot_id: String,
         generation: u64,
@@ -271,6 +273,7 @@ pub enum JournalEvent {
 impl JournalEvent {
     pub fn kind(&self) -> &'static str {
         match self {
+            JournalEvent::SlotRegistered { .. } => "SlotRegistered",
             JournalEvent::SlotStaged { .. } => "SlotStaged",
             JournalEvent::SlotActivated { .. } => "SlotActivated",
             JournalEvent::SlotTrapFault { .. } => "SlotTrapFault",
@@ -281,7 +284,8 @@ impl JournalEvent {
 
     pub fn slot_id(&self) -> &str {
         match self {
-            JournalEvent::SlotStaged { slot_id, .. }
+            JournalEvent::SlotRegistered { slot_id }
+            | JournalEvent::SlotStaged { slot_id, .. }
             | JournalEvent::SlotActivated { slot_id, .. }
             | JournalEvent::SlotTrapFault { slot_id, .. }
             | JournalEvent::SlotRolledBack { slot_id, .. }
@@ -308,7 +312,9 @@ impl JournalEvent {
                     });
                 }
             }
-            JournalEvent::SlotTrapFault { .. } | JournalEvent::SlotRolledBack { .. } => {}
+            JournalEvent::SlotRegistered { .. }
+            | JournalEvent::SlotTrapFault { .. }
+            | JournalEvent::SlotRolledBack { .. } => {}
         }
         Ok(())
     }
@@ -334,6 +340,10 @@ impl JournalRecord {
         write_json_str(self.event.kind(), &mut out);
 
         match &self.event {
+            JournalEvent::SlotRegistered { slot_id } => {
+                out.push_str(",\"slot_id\":");
+                write_json_str(slot_id, &mut out);
+            }
             JournalEvent::SlotStaged {
                 slot_id,
                 generation,
@@ -464,6 +474,9 @@ impl JournalRecord {
         let kind = req_str(obj, "kind", line_no)?;
 
         let event = match kind {
+            "SlotRegistered" => JournalEvent::SlotRegistered {
+                slot_id: req_str(obj, "slot_id", line_no)?.to_string(),
+            },
             "SlotStaged" => JournalEvent::SlotStaged {
                 slot_id: req_str(obj, "slot_id", line_no)?.to_string(),
                 generation: req_u64(obj, "generation", line_no)?,

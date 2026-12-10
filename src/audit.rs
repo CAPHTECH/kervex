@@ -226,9 +226,16 @@ pub fn audit_journal(
     // Missing entry = initial baseline; explicit None = current generation faulted
     // without a subsequent eligible rollback or activation.
     let mut latest_active: HashMap<String, Option<(u64, String)>> = HashMap::new();
+    let baseline = |id: &str| (0, sha256_hex(format!("kervex:baseline:{id}").as_bytes()));
 
     for rec in &records {
         match &rec.event {
+            JournalEvent::SlotRegistered { slot_id } => {
+                // Generation numbers restart at registration; no older staged
+                // digest or fault state is evidence for this lifetime.
+                staged_digests.retain(|(id, _), _| id != slot_id);
+                latest_active.insert(slot_id.clone(), Some(baseline(slot_id)));
+            }
             JournalEvent::VerificationRecorded {
                 slot_id,
                 artifact_sha256,
@@ -297,8 +304,7 @@ pub fn audit_journal(
                 if let Some(staged_sha) = staged_digests.get(&(slot_id.clone(), *to_generation)) {
                     latest_active.insert(slot_id.clone(), Some((*to_generation, staged_sha.clone())));
                 } else if *to_generation == 0 {
-                    let baseline_sha = sha256_hex(format!("kervex:baseline:{slot_id}").as_bytes());
-                    latest_active.insert(slot_id.clone(), Some((0, baseline_sha)));
+                    latest_active.insert(slot_id.clone(), Some(baseline(slot_id)));
                 }
             }
             JournalEvent::SlotTrapFault { slot_id, generation, .. } => {
@@ -316,11 +322,10 @@ pub fn audit_journal(
     // Cross-check persisted manifest snapshot (if present) against journal trail.
     if let Some(manifest) = journal.load_manifest()? {
         for entry in &manifest.slots {
-            let baseline = || (0, sha256_hex(format!("kervex:baseline:{}", entry.slot_id).as_bytes()));
             let (dispatchable, (expected_gen, expected_sha)) = match latest_active.get(&entry.slot_id) {
                 Some(Some(active)) => (true, active.clone()),
-                Some(None) => (false, baseline()),
-                None => (true, baseline()),
+                Some(None) => (false, baseline(&entry.slot_id)),
+                None => (true, baseline(&entry.slot_id)),
             };
             if entry.dispatchable != dispatchable
                 || entry.active_generation != expected_gen

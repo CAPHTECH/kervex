@@ -18,13 +18,17 @@ struct Fixture {
     core: TrustedCore,
 }
 
+fn state_dir() -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "trustroot-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
 impl Fixture {
     fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "trustroot-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        let dir = state_dir();
         let core = TrustedCore::new(&dir).unwrap();
         core.register_slot("test").unwrap();
         for _ in 0..2 {
@@ -154,6 +158,48 @@ fn real_custom_baseline_fault_disables_and_captures_regression() {
     assert!(f.core.slots().active_generation("bad").is_err());
     assert!(std::fs::read_to_string(suite).unwrap().contains("626164"));
     assert!(f.core.journal().records_for_slot("bad").iter().any(|r| matches!(r.event, JournalEvent::SlotTrapFault { generation: 0, .. })));
+}
+
+#[test]
+fn audit_distinguishes_new_registration_from_forged_reenable_after_fault() {
+    let dir = state_dir();
+    let old = TrustedCore::new(&dir).unwrap();
+    let slot = "restart";
+    let audit = || kervex::audit::audit_journal(&dir, None).unwrap();
+    // SAFETY: this fixture executes one native illegal instruction, with no Rust
+    // unwinding, resource ownership, or guest memory writes.
+    unsafe { old.register_slot_with_baseline(slot, faulting_baseline, "fault probe") }.unwrap();
+    let error = old.dispatch_isolated(slot, &[], 0, &Default::default()).unwrap_err();
+    assert!(matches!(error, kervex::core::CoreError::Dispatch(kervex::slot::DispatchError::TrappedNoFallback { .. })));
+    let journal = old.journal();
+    let mut manifest = journal.load_manifest().unwrap().unwrap();
+    assert!(!manifest.slots[0].dispatchable);
+    assert!(audit().ok, "the original disabled lifetime must audit");
+
+    assert!(matches!(old.slots().register_slot(slot), Err(SlotError::SlotAlreadyExists(_))));
+    manifest.slots[0].dispatchable = true;
+    journal.save_manifest(&manifest).unwrap();
+    let forged = audit();
+    assert!(!forged.ok);
+    assert!(forged.findings.iter().any(|finding| finding.code == "MANIFEST_JOURNAL_MISMATCH"));
+    manifest.slots[0].dispatchable = false;
+    journal.save_manifest(&manifest).unwrap();
+
+    drop(old);
+
+    let fresh = TrustedCore::new(&dir).unwrap();
+    let status = fresh.register_slot(slot).unwrap();
+    assert_eq!(status.active_generation, GenerationId::BASELINE);
+    assert_eq!(status.generation_count, 1);
+    assert!(status.dispatchable);
+    assert_eq!(fresh.dispatch_isolated(slot, &[], 0, &Default::default()).unwrap().status, 0);
+    let report = audit();
+    let events = fresh.journal().records_for_slot(slot);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(report.ok, "clean restart and registration must audit without promotion: {:?}", report.findings);
+    assert_eq!(events.iter().map(|rec| rec.event.kind()).collect::<Vec<_>>(), [
+        "SlotRegistered", "SlotTrapFault", "SlotRegistered",
+    ]);
 }
 
 #[test]
