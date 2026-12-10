@@ -1592,6 +1592,8 @@ fn cmd_audit(args: &[String]) -> ExitCode {
     let mut signer: Option<String> = None;
     let mut signed_json: Option<PathBuf> = None;
     let mut expected_digest: Option<String> = None;
+    let mut expected_specs = [String::new(), String::new(), String::new()];
+    let spec_flags = ["--expected-contract-digest", "--expected-binding-digest", "--expected-suite-digest"];
     let mut expected_target: Option<String> = None;
 
     let mut i = 0;
@@ -1681,9 +1683,16 @@ fn cmd_audit(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
+            flag if spec_flags.contains(&flag) => match next_arg(args, &mut i, flag) {
+                Ok(v) => expected_specs[spec_flags.iter().position(|&opt| opt == flag).unwrap()] = v.to_string(),
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(2);
+                }
+            },
             "-h" | "--help" => {
                 println!(
-                    "USAGE: kervex audit --journal <dir> [--twin-state <dir>] [--replay-store <dir> --counterexample <id>... [--artifact <file>]] [--mukoz <bin>] [--attest-sig <sig> --allowed-signers <file> --signer <id> --signed-json <file> --expected-digest <hex> --expected-target <tuple>]"
+                    "USAGE: kervex audit --journal <dir> [--twin-state <dir>] [--replay-store <dir> --counterexample <id>... [--artifact <file>]] [--mukoz <bin>] [--attest-sig <sig> --allowed-signers <file> --signer <id> --signed-json <file> --expected-digest <hex> --expected-contract-digest <hex> --expected-binding-digest <hex> --expected-suite-digest <hex> [--expected-target <tuple>]]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -1727,7 +1736,19 @@ fn cmd_audit(args: &[String]) -> ExitCode {
         };
         let exp_target = expected_target
             .unwrap_or_else(|| pal::target_info().mukoz_routine_target.to_string());
-        match audit_attestation(&att_req, &exp_digest, &exp_target) {
+        for (flag, digest) in spec_flags.into_iter().zip(&expected_specs) {
+            if !kervex::gate::sha256_matches(digest, digest) {
+                eprintln!("Error: {flag} <sha256> is required with --attest-sig");
+                return ExitCode::from(2);
+            }
+        }
+        match audit_attestation(&att_req, kervex::gate::AttestationScope {
+            artifact_digest: &exp_digest,
+            target: &exp_target,
+            contract_digest: &expected_specs[0],
+            binding_digest: &expected_specs[1],
+            suite_digest: &expected_specs[2],
+        }) {
             Ok(att_rep) => {
                 report.attestation_ok = Some(true);
                 println!(

@@ -402,10 +402,9 @@ pub fn audit_journal(
 /// Verify an OpenSSH `ssh-keygen -Y verify` operator attestation for an audited artifact.
 pub fn audit_attestation(
     req: &AttestationRequirement,
-    expected_artifact_digest: &str,
-    expected_target: &str,
+    expected: crate::gate::AttestationScope<'_>,
 ) -> Result<AttestationReport, AuditError> {
-    verify_attestation(req, expected_artifact_digest, expected_target).map_err(AuditError::Gate)
+    verify_attestation(req, expected).map_err(AuditError::Gate)
 }
 
 /// Replay one or more historical counterexamples through `VerificationGate` (`mukoz replay`).

@@ -190,9 +190,13 @@ fn native_hostcall_code() -> Vec<u8> {
 // Mock Agent Backend & Mock Verification Driver for Offline Tests
 // ---------------------------------------------------------------------------
 
+type TurnAction = dyn Fn(usize, &SynthesisRequest) + Send + Sync;
+
 struct ScriptedAgent {
     responses: Mutex<Vec<SynthesisResponse>>,
     seen_requests: Mutex<Vec<SynthesisRequest>>,
+    edit: Option<(usize, PathBuf)>,
+    action: Option<Box<TurnAction>>,
 }
 
 impl ScriptedAgent {
@@ -200,6 +204,8 @@ impl ScriptedAgent {
         Self {
             responses: Mutex::new(responses),
             seen_requests: Mutex::new(Vec::new()),
+            edit: None,
+            action: None,
         }
     }
 
@@ -234,7 +240,16 @@ impl AgentBackend for ScriptedAgent {
     }
 
     fn synthesize(&self, req: &SynthesisRequest) -> Result<SynthesisResponse, AgentError> {
-        self.seen_requests.lock().unwrap().push(req.clone());
+        let mut seen = self.seen_requests.lock().unwrap();
+        seen.push(req.clone());
+        if let Some(action) = &self.action {
+            action(seen.len(), req);
+        }
+        if let Some((turn, path)) = &self.edit {
+            if *turn == seen.len() {
+                std::fs::write(path, "# changed in synthesis\n").unwrap();
+            }
+        }
         let mut queue = self.responses.lock().unwrap();
         if queue.is_empty() {
             return Err(AgentError::InvalidResponse {
@@ -267,18 +282,24 @@ enum MockGateMode {
     AcceptOnlySha(String),
     AlwaysReject,
     NonRecoverableHold,
+    SpecDrift(&'static str),
+    OptimizedDenial(bool),
+    FirstDenial {
+        hold: bool,
+        drift: Option<&'static str>,
+    },
 }
 
 struct MockRewriteDriver {
     mode: MockGateMode,
-    check_calls: AtomicUsize,
+    check_calls: std::sync::Arc<AtomicUsize>,
 }
 
 impl MockRewriteDriver {
     fn new(mode: MockGateMode) -> Self {
         Self {
             mode,
-            check_calls: AtomicUsize::new(0),
+            check_calls: Default::default(),
         }
     }
 }
@@ -297,14 +318,31 @@ impl MukozDriver for MockRewriteDriver {
     }
 
     fn check(&self, req: &DriverCheckRequest) -> Result<DriverCheckOutput, GateError> {
-        self.check_calls.fetch_add(1, Ordering::Relaxed);
-        let art = req.artifact.as_ref().expect("artifact path set");
+        let call = self.check_calls.fetch_add(1, Ordering::Relaxed);
+        let art = req
+            .artifact
+            .as_ref()
+            .or_else(|| req.modules.first().map(|pair| &pair.1))
+            .expect("candidate path set");
         let bytes = std::fs::read(art).unwrap();
         let sha = sha256_hex(&bytes);
         let target = pal::target_info().mukoz_routine_target;
-        let contract_d = sha256_hex(b"mock-contract");
-        let binding_d = sha256_hex(b"mock-binding");
-        let suite_d = sha256_hex(b"mock-suite");
+        let drift = |field| {
+            (!req.fail_fast && matches!(self.mode, MockGateMode::SpecDrift(f) if f == field))
+                || (call > 0
+                    && matches!(self.mode, MockGateMode::FirstDenial { drift: Some(f), .. } if f == field))
+        };
+        let contract_d = sha256_hex(if drift("contract") {
+            b"changed"
+        } else {
+            b"mock-contract"
+        });
+        let binding_d = sha256_hex(if drift("binding") {
+            b"changed"
+        } else {
+            b"mock-binding"
+        });
+        let suite_d = sha256_hex(&std::fs::read(&req.suite).unwrap());
 
         let (exit_code, admission, reasons, findings, failed) = match &self.mode {
             MockGateMode::AcceptOnlySha(good_sha) if &sha == good_sha => {
@@ -320,6 +358,21 @@ impl MukozDriver for MockRewriteDriver {
             MockGateMode::NonRecoverableHold => {
                 (10, "HOLD", "[\"ENGINE_NOT_QUALIFIED\"]", "[]", 0)
             }
+            MockGateMode::OptimizedDenial(hold) if !req.fail_fast => {
+                if *hold { (10, "HOLD", "[]", "[]", 0) } else { (11, "REJECT", "[]", "[]", 1) }
+            }
+            MockGateMode::SpecDrift(_) | MockGateMode::OptimizedDenial(_) => (0, "ACCEPT_WITHIN_SCOPE", "[]", "[]", 0),
+            MockGateMode::FirstDenial { hold, .. } if call == 0 => if *hold { (10, "HOLD", "[]", "[]", 0) } else { (11, "REJECT", "[]", "[]", 1) },
+            MockGateMode::FirstDenial { .. } => (0, "ACCEPT_WITHIN_SCOPE", "[]", "[]", 0),
+        };
+        let (artifact_path, artifact_sha, modules) = if let Some((name, _)) = req.modules.first() {
+            (
+                String::new(),
+                sha256_hex(b"composite"),
+                format!(r#", "modules":[{{"name":"{name}","digest":"{sha}"}}]"#),
+            )
+        } else {
+            (art.display().to_string(), sha, String::new())
         };
 
         let data_json = format!(
@@ -338,7 +391,7 @@ impl MukozDriver for MockRewriteDriver {
                   \"suite_digest\":\"{suite_d}\",\
                   \"evaluator\":\"emulated\",\
                   \"target\":\"{target}\",\
-                  \"artifact\":{{\"path\":\"{}\",\"digest\":\"{sha}\",\"bytes\":{}}},\
+                  \"artifact\":{{\"path\":\"{artifact_path}\",\"digest\":\"{artifact_sha}\",\"bytes\":{}}}{modules},\
                   \"cases_planned\":64,\
                   \"cases_completed\":64,\
                   \"cases_failed\":{failed},\
@@ -347,9 +400,11 @@ impl MukozDriver for MockRewriteDriver {
               }},\
               \"findings\":{findings}\
             }}",
-            art.display(),
             bytes.len()
         );
+        if call == 0 && matches!(self.mode, MockGateMode::FirstDenial { drift: None, .. }) {
+            kervex::regression::append_suite_regression_raw(&req.suite, "src", "aabb").unwrap();
+        }
         Ok(DriverCheckOutput {
             exit_code: Some(exit_code),
             raw_stdout: data_json.clone(),
@@ -380,17 +435,815 @@ impl MukozDriver for MockRewriteDriver {
         _artifact: Option<&Path>,
         _store: &Path,
     ) -> Result<String, GateError> {
-        Ok(format!("{{\"id\":\"{counterexample_id}\",\"passed\":true}}"))
+        Ok(format!(
+            "{{\"id\":\"{counterexample_id}\",\"passed\":true}}"
+        ))
     }
 
     fn sfi_check(&self, _artifact: &Path, _profile: Option<&str>) -> Result<String, GateError> {
         Ok("{\"allowed\":true}".to_string())
+    }
+
+    fn optimize(
+        &self,
+        _: &Path,
+        _: &Path,
+        out: &Path,
+        _: Option<usize>,
+        _: &Path,
+    ) -> Result<String, GateError> {
+        assert!(matches!(self.mode, MockGateMode::OptimizedDenial(_)));
+        std::fs::write(out, b"optimized").unwrap();
+        Ok(r#"{"admission":"ACCEPT_WITHIN_SCOPE"}"#.into())
     }
 }
 
 // ---------------------------------------------------------------------------
 // 1. Offline Deterministic Tests
 // ---------------------------------------------------------------------------
+
+#[test]
+fn rewrite_spec_graph_is_guarded_in_both_entry_points() {
+    for module in [false, true] {
+        for (edit, delete, fail) in [
+            ("contract.toml", false, false),
+            ("binding.toml", true, false),
+            ("link.toml", false, true),
+            ("monitor.toml", false, false),
+            ("nested-link.toml", true, true),
+            ("nested-contract.toml", false, false),
+            ("policy.toml", false, true),
+            ("base.bin", false, false),
+        ] {
+            let tmp = TempDirGuard::new("reference-graph");
+            for (file, text) in [
+                ("suite.toml", "\"contr\\u0061ct\" = 'contract.toml'\n'binding' = 'binding.toml'\n['artifact']\n'base' = 'base.bin'\n"),
+                ("binding.toml", "'link' = 'link.toml'\n"),
+                ("link.toml", "schema = 'mukoz.link/1'\n[\"monitors\"]\n'worker.run' = 'monitor.toml'\n"),
+                ("monitor.toml", "contract = 'contract.toml'\nbinding = 'monitor-binding.toml'\n"),
+                ("monitor-binding.toml", "\"link\" = 'nested-link.toml'\n"),
+                ("nested-link.toml", "schema = 'mukoz.link/1'\nmonitors.'worker.run' = 'nested-suite.toml'\n"),
+                ("nested-suite.toml", "'contract' = 'nested-contract.toml'\nbinding = 'leaf-binding.toml'\n"),
+                ("contract.toml", "# contract\n"), ("nested-contract.toml", "# nested contract\n"),
+                ("leaf-binding.toml", "# binding\n"), ("policy.toml", "# policy\n"), ("base.bin", "base fixture"),
+            ] { std::fs::write(tmp.path().join(file), text).unwrap(); }
+            let mut cfg =
+                test_rewrite_config(tmp.path(), module).policy_path(tmp.path().join("policy.toml"));
+            cfg.max_iterations = 1;
+            let path = tmp.path().join(edit);
+            let mut agent = ScriptedAgent::new(if fail {
+                vec![]
+            } else {
+                vec![fixture_response()]
+            });
+            agent.action = Some(Box::new(move |_, _| {
+                if delete {
+                    std::fs::remove_file(&path).unwrap();
+                } else {
+                    std::fs::write(&path, b"# changed\n").unwrap();
+                }
+            }));
+            let driver = MockRewriteDriver::new(MockGateMode::AcceptOnlySha(sha256_hex(
+                &native_copy_code(),
+            )));
+            let checks = driver.check_calls.clone();
+            let gate = VerificationGate::from_driver(driver);
+            let core = test_rewrite_core(tmp.path());
+            let err = run_test_rewrite(module, &core, &agent, &gate, &cfg).unwrap_err();
+            assert!(
+                err.to_string().contains("changed during synthesis")
+                    && err.to_string().contains(edit),
+                "module={module}, edit={edit}: {err}"
+            );
+            assert_eq!(agent.requests().len(), 1);
+            assert_eq!(checks.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                core.slot_status("slot.test").unwrap().active_generation,
+                GenerationId::BASELINE
+            );
+        }
+    }
+}
+
+fn fixture_response() -> SynthesisResponse {
+    make_response(None, "candidate", "", Some(native_copy_code()))
+}
+
+fn test_rewrite_config(dir: &Path, module: bool) -> RewriteConfig {
+    let cfg = RewriteConfig::new(
+        "slot.test",
+        dir.join("suite.toml"),
+        dir,
+        dir.join("work"),
+        "test",
+    );
+    if module {
+        cfg.module_name("worker")
+    } else {
+        cfg
+    }
+}
+
+fn test_rewrite_core(dir: &Path) -> TrustedCore {
+    let core = TrustedCore::new(dir.join("state")).unwrap();
+    core.register_slot("slot.test").unwrap();
+    core
+}
+
+fn run_test_rewrite(
+    module: bool,
+    core: &TrustedCore,
+    agent: &ScriptedAgent,
+    gate: &VerificationGate,
+    cfg: &RewriteConfig,
+) -> Result<Vec<u8>, RewriteError> {
+    if module {
+        SelfRewritingLoop::run_module(agent, gate, cfg).map(|out| out.artifact_bytes)
+    } else {
+        SelfRewritingLoop::run(core, agent, gate, cfg).map(
+            |RewriteOutcome::Promoted { promotion, .. }| {
+                promotion.generation.raw_bytes().unwrap().to_vec()
+            },
+        )
+    }
+}
+
+#[test]
+fn rewrite_refuses_unclassified_spec_layout_before_synthesis() {
+    for module in [false, true] {
+        for (binding, link) in [
+            (
+                "link = 'link.toml'\n",
+                "schema = 'mukoz.link/1'\nmonitors = { 'worker.run' = 'unknown-suite.toml' }\n",
+            ),
+            ("link.file = 'link.toml'\n", ""),
+        ] {
+            let tmp = TempDirGuard::new("unclassified-spec");
+            let cfg = test_rewrite_config(tmp.path(), module);
+            std::fs::write(&cfg.suite_path, "binding = 'binding.toml'\n").unwrap();
+            std::fs::write(tmp.path().join("binding.toml"), binding).unwrap();
+            std::fs::write(tmp.path().join("link.toml"), link).unwrap();
+            let core = test_rewrite_core(tmp.path());
+            let agent = ScriptedAgent::new(vec![fixture_response()]);
+            let driver = MockRewriteDriver::new(MockGateMode::AlwaysReject);
+            let checks = driver.check_calls.clone();
+            let gate = VerificationGate::from_driver(driver);
+            assert!(matches!(
+                run_test_rewrite(module, &core, &agent, &gate, &cfg),
+                Err(RewriteError::InvalidConfig(_))
+            ));
+            assert!(agent.requests().is_empty());
+            assert_eq!(checks.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                core.slot_status("slot.test").unwrap().active_generation,
+                GenerationId::BASELINE
+            );
+        }
+    }
+}
+
+fn watchdog_child(test: &str) -> bool {
+    use kervex::pal::proc::{proc_run, ProcSpec};
+    const CHILD: &str = "KERVEX_REWRITE_FIFO_CHILD";
+    if std::env::var(CHILD).as_deref() != Ok(test) {
+        let exe = std::env::current_exe().unwrap();
+        let output = proc_run(
+            &ProcSpec::new(exe.to_string_lossy())
+                .args(["--exact", test])
+                .env_allowlist(["PATH", "TMPDIR"])
+                .env(CHILD, test)
+                .timeout_ms(5_000),
+        )
+        .unwrap();
+        assert!(!output.timed_out, "{test}: opening an agent FIFO blocked");
+        assert_eq!(
+            output.exit_code,
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return false;
+    }
+    true
+}
+
+fn make_fifo(path: &Path) {
+    assert!(std::process::Command::new("/usr/bin/mkfifo")
+        .arg(path)
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[test]
+fn rewrite_rejects_agent_fifo_without_blocking_in_both_modes() {
+    if !watchdog_child("rewrite_rejects_agent_fifo_without_blocking_in_both_modes") {
+        return;
+    }
+    for module in [false, true] {
+        let tmp = TempDirGuard::new("artifact-fifo");
+        let cfg = test_rewrite_config(tmp.path(), module);
+        std::fs::write(&cfg.suite_path, "# suite\n").unwrap();
+        std::fs::create_dir(&cfg.work_dir).unwrap();
+        make_fifo(&cfg.work_dir.join("candidate.bin"));
+        let mut response = make_response(None, "file", "", None);
+        response.artifact_path = Some("candidate.bin".into());
+        let agent = ScriptedAgent::new(vec![response]);
+        let driver = MockRewriteDriver::new(MockGateMode::AlwaysReject);
+        let checks = driver.check_calls.clone();
+        let gate = VerificationGate::from_driver(driver);
+        let core = test_rewrite_core(tmp.path());
+        assert!(matches!(
+            run_test_rewrite(module, &core, &agent, &gate, &cfg),
+            Err(RewriteError::InvalidRawArtifact(_))
+        ));
+        assert_eq!(checks.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            core.slot_status("slot.test").unwrap().active_generation,
+            GenerationId::BASELINE
+        );
+    }
+}
+
+#[test]
+fn rewrite_rejects_protected_file_replaced_with_fifo_without_blocking() {
+    if !watchdog_child("rewrite_rejects_protected_file_replaced_with_fifo_without_blocking") {
+        return;
+    }
+    for module in [false, true] {
+        for fail in [false, true] {
+            for name in ["contract.toml", "link.toml"] {
+                let tmp = TempDirGuard::new("spec-fifo");
+                let cfg = test_rewrite_config(tmp.path(), module);
+                write_linked_rewrite_fixture(tmp.path(), "", true);
+                let protected = tmp.path().join(name);
+                let mut agent = ScriptedAgent::new(if fail {
+                    vec![]
+                } else {
+                    vec![fixture_response()]
+                });
+                agent.action = Some(Box::new(move |_, _| {
+                    std::fs::remove_file(&protected).unwrap();
+                    make_fifo(&protected);
+                }));
+                let core = test_rewrite_core(tmp.path());
+                let driver = MockRewriteDriver::new(MockGateMode::AlwaysReject);
+                let checks = driver.check_calls.clone();
+                let gate = VerificationGate::from_driver(driver);
+                let err = run_test_rewrite(module, &core, &agent, &gate, &cfg).unwrap_err();
+                assert!(
+                    err.to_string().contains("changed during synthesis")
+                        && err.to_string().contains(name),
+                    "{err}"
+                );
+                assert_eq!(agent.requests().len(), 1);
+                assert_eq!(checks.load(Ordering::Relaxed), 0);
+                assert_eq!(
+                    core.slot_status("slot.test").unwrap().active_generation,
+                    GenerationId::BASELINE
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rewrite_refuses_preexisting_nonregular_spec_without_blocking() {
+    if !watchdog_child("rewrite_refuses_preexisting_nonregular_spec_without_blocking") {
+        return;
+    }
+    for module in [false, true] {
+        for name in ["suite.toml", "binding.toml", "link.toml", "base.bin"] {
+            let tmp = TempDirGuard::new("preexisting-spec-fifo");
+            let cfg = test_rewrite_config(tmp.path(), module);
+            write_linked_rewrite_fixture(tmp.path(), "", true);
+            std::fs::write(&cfg.suite_path, "binding = 'binding.toml'\n[artifact]\nbase = 'base.bin'\nslot = { offset = 0, len = 1 }\n").unwrap();
+            if name != "base.bin" {
+                std::fs::write(tmp.path().join("base.bin"), [0]).unwrap();
+                std::fs::remove_file(tmp.path().join(name)).unwrap();
+            }
+            make_fifo(&tmp.path().join(name));
+            let core = test_rewrite_core(tmp.path());
+            let agent = ScriptedAgent::new(vec![fixture_response()]);
+            let driver = MockRewriteDriver::new(MockGateMode::AlwaysReject);
+            let checks = driver.check_calls.clone();
+            let gate = VerificationGate::from_driver(driver);
+            let err = run_test_rewrite(module, &core, &agent, &gate, &cfg).unwrap_err();
+            assert!(
+                err.to_string().contains(name) && err.to_string().contains("regular file"),
+                "{err}"
+            );
+            assert!(agent.requests().is_empty());
+            assert_eq!(checks.load(Ordering::Relaxed), 0);
+        }
+    }
+}
+
+fn write_linked_rewrite_fixture(dir: &Path, manifest_body: &str, worker_exists: bool) {
+    for (name, text) in [
+        (
+            "suite.toml",
+            "contract = 'contract.toml'\nbinding = 'binding.toml'\n",
+        ),
+        ("contract.toml", "# contract\n"),
+        (
+            "binding.toml",
+            "link = 'link.toml'\n[entry]\nkind = 'symbol'\nsymbol = 'main.run'\n",
+        ),
+    ] {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    std::fs::write(
+        dir.join("link.toml"),
+        format!("schema = 'mukoz.link/1'\n{manifest_body}"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("main.bin"), b"main fixture").unwrap();
+    if worker_exists {
+        std::fs::write(dir.join("worker.bin"), b"worker fixture").unwrap();
+    }
+}
+
+const TWO_EXPORT_TABLES: &str = "[[modules]]\nname = 'main'\npath = 'main.bin'\n[modules.exports]\nrun = 0\n[[modules]]\nname = 'worker'\npath = 'worker.bin'\n[modules.exports]\nrun = 0\n";
+
+#[test]
+fn rewrite_scopes_duplicate_keys_to_the_link_module_element() {
+    for (body, duplicate) in [
+        (TWO_EXPORT_TABLES.to_owned(), false),
+        (format!("{TWO_EXPORT_TABLES}run = 0\n"), true),
+        (
+            TWO_EXPORT_TABLES.replace(
+                "path = 'worker.bin'",
+                "path = 'worker.bin'\npath = 'worker.bin'",
+            ),
+            true,
+        ),
+    ] {
+        let tmp = TempDirGuard::new("module-toml-scope");
+        write_linked_rewrite_fixture(tmp.path(), &body, true);
+        let cfg = test_rewrite_config(tmp.path(), true).max_iterations(1);
+        let core = test_rewrite_core(tmp.path());
+        let agent = ScriptedAgent::new(vec![fixture_response()]);
+        let driver =
+            MockRewriteDriver::new(MockGateMode::AcceptOnlySha(sha256_hex(&native_copy_code())));
+        let checks = driver.check_calls.clone();
+        let gate = VerificationGate::from_driver(driver);
+        let outcome = run_test_rewrite(true, &core, &agent, &gate, &cfg);
+        if duplicate {
+            assert!(
+                matches!(outcome, Err(RewriteError::InvalidConfig(message)) if message.contains("duplicate key"))
+            );
+            assert_eq!(agent.requests().len(), 0);
+            assert_eq!(checks.load(Ordering::Relaxed), 0);
+        } else {
+            assert_eq!(outcome.unwrap(), native_copy_code());
+            assert_eq!(agent.requests().len(), 1);
+            assert_eq!(checks.load(Ordering::Relaxed), 2);
+        }
+    }
+}
+
+#[test]
+fn rewrite_decodes_context_hints_strictly_without_following_references() {
+    for module in [false, true] {
+        for invalid in [None, Some("contract"), Some("binding")] {
+            let tmp = TempDirGuard::new("rewrite-context-hints");
+            let contract_hint = tmp.path().join("contract-hint.toml");
+            let binding_hint = tmp.path().join("binding-hint.toml");
+            let text = "link = 'hint-only-missing.toml'\n# café\n";
+            for (kind, path) in [("contract", &contract_hint), ("binding", &binding_hint)] {
+                let bytes = if invalid == Some(kind) {
+                    &[0xff]
+                } else {
+                    text.as_bytes()
+                };
+                std::fs::write(path, bytes).unwrap();
+            }
+            let cfg = test_rewrite_config(tmp.path(), module)
+                .contract_path(&contract_hint)
+                .binding_path(&binding_hint)
+                .max_iterations(1);
+            std::fs::write(&cfg.suite_path, "# suite\n").unwrap();
+            let core = test_rewrite_core(tmp.path());
+            let agent = ScriptedAgent::new(vec![fixture_response()]);
+            let driver = MockRewriteDriver::new(MockGateMode::AcceptOnlySha(sha256_hex(
+                &native_copy_code(),
+            )));
+            let checks = driver.check_calls.clone();
+            let gate = VerificationGate::from_driver(driver);
+            let result = run_test_rewrite(module, &core, &agent, &gate, &cfg);
+            if let Some(kind) = invalid {
+                assert!(
+                    matches!(&result, Err(RewriteError::Io(message)) if message.contains(&format!("{kind}-hint.toml")) && message.contains("UTF-8")),
+                    "module={module}, hint={kind}: {result:?}"
+                );
+                assert!(agent.requests().is_empty());
+                assert_eq!(checks.load(Ordering::Relaxed), 0);
+                assert_eq!(
+                    core.slot_status("slot.test").unwrap().active_generation,
+                    GenerationId::BASELINE
+                );
+            } else {
+                assert_eq!(result.unwrap(), native_copy_code());
+                let requests = agent.requests();
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0].contract_context.as_deref(), Some(text));
+                assert_eq!(requests[0].binding_context.as_deref(), Some(text));
+                assert_eq!(checks.load(Ordering::Relaxed), 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn rewrite_ignores_changes_to_existing_overridden_artifact() {
+    assert_unused_default_can_change(false);
+}
+
+#[test]
+fn module_rewrite_ignores_changes_to_existing_overridden_module() {
+    assert_unused_default_can_change(true);
+}
+
+fn assert_unused_default_can_change(module: bool) {
+    let tmp = TempDirGuard::new("existing-overridden-default");
+    let cfg = test_rewrite_config(tmp.path(), module).max_iterations(1);
+    let default = if module {
+        write_linked_rewrite_fixture(tmp.path(), TWO_EXPORT_TABLES, true);
+        tmp.path().join("worker.bin")
+    } else {
+        let path = tmp.path().join("default.bin");
+        std::fs::write(&cfg.suite_path, "[artifact]\npath = 'default.bin'\n").unwrap();
+        std::fs::write(&path, b"unused default").unwrap();
+        path
+    };
+    assert!(default.is_file());
+    let mut agent = ScriptedAgent::new(vec![fixture_response()]);
+    let path = default.clone();
+    agent.action = Some(Box::new(move |_, _| {
+        std::fs::write(&path, b"changed unused default").unwrap()
+    }));
+    let core = test_rewrite_core(tmp.path());
+    let driver =
+        MockRewriteDriver::new(MockGateMode::AcceptOnlySha(sha256_hex(&native_copy_code())));
+    let checks = driver.check_calls.clone();
+    let gate = VerificationGate::from_driver(driver);
+    let result = run_test_rewrite(module, &core, &agent, &gate, &cfg);
+    assert_eq!(
+        result.unwrap_or_else(|err| panic!("module={module}: {err}")),
+        native_copy_code()
+    );
+    assert_eq!(std::fs::read(default).unwrap(), b"changed unused default");
+    assert_eq!(agent.requests().len(), 1);
+    assert_eq!(checks.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn rewrite_uses_generated_candidate_without_a_default_artifact() {
+    for relative in [false, true] {
+        let tmp = TempDirGuard::new("missing-default");
+        let cfg = test_rewrite_config(tmp.path(), false).max_iterations(1);
+        std::fs::write(&cfg.suite_path, "[artifact]\npath = 'missing.bin'\n").unwrap();
+        let mut response = fixture_response();
+        if relative {
+            response.artifact_bytes = None;
+            response.artifact_path = Some("generated.bin".into());
+        }
+        let mut agent = ScriptedAgent::new(vec![response]);
+        if relative {
+            agent.action = Some(Box::new(|_, req| {
+                std::fs::write(
+                    req.working_dir.as_ref().unwrap().join("generated.bin"),
+                    native_copy_code(),
+                )
+                .unwrap()
+            }));
+        }
+        let core = test_rewrite_core(tmp.path());
+        let driver =
+            MockRewriteDriver::new(MockGateMode::AcceptOnlySha(sha256_hex(&native_copy_code())));
+        let checks = driver.check_calls.clone();
+        let gate = VerificationGate::from_driver(driver);
+        assert_eq!(
+            run_test_rewrite(false, &core, &agent, &gate, &cfg).unwrap(),
+            native_copy_code()
+        );
+        assert_eq!(agent.requests().len(), 1);
+        assert_eq!(checks.load(Ordering::Relaxed), 2);
+        assert!(!tmp.path().join("missing.bin").exists());
+    }
+}
+
+#[test]
+fn module_rewrite_requires_unreplaced_siblings_but_not_target_default() {
+    for missing_sibling in [false, true] {
+        let tmp = TempDirGuard::new("missing-module-default");
+        let body = TWO_EXPORT_TABLES.replace("[modules.exports]\nrun = 0", "exports = { run = 0 }");
+        write_linked_rewrite_fixture(tmp.path(), &body, false);
+        if missing_sibling {
+            std::fs::remove_file(tmp.path().join("main.bin")).unwrap();
+        }
+        let cfg = test_rewrite_config(tmp.path(), true).max_iterations(1);
+        let core = test_rewrite_core(tmp.path());
+        let agent = ScriptedAgent::new(vec![fixture_response()]);
+        let driver =
+            MockRewriteDriver::new(MockGateMode::AcceptOnlySha(sha256_hex(&native_copy_code())));
+        let checks = driver.check_calls.clone();
+        let gate = VerificationGate::from_driver(driver);
+        let outcome = run_test_rewrite(true, &core, &agent, &gate, &cfg);
+        if missing_sibling {
+            assert!(
+                matches!(outcome, Err(RewriteError::Io(message)) if message.contains("main.bin"))
+            );
+            assert!(agent.requests().is_empty());
+            assert_eq!(checks.load(Ordering::Relaxed), 0);
+        } else {
+            assert_eq!(outcome.unwrap(), native_copy_code());
+            assert_eq!(agent.requests().len(), 1);
+            assert_eq!(checks.load(Ordering::Relaxed), 2);
+        }
+        assert!(!tmp.path().join("worker.bin").exists());
+    }
+}
+
+#[test]
+fn rewrite_overrides_do_not_exempt_monitor_artifacts_or_static_bases() {
+    for module in [false, true] {
+        let tmp = TempDirGuard::new("consumed-default");
+        let body = "[monitors]\n'worker.run' = 'monitor.toml'\n";
+        write_linked_rewrite_fixture(tmp.path(), body, false);
+        std::fs::write(
+            tmp.path().join("monitor.toml"),
+            "[artifact]\npath = 'monitor.bin'\n",
+        )
+        .unwrap();
+        let cfg = test_rewrite_config(tmp.path(), module).max_iterations(1);
+        let core = test_rewrite_core(tmp.path());
+        let agent = ScriptedAgent::new(vec![fixture_response()]);
+        let driver = MockRewriteDriver::new(MockGateMode::AlwaysReject);
+        let checks = driver.check_calls.clone();
+        let gate = VerificationGate::from_driver(driver);
+        let err = run_test_rewrite(module, &core, &agent, &gate, &cfg).unwrap_err();
+        assert!(matches!(err, RewriteError::Io(message) if message.contains("monitor.bin")));
+        assert!(agent.requests().is_empty());
+
+        std::fs::write(tmp.path().join("monitor.bin"), b"monitor fixture").unwrap();
+        let mut suite = std::fs::read_to_string(&cfg.suite_path).unwrap();
+        suite.push_str("[artifact]\nbase = 'base.bin'\n");
+        std::fs::write(&cfg.suite_path, suite).unwrap();
+        let err = run_test_rewrite(module, &core, &agent, &gate, &cfg).unwrap_err();
+        assert!(matches!(err, RewriteError::Io(message) if message.contains("base.bin")));
+        assert!(agent.requests().is_empty());
+        assert_eq!(checks.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn module_rewrite_refuses_a_second_turn_spec_mutation() {
+    let tmp = TempDirGuard::new("module-second-turn");
+    write_linked_rewrite_fixture(tmp.path(), "", true);
+    let cfg = test_rewrite_config(tmp.path(), true);
+    let core = test_rewrite_core(tmp.path());
+    let mut agent = ScriptedAgent::new(vec![fixture_response(), fixture_response()]);
+    agent.edit = Some((2, tmp.path().join("contract.toml")));
+    let driver = MockRewriteDriver::new(MockGateMode::FirstDenial {
+        hold: false,
+        drift: None,
+    });
+    let checks = driver.check_calls.clone();
+    let gate = VerificationGate::from_driver(driver);
+    let err = run_test_rewrite(true, &core, &agent, &gate, &cfg).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("contract.toml changed during synthesis"),
+        "{err}"
+    );
+    assert_eq!(agent.requests().len(), 2);
+    assert_eq!(checks.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        core.slot_status("slot.test").unwrap().active_generation,
+        GenerationId::BASELINE
+    );
+}
+
+#[test]
+fn rewrite_pins_first_denial_but_allows_regression_growth_in_both_modes() {
+    for module in [false, true] {
+        for hold in [false, true] {
+            for drift in [Some("contract"), Some("binding"), None] {
+                let tmp = TempDirGuard::new("first-denial");
+                let cfg = test_rewrite_config(tmp.path(), module);
+                std::fs::write(&cfg.suite_path, "# suite\n").unwrap();
+                let core = test_rewrite_core(tmp.path());
+                let agent = ScriptedAgent::new(vec![fixture_response(), fixture_response()]);
+                let driver = MockRewriteDriver::new(MockGateMode::FirstDenial { hold, drift });
+                let checks = driver.check_calls.clone();
+                let gate = VerificationGate::from_driver(driver);
+                let result = run_test_rewrite(module, &core, &agent, &gate, &cfg);
+                assert_eq!(agent.requests().len(), 2);
+                if let Some(field) = drift {
+                    assert!(
+                        matches!(result, Err(RewriteError::Gate(GateError::DigestMismatch { field: actual, .. })) if field == actual),
+                        "{result:?}"
+                    );
+                    assert_eq!(checks.load(Ordering::Relaxed), 2);
+                    assert_eq!(
+                        core.slot_status("slot.test").unwrap().active_generation,
+                        GenerationId::BASELINE
+                    );
+                } else {
+                    assert_eq!(result.unwrap(), native_copy_code());
+                    assert_eq!(checks.load(Ordering::Relaxed), 3);
+                    assert!(agent.requests()[1]
+                        .suite_context
+                        .as_deref()
+                        .unwrap()
+                        .contains("aabb"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rewrite_uses_pinned_root_for_agent_artifact_paths_in_both_modes() {
+    for module in [false, true] {
+        for case in ["relative", "absolute", "parent", "symlink", "replaced-root"] {
+            let tmp = TempDirGuard::new("artifact-entry-point");
+            let cfg = test_rewrite_config(tmp.path(), module).max_iterations(1);
+            std::fs::write(&cfg.suite_path, "# suite\n").unwrap();
+            let outside = tmp.path().join("outside.bin");
+            std::fs::write(&outside, native_copy_code()).unwrap();
+            let mut response = make_response(None, "file", "", None);
+            response.artifact_path = Some(match case {
+                "absolute" => outside.clone(),
+                "parent" => "../outside.bin".into(),
+                _ => "candidate.bin".into(),
+            });
+            let mut agent = ScriptedAgent::new(vec![response]);
+            agent.action = Some(Box::new(move |_, request| {
+                let work = request.working_dir.as_deref().unwrap();
+                let path = work.join("candidate.bin");
+                match case {
+                    "symlink" => std::os::unix::fs::symlink(&outside, &path).unwrap(),
+                    "relative" => std::fs::write(path, native_copy_code()).unwrap(),
+                    "replaced-root" => {
+                        std::fs::write(&path, native_copy_code()).unwrap();
+                        std::fs::rename(work, work.with_extension("original")).unwrap();
+                        std::fs::create_dir(work).unwrap();
+                        std::fs::write(path, native_buggy_code()).unwrap();
+                    }
+                    _ => {}
+                }
+            }));
+            let driver = MockRewriteDriver::new(MockGateMode::AcceptOnlySha(sha256_hex(
+                &native_copy_code(),
+            )));
+            let checks = driver.check_calls.clone();
+            let gate = VerificationGate::from_driver(driver);
+            let core = test_rewrite_core(tmp.path());
+            let result = run_test_rewrite(module, &core, &agent, &gate, &cfg);
+            if matches!(case, "relative" | "replaced-root") {
+                assert_eq!(
+                    result.unwrap(),
+                    native_copy_code(),
+                    "module={module}, case={case}"
+                );
+                assert_eq!(checks.load(Ordering::Relaxed), 2);
+            } else {
+                assert!(
+                    matches!(result, Err(RewriteError::InvalidRawArtifact(_))),
+                    "module={module}, case={case}: {result:?}"
+                );
+                assert_eq!(checks.load(Ordering::Relaxed), 0);
+                assert_eq!(
+                    core.slot_status("slot.test").unwrap().active_generation,
+                    GenerationId::BASELINE
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rewrite_rejects_agent_spec_mutation() {
+    for (field, turn) in [("suite", 1), ("contract", 2), ("binding", 1)] {
+        let tmp = TempDirGuard::new("spec-edit");
+        let suite = tmp.path().join("suite.toml");
+        std::fs::write(
+            &suite,
+            "contract = 'contract.toml'\nbinding = 'binding.toml'\n",
+        )
+        .unwrap();
+        for file in ["contract.toml", "binding.toml"] {
+            std::fs::write(tmp.path().join(file), "# fixture\n").unwrap();
+        }
+        let core = TrustedCore::new(tmp.path().join("state")).unwrap();
+        core.register_slot("slot.test").unwrap();
+        let config = RewriteConfig::new(
+            "slot.test",
+            suite,
+            tmp.path(),
+            tmp.path().join("work"),
+            "test",
+        );
+        let candidate = native_copy_code();
+        let gate = VerificationGate::from_driver(MockRewriteDriver::new(
+            MockGateMode::AcceptOnlySha(sha256_hex(&candidate)),
+        ));
+        let mut agent = ScriptedAgent::new(if turn == 1 {
+            vec![make_response(None, "candidate", "", Some(candidate))]
+        } else {
+            vec![
+                make_response(None, "first", "", Some(native_buggy_code())),
+                make_response(None, "candidate", "", Some(candidate)),
+            ]
+        });
+        agent.edit = Some((turn, tmp.path().join(format!("{field}.toml"))));
+        let err = SelfRewritingLoop::run(&core, &agent, &gate, &config)
+            .expect_err("agent spec mutation must block promotion");
+        assert!(
+            err.to_string().contains("changed during synthesis"),
+            "{err}"
+        );
+        assert_eq!(
+            core.slot_status("slot.test").unwrap().active_generation,
+            GenerationId::BASELINE
+        );
+    }
+}
+
+#[test]
+fn rewrite_pins_first_report_contract_and_binding() {
+    for field in ["contract", "binding"] {
+        let tmp = TempDirGuard::new("spec-drift");
+        let suite = tmp.path().join("suite.toml");
+        std::fs::write(&suite, "# suite\n").unwrap();
+        let core = TrustedCore::new(tmp.path().join("state")).unwrap();
+        core.register_slot("slot.test").unwrap();
+        let config = RewriteConfig::new(
+            "slot.test",
+            suite,
+            tmp.path(),
+            tmp.path().join("work"),
+            "test",
+        );
+        let gate =
+            VerificationGate::from_driver(MockRewriteDriver::new(MockGateMode::SpecDrift(field)));
+        let agent = ScriptedAgent::new(vec![make_response(
+            None,
+            "candidate",
+            "",
+            Some(native_copy_code()),
+        )]);
+        assert!(
+            matches!(SelfRewritingLoop::run(&core, &agent, &gate, &config), Err(RewriteError::Core(CoreError::Gate(GateError::DigestMismatch { field: actual, .. }))) if actual == field)
+        );
+        assert_eq!(
+            core.slot_status("slot.test").unwrap().active_generation,
+            GenerationId::BASELINE
+        );
+    }
+}
+
+#[test]
+fn optimized_denial_history_matches_selected_candidate() {
+    for hold in [false, true] {
+        let tmp = TempDirGuard::new("optimized-history");
+        let suite = tmp.path().join("suite.toml");
+        std::fs::write(&suite, "# suite\n").unwrap();
+        let core = TrustedCore::new(tmp.path().join("state")).unwrap();
+        core.register_slot("slot.test").unwrap();
+        let config = RewriteConfig::new(
+            "slot.test",
+            suite,
+            tmp.path(),
+            tmp.path().join("work"),
+            "test",
+        )
+        .max_iterations(1)
+        .enable_optimize(true);
+        let gate = VerificationGate::from_driver(MockRewriteDriver::new(
+            MockGateMode::OptimizedDenial(hold),
+        ));
+        let agent = ScriptedAgent::new(vec![make_response(
+            None,
+            "candidate",
+            "",
+            Some(native_copy_code()),
+        )]);
+        let Err(RewriteError::MaxIterationsExceeded { history, .. }) =
+            SelfRewritingLoop::run(&core, &agent, &gate, &config)
+        else {
+            panic!("expected full denial")
+        };
+        let record = &history[0];
+        let bytes = std::fs::read(record.artifact_path.as_ref().unwrap()).unwrap();
+        assert_eq!(bytes, b"optimized");
+        assert_eq!(record.artifact_bytes_len, Some(bytes.len()));
+        assert_eq!(record.artifact_sha256, Some(sha256_hex(&bytes)));
+    }
+}
 
 #[test]
 fn offline_multiturn_reject_repair_and_promote() {
@@ -469,8 +1322,14 @@ fn offline_multiturn_reject_repair_and_promote() {
         .prior_feedback
         .as_deref()
         .expect("turn 2 must receive prior_feedback");
-    assert!(fb.contains("cex-1"), "feedback must include counterexample ID: {fb}");
-    assert!(fb.contains("ensures"), "feedback must include failing property: {fb}");
+    assert!(
+        fb.contains("cex-1"),
+        "feedback must include counterexample ID: {fb}"
+    );
+    assert!(
+        fb.contains("ensures"),
+        "feedback must include failing property: {fb}"
+    );
 
     // Live W^X dispatch succeeds with promoted Generation 1
     let mut out = [0u8; 32];
@@ -498,7 +1357,7 @@ fn offline_option_b_rejects_assembly_text_without_assembler() {
     );
     // Direct materializer check fails closed with InvalidRawArtifact
     assert!(matches!(
-        extract_raw_artifact_bytes(&asm_resp),
+        extract_raw_artifact_bytes(&asm_resp, &std::fs::File::open(dir.path()).unwrap()),
         Err(RewriteError::InvalidRawArtifact(_))
     ));
 
@@ -585,7 +1444,11 @@ fn offline_real_native_hostcall_e2e() {
     core.register_slot("slot.hc").expect("register slot");
 
     let gen1 = core
-        .stage_and_activate("slot.hc", &native_hostcall_code(), "native hostcall routine")
+        .stage_and_activate(
+            "slot.hc",
+            &native_hostcall_code(),
+            "native hostcall routine",
+        )
         .expect("stage & activate hostcall routine");
     assert_eq!(gen1.id, GenerationId::new(1));
 
@@ -639,7 +1502,14 @@ fn offline_runtime_trap_rolls_back_and_captures_suite_regression() {
     let trigger_input = [0xde, 0xad, 0xbe, 0xef];
     let mut out = [0u8; 16];
     let err = core
-        .dispatch_with_regression_capture("slot.cap", &suite_path, "src", &trigger_input, &mut out, 500)
+        .dispatch_with_regression_capture(
+            "slot.cap",
+            &suite_path,
+            "src",
+            &trigger_input,
+            &mut out,
+            500,
+        )
         .expect_err("trapping gen2 must roll back and capture regression");
 
     match err {
@@ -859,7 +1729,11 @@ fn live_mukoz_multiturn_rewrite_optimize_and_regression_capture() {
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[1].session_id.as_deref(), Some("live-sess-1"));
     assert!(
-        reqs[1].prior_feedback.as_deref().unwrap_or("").contains("REJECT"),
+        reqs[1]
+            .prior_feedback
+            .as_deref()
+            .unwrap_or("")
+            .contains("REJECT"),
         "turn 2 must receive real REJECT diagnostics"
     );
 

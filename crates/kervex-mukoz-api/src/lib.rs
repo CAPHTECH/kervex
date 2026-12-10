@@ -4,21 +4,20 @@
 //! remains 100% standalone with zero external dependencies and no path reference to
 //! `../mukoz`. Calls `mukoz::api::*` directly inside the Trusted Core process, reusing
 //! `mukoz`'s persistent `mukoz-emu-icicle` worker child for sub-millisecond warm checks
-//! while preserving exact parity with [`kervex::gate::CliMukozDriver`].
+//! and sharing gate admission rules with [`kervex::gate::CliMukozDriver`].
+//! In-process checks require an explicitly unbounded request (`timeout_ms = 0`).
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use kervex::gate::{
-    Admission, DriverCheckOutput, DriverCheckRequest, GateError, MukozDriver, VerificationGate,
+    check_data_admission, cli::discover_binary, DriverCheckOutput, DriverCheckRequest, GateError,
+    MukozDriver, VerificationGate,
 };
-
-static EMU_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 /// Configuration for [`InProcessMukozDriver`].
 #[derive(Debug, Clone, Default)]
 pub struct InProcessMukozConfig {
-    /// Optional explicit path to `mukoz-emu-icicle` set into `MUKOZ_EMU` before calling `mukoz::api`.
+    /// Optional required emulator path; must agree with externally set `MUKOZ_EMU`.
     pub emu_bin: Option<PathBuf>,
 }
 
@@ -41,13 +40,13 @@ impl InProcessMukozDriver {
         }
     }
 
-    /// Build a driver using `$MUKOZ_EMU` if set, or auto-discovering a sibling
-    /// `mukoz/target/{release,debug}/mukoz-emu-icicle`.
-    pub fn from_env_or_sibling() -> Self {
+    /// Select the emulator from `$MUKOZ_EMU`, PATH, home/bin or beside the executable.
+    /// An auto-discovered selection must still be set in `$MUKOZ_EMU` by the operator.
+    pub fn from_env_or_default() -> Self {
         let emu_bin = std::env::var_os("MUKOZ_EMU")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(find_sibling_emu);
+            .or_else(|| discover_binary("mukoz-emu-icicle"));
         Self {
             config: InProcessMukozConfig { emu_bin },
         }
@@ -57,18 +56,22 @@ impl InProcessMukozDriver {
         &self.config
     }
 
-    fn ensure_emu_configured(&self) {
-        let Some(ref emu) = self.config.emu_bin else {
-            return;
-        };
-        let _guard = EMU_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let needs_set = match std::env::var_os("MUKOZ_EMU") {
-            Some(existing) if !existing.is_empty() => Path::new(&existing) != emu.as_path(),
-            _ => true,
-        };
-        if needs_set && emu.is_file() {
-            std::env::set_var("MUKOZ_EMU", emu);
+    fn ensure_emu_configured(&self) -> Result<(), GateError> {
+        let configured = std::env::var_os("MUKOZ_EMU").map(PathBuf::from);
+        if let Some(emu) = &self.config.emu_bin {
+            if !emu.is_file() || configured.as_deref() != Some(emu.as_path()) {
+                return Err(GateError::BinaryNotFound(format!(
+                    "set MUKOZ_EMU to the configured emulator file {} before starting the process",
+                    emu.display()
+                )));
+            }
         }
+        if !configured.is_some_and(|path| path.is_file()) {
+            return Err(GateError::BinaryNotFound(
+                "MUKOZ_EMU must point to an emulator file".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -77,9 +80,9 @@ pub fn inproc_gate(config: InProcessMukozConfig) -> VerificationGate {
     VerificationGate::from_driver(InProcessMukozDriver::new(config))
 }
 
-/// Construct a [`VerificationGate`] backed by [`InProcessMukozDriver::from_env_or_sibling`].
-pub fn inproc_gate_from_env_or_sibling() -> VerificationGate {
-    VerificationGate::from_driver(InProcessMukozDriver::from_env_or_sibling())
+/// Construct a [`VerificationGate`] backed by [`InProcessMukozDriver::from_env_or_default`].
+pub fn inproc_gate_from_env_or_default() -> VerificationGate {
+    VerificationGate::from_driver(InProcessMukozDriver::from_env_or_default())
 }
 
 impl MukozDriver for InProcessMukozDriver {
@@ -88,21 +91,31 @@ impl MukozDriver for InProcessMukozDriver {
     }
 
     fn platform_probe(&self, store: &Path) -> Result<String, GateError> {
-        self.ensure_emu_configured();
-        let val = mukoz::api::platform_probe(store)
-            .map_err(|e| map_api_error("platform_probe", e))?;
+        self.ensure_emu_configured()?;
+        let val =
+            mukoz::api::platform_probe(store).map_err(|e| map_api_error("platform_probe", e))?;
         serialize_value("platform_probe", &val)
     }
 
     fn platform_qualify(&self, isa: &str, store: &Path) -> Result<String, GateError> {
-        self.ensure_emu_configured();
+        self.ensure_emu_configured()?;
         let val = mukoz::api::platform_qualify(isa, store)
             .map_err(|e| map_api_error("platform_qualify", e))?;
         serialize_value("platform_qualify", &val)
     }
 
     fn check(&self, req: &DriverCheckRequest) -> Result<DriverCheckOutput, GateError> {
-        self.ensure_emu_configured();
+        if req.timeout_ms != 0 {
+            return Err(GateError::DriverError {
+                op: "check",
+                code: "UNSUPPORTED_FEATURE".into(),
+                message:
+                    "the in-process API cannot enforce a timeout; use the CLI for bounded checks"
+                        .into(),
+                exit_code: None,
+            });
+        }
+        self.ensure_emu_configured()?;
         let modules: Vec<(&str, &Path)> = req
             .modules
             .iter()
@@ -113,26 +126,12 @@ impl MukozDriver for InProcessMukozDriver {
             modules,
             fail_fast: req.fail_fast,
         };
-        let val = mukoz::api::check_with_options(
-            &req.suite,
-            req.artifact.as_deref(),
-            &req.store,
-            &opts,
-        )
-        .map_err(|e| map_api_error("check", e))?;
-
-        let admission_str = val
-            .get("assessment")
-            .and_then(|a| a.get("admission"))
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| {
-                GateError::Protocol("check: mukoz::api output missing assessment.admission".into())
-            })?;
-        let admission: Admission = admission_str.parse().map_err(|_| {
-            GateError::Protocol(format!("check: unknown admission `{admission_str}`"))
-        })?;
+        let val =
+            mukoz::api::check_with_options(&req.suite, req.artifact.as_deref(), &req.store, &opts)
+                .map_err(|e| map_api_error("check", e))?;
 
         let data_json = serialize_value("check", &val)?;
+        let admission = check_data_admission(&data_json)?;
         Ok(DriverCheckOutput {
             exit_code: Some(admission.gate_exit_code()),
             raw_stdout: data_json.clone(),
@@ -141,9 +140,9 @@ impl MukozDriver for InProcessMukozDriver {
     }
 
     fn show(&self, id: &str, disasm: bool, store: &Path) -> Result<String, GateError> {
-        self.ensure_emu_configured();
-        let val = mukoz::api::show(id, None, disasm, store)
-            .map_err(|e| map_api_error("show", e))?;
+        self.ensure_emu_configured()?;
+        let val =
+            mukoz::api::show(id, None, disasm, store).map_err(|e| map_api_error("show", e))?;
         serialize_value("show", &val)
     }
 
@@ -153,7 +152,7 @@ impl MukozDriver for InProcessMukozDriver {
         budget: Option<usize>,
         store: &Path,
     ) -> Result<String, GateError> {
-        self.ensure_emu_configured();
+        self.ensure_emu_configured()?;
         let val = mukoz::api::shrink(counterexample_id, budget, store)
             .map_err(|e| map_api_error("shrink", e))?;
         serialize_value("shrink", &val)
@@ -165,15 +164,15 @@ impl MukozDriver for InProcessMukozDriver {
         artifact: Option<&Path>,
         store: &Path,
     ) -> Result<String, GateError> {
-        self.ensure_emu_configured();
+        self.ensure_emu_configured()?;
         let val = mukoz::api::replay(counterexample_id, artifact, store)
             .map_err(|e| map_api_error("replay", e))?;
         serialize_value("replay", &val)
     }
 
     fn sfi_check(&self, artifact: &Path, profile: Option<&str>) -> Result<String, GateError> {
-        let val = mukoz::api::sfi_check(artifact, profile)
-            .map_err(|e| map_api_error("sfi_check", e))?;
+        let val =
+            mukoz::api::sfi_check(artifact, profile).map_err(|e| map_api_error("sfi_check", e))?;
         serialize_value("sfi_check", &val)
     }
 
@@ -185,7 +184,7 @@ impl MukozDriver for InProcessMukozDriver {
         budget: Option<usize>,
         store: &Path,
     ) -> Result<String, GateError> {
-        self.ensure_emu_configured();
+        self.ensure_emu_configured()?;
         let val = mukoz::api::optimize(suite, seed_artifact, budget, Some(out_path), store)
             .map_err(|e| map_api_error("optimize", e))?;
         serialize_value("optimize", &val)
@@ -217,25 +216,27 @@ fn map_api_error(op: &'static str, err: impl std::fmt::Display) -> GateError {
     }
 }
 
-fn find_sibling_emu() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
-        let crate_dir = PathBuf::from(manifest_dir);
-        // crates/kervex-mukoz-api -> crates -> kervex -> workspace parent
-        if let Some(workspace_parent) = crate_dir
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-        {
-            candidates.push(workspace_parent.join("mukoz/target/release/mukoz-emu-icicle"));
-            candidates.push(workspace_parent.join("mukoz/target/debug/mukoz-emu-icicle"));
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_finite_timeout_before_api() {
+        let driver = InProcessMukozDriver::new(InProcessMukozConfig::default());
+        let req = DriverCheckRequest::new("unused-suite", "unused-store").timeout_ms(1);
+        assert!(
+            matches!(driver.check(&req), Err(GateError::DriverError { code, .. }) if code == "UNSUPPORTED_FEATURE")
+        );
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Some(parent) = cwd.parent() {
-            candidates.push(parent.join("mukoz/target/release/mukoz-emu-icicle"));
-            candidates.push(parent.join("mukoz/target/debug/mukoz-emu-icicle"));
-        }
+
+    #[test]
+    fn rejects_invalid_emu_without_changing_environment() {
+        let before = std::env::var_os("MUKOZ_EMU");
+        let driver = InProcessMukozDriver::with_emu_bin("");
+        assert!(matches!(
+            driver.ensure_emu_configured(),
+            Err(GateError::BinaryNotFound(_))
+        ));
+        assert_eq!(std::env::var_os("MUKOZ_EMU"), before);
     }
-    candidates.into_iter().find(|p| p.is_file())
 }

@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use crate::pal::proc::{proc_run, ProcSpec};
 
 use super::json::{parse_json, JsonValue};
-use super::{Admission, GateError};
+use super::{
+    parse_check_admission, require_envelope_version, sha256_matches, Admission, GateError,
+    ScopeInfo,
+};
 
 pub const DEFAULT_ATTESTATION_NAMESPACE: &str = "mukoz-attestation";
 
@@ -19,7 +22,7 @@ pub struct AttestationRequirement {
     pub allowed_signers_path: PathBuf,
     /// Expected principal identity in `allowed_signers` (e.g. `owner@kervex`).
     pub signer_identity: String,
-    /// Exact `mukoz check --gate` JSON bytes that were signed.
+    /// The check JSON payload whose exact bytes were signed.
     pub signed_check_json_path: PathBuf,
     /// Signature namespace (default: `"mukoz-attestation"`).
     pub namespace: String,
@@ -57,6 +60,28 @@ pub struct AttestationReport {
     pub verifier_stdout: String,
 }
 
+/// The provenance that must agree between signed and current check data.
+#[derive(Debug, Clone, Copy)]
+pub struct AttestationScope<'a> {
+    pub artifact_digest: &'a str,
+    pub target: &'a str,
+    pub contract_digest: &'a str,
+    pub binding_digest: &'a str,
+    pub suite_digest: &'a str,
+}
+
+impl<'a> From<&'a ScopeInfo> for AttestationScope<'a> {
+    fn from(scope: &'a ScopeInfo) -> Self {
+        Self {
+            artifact_digest: &scope.artifact_digest,
+            target: &scope.target,
+            contract_digest: &scope.contract_digest,
+            binding_digest: &scope.binding_digest,
+            suite_digest: &scope.suite_digest,
+        }
+    }
+}
+
 fn check_file_exists(path: &Path, label: &str) -> Result<(), GateError> {
     if !path.is_file() {
         return Err(GateError::AttestationFailed(format!(
@@ -69,11 +94,10 @@ fn check_file_exists(path: &Path, label: &str) -> Result<(), GateError> {
 
 /// Verify an OpenSSH `ssh-keygen -Y verify` signature over a `mukoz check` JSON payload
 /// and confirm that the signed payload asserts `ACCEPT_WITHIN_SCOPE` for the exact
-/// `expected_artifact_digest` and `expected_target`.
+/// expected artifact, target, contract, binding, and suite.
 pub fn verify_attestation(
     req: &AttestationRequirement,
-    expected_artifact_digest: &str,
-    expected_target: &str,
+    expected: AttestationScope<'_>,
 ) -> Result<AttestationReport, GateError> {
     if req.signer_identity.trim().is_empty() {
         return Err(GateError::AttestationFailed(
@@ -90,7 +114,7 @@ pub fn verify_attestation(
     check_file_exists(&req.allowed_signers_path, "allowed_signers file")?;
     check_file_exists(&req.signed_check_json_path, "signed check JSON file")?;
 
-    let signed_bytes = std::fs::read(&req.signed_check_json_path).map_err(|e| {
+    let signed_bytes = super::read_regular_file(&req.signed_check_json_path).map_err(|e| {
         GateError::AttestationFailed(format!(
             "failed to read signed check JSON {}: {e}",
             req.signed_check_json_path.display()
@@ -150,31 +174,20 @@ pub fn verify_attestation(
 
     let data = extract_check_data(&parsed)?;
 
-    let assessment = data.get("assessment").ok_or_else(|| {
-        GateError::AttestationFailed("signed payload missing `assessment` object".to_string())
-    })?;
-    let admission_str = assessment
-        .get("admission")
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| {
-            GateError::AttestationFailed(
-                "signed payload missing `assessment.admission`".to_string(),
-            )
-        })?;
-    let admission: Admission = admission_str.parse().map_err(|_| {
-        GateError::AttestationFailed(format!(
-            "signed payload has unrecognized admission `{admission_str}`"
-        ))
-    })?;
+    let admission =
+        parse_check_admission(data).map_err(|err| GateError::AttestationFailed(err.to_string()))?;
     if admission != Admission::AcceptWithinScope {
         return Err(GateError::AttestationFailed(format!(
             "signed payload admission is {admission}, expected ACCEPT_WITHIN_SCOPE"
         )));
     }
 
-    let scope = assessment.get("scope").ok_or_else(|| {
-        GateError::AttestationFailed("signed payload missing `assessment.scope`".to_string())
-    })?;
+    let scope = data
+        .get("assessment")
+        .and_then(|assessment| assessment.get("scope"))
+        .ok_or_else(|| {
+            GateError::AttestationFailed("signed payload missing `assessment.scope`".to_string())
+        })?;
 
     let signed_artifact_digest = scope
         .get("artifact")
@@ -197,14 +210,38 @@ pub fn verify_attestation(
         })?
         .to_string();
 
-    if signed_artifact_digest != expected_artifact_digest {
-        return Err(GateError::AttestationFailed(format!(
-            "signed artifact digest mismatch: signed={signed_artifact_digest}, expected={expected_artifact_digest}"
-        )));
+    for (field, signed, expected) in [
+        (
+            "artifact",
+            Some(signed_artifact_digest.as_str()),
+            expected.artifact_digest,
+        ),
+        (
+            "contract",
+            scope.get("contract_digest").and_then(JsonValue::as_str),
+            expected.contract_digest,
+        ),
+        (
+            "binding",
+            scope.get("binding_digest").and_then(JsonValue::as_str),
+            expected.binding_digest,
+        ),
+        (
+            "suite",
+            scope.get("suite_digest").and_then(JsonValue::as_str),
+            expected.suite_digest,
+        ),
+    ] {
+        if !signed.is_some_and(|signed| sha256_matches(signed, expected)) {
+            return Err(GateError::AttestationFailed(format!(
+                "signed {field} digest missing or mismatched"
+            )));
+        }
     }
-    if !expected_target.is_empty() && signed_target != expected_target {
+    if expected.target.trim().is_empty() || signed_target != expected.target {
         return Err(GateError::AttestationFailed(format!(
-            "signed target mismatch: signed={signed_target}, expected={expected_target}"
+            "signed target mismatch: signed={signed_target}, expected={}",
+            expected.target
         )));
     }
 
@@ -219,6 +256,8 @@ pub fn verify_attestation(
 
 fn extract_check_data(root: &JsonValue) -> Result<&JsonValue, GateError> {
     if root.get("api_version").is_some() || root.get("data").is_some() {
+        require_envelope_version(root)
+            .map_err(|err| GateError::AttestationFailed(err.to_string()))?;
         let ok = root.get("ok").and_then(JsonValue::as_bool).unwrap_or(false);
         if !ok {
             return Err(GateError::AttestationFailed(

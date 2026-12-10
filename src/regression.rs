@@ -1,78 +1,65 @@
-//! Monotonic runtime-fault regression capture for `mukoz.suite/1` (`suite.toml`).
+//! Monotonic runtime-fault regression capture for `mukoz.suite/1`.
 //!
-//! When a promoted Peripheral Slot traps or times out at runtime inside `pal_trap`,
-//! Kervex rolls back atomically to the last-known-good generation and appends the
-//! triggering input to `[generate.vars.<name>] values` in `suite.toml` via
-//! `pal::fs::atomic_write`. Existing sections, comments, and values are strictly
-//! preserved (monotonic policy: nothing is ever deleted or weakened).
+//! Cooperating writers serialize the read-modify-write on a stable sibling lock
+//! file and replace the suite atomically. Only regression values are edited.
 
 use crate::journal::hex_encode;
 use crate::pal::{self, PalError};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 
-/// Typed regression input value formatted according to `mukoz` `suite.toml`
-/// `[generate.vars.<name>] values` syntax (`docs/04` §4.10).
+/// Input formatted for `generate.vars.<name>.values`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegressionValue {
-    /// Raw byte sequence formatted as lowercase hex string (e.g. `"deadbeef"`).
     Bytes(Vec<u8>),
-    /// 64-bit bit-vector formatted as lowercase `0x`-prefixed hex string (e.g. `"0xdeadbeef"`).
     Bv64(u64),
 }
 
 impl RegressionValue {
-    /// Format the inner value string (without surrounding TOML quotes).
     pub fn to_mukoz_value_string(&self) -> String {
         match self {
-            RegressionValue::Bytes(bytes) => hex_encode(bytes),
-            RegressionValue::Bv64(v) => format!("0x{v:x}"),
+            Self::Bytes(bytes) => hex_encode(bytes),
+            Self::Bv64(v) => format!("0x{v:x}"),
         }
     }
 
-    /// Format as a quoted TOML string literal.
     pub fn to_toml_literal(&self) -> String {
-        format!("\"{}\"", self.to_mukoz_value_string())
+        toml_literal(&self.to_mukoz_value_string())
     }
 }
 
-/// Result of attempting to monotonically append a regression value to `suite.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegressionAppendOutcome {
     pub suite_path: PathBuf,
     pub var_name: String,
     pub formatted_value: String,
-    /// `true` if the value was newly appended; `false` if it was already present (deduplicated).
     pub appended: bool,
-    /// `true` if a new `[generate.vars.<var_name>]` table was created.
     pub section_created: bool,
 }
 
-/// Errors returned while validating or updating `suite.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegressionError {
     InvalidVarName(String),
     Io(String),
     Pal(PalError),
-    MalformedValuesArray {
-        suite_path: PathBuf,
-        detail: String,
-    },
+    MalformedValuesArray { suite_path: PathBuf, detail: String },
 }
 
 impl fmt::Display for RegressionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            RegressionError::InvalidVarName(name) => {
-                write!(f, "invalid regression variable name '{name}'")
+            Self::InvalidVarName(name) => write!(f, "invalid regression variable name '{name}'"),
+            Self::Io(message) => write!(f, "regression I/O error: {message}"),
+            Self::Pal(err) => write!(f, "PAL error: {err}"),
+            Self::MalformedValuesArray { suite_path, detail } => {
+                write!(
+                    f,
+                    "invalid regression layout in {}: {detail}",
+                    suite_path.display()
+                )
             }
-            RegressionError::Io(msg) => write!(f, "regression I/O error: {msg}"),
-            RegressionError::Pal(err) => write!(f, "PAL error: {err}"),
-            RegressionError::MalformedValuesArray { suite_path, detail } => write!(
-                f,
-                "malformed [generate.vars.*] values array in {}: {detail}",
-                suite_path.display()
-            ),
         }
     }
 }
@@ -81,481 +68,567 @@ impl std::error::Error for RegressionError {}
 
 impl From<PalError> for RegressionError {
     fn from(err: PalError) -> Self {
-        RegressionError::Pal(err)
+        Self::Pal(err)
     }
 }
 
 impl From<std::io::Error> for RegressionError {
     fn from(err: std::io::Error) -> Self {
-        RegressionError::Io(err.to_string())
+        Self::Io(err.to_string())
     }
 }
 
-fn is_valid_var_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+fn is_key_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
 }
 
-/// Monotonically append `value` to `[generate.vars.<var_name>] values` inside `suite_path`.
-///
-/// Guarantees:
-/// - Never removes or weakens any existing section, comment, key, or value.
-/// - Deduplicates values already present in `[generate.vars.<var_name>] values`.
-/// - Persists atomically via `crate::pal::fs::atomic_write`.
+fn malformed(path: &Path, detail: &'static str) -> RegressionError {
+    RegressionError::MalformedValuesArray {
+        suite_path: path.into(),
+        detail: detail.into(),
+    }
+}
+
+fn toml_literal(value: &str) -> String {
+    use std::fmt::Write;
+    let mut literal = String::from("\"");
+    for c in value.chars() {
+        match c {
+            '\\' | '"' => {
+                literal.push('\\');
+                literal.push(c);
+            }
+            c if c < ' ' || c == '\u{7f}' => {
+                let _ = write!(literal, "\\u{:04x}", c as u32);
+            }
+            c => literal.push(c),
+        }
+    }
+    literal.push('"');
+    literal
+}
+
+/// Case-insensitive equivalence shared by runtime capture and overlay inspection.
+pub fn regression_values_equal(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+}
+
 pub fn append_suite_regression(
-    suite_path: &Path,
-    var_name: &str,
+    suite: &Path,
+    name: &str,
     value: &RegressionValue,
 ) -> Result<RegressionAppendOutcome, RegressionError> {
-    append_suite_regression_raw(suite_path, var_name, &value.to_mukoz_value_string())
+    append_suite_regression_raw(suite, name, &value.to_mukoz_value_string())
 }
 
-/// Monotonically append a pre-formatted `raw_value` string to
-/// `[generate.vars.<var_name>] values` inside `suite_path`.
 pub fn append_suite_regression_raw(
-    suite_path: &Path,
-    var_name: &str,
-    raw_value: &str,
+    suite: &Path,
+    name: &str,
+    value: &str,
 ) -> Result<RegressionAppendOutcome, RegressionError> {
-    if !is_valid_var_name(var_name) {
-        return Err(RegressionError::InvalidVarName(var_name.to_string()));
+    if name.is_empty() || !name.bytes().all(is_key_byte) {
+        return Err(RegressionError::InvalidVarName(name.into()));
     }
+    let canonical = std::fs::canonicalize(suite)?;
+    let mut lock_path = canonical.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    lock.lock()?;
 
-    let original = std::fs::read_to_string(suite_path)?;
-    let escaped = raw_value.replace('\\', "\\\\").replace('"', "\\\"");
-    let literal = format!("\"{escaped}\"");
-    let target_header = format!("[generate.vars.{var_name}]");
-
-    let (updated, appended, section_created) =
-        rewrite_suite_toml(&original, &target_header, raw_value, &literal, suite_path)?;
-
+    let mut text = std::fs::read_to_string(&canonical)?;
+    let layout = Layout::scan(&text).map_err(|err| malformed(suite, err))?;
+    let literal = toml_literal(value);
+    let mut appended = true;
+    let mut section_created = false;
+    match layout.vars.get(name) {
+        Some(var) if var.array.is_some() => {
+            let array = var.array.as_ref().unwrap();
+            appended = !array
+                .values
+                .iter()
+                .any(|v| regression_values_equal(v, value));
+            if appended {
+                array.insert(&mut text, &literal);
+            }
+        }
+        Some(var) if var.body.is_some() && !var.sealed => {
+            let (start, end) = var.body.unwrap();
+            let at = start + text[start..end].trim_end().len();
+            let prefix = if text[..at].ends_with('\n') { "" } else { "\n" };
+            let suffix = if text[at..].starts_with('\n') {
+                ""
+            } else {
+                "\n"
+            };
+            text.insert_str(at, &format!("{prefix}values = [{literal}]{suffix}"));
+        }
+        None if !layout.sealed => {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            if !text.is_empty() && !text.ends_with("\n\n") {
+                text.push('\n');
+            }
+            text.push_str(&format!("[generate.vars.{name}]\nvalues = [{literal}]\n"));
+            section_created = true;
+        }
+        _ => {
+            return Err(malformed(
+                suite,
+                "cannot add values to this variable layout",
+            ))
+        }
+    }
     if appended {
-        pal::fs::atomic_write(suite_path, updated.as_bytes())?;
+        pal::fs::atomic_write(&canonical, text.as_bytes())?;
     }
-
     Ok(RegressionAppendOutcome {
-        suite_path: suite_path.to_path_buf(),
-        var_name: var_name.to_string(),
-        formatted_value: raw_value.to_string(),
+        suite_path: suite.into(),
+        var_name: name.into(),
+        formatted_value: value.into(),
         appended,
         section_created,
     })
 }
 
-/// Extract all `(var_name, values)` pairs from `[generate.vars.<var_name>]` sections in `content`.
-pub fn extract_suite_var_values(content: &str) -> Vec<(String, Vec<String>)> {
-    let mut headers = Vec::new();
-    for segment in content.split_inclusive('\n') {
-        let code = strip_toml_comment(segment.trim_end_matches(['\r', '\n'])).trim();
-        if let Some(inner) = code
-            .strip_prefix("[generate.vars.")
-            .and_then(|s| s.strip_suffix(']'))
-        {
-            if is_valid_var_name(inner) && !headers.iter().any(|h| h == inner) {
-                headers.push(inner.to_string());
-            }
-        }
-    }
-
-    let dummy_path = Path::new("suite.toml");
-    let mut out = Vec::new();
-    for var_name in headers {
-        let header = format!("[generate.vars.{var_name}]");
-        if let Some((body_start, section_end)) = find_section_bounds(content, &header) {
-            if let Ok(Some(open_bracket)) =
-                find_values_array_open(content, body_start, section_end, dummy_path)
-            {
-                if let Ok((_, vals)) = scan_toml_array(content, open_bracket, dummy_path) {
-                    out.push((var_name, vals));
-                }
-            }
-        }
-    }
-    out
+/// Extract regression arrays in source order, returning errors rather than dropping malformed values.
+pub fn extract_suite_var_values(
+    content: &str,
+) -> Result<Vec<(String, Vec<String>)>, RegressionError> {
+    let layout = Layout::scan(content).map_err(|err| malformed(Path::new("suite.toml"), err))?;
+    let mut pairs = layout
+        .vars
+        .into_iter()
+        .filter_map(|(name, var)| var.array.map(|array| (array.open, (name, array.values))))
+        .collect::<Vec<_>>();
+    pairs.sort_unstable_by_key(|pair| pair.0);
+    Ok(pairs.into_iter().map(|(_, pair)| pair).collect())
 }
 
-fn strip_toml_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_double = false;
+#[derive(Default)]
+struct Layout {
+    vars: BTreeMap<String, Var>,
+    sealed: bool,
+}
+
+#[derive(Default)]
+struct Var {
+    body: Option<(usize, usize)>,
+    array: Option<Array>,
+    sealed: bool,
+}
+
+struct Array {
+    open: usize,
+    close: usize,
+    token_end: usize,
+    trailing_comma: bool,
+    values: Vec<String>,
+}
+
+impl Array {
+    fn insert(&self, text: &mut String, literal: &str) {
+        let inner = &text[self.open + 1..self.close];
+        if let Some(line_break) = inner.rfind('\n') {
+            let close_line = self.open + 2 + line_break;
+            let indent = inner
+                .lines()
+                .find_map(|line| {
+                    let trimmed = line.trim_start();
+                    trimmed
+                        .starts_with(['\'', '"'])
+                        .then_some(&line[..line.len() - trimmed.len()])
+                })
+                .unwrap_or("  ");
+            if text[close_line..self.close].trim().is_empty() {
+                text.insert_str(close_line, &format!("{indent}{literal},\n"));
+            } else {
+                text.insert_str(self.close, &format!("\n{indent}{literal},\n"));
             }
-        } else if in_single {
-            if b == b'\'' {
-                in_single = false;
+            if !self.values.is_empty() && !self.trailing_comma {
+                text.insert(self.token_end, ',');
             }
         } else {
-            match b {
-                b'"' => in_double = true,
-                b'\'' => in_single = true,
-                b'#' => return &line[..i],
-                _ => {}
-            }
+            let separator = if self.values.is_empty() {
+                ""
+            } else if self.trailing_comma {
+                " "
+            } else {
+                ", "
+            };
+            text.insert_str(self.token_end, &format!("{separator}{literal}"));
         }
-    }
-    line
-}
-
-/// Find the byte range `(body_start, section_end)` for `target_header`, if present.
-fn find_section_bounds(content: &str, target_header: &str) -> Option<(usize, usize)> {
-    let mut offset = 0usize;
-    let mut in_target = false;
-    let mut body_start = 0usize;
-
-    for segment in content.split_inclusive('\n') {
-        let line_no_nl = segment.trim_end_matches(['\r', '\n']);
-        let code = strip_toml_comment(line_no_nl).trim();
-        let next_offset = offset + segment.len();
-
-        if code.starts_with('[') && code.ends_with(']') {
-            if in_target {
-                return Some((body_start, offset));
-            }
-            if code == target_header {
-                in_target = true;
-                body_start = next_offset;
-            }
-        }
-        offset = next_offset;
-    }
-
-    if in_target {
-        Some((body_start, content.len()))
-    } else {
-        None
     }
 }
 
-/// Parse a TOML array `[ ... ]` starting at `open_bracket` (byte index into `content`),
-/// returning `(close_bracket, extracted_string_values)`.
-fn scan_toml_array(
-    content: &str,
-    open_bracket: usize,
-    suite_path: &Path,
-) -> Result<(usize, Vec<String>), RegressionError> {
-    let bytes = content.as_bytes();
-    if bytes.get(open_bracket) != Some(&b'[') {
-        return Err(RegressionError::MalformedValuesArray {
-            suite_path: suite_path.to_path_buf(),
-            detail: "expected '[' to start values array".to_string(),
-        });
-    }
+// Narrow TOML layout scanner, not a general TOML parser. It understands paths,
+// regression arrays, and inline tables on the route to an array; balanced values
+// elsewhere are only skipped. Ambiguous regression layouts fail without writing.
+type Scan<T> = Result<T, &'static str>;
 
-    let mut pos = open_bracket + 1;
-    let mut values = Vec::new();
+/// Decoded assignment paths with the original value span. Unlike a line scan,
+/// this never treats text inside a value as a table header or a key.
+pub(crate) struct TomlAssignment<'a> {
+    pub path: Vec<String>,
+    pub array_element: Option<usize>,
+    pub value: &'a str,
+}
 
-    while pos < bytes.len() {
-        let b = bytes[pos];
-        match b {
-            b']' => return Ok((pos, values)),
-            b'#' => {
-                // Skip comment until end of line.
-                while pos < bytes.len() && bytes[pos] != b'\n' {
-                    pos += 1;
-                }
+pub(crate) fn toml_assignments(text: &str) -> Scan<Vec<TomlAssignment<'_>>> {
+    let mut scan = Scanner { text, pos: 0 };
+    let (mut table, mut array_element) = (Vec::new(), None);
+    let mut active_arrays: BTreeMap<Vec<String>, usize> = BTreeMap::new();
+    let mut keys = BTreeSet::new();
+    let mut entries = Vec::new();
+    loop {
+        scan.trivia();
+        if scan.peek().is_none() {
+            return Ok(entries);
+        }
+        if scan.eat(b'[') {
+            let array_table = scan.eat(b'[');
+            table = scan.key()?;
+            scan.require(b']')?;
+            if array_table {
+                scan.require(b']')?;
+                // A new element cannot inherit descendants of the previous element.
+                active_arrays.retain(|path, _| !path.starts_with(&table));
+                active_arrays.insert(table.clone(), scan.pos);
             }
-            b'"' => {
-                pos += 1;
-                let mut val = String::new();
-                let mut escaped = false;
-                let mut closed = false;
-                while pos < bytes.len() {
-                    let c = bytes[pos];
-                    if escaped {
-                        match c {
-                            b'"' => val.push('"'),
-                            b'\\' => val.push('\\'),
-                            b'n' => val.push('\n'),
-                            b'r' => val.push('\r'),
-                            b't' => val.push('\t'),
-                            other => val.push(other as char),
+            array_element = (1..=table.len())
+                .rev()
+                .find_map(|len| active_arrays.get(&table[..len]).copied());
+        } else {
+            let mut path = table.clone();
+            path.extend(scan.key()?);
+            if !keys.insert((array_element, path.clone())) {
+                return Err("duplicate key");
+            }
+            scan.require(b'=')?;
+            scan.horizontal();
+            let start = scan.pos;
+            scan.skip_value()?;
+            entries.push(TomlAssignment {
+                path,
+                array_element,
+                value: text[start..scan.pos].trim_end(),
+            });
+        }
+        scan.line_end()?;
+    }
+}
+
+pub(crate) fn decode_toml_string(text: &str) -> Scan<String> {
+    let mut scan = Scanner { text, pos: 0 };
+    let value = scan.string()?;
+    if scan.peek().is_some() {
+        return Err("trailing tokens after TOML string");
+    }
+    Ok(value)
+}
+
+impl Layout {
+    fn scan(text: &str) -> Scan<Self> {
+        let mut scan = Scanner { text, pos: 0 };
+        let mut layout = Self::default();
+        let mut section = Vec::<String>::new();
+        loop {
+            scan.trivia();
+            let start = scan.pos;
+            let eof = scan.peek().is_none();
+            if eof || scan.eat(b'[') {
+                if let [generate, vars, name] = section.as_slice() {
+                    if generate == "generate" && vars == "vars" {
+                        if let Some((_, end)) = &mut layout.vars.get_mut(name).unwrap().body {
+                            *end = start;
                         }
-                        escaped = false;
-                        pos += 1;
-                    } else if c == b'\\' {
-                        escaped = true;
-                        pos += 1;
-                    } else if c == b'"' {
-                        closed = true;
-                        pos += 1;
-                        break;
-                    } else {
-                        let rest = &content[pos..];
-                        let ch = rest.chars().next().unwrap();
-                        val.push(ch);
-                        pos += ch.len_utf8();
                     }
                 }
-                if !closed {
-                    return Err(RegressionError::MalformedValuesArray {
-                        suite_path: suite_path.to_path_buf(),
-                        detail: "unterminated double-quoted string in values array".to_string(),
-                    });
+                if eof {
+                    break;
                 }
-                values.push(val);
-            }
-            b'\'' => {
-                pos += 1;
-                let start = pos;
-                while pos < bytes.len() && bytes[pos] != b'\'' {
-                    pos += 1;
+                let array = scan.eat(b'[');
+                section = scan.key()?;
+                scan.require(b']')?;
+                if array {
+                    scan.require(b']')?;
                 }
-                if pos >= bytes.len() {
-                    return Err(RegressionError::MalformedValuesArray {
-                        suite_path: suite_path.to_path_buf(),
-                        detail: "unterminated single-quoted string in values array".to_string(),
-                    });
+                if array && regression_prefix(&section) {
+                    return Err("array-of-tables regression layout");
                 }
-                values.push(content[start..pos].to_string());
-                pos += 1;
-            }
-            b'[' => {
-                return Err(RegressionError::MalformedValuesArray {
-                    suite_path: suite_path.to_path_buf(),
-                    detail: "unexpected nested '[' inside values array".to_string(),
-                });
-            }
-            _ => {
-                pos += 1;
-            }
-        }
-    }
-
-    Err(RegressionError::MalformedValuesArray {
-        suite_path: suite_path.to_path_buf(),
-        detail: "unterminated values array (missing ']')".to_string(),
-    })
-}
-
-/// Find the byte offset of the opening `[` for `values = [...]` within `content[body_start..section_end]`.
-fn find_values_array_open(
-    content: &str,
-    body_start: usize,
-    section_end: usize,
-    suite_path: &Path,
-) -> Result<Option<usize>, RegressionError> {
-    let section = &content[body_start..section_end];
-    let mut rel = 0usize;
-
-    for segment in section.split_inclusive('\n') {
-        let line_no_nl = segment.trim_end_matches(['\r', '\n']);
-        let trimmed = line_no_nl.trim_start();
-        let leading_ws = line_no_nl.len() - trimmed.len();
-
-        if let Some(after_key) = trimmed.strip_prefix("values") {
-            let after_ws = after_key.trim_start();
-            if let Some(after_eq) = after_ws.strip_prefix('=') {
-                let eq_rel = rel
-                    + leading_ws
-                    + "values".len()
-                    + (after_key.len() - after_ws.len())
-                    + 1;
-                let after_eq_code = strip_toml_comment(after_eq);
-                let ws_after_eq = after_eq_code.len() - after_eq_code.trim_start().len();
-                let candidate_abs = body_start + eq_rel + ws_after_eq;
-                if content.as_bytes().get(candidate_abs) == Some(&b'[') {
-                    return Ok(Some(candidate_abs));
-                }
-                // Check if '[' begins on a subsequent line? In TOML arrays must start on same line as '='.
-                return Err(RegressionError::MalformedValuesArray {
-                    suite_path: suite_path.to_path_buf(),
-                    detail: "`values` key is not assigned a TOML array".to_string(),
-                });
-            }
-        }
-        rel += segment.len();
-    }
-
-    Ok(None)
-}
-
-fn rewrite_suite_toml(
-    content: &str,
-    target_header: &str,
-    formatted_val: &str,
-    literal: &str,
-    suite_path: &Path,
-) -> Result<(String, bool, bool), RegressionError> {
-    let Some((body_start, section_end)) = find_section_bounds(content, target_header) else {
-        // Case A: Append a brand-new [generate.vars.<name>] section at EOF.
-        let mut out = String::with_capacity(content.len() + target_header.len() + literal.len() + 32);
-        out.push_str(content);
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        if !out.is_empty() && !out.ends_with("\n\n") {
-            out.push('\n');
-        }
-        out.push_str(target_header);
-        out.push('\n');
-        out.push_str("values = [");
-        out.push_str(literal);
-        out.push_str("]\n");
-        return Ok((out, true, true));
-    };
-
-    if let Some(open_bracket) = find_values_array_open(content, body_start, section_end, suite_path)?
-    {
-        // Case C: Existing `values = [...]` array inside section.
-        let (close_bracket, existing) = scan_toml_array(content, open_bracket, suite_path)?;
-        if existing
-            .iter()
-            .any(|v| v.eq_ignore_ascii_case(formatted_val))
-        {
-            return Ok((content.to_string(), false, false));
-        }
-
-        let inner = &content[open_bracket + 1..close_bracket];
-        let is_multiline = inner.contains('\n');
-        let mut out = String::with_capacity(content.len() + literal.len() + 16);
-
-        if existing.is_empty() {
-            out.push_str(&content[..=open_bracket]);
-            out.push_str(literal);
-            out.push_str(&content[close_bracket..]);
-            return Ok((out, true, false));
-        }
-
-        if is_multiline {
-            // Find the last non-whitespace, non-comment token before `close_bracket`
-            // so we can append a comma cleanly if one is not already present.
-            let last_token_rel = last_non_ws_non_comment_offset(inner);
-            let needs_comma = last_token_rel
-                .map(|idx| inner.as_bytes()[idx] != b',')
-                .unwrap_or(false);
-
-            // Detect indentation from existing lines inside the array (default 2 spaces).
-            let indent = detect_array_indent(inner).unwrap_or("  ");
-            let before_close_line_start = inner.rfind('\n').map(|i| open_bracket + 1 + i + 1);
-            let close_line_prefix = before_close_line_start
-                .map(|start| &content[start..close_bracket])
-                .unwrap_or("");
-
-            if needs_comma {
-                let insert_comma_at = open_bracket + 1 + last_token_rel.unwrap() + 1;
-                out.push_str(&content[..insert_comma_at]);
-                out.push(',');
-                let between = &content[insert_comma_at..close_bracket];
-                if between.ends_with('\n') || before_close_line_start.is_some() {
-                    // Trim trailing indentation right before `]` so we place the new item on its own line.
-                    let trim_len = if close_line_prefix.trim().is_empty() {
-                        close_line_prefix.len()
-                    } else {
-                        0
-                    };
-                    let cut = close_bracket - trim_len;
-                    out.push_str(&content[insert_comma_at..cut]);
-                    if !out.ends_with('\n') {
-                        out.push('\n');
+                scan.line_end()?;
+                if let [generate, vars, name, ..] = section.as_slice() {
+                    if generate == "generate" && vars == "vars" {
+                        let var = layout.vars.entry(name.clone()).or_default();
+                        if section.len() == 3 {
+                            if var.body.is_some()
+                                || var.array.is_some()
+                                || var.sealed
+                                || layout.sealed
+                            {
+                                return Err("duplicate or ambiguous regression table");
+                            }
+                            var.body = Some((scan.pos, text.len()));
+                        } else if section[3] == "values" {
+                            return Err("regression values must be a string array");
+                        }
                     }
-                    out.push_str(indent);
-                    out.push_str(literal);
-                    out.push_str(",\n");
-                    out.push_str(&content[cut..]);
-                } else {
-                    out.push_str(between);
-                    out.push('\n');
-                    out.push_str(indent);
-                    out.push_str(literal);
-                    out.push_str(",\n");
-                    out.push_str(&content[close_bracket..]);
                 }
             } else {
-                let trim_len = if close_line_prefix.trim().is_empty() {
-                    close_line_prefix.len()
-                } else {
-                    0
-                };
-                let cut = close_bracket - trim_len;
-                out.push_str(&content[..cut]);
-                if !out.ends_with('\n') {
-                    out.push('\n');
+                let mut path = section.clone();
+                path.extend(scan.key()?);
+                scan.require(b'=')?;
+                layout.value(&mut scan, &path)?;
+                scan.line_end()?;
+            }
+        }
+        Ok(layout)
+    }
+
+    fn value(&mut self, scan: &mut Scanner<'_>, path: &[String]) -> Scan<()> {
+        scan.horizontal();
+        if regression_prefix(path) {
+            if let [_, _, name, key, ..] = path {
+                let var = self.vars.entry(name.clone()).or_default();
+                if key == "values" {
+                    if path.len() != 4 || var.array.is_some() {
+                        return Err("duplicate or ambiguous regression values");
+                    }
+                    var.array = Some(scan.array()?);
+                    return Ok(());
                 }
-                out.push_str(indent);
-                out.push_str(literal);
-                out.push_str(",\n");
-                out.push_str(&content[cut..]);
+            } else if path.len() <= 3 {
+                scan.require(b'{')?;
+                if let [_, _, name] = path {
+                    let var = self.vars.entry(name.clone()).or_default();
+                    if var.body.is_some() || var.sealed || var.array.is_some() {
+                        return Err("duplicate or ambiguous inline variable");
+                    }
+                    var.sealed = true;
+                } else {
+                    self.sealed = true;
+                }
+                scan.horizontal();
+                if !scan.eat(b'}') {
+                    loop {
+                        let mut subpath = path.to_vec();
+                        subpath.extend(scan.key()?);
+                        scan.require(b'=')?;
+                        self.value(scan, &subpath)?;
+                        scan.horizontal();
+                        if scan.eat(b'}') {
+                            break;
+                        }
+                        scan.require(b',')?;
+                    }
+                }
+                return Ok(());
             }
-            return Ok((out, true, false));
         }
+        scan.skip_value()
+    }
+}
 
-        // Single-line non-empty array: e.g. `values = ["aa", "bb"]` or `values = ["aa",]`
-        let trimmed_end = inner.trim_end();
-        let has_trailing_comma = trimmed_end.ends_with(',');
-        let insert_at = open_bracket + 1 + trimmed_end.len();
+fn regression_prefix(path: &[String]) -> bool {
+    path.first().is_some_and(|key| key == "generate") && path.get(1).is_none_or(|key| key == "vars")
+}
 
-        out.push_str(&content[..insert_at]);
-        if has_trailing_comma {
-            out.push(' ');
-            out.push_str(literal);
+struct Scanner<'a> {
+    text: &'a str,
+    pos: usize,
+}
+
+impl Scanner<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.pos).copied()
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        if self.peek() != Some(byte) {
+            return false;
+        }
+        self.pos += 1;
+        true
+    }
+
+    fn require(&mut self, byte: u8) -> Scan<()> {
+        self.eat(byte).then_some(()).ok_or("unexpected TOML token")
+    }
+
+    fn horizontal(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t')) {
+            self.pos += 1;
+        }
+    }
+
+    fn comment(&mut self) {
+        if self.eat(b'#') {
+            while !matches!(self.peek(), None | Some(b'\n')) {
+                self.pos += 1;
+            }
+        }
+    }
+
+    fn trivia(&mut self) {
+        loop {
+            self.horizontal();
+            self.comment();
+            self.eat(b'\r');
+            if !self.eat(b'\n') {
+                break;
+            }
+        }
+    }
+
+    fn line_end(&mut self) -> Scan<()> {
+        self.horizontal();
+        self.comment();
+        self.eat(b'\r');
+        if self.peek().is_none() || self.eat(b'\n') {
+            Ok(())
         } else {
-            out.push_str(", ");
-            out.push_str(literal);
+            Err("unexpected text after TOML statement")
         }
-        out.push_str(&content[insert_at..]);
-        Ok((out, true, false))
-    } else {
-        // Case B: Section exists without a `values` key; insert before trailing blank lines / next section.
-        let section_slice = &content[body_start..section_end];
-        let trimmed_len = section_slice.trim_end_matches([' ', '\t', '\r', '\n']).len();
-        let insert_at = body_start + trimmed_len;
-
-        let mut out = String::with_capacity(content.len() + literal.len() + 24);
-        out.push_str(&content[..insert_at]);
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str("values = [");
-        out.push_str(literal);
-        out.push_str("]\n");
-        let rest = &content[insert_at..];
-        let rest_stripped = rest.strip_prefix('\n').unwrap_or(rest);
-        out.push_str(rest_stripped);
-        Ok((out, true, false))
     }
-}
 
-fn last_non_ws_non_comment_offset(inner: &str) -> Option<usize> {
-    let mut offset = 0usize;
-    let mut last = None;
-    for segment in inner.split_inclusive('\n') {
-        let code = strip_toml_comment(segment.trim_end_matches(['\r', '\n']));
-        for (i, b) in code.bytes().enumerate() {
-            if !matches!(b, b' ' | b'\t') {
-                last = Some(offset + i);
-            }
-        }
-        offset += segment.len();
-    }
-    last
-}
-
-fn detect_array_indent(inner: &str) -> Option<&str> {
-    for line in inner.lines() {
-        let trimmed = line.trim_start_matches([' ', '\t']);
-        if trimmed.starts_with('"') || trimmed.starts_with('\'') {
-            let ws_len = line.len() - trimmed.len();
-            if ws_len > 0 {
-                return Some(&line[..ws_len]);
+    fn key(&mut self) -> Scan<Vec<String>> {
+        let mut keys = Vec::new();
+        loop {
+            self.horizontal();
+            let key = if matches!(self.peek(), Some(b'\'' | b'"')) {
+                self.string()?
+            } else {
+                let start = self.pos;
+                while self.peek().is_some_and(is_key_byte) {
+                    self.pos += 1;
+                }
+                if self.pos == start {
+                    return Err("expected TOML key");
+                }
+                self.text[start..self.pos].into()
+            };
+            keys.push(key);
+            self.horizontal();
+            if !self.eat(b'.') {
+                return Ok(keys);
             }
         }
     }
-    None
-}
 
-// ---------------------------------------------------------------------------
-// Unit Tests
-// ---------------------------------------------------------------------------
+    fn string(&mut self) -> Scan<String> {
+        let quote = self
+            .peek()
+            .filter(|q| matches!(q, b'\'' | b'"'))
+            .ok_or("expected TOML string")?;
+        self.pos += 1;
+        if self.text.as_bytes()[self.pos..].starts_with(&[quote, quote]) {
+            return Err("unsupported multiline TOML string");
+        }
+        let mut out = String::new();
+        while !self.eat(quote) {
+            let c = self.text[self.pos..]
+                .chars()
+                .next()
+                .ok_or("unterminated TOML string")?;
+            self.pos += c.len_utf8();
+            if c < ' ' && c != '\t' || c == '\u{7f}' {
+                return Err("control character in TOML string");
+            }
+            if c != '\\' || quote != b'"' {
+                out.push(c);
+                continue;
+            }
+            let escape = self.peek().ok_or("unterminated TOML escape")?;
+            self.pos += 1;
+            out.push(match escape {
+                b'"' => '"',
+                b'\\' => '\\',
+                b'b' => '\u{8}',
+                b't' => '\t',
+                b'n' => '\n',
+                b'f' => '\u{c}',
+                b'r' => '\r',
+                b'u' | b'U' => {
+                    let end = self.pos + if escape == b'u' { 4 } else { 8 };
+                    let hex = self
+                        .text
+                        .get(self.pos..end)
+                        .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .ok_or("invalid Unicode escape")?;
+                    self.pos = end;
+                    u32::from_str_radix(hex, 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .ok_or("invalid Unicode scalar")?
+                }
+                _ => return Err("invalid TOML escape"),
+            });
+        }
+        Ok(out)
+    }
+
+    fn array(&mut self) -> Scan<Array> {
+        let open = self.pos;
+        self.require(b'[')?;
+        self.trivia();
+        let mut token_end = open + 1;
+        let mut values = Vec::new();
+        let mut trailing_comma = false;
+        while self.peek() != Some(b']') {
+            values.push(self.string()?);
+            token_end = self.pos;
+            self.trivia();
+            trailing_comma = self.eat(b',');
+            if !trailing_comma {
+                break;
+            }
+            token_end = self.pos;
+            self.trivia();
+        }
+        let close = self.pos;
+        self.require(b']')?;
+        Ok(Array {
+            open,
+            close,
+            token_end,
+            trailing_comma,
+            values,
+        })
+    }
+
+    fn skip_value(&mut self) -> Scan<()> {
+        let start = self.pos;
+        let mut closing = Vec::new();
+        while let Some(byte) = self.peek() {
+            match byte {
+                b'\'' | b'"' => {
+                    self.string()?;
+                }
+                b'[' | b'{' => {
+                    closing.push(if byte == b'[' { b']' } else { b'}' });
+                    self.pos += 1;
+                }
+                b']' | b'}' if !closing.is_empty() => {
+                    if closing.pop() != Some(byte) {
+                        return Err("unbalanced TOML value");
+                    }
+                    self.pos += 1;
+                }
+                b'\n' | b'\r' | b',' | b'}' | b'#' if closing.is_empty() => break,
+                b'#' => self.comment(),
+                _ => self.pos += 1,
+            }
+        }
+        if self.pos == start || !closing.is_empty() {
+            return Err("missing or incomplete TOML value");
+        }
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -572,7 +645,6 @@ mod tests {
             std::process::id(),
             seq
         ));
-        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let path = dir.join("suite.toml");
         std::fs::write(&path, content).expect("write suite");
@@ -586,168 +658,172 @@ mod tests {
             "\"deadbeef\""
         );
         assert_eq!(RegressionValue::Bytes(vec![]).to_toml_literal(), "\"\"");
-        assert_eq!(RegressionValue::Bv64(0x1234abcd).to_toml_literal(), "\"0x1234abcd\"");
+        assert_eq!(
+            RegressionValue::Bv64(0x1234abcd).to_toml_literal(),
+            "\"0x1234abcd\""
+        );
         assert_eq!(RegressionValue::Bv64(0).to_toml_literal(), "\"0x0\"");
     }
 
     #[test]
     fn test_append_creates_section_and_deduplicates() {
-        let initial = "\
-# Keep this header comment intact
-schema = \"mukoz.suite/1\"
-id = \"slot.demo\"
-
-[generate]
-seed = \"20261209\"
-random_cases = 64
-";
+        let initial = "# Keep this header comment intact\nschema = \"mukoz.suite/1\"\nid = \"slot.demo\"\n\n[generate]\nseed = \"20261209\"\nrandom_cases = 64\n";
         let (dir, path) = temp_suite("create-section", initial);
-
-        let r1 = append_suite_regression(
-            &path,
-            "src",
-            &RegressionValue::Bytes(vec![0xca, 0xfe, 0xba, 0xbe]),
-        )
-        .expect("append first value");
+        let value = RegressionValue::Bytes(vec![0xca, 0xfe, 0xba, 0xbe]);
+        let r1 = append_suite_regression(&path, "src", &value).expect("append first value");
         assert!(r1.appended);
         assert!(r1.section_created);
         assert_eq!(r1.formatted_value, "cafebabe");
-
         let after1 = std::fs::read_to_string(&path).unwrap();
         assert!(after1.contains("# Keep this header comment intact"));
         assert!(after1.contains("[generate.vars.src]\nvalues = [\"cafebabe\"]\n"));
-
-        // Deduplicating exact same value is a no-op
-        let r2 = append_suite_regression(
-            &path,
-            "src",
-            &RegressionValue::Bytes(vec![0xca, 0xfe, 0xba, 0xbe]),
-        )
-        .expect("dedup second value");
+        let r2 = append_suite_regression(&path, "src", &value).expect("dedup second value");
         assert!(!r2.appended);
         assert!(!r2.section_created);
-
-        // Appending a second distinct value extends the array monotonically
         let r3 = append_suite_regression(&path, "src", &RegressionValue::Bytes(vec![0x01, 0x02]))
             .expect("append third value");
         assert!(r3.appended);
         assert!(!r3.section_created);
-
-        let after3 = std::fs::read_to_string(&path).unwrap();
-        assert!(after3.contains("values = [\"cafebabe\", \"0102\"]"));
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("values = [\"cafebabe\", \"0102\"]"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn test_append_preserves_multiline_comments_and_other_sections() {
-        let initial = "\
-schema = \"mukoz.suite/1\"
-
-[generate.vars.src]
-# Existing regression cases must never be deleted
-values = [
-  \"00\", # empty-like byte
-  \"ff\"
-]
-
-[limits]
-instructions_per_case = 10000
-";
+        let initial = "schema = \"mukoz.suite/1\"\n\n[generate.vars.src]\n# Existing regression cases must never be deleted\nvalues = [\n  \"00\", # empty-like byte\n  \"ff\"\n]\n\n[limits]\ninstructions_per_case = 10000\n";
         let (dir, path) = temp_suite("multiline", initial);
-
-        let res = append_suite_regression(
-            &path,
-            "src",
-            &RegressionValue::Bytes(vec![0xde, 0xad]),
-        )
-        .expect("append to multiline array");
+        let value = RegressionValue::Bytes(vec![0xde, 0xad]);
+        let res = append_suite_regression(&path, "src", &value).expect("append to multiline array");
         assert!(res.appended);
         assert!(!res.section_created);
-
         let updated = std::fs::read_to_string(&path).unwrap();
         assert!(updated.contains("# Existing regression cases must never be deleted"));
         assert!(updated.contains("\"00\", # empty-like byte"));
         assert!(updated.contains("\"ff\","));
         assert!(updated.contains("  \"dead\",\n]"));
         assert!(updated.contains("[limits]\ninstructions_per_case = 10000"));
-
-        // Second append of same value deduplicates
-        let dup = append_suite_regression(&path, "src", &RegressionValue::Bytes(vec![0xde, 0xad]))
-            .expect("dedup multiline");
-        assert!(!dup.appended);
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !append_suite_regression(&path, "src", &value)
+                .expect("dedup multiline")
+                .appended
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn test_append_adds_values_key_to_existing_section_without_values() {
-        let initial = "\
-schema = \"mukoz.suite/1\"
-
-[generate.vars.count]
-# Custom metadata comment
-
-[limits]
-wall_ms_per_case = 1000
-";
+        let initial = "schema = \"mukoz.suite/1\"\n\n[generate.vars.count]\n# Custom metadata comment\n\n[limits]\nwall_ms_per_case = 1000\n";
         let (dir, path) = temp_suite("section-no-values", initial);
         let res = append_suite_regression(&path, "count", &RegressionValue::Bv64(0x2a))
             .expect("insert values key");
         assert!(res.appended);
         assert!(!res.section_created);
-
         let updated = std::fs::read_to_string(&path).unwrap();
         assert!(updated.contains("# Custom metadata comment\nvalues = [\"0x2a\"]\n"));
         assert!(updated.contains("[limits]\nwall_ms_per_case = 1000"));
-
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn test_invalid_var_name_rejected() {
         let (dir, path) = temp_suite("bad-var", "schema = \"mukoz.suite/1\"\n");
-        let err = append_suite_regression(&path, "bad]\n[evil", &RegressionValue::Bv64(1))
-            .expect_err("must reject invalid var name");
-        assert!(matches!(err, RegressionError::InvalidVarName(_)));
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(
+            append_suite_regression(&path, "bad]\n[evil", &RegressionValue::Bv64(1)),
+            Err(RegressionError::InvalidVarName(_))
+        ));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn test_extract_and_append_raw_var_values() {
-        let initial = "\
-schema = \"mukoz.suite/1\"
-
-[generate.vars.src]
-values = [\"00\", \"ff\"]
-
-[generate.vars.n]
-values = [\"0x1\", \"0x2\"]
-";
+        let initial = "schema = \"mukoz.suite/1\"\n\n[generate.vars.src]\nvalues = [\"00\", \"ff\"]\n\n[generate.vars.n]\nvalues = [\"0x1\", \"0x2\"]\n";
         let (dir, path) = temp_suite("extract-raw", initial);
-        let parsed = extract_suite_var_values(initial);
         assert_eq!(
-            parsed,
+            extract_suite_var_values(initial).unwrap(),
             vec![
-                ("src".to_string(), vec!["00".to_string(), "ff".to_string()]),
-                ("n".to_string(), vec!["0x1".to_string(), "0x2".to_string()]),
+                ("src".into(), vec!["00".into(), "ff".into()]),
+                ("n".into(), vec!["0x1".into(), "0x2".into()])
             ]
         );
-
-        let r1 = append_suite_regression_raw(&path, "src", "aa55").expect("append raw");
-        assert!(r1.appended);
-        let r2 = append_suite_regression_raw(&path, "src", "ff").expect("dedup raw");
-        assert!(!r2.appended);
-
-        let updated = std::fs::read_to_string(&path).unwrap();
-        let after = extract_suite_var_values(&updated);
+        assert!(
+            append_suite_regression_raw(&path, "src", "aa55")
+                .expect("append raw")
+                .appended
+        );
+        assert!(
+            !append_suite_regression_raw(&path, "src", "ff")
+                .expect("dedup raw")
+                .appended
+        );
+        let after = extract_suite_var_values(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
             after[0],
-            (
-                "src".to_string(),
-                vec!["00".to_string(), "ff".to_string(), "aa55".to_string()]
-            )
+            ("src".into(), vec!["00".into(), "ff".into(), "aa55".into()])
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn append_resolves_equivalent_var_paths() {
+        for input in [
+            "[ generate . vars . \"src\" ]\nvalues = [\"00\"]\n",
+            "generate.vars.src.values = [\"00\"]\n",
+            "generate = { vars = { src = { values = [\"00\"] } } }\n",
+        ] {
+            let (dir, path) = temp_suite("equivalent", input);
+            let result = append_suite_regression_raw(&path, "src", "ff").unwrap();
+            assert!(result.appended);
+            assert!(!result.section_created, "duplicated table for {input}");
+            assert_eq!(
+                std::fs::read_to_string(path).unwrap(),
+                input.replace("\"00\"", "\"00\", \"ff\"")
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn regression_unicode_escapes_round_trip() {
+        let (dir, path) = temp_suite("unicode", "[generate.vars.src]\nvalues = [\"\\u0061A\"]\n");
+        assert!(
+            !append_suite_regression_raw(&path, "src", "aa")
+                .unwrap()
+                .appended
+        );
+        let malformed = "[generate.vars.src]\nvalues = [\"\\é\"]\n";
+        std::fs::write(&path, malformed).unwrap();
+        assert!(append_suite_regression_raw(&path, "src", "aa").is_err());
+        assert!(extract_suite_var_values(malformed).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), malformed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn regression_capture_serializes_read_modify_write() {
+        let (dir, path) = temp_suite("concurrent", "[generate.vars.src]\nvalues = []\n");
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let (path, barrier) = (&path, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    assert!(
+                        append_suite_regression_raw(path, "src", &format!("{n:02x}"))
+                            .unwrap()
+                            .appended
+                    );
+                });
+            }
+        });
+        assert!(dir.join("suite.toml.lock").is_file());
+        let mut pairs = extract_suite_var_values(&std::fs::read_to_string(path).unwrap()).unwrap();
+        pairs[0].1.sort_unstable();
+        assert_eq!(
+            pairs[0].1,
+            (0..8).map(|n| format!("{n:02x}")).collect::<Vec<_>>()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

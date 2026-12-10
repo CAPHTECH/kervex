@@ -299,7 +299,7 @@ fn test_periphery_two_layer_overlay_cow_preserves_seed_dir() {
     assert_eq!(origin_meta.seed_dir_name, "copy_bounded");
 
     let user_suite_text = std::fs::read_to_string(user_slot_dir.join(suite_name)).unwrap();
-    let user_vars = extract_suite_var_values(&user_suite_text);
+    let user_vars = extract_suite_var_values(&user_suite_text).unwrap();
     assert!(
         user_vars
             .iter()
@@ -366,7 +366,7 @@ fn test_seed_suite_monotonic_merge_and_contract_change_protection() {
         synced,
         SlotSyncStatus::MergedRegressions(vec!["src=aabb".to_string()])
     );
-    let merged_vars = extract_suite_var_values(&std::fs::read_to_string(&user_suite).unwrap());
+    let merged_vars = extract_suite_var_values(&std::fs::read_to_string(&user_suite).unwrap()).unwrap();
     let src_vals = &merged_vars.iter().find(|(k, _)| k == "src").unwrap().1;
     assert!(src_vals.iter().any(|v| v == "1122"));
     assert!(src_vals.iter().any(|v| v == "aabb"));
