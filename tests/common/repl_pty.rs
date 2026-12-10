@@ -214,6 +214,31 @@ fn real_pty_ctrl_c_discards_unsubmitted_line_and_restores_termios() {
     assert_eq!(tty_settings(repl.master.as_ref().unwrap()), repl.original);
 }
 
+fn backend_process_stopped(pid: i32) -> bool {
+    let result = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    assert!(result.stderr.is_empty(), "ps failed for PID {pid}: {result:?}");
+    let state = std::str::from_utf8(&result.stdout).unwrap().trim();
+    if result.status.success() {
+        // A killed orphan may remain a zombie until its reaper runs.
+        assert_eq!(state.split_whitespace().count(), 1, "bad process state for PID {pid}: {result:?}");
+        return state.starts_with('Z');
+    }
+
+    // BSD and GNU ps return 1 with no row for a missing PID. An empty
+    // query result is not itself evidence that the process is gone.
+    assert!(result.status.code() == Some(1) && state.is_empty(), "ps failed for PID {pid}: {result:?}");
+    if unsafe { kill(pid, 0) } == 0 {
+        return false;
+    }
+    const ESRCH: i32 = 3; // Darwin and Linux.
+    let err = io::Error::last_os_error();
+    assert_eq!(err.raw_os_error(), Some(ESRCH), "failed to observe PID {pid}: {err}");
+    true
+}
+
 #[test]
 fn real_pty_ctrl_c_during_backend_turn_exits_and_kills_the_group() {
     let dir = TempDirGuard::new("pty-turn");
@@ -227,12 +252,7 @@ fn real_pty_ctrl_c_during_backend_turn_exits_and_kills_the_group() {
     repl.master.as_mut().unwrap().write_all(b"\x03").unwrap();
     assert_eq!(repl.wait_exit().signal(), Some(2));
     wait_for(|| {
-        [group, worker].into_iter().all(|pid| {
-            // A killed orphan may remain a zombie until its reaper runs.
-            let result = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
-            let state = String::from_utf8_lossy(&result.stdout);
-            state.trim().is_empty() || state.trim_start().starts_with('Z')
-        }).then_some(())
+        [group, worker].into_iter().all(backend_process_stopped).then_some(())
     }, "backend group to be killed");
     assert_eq!(tty_settings(repl.master.as_ref().unwrap()), repl.original);
     std::fs::remove_file(&repl.pids).unwrap();
