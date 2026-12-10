@@ -1587,6 +1587,59 @@ fn healthy_finite_command_outlives_only_the_boot_budget() {
 }
 
 #[test]
+fn fifo_inputs_fail_before_readiness_without_hanging() {
+    use kervex::pal::proc::{ProcSpec, proc_run};
+    let tmp = TempDirGuard::new("fifo-input-admission");
+    let fifo_state = tmp.path().join("broken-twin");
+    let journal = tmp.path().join("journal");
+    std::fs::create_dir(&fifo_state).unwrap();
+    kervex::journal::AuditJournal::open(&journal).unwrap();
+    let module = tmp.path().join("module.bin");
+    assert!(Command::new("/usr/bin/mkfifo").args([fifo_state.join("twin_state.json"), module.clone()]).status().unwrap().success());
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("slots/linked_pipeline")
+        .join(format!("link.{}.toml", std::env::consts::ARCH));
+    let module = format!("transform={}", module.display());
+    let core = Path::new(env!("CARGO_BIN_EXE_kervex"));
+    let state = tmp.path().join("supervised");
+    let mut sup = TwinSupervisor::init(&state, core, "A").unwrap();
+    sup.stage_candidate(core, "B", &PreflightPolicy::default().run_self_test(false)).unwrap();
+    let before = std::fs::read(state.join("twin_state.json")).unwrap();
+    let ready = tmp.path().join("ready");
+    for args in [
+        vec!["audit", "--journal", journal.to_str().unwrap(), "--twin-state", fifo_state.to_str().unwrap()],
+        vec!["run-linked", "--link", manifest.to_str().unwrap(), "--entry", "main.run", "--arg-u64", "20", "--module", &module],
+    ] {
+        let args: Vec<_> = args.into_iter().map(str::to_owned).collect();
+        let result = proc_run(&ProcSpec::new(core).args(args.clone()).timeout_ms(2_000)
+            .env("KERVEX_TWIN_READY_FILE", ready.to_str().unwrap()).env("KERVEX_TWIN_TOKEN", "test")).unwrap();
+        let diagnostic = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.timed_out && matches!(result.exit_code, Some(1 | 2)), "{result:?}");
+        assert!(diagnostic.contains("regular file"), "{diagnostic}");
+        assert!(!ready.exists());
+        let supervised = sup.supervise_launch(&args, 2_000).unwrap();
+        assert!(matches!(supervised, SuperviseOutcome::ActiveRan { exit_code: 1 | 2, .. }), "{supervised:?}");
+        assert_eq!(std::fs::read(state.join("twin_state.json")).unwrap(), before);
+    }
+}
+
+#[test]
+fn rewrite_backend_failure_does_not_touch_the_requested_journal() {
+    let tmp = TempDirGuard::new("rewrite-backend-admission");
+    let suite = tmp.path().join("suite.toml");
+    std::fs::write(&suite, "schema = \"mukoz.suite/1\"\n").unwrap();
+    let journal = tmp.path().join("journal");
+    let ready = tmp.path().join("ready");
+    let child = Command::new(env!("CARGO_BIN_EXE_kervex"))
+        .args(["rewrite", "--slot", "slot.test", "--suite", suite.to_str().unwrap(), "--journal", journal.to_str().unwrap(), "--backend", "codex", "--mukoz", "/usr/bin/false"])
+        .env("KERVEX_CODEX_BIN", tmp.path().join("missing-agent"))
+        .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test")
+        .output().unwrap();
+    assert_eq!(child.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&child.stderr).contains("missing-agent"));
+    assert!(!journal.exists() && !ready.exists());
+}
+
+#[test]
 fn invalid_audit_option_combinations_never_signal_or_promote() {
     let tmp = TempDirGuard::new("audit-invalid-ready");
     let journal = tmp.path().join("journal");

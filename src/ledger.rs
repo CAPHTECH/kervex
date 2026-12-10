@@ -553,7 +553,9 @@ impl LedgerStore {
         let path = self.ledger_path();
         match path.symlink_metadata() {
             Ok(metadata) if metadata.is_file() => {
-                let raw = std::fs::read_to_string(&path)?;
+                let mut raw = String::new();
+                use std::io::Read;
+                crate::journal::open_regular(&path, false, false)?.read_to_string(&mut raw)?;
                 let mut state = parse_state(&raw)?;
                 state.twin_dir = state.twin_dir.map(std::fs::canonicalize).transpose()?;
                 state.file_digest = Some(sha256_hex(raw.as_bytes()));
@@ -912,7 +914,7 @@ pub fn compute_source_fingerprint(source_dir: &Path) -> Result<String, LedgerErr
 
     let mut payload = Vec::new();
     for (rel_posix, abs_path) in files {
-        let bytes = std::fs::read(&abs_path)?;
+        let bytes = crate::gate::read_regular_file(&abs_path)?;
         payload.extend_from_slice(rel_posix.as_bytes());
         payload.push(0);
         payload.extend_from_slice(bytes.len().to_string().as_bytes());

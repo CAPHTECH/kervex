@@ -337,8 +337,11 @@ fn set_nonblocking(fd: i32) -> Result<(), PalError> {
     Ok(())
 }
 
-fn build_command(spec: &ProcSpec, pipe_stdin: bool) -> Command {
-    let mut cmd = Command::new(&spec.program);
+fn build_command(spec: &ProcSpec, pipe_stdin: bool) -> Result<Command, PalError> {
+    let program = crate::paths::resolve_executable(Path::new(&spec.program)).ok_or_else(|| {
+        PalError::Io(format!("executable not found or not executable: {:?}", spec.program))
+    })?;
+    let mut cmd = Command::new(program);
     cmd.args(&spec.args);
     cmd.env_clear();
 
@@ -362,7 +365,7 @@ fn build_command(spec: &ProcSpec, pipe_stdin: bool) -> Command {
     });
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
-    cmd
+    Ok(cmd)
 }
 
 fn map_spawn_error(err: io::Error) -> PalError {
@@ -435,7 +438,7 @@ pub fn proc_run(spec: &ProcSpec) -> Result<ProcResult, PalError> {
     }
 
     let has_stdin = spec.stdin_data.is_some();
-    let mut cmd = build_command(spec, has_stdin);
+    let mut cmd = build_command(spec, has_stdin)?;
     let mut child = cmd.spawn().map_err(map_spawn_error)?;
 
     let mut stdin_handle = child.stdin.take();
@@ -650,7 +653,7 @@ impl PalChild {
         if spec.program.is_empty() {
             return Err(PalError::InvalidArgument("empty program name"));
         }
-        let mut cmd = build_command(spec, true);
+        let mut cmd = build_command(spec, true)?;
         let mut child = cmd.spawn().map_err(map_spawn_error)?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();

@@ -170,7 +170,7 @@ fn cmd_start(args: &[String]) -> Result<u8, String> {
 
     if !initialized_now && sup.status().pending_slot.is_none() {
         if let (Some(active_rec), Ok(bytes)) =
-            (sup.status().active_record(), std::fs::read(&core_bin))
+            (sup.status().active_record(), kervex::gate::read_regular_file(&core_bin))
         {
             let current_sha = sha256_hex(&bytes);
             if current_sha != active_rec.sha256 {

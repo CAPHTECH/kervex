@@ -401,7 +401,7 @@ impl LinkedAssembly {
             let bytes = if let Some(ov) = module_overrides.get(&spec.name) {
                 ov.clone()
             } else {
-                std::fs::read(&spec.path).map_err(|e| {
+                crate::gate::read_regular_file(&spec.path).map_err(|e| {
                     LinkedError::Io(format!(
                         "failed to read module `{}` at {}: {e}",
                         spec.name,

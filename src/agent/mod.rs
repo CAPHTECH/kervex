@@ -924,18 +924,26 @@ pub(crate) mod proc_util {
         pub stderr: String,
     }
 
-    /// Resolves `binary` either directly (if it contains a path separator) or across `PATH`.
-    pub(crate) fn find_in_path(binary: &Path) -> Option<PathBuf> {
-        if binary.components().count() > 1 || binary.is_absolute() {
-            return crate::paths::is_executable_file(binary).then(|| binary.to_path_buf());
-        }
-
-        crate::paths::executable_on_path(binary.as_os_str())
+    /// One selection shared by health reporting and the actual transport.
+    #[derive(Debug, Clone)]
+    pub(crate) struct PinnedBinary {
+        requested: PathBuf,
+        resolved: Option<PathBuf>,
     }
 
-    /// Builds a [`BackendHealth`] report by probing `binary`.
-    pub(crate) fn probe_binary(binary: &Path, protocol_hint: &str) -> BackendHealth {
-        match find_in_path(binary) {
+    impl PinnedBinary {
+        pub(crate) fn new(requested: &Path) -> Self {
+            Self { requested: requested.to_path_buf(), resolved: crate::paths::resolve_executable(requested) }
+        }
+
+        pub(crate) fn path(&self, backend: &str) -> Result<&Path, AgentError> {
+            self.resolved.as_deref().ok_or_else(|| AgentError::BinaryNotFound {
+                backend: backend.into(), binary: self.requested.display().to_string(),
+            })
+        }
+
+        pub(crate) fn probe(&self, protocol_hint: &str) -> BackendHealth {
+            match self.resolved.clone() {
             Some(resolved) => BackendHealth {
                 available: true,
                 detail: format!(
@@ -949,9 +957,10 @@ pub(crate) mod proc_util {
                 binary_path: None,
                 detail: format!(
                     "executable '{}' not found in PATH ({protocol_hint})",
-                    binary.display()
+                    self.requested.display()
                 ),
             },
+            }
         }
     }
 

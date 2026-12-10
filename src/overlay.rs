@@ -202,10 +202,10 @@ pub fn materialize_slot_cow(
         crate::paths::validate_slot_write(seed_slot_dir.parent(), user_slots_dir, &stage)?;
         copy_slot_dir_exclusive(seed_slot_dir, &stage)?;
         let contract_sha = contract_path
-            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|p| crate::gate::read_regular_file(p).ok())
             .map(|b| sha256_hex(&b))
             .unwrap_or_default();
-        let suite_sha = std::fs::read(seed_slot_dir.join(suite_filename))
+        let suite_sha = crate::gate::read_regular_file(&seed_slot_dir.join(suite_filename))
             .map(|b| sha256_hex(&b))
             .unwrap_or_default();
         let meta = SlotOriginMetadata {
@@ -242,7 +242,7 @@ pub fn materialize_slot_cow(
 }
 
 fn validate_cow_destination(seed: &Path, dest: &Path) -> Result<(), String> {
-    let raw = std::fs::read_to_string(dest.join(ORIGIN_FILENAME)).map_err(|e| {
+    let raw = crate::gate::read_regular_text(&dest.join(ORIGIN_FILENAME)).map_err(|e| {
         format!(
             "CoW destination '{}' has no valid origin: {e}",
             dest.display()
@@ -289,7 +289,7 @@ fn merge_seed_suite_regressions(
     seed_suite_path: &Path,
     user_suite_path: &Path,
 ) -> Result<Vec<String>, String> {
-    let seed_text = std::fs::read_to_string(seed_suite_path).map_err(|e| {
+    let seed_text = crate::gate::read_regular_text(seed_suite_path).map_err(|e| {
         format!(
             "failed to read seed suite '{}': {e}",
             seed_suite_path.display()
@@ -351,7 +351,7 @@ fn inspect_user_slot(
     if !origin_path.is_file() {
         return Ok(SlotSyncStatus::NotFromSeed);
     }
-    let origin_raw = std::fs::read_to_string(&origin_path)
+    let origin_raw = crate::gate::read_regular_text(&origin_path)
         .map_err(|e| format!("failed to read '{}': {e}", origin_path.display()))?;
     let mut meta = SlotOriginMetadata::from_json_str(&origin_raw)?;
 
@@ -370,7 +370,7 @@ fn inspect_user_slot(
         .and_then(|m| m.contract)
         .unwrap_or_else(|| seed_dir.join("contract.toml"));
     if seed_contract_path.is_file() && !meta.seed_contract_sha256.is_empty() {
-        let bytes = std::fs::read(&seed_contract_path)
+        let bytes = crate::gate::read_regular_file(&seed_contract_path)
             .map_err(|e| format!("failed to read '{}': {e}", seed_contract_path.display()))?;
         let current_contract_sha = sha256_hex(&bytes);
         if current_contract_sha != meta.seed_contract_sha256 {
@@ -381,7 +381,7 @@ fn inspect_user_slot(
         }
     }
 
-    let seed_suite_bytes = std::fs::read(&seed_suite)
+    let seed_suite_bytes = crate::gate::read_regular_file(&seed_suite)
         .map_err(|e| format!("failed to read '{}': {e}", seed_suite.display()))?;
     let current_suite_sha = sha256_hex(&seed_suite_bytes);
     if !meta.seed_suite_sha256.is_empty() && current_suite_sha == meta.seed_suite_sha256 {
@@ -513,9 +513,9 @@ fn compute_missing_regressions(
     seed_suite_path: &Path,
     user_suite_path: &Path,
 ) -> Result<Vec<String>, String> {
-    let seed_text = std::fs::read_to_string(seed_suite_path)
+    let seed_text = crate::gate::read_regular_text(seed_suite_path)
         .map_err(|e| format!("failed to read '{}': {e}", seed_suite_path.display()))?;
-    let user_text = std::fs::read_to_string(user_suite_path)
+    let user_text = crate::gate::read_regular_text(user_suite_path)
         .map_err(|e| format!("failed to read '{}': {e}", user_suite_path.display()))?;
     let user_vars = extract_suite_var_values(&user_text).map_err(|e| format!("{}: {e}", user_suite_path.display()))?;
     let mut existing: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -558,7 +558,7 @@ fn copy_slot_contents(src: &Path, dst: &Path) -> Result<(), String> {
         if src_path.is_dir() {
             copy_slot_dir_exclusive(&src_path, &dst_path)?;
         } else if src_path.is_file() {
-            std::fs::copy(&src_path, &dst_path).map_err(|e| {
+            crate::gate::copy_regular_file(&src_path, &dst_path).map_err(|e| {
                 format!(
                     "failed to copy '{}' -> '{}': {e}",
                     src_path.display(),

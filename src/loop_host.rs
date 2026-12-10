@@ -207,7 +207,7 @@ impl SlotCatalog {
         })?;
 
         let (contract_id, regression_var, contract_preview) = match metadata.contract.as_deref() {
-            Some(cp) if cp.is_file() => match std::fs::read_to_string(cp) {
+            Some(cp) if cp.is_file() => match crate::gate::read_regular_text(cp) {
                 Ok(text) => {
                     let cid = parse_toml_top_level_string(&text, "id");
                     let rvar = parse_first_input_var(&text).unwrap_or_else(|| "src".to_string());
@@ -2057,7 +2057,7 @@ impl AgentLoopHost {
                                     m.modules
                                         .iter()
                                         .find(|ms| &ms.name == name)
-                                        .and_then(|ms| std::fs::read(&ms.path).ok())
+                                        .and_then(|ms| crate::gate::read_regular_file(&ms.path).ok())
                                         .map(|b| sha256_hex(&b))
                                 })
                             });

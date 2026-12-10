@@ -63,6 +63,40 @@ fn sample_request() -> SynthesisRequest {
     req
 }
 
+#[test]
+fn a_relative_backend_launches_the_executable_admitted_in_the_caller() {
+    if std::env::var_os("KERVEX_TEST_RELATIVE_BACKEND").is_some() {
+        let caller = std::env::current_dir().unwrap();
+        let child_dir = caller.join("child");
+        for has_decoy in [true, false] {
+            if !has_decoy { fs::remove_file(child_dir.join("fixture")).unwrap(); }
+            for name in ["codex", "claude", "agy"] {
+                let agent = BackendRegistry::new().create_by_name(name).unwrap();
+                assert_eq!(agent.probe().binary_path, Some(caller.join("fixture")));
+                let mut req = sample_request();
+                req.working_dir = Some(child_dir.clone());
+                assert!(agent.synthesize(&req).is_err(), "fixture exits rather than serving a protocol");
+                assert_eq!(fs::read_to_string(child_dir.join("which-backend")).unwrap(), "admitted");
+                fs::remove_file(child_dir.join("which-backend")).unwrap();
+            }
+        }
+        return;
+    }
+    let tmp = TempDir::new("relative-backend");
+    fs::create_dir(tmp.path().join("child")).unwrap();
+    tmp.write_script("fixture", "#!/bin/sh\nprintf admitted > which-backend\nexit 42\n");
+    tmp.write_script("child/fixture", "#!/bin/sh\nprintf wrong > which-backend\nexit 42\n");
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_relative_backend_launches_the_executable_admitted_in_the_caller"])
+        .current_dir(tmp.path())
+        .env("KERVEX_TEST_RELATIVE_BACKEND", "1")
+        .env("KERVEX_CODEX_BIN", "./fixture")
+        .env("KERVEX_CLAUDE_BIN", "./fixture")
+        .env("KERVEX_AGY_BIN", "./fixture")
+        .output().unwrap();
+    assert!(result.status.success(), "{}\n{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+}
+
 // ---------------------------------------------------------------------------
 // 1. Registry & Extensibility Tests
 // ---------------------------------------------------------------------------

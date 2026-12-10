@@ -274,7 +274,7 @@ impl TrustedCore {
         let fallback_disk_sha = effective_req
             .artifact
             .as_deref()
-            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|p| crate::gate::read_regular_file(p).ok())
             .map(|bytes| sha256_hex(&bytes));
 
         let report = match gate.verify_candidate(&effective_req) {
@@ -325,7 +325,7 @@ impl TrustedCore {
 
         // Resolve candidate path, re-read bytes, and re-verify SHA-256 (TOCTOU guard).
         let artifact_path = resolve_candidate_path(&effective_req, &report.scope.artifact_path)?;
-        let bytes = std::fs::read(&artifact_path).map_err(|e| {
+        let bytes = crate::gate::read_regular_file(&artifact_path).map_err(|e| {
             let msg = format!(
                 "failed to read verified artifact {} for staging: {e}",
                 artifact_path.display()

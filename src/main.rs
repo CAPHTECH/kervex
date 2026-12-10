@@ -983,7 +983,16 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
     let files: Vec<_> = std::iter::once(suite_path.as_path()).chain(policy.as_deref()).collect();
     if !admit_paths(&files, &[], &[&store, &state_dir, &work_path]) { return ExitCode::from(2); }
     let Ok(gate) = admit_cli_gate(mukoz_bin.as_deref()) else { return ExitCode::from(2); };
-    let core = match TrustedCore::with_backend_name(&state_dir, &backend) {
+    let agent = match BackendRegistry::new().create_by_name(&backend) {
+        Ok(agent) => agent,
+        Err(err) => { eprintln!("Error: {err}"); return ExitCode::from(2); }
+    };
+    let health = agent.probe();
+    if !health.available {
+        eprintln!("Error: {}", health.detail);
+        return ExitCode::from(2);
+    }
+    let core = match TrustedCore::with_backend(&state_dir, agent) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("[FAIL] TrustedCore init failed: {err}");
@@ -993,14 +1002,6 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let health = core.probe_agent();
-    if !health.available {
-        eprintln!("Error: {}", health.detail);
-        if cleanup_journal {
-            let _ = std::fs::remove_dir_all(&state_dir);
-        }
-        return ExitCode::from(2);
-    }
     if let Err(err) = core.register_slot(&slot_id) {
         eprintln!("[FAIL] register_slot failed: {err}");
         if cleanup_journal {
@@ -1220,6 +1221,10 @@ fn resolve_cli_seed(explicit: Option<&Path>, user: &Path, home_slots: &Path) -> 
 }
 
 fn cmd_doctor(args: &[String]) -> ExitCode {
+    doctor_with_hooks(args, signal_twin_ready_if_supervised, || {})
+}
+
+fn doctor_with_hooks(args: &[String], ready: impl FnOnce(), start_report: impl FnOnce()) -> ExitCode {
     let mut home_opt: Option<PathBuf> = None;
     let mut slots_opt: Option<PathBuf> = None;
     let mut source_opt: Option<PathBuf> = None;
@@ -1276,10 +1281,16 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
         Ok(seed) => seed,
         Err(code) => return code,
     };
-    let source_dir = detect_source_dir(source_opt.as_deref());
     if !admit_paths(&[], &source_opt.as_deref().into_iter().collect::<Vec<_>>(), &[&paths.home]) {
         return ExitCode::from(2);
     }
+    let driver = make_cli_driver(mukoz_opt.as_deref());
+    let mukoz_res = driver.resolve_binary();
+    if !driver.has_explicit_binary() || mukoz_res.is_ok() {
+        ready();
+    }
+    start_report();
+    let source_dir = detect_source_dir(source_opt.as_deref());
     let user_slot_count = SlotCatalog::discover(&paths.user_slots_dir, target.pal_id)
         .map(|c| c.len())
         .unwrap_or(0);
@@ -1302,11 +1313,6 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
         .unwrap_or((0, 0));
 
     let sup_bin = find_sibling_or_path_binary("kervex-supervisor");
-    let driver = make_cli_driver(mukoz_opt.as_deref());
-    let mukoz_res = driver.resolve_binary();
-    if !driver.has_explicit_binary() || mukoz_res.is_ok() {
-        signal_twin_ready_if_supervised();
-    }
     let mukoz_ok = mukoz_res.is_ok();
 
     let registry = BackendRegistry::new();
@@ -1425,6 +1431,15 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+#[cfg(test)]
+#[test]
+fn doctor_emits_readiness_before_report_scans() {
+    let ready = std::cell::Cell::new(false);
+    let code = doctor_with_hooks(&["--mukoz".into(), "/usr/bin/false".into()],
+        || ready.set(true), || assert!(ready.get(), "doctor scans began before readiness"));
+    assert_eq!(code, ExitCode::SUCCESS);
 }
 
 fn cmd_run(args: &[String]) -> ExitCode {
@@ -1580,6 +1595,12 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let store = store_opt.unwrap_or_else(|| paths.mukoz_store.clone());
     let dirs: Vec<_> = source_dir_opt.as_deref().into_iter().chain(twin_state_dir.as_deref()).collect();
     if !admit_paths(&[], &dirs, &[&paths.home, &store]) { return ExitCode::from(2); }
+    if let Some(twin) = twin_state_dir.as_deref() {
+        if let Err(err) = TwinSupervisor::open(twin) {
+            eprintln!("Error: {err}");
+            return ExitCode::from(2);
+        }
+    }
     let source_dir = detect_source_dir(source_dir_opt.as_deref());
     let (backend, backend_available) = auto_detect_backend(backend_opt.as_deref());
     let driver = make_cli_driver(mukoz_bin.as_deref());
@@ -2133,7 +2154,10 @@ fn cmd_verify_bundle(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
-    if !admit_paths(&[], &[&bundle_dir], &[]) { return ExitCode::from(2); }
+    if let Err(err) = kervex::audit::validate_bundle_inputs(&bundle_dir) {
+        eprintln!("Error: {err}");
+        return ExitCode::from(2);
+    }
     signal_twin_ready_if_supervised();
     match verify_slot_bundle(&bundle_dir) {
         Ok(report) => {
@@ -2427,7 +2451,7 @@ fn cmd_run_linked(args: &[String]) -> ExitCode {
             eprintln!("Error: duplicate module override '{name}'");
             return ExitCode::from(2);
         }
-        match std::fs::read(path) {
+        match kervex::gate::read_regular_file(path) {
             Ok(bytes) => {
                 overrides.insert(name.clone(), bytes);
             }

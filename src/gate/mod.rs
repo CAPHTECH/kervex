@@ -1321,7 +1321,7 @@ pub(crate) fn regular_metadata(file: &File) -> io::Result<std::fs::Metadata> {
     Ok(meta)
 }
 
-fn open_regular_file(path: &Path) -> io::Result<(File, std::fs::Metadata)> {
+pub(crate) fn open_regular_file(path: &Path) -> io::Result<(File, std::fs::Metadata)> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = File::options()
         .read(true)
@@ -1331,16 +1331,24 @@ fn open_regular_file(path: &Path) -> io::Result<(File, std::fs::Metadata)> {
     Ok((file, meta))
 }
 
-pub(crate) fn read_regular_file(path: &Path) -> io::Result<Vec<u8>> {
+pub fn read_regular_file(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     open_regular_file(path)?.0.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
-pub(crate) fn read_regular_text(path: &Path) -> io::Result<String> {
+pub fn read_regular_text(path: &Path) -> io::Result<String> {
     let mut text = String::new();
     open_regular_file(path)?.0.read_to_string(&mut text)?;
     Ok(text)
+}
+
+pub(crate) fn copy_regular_file(src: &Path, dst: &Path) -> io::Result<u64> {
+    let (mut input, metadata) = open_regular_file(src)?;
+    let mut output = File::create(dst)?;
+    let copied = io::copy(&mut input, &mut output)?;
+    output.set_permissions(metadata.permissions())?;
+    Ok(copied)
 }
 
 fn artifact_error(path: &Path, err: io::Error) -> GateError {

@@ -375,7 +375,7 @@ pub fn audit_journal(
 
         for slot in [CoreSlot::A, CoreSlot::B] {
             if let Some(rec) = st.slot_record(slot) {
-                match std::fs::read(&rec.binary_path) {
+                match crate::gate::read_regular_file(&rec.binary_path) {
                     Ok(bytes) => {
                         let actual = sha256_hex(&bytes);
                         if actual != rec.sha256 {
@@ -517,15 +517,22 @@ pub fn export_slot_bundle(req: &BundleExportRequest) -> Result<BundleManifest, A
 
 /// Verify every file listed in `<bundle_dir>/bundle_manifest.json` against its
 /// recorded SHA-256 digest and byte size (fail-closed).
-pub fn verify_slot_bundle(bundle_dir: &Path) -> Result<BundleVerifyReport, AuditError> {
+fn open_bundle_manifest(bundle_dir: &Path) -> Result<std::fs::File, AuditError> {
     let manifest_path = bundle_dir.join(BUNDLE_MANIFEST_FILENAME);
-    if !manifest_path.is_file() {
-        return Err(AuditError::BundleInvalid(format!(
-            "missing {BUNDLE_MANIFEST_FILENAME} in {}",
-            bundle_dir.display()
-        )));
-    }
-    let text = std::fs::read_to_string(&manifest_path)?;
+    crate::gate::open_regular_file(&manifest_path).map(|(file, _)| file).map_err(|err| {
+        AuditError::BundleInvalid(format!("{} must be a regular file: {err}", manifest_path.display()))
+    })
+}
+
+pub fn validate_bundle_inputs(bundle_dir: &Path) -> Result<(), AuditError> {
+    crate::paths::validate_operation_paths(&[], &[bundle_dir], &[]).map_err(AuditError::BundleInvalid)?;
+    open_bundle_manifest(bundle_dir).map(drop)
+}
+
+pub fn verify_slot_bundle(bundle_dir: &Path) -> Result<BundleVerifyReport, AuditError> {
+    use std::io::Read;
+    let mut text = String::new();
+    open_bundle_manifest(bundle_dir)?.read_to_string(&mut text)?;
     let manifest = parse_bundle_manifest(&text)?;
     if manifest.schema != BUNDLE_SCHEMA {
         return Err(AuditError::BundleInvalid(format!(
@@ -549,7 +556,7 @@ pub fn verify_slot_bundle(bundle_dir: &Path) -> Result<BundleVerifyReport, Audit
             continue;
         }
         let path = bundle_dir.join(&entry.name);
-        match std::fs::read(&path) {
+        match crate::gate::read_regular_file(&path) {
             Ok(bytes) => {
                 let actual_sha = sha256_hex(&bytes);
                 if bytes.len() != entry.size_bytes || actual_sha != entry.sha256 {
@@ -643,7 +650,8 @@ pub(crate) fn import_slot_bundle_checked(
     if let Some(name) = custom_name {
         validate_import_target(seed, req, &req.slots_dir.join(name))?;
     }
-    crate::paths::validate_operation_paths(&[], &[&req.bundle_dir], &[&req.slots_dir])
+    validate_bundle_inputs(&req.bundle_dir)?;
+    crate::paths::validate_operation_paths(&[], &[], &[&req.slots_dir])
         .map_err(AuditError::BundleInvalid)?;
     if let Some(verify) = &req.verify_gate {
         crate::paths::validate_operation_paths(&[], &[], &[verify.store_dir])
@@ -667,7 +675,7 @@ pub(crate) fn import_slot_bundle_checked(
         )));
     }
 
-    let manifest_text = std::fs::read_to_string(req.bundle_dir.join(BUNDLE_MANIFEST_FILENAME))?;
+    let manifest_text = crate::gate::read_regular_text(&req.bundle_dir.join(BUNDLE_MANIFEST_FILENAME))?;
     let manifest = parse_bundle_manifest(&manifest_text)?;
 
     let artifact_entry = manifest
@@ -838,7 +846,7 @@ fn copy_verified_file(src: &Path, dst: &Path) -> Result<(), AuditError> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let bytes = std::fs::read(src).map_err(|e| {
+    let bytes = crate::gate::read_regular_file(src).map_err(|e| {
         AuditError::Io(format!(
             "failed to read verified bundle file '{}': {e}",
             src.display()
@@ -934,7 +942,7 @@ fn sanitize_slot_dir_name(slot_id: &str) -> String {
 }
 
 fn copy_and_hash(src: &Path, out_dir: &Path, dest_name: &str) -> Result<BundleFileEntry, AuditError> {
-    let bytes = std::fs::read(src).map_err(|e| {
+    let bytes = crate::gate::read_regular_file(src).map_err(|e| {
         AuditError::Io(format!(
             "failed to read '{}' for bundle export: {e}",
             src.display()

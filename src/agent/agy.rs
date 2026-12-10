@@ -118,9 +118,14 @@ impl AgyConfig {
 }
 
 /// Secondary Kervex agent backend wrapping the **AGY / Antigravity CLI** (`agy`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AgyBackend {
     config: AgyConfig,
+    binary: proc_util::PinnedBinary,
+}
+
+impl Default for AgyBackend {
+    fn default() -> Self { Self::with_config(AgyConfig::default()) }
 }
 
 impl AgyBackend {
@@ -131,7 +136,8 @@ impl AgyBackend {
 
     /// Creates an AGY backend with explicit [`AgyConfig`].
     pub fn with_config(config: AgyConfig) -> Self {
-        Self { config }
+        let binary = proc_util::PinnedBinary::new(&config.binary);
+        Self { config, binary }
     }
 
     /// Returns the active [`AgyConfig`].
@@ -197,7 +203,7 @@ impl AgentBackend for AgyBackend {
     }
 
     fn probe(&self) -> BackendHealth {
-        proc_util::probe_binary(&self.config.binary, "agy --print --output-format json")
+        self.binary.probe("agy --print --output-format json")
     }
 
     fn synthesize(&self, req: &SynthesisRequest) -> Result<SynthesisResponse, AgentError> {
@@ -213,7 +219,7 @@ impl AgentBackend for AgyBackend {
         }
         let output = proc_util::run_command_with_timeout(
             BACKEND_ID,
-            &self.config.binary,
+            self.binary.path(BACKEND_ID)?,
             &args,
             req.working_dir.as_deref(),
             &self.config.env,

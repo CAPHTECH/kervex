@@ -753,7 +753,7 @@ impl TwinSupervisor {
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let content = std::fs::read_to_string(&path)?;
+        let content = crate::gate::read_regular_text(&path)?;
         Ok(content
             .lines()
             .map(str::trim)
@@ -815,7 +815,7 @@ impl TwinSupervisor {
         // 2. Optional preflight `<candidate> self-test` execution.
         if preflight.run_self_test {
             let home = PrivateDir::new(&self.state_dir, "preflight")?;
-            let spec = ProcSpec::new(temp_staged.to_string_lossy().into_owned())
+            let spec = ProcSpec::new(&temp_staged)
                 .arg("self-test")
                 .env("HOME", home.0.to_string_lossy())
                 .env("KERVEX_HOME", home.0.to_string_lossy())
@@ -1732,7 +1732,7 @@ fn drain_pipe<R: Read>(reader: Option<&mut R>, buf: &mut Vec<u8>) -> std::io::Re
 }
 
 fn install_executable_binary(src: &Path, dest: &Path) -> Result<String, TwinError> {
-    let bytes = std::fs::read(src)?;
+    let bytes = crate::gate::read_regular_file(src)?;
     if bytes.is_empty() {
         return Err(TwinError::Io(format!(
             "refusing to install empty binary: {}",
@@ -1871,7 +1871,7 @@ fn verify_core_attestation(
         )));
     }
 
-    let binary_bytes = std::fs::read(candidate_bin)?;
+    let binary_bytes = crate::gate::read_regular_file(candidate_bin)?;
     let proc_spec = ProcSpec::new("ssh-keygen")
         .args([
             "-Y",
@@ -1972,7 +1972,7 @@ fn load_twin_state(state_dir: &Path) -> Result<TwinCoreState, TwinError> {
     if !path.exists() {
         return Err(TwinError::NotInitialized(state_dir.to_path_buf()));
     }
-    let mut state = parse_twin_state(&std::fs::read_to_string(path)?)?;
+    let mut state = parse_twin_state(&crate::gate::read_regular_text(&path)?)?;
     if state
         .active_record()
         .is_none_or(|r| r.committed_at_unix_ms.is_none())

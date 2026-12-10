@@ -101,9 +101,14 @@ impl ClaudeConfig {
 }
 
 /// Secondary Kervex agent backend wrapping the **Claude Code** CLI (`claude`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ClaudeCodeBackend {
     config: ClaudeConfig,
+    binary: proc_util::PinnedBinary,
+}
+
+impl Default for ClaudeCodeBackend {
+    fn default() -> Self { Self::with_config(ClaudeConfig::default()) }
 }
 
 impl ClaudeCodeBackend {
@@ -114,7 +119,8 @@ impl ClaudeCodeBackend {
 
     /// Creates a Claude Code backend with explicit [`ClaudeConfig`].
     pub fn with_config(config: ClaudeConfig) -> Self {
-        Self { config }
+        let binary = proc_util::PinnedBinary::new(&config.binary);
+        Self { config, binary }
     }
 
     /// Returns the active [`ClaudeConfig`].
@@ -176,14 +182,14 @@ impl AgentBackend for ClaudeCodeBackend {
     }
 
     fn probe(&self) -> BackendHealth {
-        proc_util::probe_binary(&self.config.binary, "claude -p --output-format json")
+        self.binary.probe("claude -p --output-format json")
     }
 
     fn synthesize(&self, req: &SynthesisRequest) -> Result<SynthesisResponse, AgentError> {
         let args = self.build_args(req);
         let output = proc_util::run_command_with_timeout(
             BACKEND_ID,
-            &self.config.binary,
+            self.binary.path(BACKEND_ID)?,
             &args,
             req.working_dir.as_deref(),
             &self.config.env,

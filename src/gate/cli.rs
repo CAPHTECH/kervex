@@ -1,7 +1,8 @@
 //! Default zero-dependency CLI driver invoking the `mukoz` binary via `pal::proc::proc_run`.
 
 use std::ffi::OsStr;
-use std::path::{self, Path, PathBuf};
+use std::path::{Path, PathBuf};
+use crate::paths::{executable_on_path, executable_path, resolve_executable};
 
 use crate::pal::proc::{proc_run, ProcSpec};
 
@@ -87,7 +88,7 @@ impl CliMukozDriver {
     /// selection containing a slash (including `./`) names just that path.
     pub fn resolve_binary(&self) -> Result<PathBuf, GateError> {
         if let Some(ref explicit) = self.config.mukoz_bin {
-            return resolve_selection(explicit.as_os_str()).ok_or_else(|| {
+            return resolve_executable(explicit).ok_or_else(|| {
                 GateError::BinaryNotFound(format!(
                     "configured mukoz binary not found or not executable: {}",
                     explicit.display()
@@ -96,7 +97,7 @@ impl CliMukozDriver {
         }
 
         if let Some(env_bin) = std::env::var_os("MUKOZ_BIN").filter(|value| !value.is_empty()) {
-            return resolve_selection(&env_bin).ok_or_else(|| {
+            return resolve_executable(Path::new(&env_bin)).ok_or_else(|| {
                 GateError::BinaryNotFound(format!(
                     "MUKOZ_BIN binary not found or not executable: {}",
                     Path::new(&env_bin).display()
@@ -454,47 +455,20 @@ fn extract_envelope_error(
     )
 }
 
-fn resolve_selection(selection: &OsStr) -> Option<PathBuf> {
-    if selection.as_encoded_bytes().contains(&b'/') {
-        executable_path(Path::new(selection))
-    } else {
-        find_in_path(selection)
-    }
-}
-
 /// Look for a verifier executable in PATH, home/bin, then beside this executable.
 /// Returns an absolute path without resolving symlinks.
 pub fn discover_binary(binary: &str) -> Option<PathBuf> {
-    find_in_path(OsStr::new(binary))
+    executable_on_path(OsStr::new(binary))
         .or_else(|| {
             std::env::var_os("HOME")
-                .and_then(|home| executable_path(PathBuf::from(home).join("bin").join(binary)))
+                .and_then(|home| executable_path(&PathBuf::from(home).join("bin").join(binary)))
         })
         .or_else(|| {
             let exe = std::env::current_exe().ok()?;
-            executable_path(exe.parent()?.join(binary))
+            executable_path(&exe.parent()?.join(binary))
         })
 }
 
-fn find_in_path(binary: &OsStr) -> Option<PathBuf> {
-    crate::paths::executable_on_path(binary).and_then(executable_path)
-}
-
-fn executable_path(candidate: impl AsRef<Path>) -> Option<PathBuf> {
-    let candidate = candidate.as_ref();
-    let path = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        std::env::current_dir().ok()?.join(candidate)
-    };
-    // Check the spelling the operator supplied before normalizing `.`. For
-    // example, a regular file named `tool` cannot be selected as `tool/.`.
-    if crate::paths::is_executable_file(&path) {
-        path::absolute(path).ok()
-    } else {
-        None
-    }
-}
 
 #[cfg(test)]
 mod tests {

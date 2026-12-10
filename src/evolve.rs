@@ -1087,7 +1087,7 @@ pub(crate) fn snapshot_source_tree(source_dir: &Path, scratch_dir: &Path) -> Res
     for file_name in ["Cargo.toml", "Cargo.lock", "LICENSE", "README.md"] {
         let src = source_dir.join(file_name);
         if src.is_file() {
-            std::fs::copy(&src, scratch_dir.join(file_name))?;
+            crate::gate::copy_regular_file(&src, &scratch_dir.join(file_name))?;
         }
     }
     for dir_name in ["src", "tests", "slots"] {
@@ -1112,7 +1112,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), EvolveError> {
         if ty.is_dir() {
             copy_dir_recursive(&entry.path(), &dst_path)?;
         } else if ty.is_file() {
-            std::fs::copy(entry.path(), dst_path)?;
+            crate::gate::copy_regular_file(&entry.path(), &dst_path)?;
         }
     }
     Ok(())
@@ -1321,7 +1321,7 @@ fn collect_rs_files_recursive(base: &Path, dir: &Path, out: &mut Vec<(String, us
             };
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             if validate_editable_path(&rel_str).is_ok() {
-                let lines = std::fs::read_to_string(&path)
+                let lines = crate::gate::read_regular_text(&path)
                     .map(|s| s.lines().count())
                     .unwrap_or(0);
                 out.push((rel_str, lines));

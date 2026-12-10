@@ -189,11 +189,12 @@ pub trait CodexTransportFactory: Send + Sync {
 /// Default process-backed transport factory spawning `codex app-server`.
 struct StdioProcessTransportFactory {
     config: CodexConfig,
+    binary: proc_util::PinnedBinary,
 }
 
 impl CodexTransportFactory for StdioProcessTransportFactory {
     fn open(&self, req: &SynthesisRequest) -> Result<Box<dyn CodexTransport>, AgentError> {
-        let mut cmd = Command::new(&self.config.binary);
+        let mut cmd = Command::new(self.binary.path(BACKEND_ID)?);
         cmd.args(&self.config.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -368,6 +369,7 @@ impl Drop for StdioProcessTransport {
 /// Primary Kervex agent backend driving **Codex App Server** (`codex app-server`).
 pub struct CodexAppServerBackend {
     config: CodexConfig,
+    binary: proc_util::PinnedBinary,
     transport_factory: Arc<dyn CodexTransportFactory>,
 }
 
@@ -405,11 +407,14 @@ impl CodexAppServerBackend {
 
     /// Creates a Codex App Server backend using explicit [`CodexConfig`].
     pub fn with_config(config: CodexConfig) -> Self {
+        let binary = proc_util::PinnedBinary::new(&config.binary);
         let factory = Arc::new(StdioProcessTransportFactory {
             config: config.clone(),
+            binary: binary.clone(),
         });
         Self {
             config,
+            binary,
             transport_factory: factory,
         }
     }
@@ -420,8 +425,10 @@ impl CodexAppServerBackend {
         config: CodexConfig,
         factory: Arc<dyn CodexTransportFactory>,
     ) -> Self {
+        let binary = proc_util::PinnedBinary::new(&config.binary);
         Self {
             config,
+            binary,
             transport_factory: factory,
         }
     }
@@ -622,7 +629,7 @@ impl AgentBackend for CodexAppServerBackend {
     }
 
     fn probe(&self) -> BackendHealth {
-        proc_util::probe_binary(&self.config.binary, "codex app-server JSON-RPC 2.0 stdio")
+        self.binary.probe("codex app-server JSON-RPC 2.0 stdio")
     }
 
     fn synthesize(&self, req: &SynthesisRequest) -> Result<SynthesisResponse, AgentError> {

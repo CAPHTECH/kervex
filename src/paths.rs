@@ -256,7 +256,23 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
 
 pub fn executable_on_path(name: &std::ffi::OsStr) -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
-    env::split_paths(&path).map(|dir| dir.join(name)).find(|path| is_executable_file(path))
+    env::split_paths(&path).find_map(|dir| executable_path(&dir.join(name)))
+}
+
+/// Resolve a bare name on PATH, or a slash-bearing selection in the caller's
+/// directory. Return the accepted absolute spelling, not the symlink referent.
+pub(crate) fn resolve_executable(binary: &Path) -> Option<PathBuf> {
+    if binary.as_os_str().as_encoded_bytes().contains(&b'/') {
+        executable_path(binary)
+    } else {
+        executable_on_path(binary.as_os_str())
+    }
+}
+
+pub(crate) fn executable_path(candidate: &Path) -> Option<PathBuf> {
+    let path = if candidate.is_absolute() { candidate.to_path_buf() } else { env::current_dir().ok()?.join(candidate) };
+    is_executable_file(&path).then_some(())?;
+    std::path::absolute(path).ok()
 }
 
 fn validate_seed_writes(
@@ -475,7 +491,7 @@ pub fn is_kervex_source_root(dir: &Path) -> bool {
         return false;
     }
     let cargo_toml = dir.join("Cargo.toml");
-    let Ok(contents) = std::fs::read_to_string(cargo_toml) else {
+    let Ok(contents) = crate::gate::read_regular_text(&cargo_toml) else {
         return false;
     };
     contents.contains("name = \"kervex\"")
@@ -527,8 +543,8 @@ pub fn find_sibling_or_path_binary(name: &str) -> Option<PathBuf> {
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
             let candidate = dir.join(name);
-            if is_executable_file(&candidate) {
-                return Some(candidate);
+            if let Some(path) = executable_path(&candidate) {
+                return Some(path);
             }
         }
     }

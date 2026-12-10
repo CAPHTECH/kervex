@@ -671,7 +671,7 @@ fn target_package_version(source: &Path, timeout_ms: u64) -> Result<String, Upgr
     let version = source_package_version(source, timeout_ms)
         .map_err(|err| UpgradeError::InvalidConfig(format!("--new-source: {err}")))?;
     if !["src/main.rs", "src/lib.rs"].iter().any(|path| {
-        std::fs::read_to_string(source.join(path)).is_ok_and(|text| !text.trim().is_empty())
+        crate::gate::read_regular_text(&source.join(path)).is_ok_and(|text| !text.trim().is_empty())
     }) {
         return Err(UpgradeError::InvalidConfig(
             "--new-source must contain nonempty Rust source".to_string(),
@@ -697,7 +697,7 @@ fn classify_absorption(scratch_dir: &Path, entry: &EvolutionEntry) -> Absorption
             return Absorption::None;
         };
         let abs = scratch_dir.join(&rel);
-        let Ok(text) = std::fs::read_to_string(&abs) else {
+        let Ok(text) = crate::gate::read_regular_text(&abs) else {
             return Absorption::None;
         };
         if edit.replace.is_empty() {
@@ -962,7 +962,7 @@ fn build_rebase_prompt(
     out.push_str("\n[Current Upstream Target File Contents]\n");
     for edit in &entry.edits {
         let abs = scratch_dir.join(&edit.path);
-        if let Ok(content) = std::fs::read_to_string(&abs) {
+        if let Ok(content) = crate::gate::read_regular_text(&abs) {
             out.push_str(&format!("\n--- {} ---\n", edit.path));
             if content.chars().count() > MAX_REBASE_FILE_CHARS {
                 let snippet: String = content.chars().take(MAX_REBASE_FILE_CHARS).collect();

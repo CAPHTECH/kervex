@@ -139,7 +139,7 @@ pub fn append_suite_regression_raw(
         .open(lock_path)?;
     lock.lock()?;
 
-    let mut text = std::fs::read_to_string(&canonical)?;
+    let mut text = crate::gate::read_regular_text(&canonical)?;
     let layout = Layout::scan(&text).map_err(|err| malformed(suite, err))?;
     let literal = toml_literal(value);
     let mut appended = true;

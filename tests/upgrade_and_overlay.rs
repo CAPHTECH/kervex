@@ -2001,12 +2001,15 @@ fn explicit_import_rejections_leave_ready_and_destination_untouched() {
     let bad_bundle = tmp.path().join("not-a-bundle-directory");
     let bad_store = tmp.path().join("not-a-store-directory");
     let missing_mukoz = tmp.path().join("missing-mukoz");
+    let missing_manifest = tmp.path().join("missing-manifest");
+    std::fs::create_dir(&missing_manifest).unwrap();
     for file in [&bad_bundle, &bad_store] { std::fs::write(file, "sentinel").unwrap(); }
     for (input, name, extra, expected, exit_code) in [
         (&bundle, "protected", &["--overwrite"][..], "is inside Twin state directory", 1),
         (&bundle, "existing", &[][..], "target slot directory already exists", 1),
         (&bundle, "new", &["--verify", "--mukoz", missing_mukoz.to_str().unwrap()], "configured mukoz binary not found or not executable", 2),
         (&bad_bundle, "new", &[], "not-a-bundle-directory must be a directory", 1),
+        (&missing_manifest, "new", &[], "bundle_manifest.json must be a regular file", 1),
         (&bundle, "new", &["--verify", "--mukoz", "/usr/bin/false", "--store", bad_store.to_str().unwrap()], "not-a-store-directory must be a directory", 1),
     ] {
         let args: Vec<_> = ["import-bundle", "--bundle", input.to_str().unwrap(), "--home", home.to_str().unwrap(),
@@ -2024,6 +2027,17 @@ fn explicit_import_rejections_leave_ready_and_destination_untouched() {
         assert_eq!(std::fs::read(state.join("twin_state.json")).unwrap(), pending);
         assert_eq!(tree_bytes(&user), before);
     }
+    let args = vec!["verify-bundle".to_owned(), "--bundle".to_owned(), missing_manifest.to_str().unwrap().to_owned()];
+    let direct = Command::new(core).args(&args)
+        .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test")
+        .output().unwrap();
+    assert_eq!(direct.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&direct.stderr).contains("bundle_manifest.json must be a regular file"));
+    assert!(!ready.exists());
+    let result = sup.supervise_launch(&args, 5_000).unwrap();
+    assert!(matches!(result, kervex::twin::SuperviseOutcome::ActiveRan { exit_code: 2, .. }), "{result:?}");
+    assert_eq!(std::fs::read(state.join("twin_state.json")).unwrap(), pending);
+    assert!(std::fs::read_dir(missing_manifest).unwrap().next().is_none());
     let direct = Command::new(core)
         .args(["import-bundle", "--verify", "--bundle", bundle.to_str().unwrap(), "--home", home.to_str().unwrap(), "--user-slots-dir", user.to_str().unwrap(), "--name", "new"])
         .env("MUKOZ_BIN", missing_mukoz)

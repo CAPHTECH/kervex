@@ -62,8 +62,8 @@ fn open_regular_options(
         .mode(0o600)
         .custom_flags(NOFOLLOW | NONBLOCK)
         .open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.nlink() != 1 {
+    let metadata = crate::gate::regular_metadata(&file)?;
+    if metadata.nlink() != 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("{} must be a singly linked regular file", path.display()),
