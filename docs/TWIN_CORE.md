@@ -271,6 +271,8 @@ When a user customizes the Core via `/evolve-core` (with `<home>/evolutions/` co
 
 Subsequent `/evolve-core` runs snapshot `source_dir` into an isolated scratch directory and **replay the committed generation's selected `active` ledger entries in order before invoking the synthesis agent**. Inspect entries with `kervex evolutions list` or `kervex evolutions show <id>`. `kervex evolutions disable|enable <id>` durably changes eligibility for a future evolve/upgrade; it does not rebuild or alter the running core or an already-staged candidate. An absorbed revision is never replayed, even if enabled. The choice remains available after rollback to a generation where that revision is applicable. The change affects the binary only after a subsequent successful build using that selection and Twin commit. Dependencies between later entries are not checked, so changing selection can cause replay conflicts.
 
+Before staging, evolve requires the checkout's source fingerprint to match the committed ledger baseline, even when no entry is replay-active. Use `kervex upgrade` to change an established baseline; the first evolution can establish an unused ledger's baseline.
+
 Both upgrade modes reassess skipped entries against the target checkout instead of inheriting applicability. A proved equivalent is marked `absorbed_by_upstream`; otherwise the skipped entry is marked `needs_rebase`. Enabling a `needs_rebase` entry records intent but does not allow evolve to replay it: run another upgrade with it selected to verify its edits against the target stack. This is conservative; a skipped patch may require that extra upgrade even if it would apply cleanly.
 
 ### Upstream Upgrade Flow (`CoreUpgrader::upgrade` / `kervex upgrade`)
@@ -278,10 +280,10 @@ Both upgrade modes reassess skipped entries against the target checkout instead 
 ```text
   kervex upgrade --new-source <dir> [--new-bin <bin>] [--dry-run] [--no-ai]
         |
-        +--> 0 active evolutions? --> Fast Path: stage --new-bin into standby Twin Core slot
+        +--> No operator-selected entries? --> Fast Path: stage --new-bin into standby Twin Core slot
         |
-        +--> 1+ active evolutions? -> Rebase Path on isolated snapshot of --new-source:
-               For each active entry (evo-0001..N):
+        +--> Any operator-selected entries? -> Rebase Path on isolated snapshot of --new-source:
+                For each selected entry (including entries not replay-active for evolve):
                   1. Absorbed upstream (replacement present; no independent find remains,
                      including find text embedded in an insertion replacement) -> mark absorbed_by_upstream
                      Mixed absorbed/unabsorbed hunks and unprovable deletions -> conflict, not clean replay
@@ -305,7 +307,7 @@ Meanwhile, peripheral slots use a matching **Two-Layer Overlay** (`src/overlay.r
 
 The writable root must be physically disjoint from **every** seed candidate: explicit selection, cwd, all executable-relative candidates and the compiled distribution. An earlier match does not make later candidates writable. Implicit discovery distinguishes the conventional home of a copied, supervised core from a regular executable-relative installation, even with a writable-layer override. A same-prefix packaged executable still present beside that supervised home keeps its seed protected. A copied core cannot reconstruct the original location of an absent or unconventionally named executable; supply the distribution explicitly in that layout. An invalid explicit seed is an error, not seed absence; genuinely seedless operation classifies slots as `User`.
 
-Checks cover affected suite/origin and installation paths, not unrelated read-only symlinks. Slot and import writes reject the entire identified Twin state directory and its descendants, not just its binary slots; an import also cannot replace a subtree containing Twin state. A CoW copy uses an exclusively created, randomly named staging directory and publishes provenance together with the copy. Duplicate trap inputs may still materialize unnecessarily until the deferred shared append/equality consolidation (F4); pending-value counts likewise retain the deferred equality limitation.
+Checks cover affected suite/origin and installation paths, not unrelated read-only symlinks. Both the resolved target and its physical parent must be within the writable layer for slot writes, outside all seed candidates and the entire identified Twin state directory. An import also cannot replace a subtree containing Twin state. A CoW copy uses an exclusively created, randomly named staging directory and publishes provenance together with the copy. Duplicate trap inputs may still materialize unnecessarily until the deferred shared append/equality consolidation (F4); pending-value counts likewise retain the deferred equality limitation.
 
 ---
 

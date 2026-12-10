@@ -197,9 +197,13 @@ impl LedgerStore {
         &self.root
     }
 
+    pub(crate) fn validate_write_path(&self, seed: Option<&Path>) -> Result<(), LedgerError> {
+        crate::paths::validate_output_path(seed, &self.ledger_path()).map_err(LedgerError::Io)
+    }
+
     /// Read-only admission: never stage into a different or unrepresentable Twin home.
     pub(crate) fn validate_binding(&self, twin_dir: &Path) -> Result<(), LedgerError> {
-        crate::paths::validate_outside_twin(&self.ledger_path()).map_err(LedgerError::Io)?;
+        self.validate_write_path(None)?;
         let twin_dir = crate::paths::resolved_path(twin_dir).map_err(LedgerError::Io)?;
         if twin_dir.to_str().is_none() {
             return Err(LedgerError::Parse(
@@ -320,8 +324,11 @@ impl LedgerStore {
     pub fn record_evolution(
         &self,
         twin_dir: &Path,
-        rec: NewEvolutionRecord,
+        mut rec: NewEvolutionRecord,
     ) -> Result<EvolutionEntry, LedgerError> {
+        if let Some(version) = self.evolve_baseline_version(&rec.base_source_fingerprint)? {
+            rec.base_kervex_version = version;
+        }
         let sup = TwinSupervisor::open(twin_dir).map_err(twin_error)?;
         let record = [&sup.status().slot_a, &sup.status().slot_b]
             .into_iter()
@@ -336,6 +343,27 @@ impl LedgerStore {
         let added =
             self.stage_snapshot(twin_dir, record, &version, &fingerprint, entries, vec![rec])?;
         Ok(added.into_iter().next().expect("one new evolution"))
+    }
+
+    pub(crate) fn validate_evolve_baseline(&self, fingerprint: &str) -> Result<(), LedgerError> {
+        self.evolve_baseline_version(fingerprint).map(|_| ())
+    }
+
+    fn evolve_baseline_version(&self, fingerprint: &str) -> Result<Option<String>, LedgerError> {
+        let baseline = self.load_ledger()?;
+        if baseline.base_kervex_version.is_empty()
+            && baseline.base_source_fingerprint.is_empty()
+            && baseline.entry_ids.is_empty()
+        {
+            return Ok(None);
+        }
+        if fingerprint != baseline.base_source_fingerprint {
+            return Err(LedgerError::Parse(
+                "evolve source differs from the committed ledger baseline; use `kervex upgrade` to change baselines"
+                    .to_string(),
+            ));
+        }
+        Ok(Some(baseline.base_kervex_version))
     }
 
     /// Update an entry's [`EvolutionStatus`] atomically.
@@ -453,7 +481,7 @@ impl LedgerStore {
     }
 
     fn write_state(&self, state: &mut LedgerState) -> Result<(), LedgerError> {
-        crate::paths::validate_outside_twin(&self.ledger_path()).map_err(LedgerError::Io)?;
+        self.validate_write_path(None)?;
         let sup = TwinSupervisor::open(state.twin_dir.as_ref().expect("bound ledger"))
             .map_err(twin_error)?;
         state.snapshots.retain(|s| {

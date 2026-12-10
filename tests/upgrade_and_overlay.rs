@@ -1517,6 +1517,11 @@ fn enabled_patch_cannot_resurrect_absorption_and_replays_after_rollback() {
 }
 
 #[test]
+fn round5_evolve_cannot_relabel_absorbed_entry_on_different_checkout() {
+    check_absorption_after_upgrade("baseline");
+}
+
+#[test]
 fn skipped_patch_is_reclassified_before_fast_upgrade_commit() {
     check_absorption_after_upgrade("fast");
 }
@@ -1578,7 +1583,8 @@ fn check_absorption_after_upgrade(mode: &str) {
         .unwrap()
         .iter()
         .any(|entry| entry.id == first.id));
-    if mode == "enabled" {
+
+    if matches!(mode, "enabled" | "baseline") {
         assert_eq!(
             store
                 .set_status(&first.id, EvolutionStatus::Active)
@@ -1655,6 +1661,42 @@ fn check_absorption_after_upgrade(mode: &str) {
         .unwrap()
         .iter()
         .any(|entry| entry.id == first.id));
+
+    if mode == "baseline" {
+        let wrong = tmp.path().join("changed-checkout");
+        write_synthetic_v1(&wrong, "0.2.0");
+        assert_ne!(
+            kervex::ledger::compute_source_fingerprint(&wrong).unwrap(),
+            fingerprint
+        );
+        let unrelated =
+            || ScriptedBackend::new(vec![main_patch(&[("\"base-b\"", "\"unrelated-b\"")])]);
+        let twin_before = tree_bytes(&twin);
+        let ledger_before = tree_bytes(&ledger);
+        let unexpected = CoreEvolver::evolve(&unrelated(), &evolve(&wrong, "wrong-source"));
+        assert!(
+            tree_bytes(&twin) == twin_before,
+            "mismatched evolve must not stage"
+        );
+        assert_eq!(tree_bytes(&ledger), ledger_before);
+        assert!(unexpected.unwrap_err().to_string().contains("kervex upgrade"));
+        let matching = CoreEvolver::evolve(&unrelated(), &evolve(&new, "matching-source")).unwrap();
+        let source = std::fs::read_to_string(matching.scratch_dir.join("src/main.rs")).unwrap();
+        assert_eq!(source.matches("println!(\"once\")").count(), 1);
+        assert!(source.contains("\"unrelated-b\""));
+        TwinSupervisor::open(&twin)
+            .unwrap()
+            .supervise_launch(&[], 5_000)
+            .unwrap();
+        assert_eq!(
+            store.load_entry(&first.id).unwrap().status,
+            EvolutionStatus::AbsorbedByUpstream
+        );
+        let committed = store.load_ledger().unwrap();
+        assert_eq!(committed.base_source_fingerprint, fingerprint);
+        assert_eq!(committed.base_kervex_version, "0.2.0");
+        return;
+    }
 
     // Observe the next evolve's actual stacked source at agent invocation without
     // publishing another candidate: A/B must still retain the generation to roll back to.
@@ -2203,6 +2245,87 @@ fn review_user_slot_aliases_cannot_write_into_seed() {
     let alias = tmp.path().join("root-alias");
     symlink(&seed, &alias).unwrap();
     assert!(kervex::paths::validate_slot_layers(Some(&seed), &alias).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn round5_capture_rejects_protected_physical_parent_even_with_user_leaf() {
+    use std::os::unix::fs::symlink;
+    for twin_parent in [true, false] {
+        let tmp = TempDirGuard::new(if twin_parent {
+            "parent-twin"
+        } else {
+            "parent-seed"
+        });
+        let twin = tmp.path().join("twin");
+        TwinSupervisor::init(
+            &twin,
+            Path::new(env!("CARGO_BIN_EXE_kervex")),
+            "parent fixture",
+        )
+        .unwrap();
+        let seed = tmp.path().join("seed");
+        let user = tmp.path().join("user");
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots/copy_bounded");
+        copy_dir_all(&source, &seed.join("copy_bounded"));
+        let leaf = user.join(".read-only-inputs/suite.toml");
+        std::fs::create_dir_all(leaf.parent().unwrap()).unwrap();
+        let suite = suite_filename_for_host();
+        std::fs::copy(source.join(suite), &leaf).unwrap();
+        let parent = if twin_parent {
+            twin.join("ordinary/protected")
+        } else {
+            seed.join(".protected")
+        };
+        copy_dir_all(&source, &parent);
+        let protected_link = parent.join(suite);
+        std::fs::remove_file(&protected_link).unwrap();
+        symlink(&leaf, &protected_link).unwrap();
+        symlink(&parent, user.join("copy_bounded")).unwrap();
+        let twin_before = tree_bytes(&twin);
+        let seed_before = tree_bytes(&seed);
+        let leaf_before = std::fs::read(&leaf).unwrap();
+        let core = TrustedCore::new(tmp.path().join("journal")).unwrap();
+        core.register_slot("slot.copy_bounded").unwrap();
+        core.stage_and_activate("slot.copy_bounded", &host_ok_code(), "good")
+            .unwrap();
+        core.stage_and_activate("slot.copy_bounded", &host_sigill_code(), "bad")
+            .unwrap();
+        let cfg = LoopHostConfig::new(&seed, tmp.path().join("store"), tmp.path().join("work"))
+            .user_slots_dir(&user);
+        let mut host = AgentLoopHost::new(
+            core,
+            VerificationGate::with_cli(CliMukozDriver::from_env_or_default()),
+            cfg,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&protected_link).unwrap(), leaf_before);
+        let result = host.handle_line("/call slot.copy_bounded no-parent-write");
+        assert!(!result.ok);
+        assert_eq!(
+            host.core()
+                .slot_status("slot.copy_bounded")
+                .unwrap()
+                .active_generation
+                .as_u64(),
+            1
+        );
+        assert!(
+            tree_bytes(&twin) == twin_before,
+            "capture must not write in a Twin parent"
+        );
+        assert!(
+            tree_bytes(&seed) == seed_before,
+            "capture must not write in a seed parent"
+        );
+        assert_eq!(std::fs::read_link(&protected_link).unwrap(), leaf);
+        assert_eq!(std::fs::read(&leaf).unwrap(), leaf_before);
+        assert!(
+            result.output.contains("failed to materialize writable slot"),
+            "{}",
+            result.output
+        );
+    }
 }
 
 #[test]

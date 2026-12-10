@@ -755,9 +755,15 @@ impl CoreEvolver {
                 cfg.twin_state_dir.display()
             );
             let mut sup = TwinSupervisor::open(&cfg.twin_state_dir)?;
-            if let Some(ref ledger_dir) = cfg.ledger_dir {
-                LedgerStore::open_or_create(ledger_dir)?.prepare_stage(&cfg.twin_state_dir)?;
-            }
+            let ledger_record = if let Some(ref ledger_dir) = cfg.ledger_dir {
+                let store = LedgerStore::open_or_create(ledger_dir)?;
+                let fingerprint = compute_source_fingerprint(&cfg.source_dir)?;
+                store.validate_evolve_baseline(&fingerprint)?;
+                store.prepare_stage(&cfg.twin_state_dir)?;
+                Some((store, fingerprint))
+            } else {
+                None
+            };
             let staged_record =
                 match sup.stage_candidate(&built_bin, &patch.summary, &cfg.preflight) {
                     Ok(rec) => rec,
@@ -780,10 +786,8 @@ impl CoreEvolver {
             );
             let _ = atomic_write(&scratch_dir.join("verified_patch.json"), summary_json.as_bytes());
 
-            let ledger_entry_id = if let Some(ref ledger_dir) = cfg.ledger_dir {
-                let store = LedgerStore::open_or_create(ledger_dir)?;
+            let ledger_entry_id = if let Some((store, base_fp)) = ledger_record {
                 let base_version = read_package_version(&cfg.source_dir);
-                let base_fp = compute_source_fingerprint(&cfg.source_dir)?;
                 let focus_strs: Vec<String> = cfg
                     .focus_files
                     .iter()

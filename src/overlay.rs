@@ -199,6 +199,7 @@ pub fn materialize_slot_cow(
             .and_then(|mut source| source.read_exact(&mut nonce))
             .map_err(|err| format!("failed to obtain CoW staging nonce: {err}"))?;
         let stage = user_slots_dir.join(format!(".kervex-cow-{:032x}", u128::from_le_bytes(nonce)));
+        crate::paths::validate_slot_write(seed_slot_dir.parent(), user_slots_dir, &stage)?;
         copy_slot_dir_exclusive(seed_slot_dir, &stage)?;
         let contract_sha = contract_path
             .and_then(|p| std::fs::read(p).ok())
@@ -495,12 +496,8 @@ pub fn import_user_bundle(
     seed: Option<&Path>,
     req: &crate::audit::BundleImportRequest<'_>,
 ) -> Result<crate::audit::BundleImportReport, String> {
-    crate::paths::validate_distribution_write_root(&req.slots_dir)?;
     crate::paths::validate_slot_layers(seed, &req.slots_dir)?;
-    crate::audit::import_slot_bundle_checked(req, |target| {
-        crate::paths::validate_slot_write(seed, &req.slots_dir, target)
-    })
-    .map_err(|e| e.to_string())
+    crate::audit::import_slot_bundle_checked(req, seed).map_err(|e| e.to_string())
 }
 
 fn compute_missing_regressions(

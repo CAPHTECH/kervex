@@ -299,13 +299,14 @@ impl CoreUpgrader {
         })?;
         let new_version = target_package_version(new_source, cfg.cargo_timeout_ms)?;
         let new_fp = compute_source_fingerprint(new_source)?;
+        let seed = upgrade_seed(cfg);
         let store = LedgerStore::open_or_create(&cfg.ledger_dir)?;
+        store.validate_write_path(Some(&seed))?;
         store.validate_binding(&cfg.twin_state_dir)?;
         if let Some(seed) = cfg.seed_slots_dir.as_deref() {
             crate::paths::validate_explicit_seed(seed).map_err(UpgradeError::InvalidConfig)?;
         }
         if let Some(user) = cfg.user_slots_dir.as_deref() {
-            let seed = upgrade_seed(cfg);
             if cfg.dry_run {
                 crate::paths::validate_distribution_write_root(user)
                     .and_then(|()| crate::paths::validate_slot_layers(Some(&seed), user))
@@ -354,7 +355,7 @@ impl CoreUpgrader {
 
             let Some(ref new_bin) = cfg.new_bin else {
                 return Err(UpgradeError::InvalidConfig(
-                    "fast-path upgrade requires `--new-bin <path>` when no evolutions are active"
+                    "fast-path upgrade requires `--new-bin <path>` when no evolutions are selected"
                         .to_string(),
                 ));
             };
@@ -398,7 +399,8 @@ impl CoreUpgrader {
             let _ = TwinSupervisor::open(&cfg.twin_state_dir)?;
         }
 
-        crate::paths::validate_outside_twin(&cfg.work_dir).map_err(UpgradeError::InvalidConfig)?;
+        crate::paths::validate_output_path(Some(&seed), &cfg.work_dir)
+            .map_err(UpgradeError::InvalidConfig)?;
         std::fs::create_dir_all(&cfg.work_dir)?;
         let seq = UPGRADE_SEQ.fetch_add(1, Ordering::Relaxed);
         let scratch_dir = cfg.work_dir.join(format!(
@@ -407,6 +409,8 @@ impl CoreUpgrader {
             now_unix_ms(),
             seq
         ));
+        // Do not reuse a pre-existing tree or follow its directory entries.
+        std::fs::create_dir(&scratch_dir)?;
         snapshot_source_tree(new_source, &scratch_dir)?;
 
         let mut pending_updates: Vec<EvolutionEntry> = Vec::with_capacity(active_entries.len());
