@@ -1,0 +1,21 @@
+schema = "mukoz.binding/1"
+id = "tty.char_width@linux-x86_64"
+contract = "tty.char_width"
+target = "x86_64/raw/sysv-x86_64/none"
+link = "../../link.x86_64.toml"
+
+[entry]
+kind = "symbol"
+symbol = "main.width"
+
+[arguments]
+rdi = "input.cp"
+
+[results]
+width = "rax"
+
+[stack]
+bytes = 16384
+
+[completion]
+kind = "return_to_sentinel"

@@ -1,0 +1,346 @@
+//! End-to-end tests proving Kervex dogfoods its own pure-compute Core logic
+//! through `mukoz`-verified peripheral slots (`tty.char_width` and
+//! `core.sanitize_bytes`) with zero compiler/assembler at runtime and
+//! deterministic safe-mode Rust fallback on faults or unpromoted state.
+
+mod common;
+
+use kervex::core::TrustedCore;
+use kervex::gate::{CliMukozDriver, GateRequest, VerificationGate};
+use kervex::linked::{parse_link_manifest, LinkedAssembly};
+use kervex::loop_host::{
+    char_display_width, read_tty_line_from_bytes_with_width, AgentLoopHost, LoopHostConfig,
+};
+use kervex::pal;
+use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+static DOGFOOD_LOCK: Mutex<()> = Mutex::new(());
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kervex-dogfood-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn host_link_path() -> PathBuf {
+    #[cfg(target_arch = "aarch64")]
+    {
+        repo_root().join("slots/tty_char_width/link.aarch64.toml")
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        repo_root().join("slots/tty_char_width/link.x86_64.toml")
+    }
+}
+
+fn host_sanitize_bin_path() -> PathBuf {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        repo_root().join("slots/sanitize_bytes/bindings/macos-aarch64/sanitize_bytes.bin")
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        repo_root().join("slots/sanitize_bytes/bindings/linux-x86_64/sanitize_bytes.bin")
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn wide_override_only_ascii_a() -> Vec<u8> {
+    [
+        0x7101_041Fu32, // cmp w0, #0x41
+        0x5400_0060u32, // b.eq +12
+        0xD280_0000u32, // mov x0, #0
+        0xD65F_03C0u32, // ret
+        0xD280_0020u32, // mov x0, #1
+        0xD65F_03C0u32, // ret
+    ]
+    .iter()
+    .flat_map(|w| w.to_le_bytes())
+    .collect()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn wide_override_only_ascii_a() -> Vec<u8> {
+    vec![0x31, 0xC0, 0x83, 0xFF, 0x41, 0x0F, 0x94, 0xC0, 0xC3]
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn host_sigill_code() -> Vec<u8> {
+    0x0000_0000u32.to_le_bytes().to_vec()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn host_sigill_code() -> Vec<u8> {
+    vec![0x0F, 0x0B]
+}
+
+#[test]
+fn test_1_tty_char_width_native_matches_rust_across_all_unicode_boundaries() {
+    let _guard = DOGFOOD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let manifest = parse_link_manifest(&host_link_path()).expect("parse tty_char_width link");
+    let assembly =
+        LinkedAssembly::load_from_manifest(&manifest, &BTreeMap::new()).expect("load linked");
+
+    let samples: &[u32] = &[
+        0x00, 0x09, 0x0A, 0x1F, 0x20, 0x41, 0x7E, 0x7F, 0x9F, 0xA0, 0x02FF, 0x0300, 0x036F,
+        0x0370, 0x10FF, 0x1100, 0x115F, 0x1160, 0x1AAF, 0x1AB0, 0x1AFF, 0x1B00, 0x1DBF,
+        0x1DC0, 0x1DFF, 0x1E00, 0x200A, 0x200B, 0x200F, 0x2010, 0x205F, 0x2060, 0x2064,
+        0x2065, 0x20CF, 0x20D0, 0x20FF, 0x2100, 0x2328, 0x2329, 0x232A, 0x232B, 0x2E7F,
+        0x2E80, 0x303E, 0x303F, 0x3040, 0x3042, 0x3098, 0x3099, 0x309A, 0x309B, 0x30A2,
+        0x4E00, 0x65E5, 0xA4CF, 0xA4D0, 0xA95F, 0xA960, 0xA97C, 0xA97D, 0xABFF, 0xAC00,
+        0xD7A3, 0xD7A4, 0xF8FF, 0xF900, 0xFAFF, 0xFB00, 0xFDFF, 0xFE00, 0xFE0F, 0xFE10,
+        0xFE19, 0xFE1A, 0xFE20, 0xFE2F, 0xFE30, 0xFE6F, 0xFE70, 0xFEFE, 0xFEFF, 0xFF00,
+        0xFF60, 0xFF61, 0xFFDF, 0xFFE0, 0xFFE6, 0xFFE7, 0x1F2FF, 0x1F300, 0x1F600, 0x1F64F,
+        0x1F650, 0x1F680, 0x1F6FF, 0x1F700, 0x1F900, 0x1F9FF, 0x1FA70, 0x1FAFF, 0x1FB00,
+        0x20000, 0x2FFFD, 0x2FFFE, 0x30000, 0x3FFFD, 0x3FFFE, 0xE00FF, 0xE0100, 0xE01EF,
+        0xE01F0, 0x10FFFF,
+    ];
+
+    for &cp in samples {
+        let ch = char::from_u32(cp).expect("valid Unicode scalar value");
+        let native = unsafe {
+            assembly
+                .call_u64_1("main.width", u64::from(cp), 500)
+                .expect("native tty.char_width dispatch")
+        };
+        let rust = char_display_width(ch) as u64;
+        assert_eq!(
+            native, rust,
+            "width mismatch at U+{cp:04X}: native={native}, rust={rust}"
+        );
+    }
+}
+
+#[test]
+fn test_2_tty_char_width_and_linked_pipeline_coexist_and_hotswap_live_repl() {
+    let _guard = DOGFOOD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDirGuard::new("coexist-hotswap");
+    let core = TrustedCore::new(tmp.path().join("journal")).expect("core");
+    let gate = VerificationGate::with_cli(CliMukozDriver::from_env_or_default());
+    let cfg = LoopHostConfig::new(
+        repo_root().join("slots"),
+        tmp.path().join("store"),
+        tmp.path().join("work"),
+    );
+    let mut host = AgentLoopHost::new(core, gate, cfg).expect("host");
+
+    // Load and call BOTH multi-module assemblies in the same process (distinct code_base allocations).
+    let pipe = host.handle_line("/call pipeline.double_inc 21");
+    assert!(pipe.ok, "pipeline failed: {}", pipe.output);
+    assert!(pipe.output.contains("-> 43"));
+
+    let cw = host.handle_line("/call tty.char_width 0x3042");
+    assert!(cw.ok, "tty.char_width failed: {}", cw.output);
+    assert!(cw.output.contains("-> 2"));
+
+    // Drive the live REPL reader using `host.resolve_char_display_width`:
+    // Typing "あい" then Backspace (`0x7f`) then Return must erase 2 columns (`\x08 \x08\x08 \x08`).
+    let mut out1 = Vec::new();
+    let line1 = read_tty_line_from_bytes_with_width(
+        &mut Cursor::new("あい\x7f\r".as_bytes()),
+        &mut out1,
+        |ch| host.resolve_char_display_width(ch),
+    )
+    .expect("read line1")
+    .expect("some line1");
+    assert_eq!(line1, "あ");
+    let echoed1 = String::from_utf8(out1).unwrap();
+    assert!(
+        echoed1.contains("あい\x08\x08  \x08\x08\n"),
+        "expected 2-column CJK erase sequence, got: {echoed1:?}"
+    );
+
+    // Now live hot-swap ONLY module `wide` in `tty.char_width` so ASCII 'A' (0x41) returns width 2.
+    host.hot_swap_linked_module("tty.char_width", "wide", &wide_override_only_ascii_a())
+        .expect("live hot-swap wide module");
+
+    let mut out2 = Vec::new();
+    let line2 = read_tty_line_from_bytes_with_width(
+        &mut Cursor::new(b"A\x7f\r".as_slice()),
+        &mut out2,
+        |ch| host.resolve_char_display_width(ch),
+    )
+    .expect("read line2")
+    .expect("some line2");
+    assert_eq!(line2, "");
+    let echoed2 = String::from_utf8(out2).unwrap();
+    assert_eq!(
+        echoed2, "A\x08\x08  \x08\x08\n",
+        "hot-swapped `wide` module must take effect immediately in REPL editing"
+    );
+}
+
+#[test]
+fn test_3_sanitize_bytes_native_dispatch_and_safe_fallback() {
+    let _guard = DOGFOOD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDirGuard::new("sanitize-bytes");
+    let core = TrustedCore::new(tmp.path().join("journal")).expect("core");
+    let gate = VerificationGate::with_cli(CliMukozDriver::from_env_or_default());
+    let cfg = LoopHostConfig::new(
+        repo_root().join("slots"),
+        tmp.path().join("store"),
+        tmp.path().join("work"),
+    );
+    let mut host = AgentLoopHost::new(core, gate, cfg).expect("host");
+
+    // 1. At gen-0, fallback Rust sanitizer handles control characters cleanly.
+    let gen0 = host.sanitize_untrusted_via_slot("\x1b[31mhi\x07\n", 64);
+    assert_eq!(gen0, "hi\\u{0007}\n");
+    assert_eq!(
+        host.catalog()
+            .get("core.sanitize_bytes")
+            .unwrap()
+            .stats
+            .dispatches,
+        0
+    );
+
+    // 2. Promote verified sanitize_bytes.bin -> active_generation 1 -> dispatches natively in W^X!
+    let bin_bytes = std::fs::read(host_sanitize_bin_path()).expect("read sanitize_bytes.bin");
+    host.core()
+        .stage_and_activate("core.sanitize_bytes", &bin_bytes, "verified sanitize_bytes")
+        .expect("activate gen1");
+
+    let native = host.sanitize_untrusted_via_slot("\x1b[31mこんにちは\x07\t\n\x7fOK", 64);
+    assert_eq!(native, "こんにちは?\t\n?OK");
+    assert_eq!(
+        host.catalog()
+            .get("core.sanitize_bytes")
+            .unwrap()
+            .stats
+            .dispatches,
+        1
+    );
+
+    // 3. Inject SIGILL as gen2 -> trap is contained, rolled back to gen1, fault recorded,
+    //    AND fallback safely returns a sanitized string without crashing!
+    host.core()
+        .stage_and_activate("core.sanitize_bytes", &host_sigill_code(), "faulting gen2")
+        .expect("activate faulty gen2");
+    let recovered = host.sanitize_untrusted_via_slot("\x1b[31mabc\x07\n", 64);
+    assert_eq!(recovered, "abc\\u{0007}\n");
+    assert_eq!(
+        host.catalog()
+            .get("core.sanitize_bytes")
+            .unwrap()
+            .stats
+            .faults,
+        1
+    );
+    assert_eq!(
+        host.core()
+            .slot_status("core.sanitize_bytes")
+            .unwrap()
+            .active_generation
+            .as_u64(),
+        1
+    );
+}
+
+#[test]
+fn live_mukoz_dogfood_slots_verify_both_isas_and_auto_load() {
+    let _guard = DOGFOOD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mukoz_bin) = common::find_live_mukoz_bin() else {
+        eprintln!("[skip] live mukoz binary unavailable in environment");
+        return;
+    };
+    let driver = CliMukozDriver::with_binary(mukoz_bin);
+    let gate = VerificationGate::with_cli(driver);
+
+    let tmp = TempDirGuard::new("live-dogfood");
+    let store_dir = tmp.path().join("store");
+    gate.ensure_qualified("aarch64", &store_dir)
+        .expect("qualify aarch64");
+    gate.ensure_qualified("x86_64", &store_dir)
+        .expect("qualify x86_64");
+
+    let suites = [
+        "slots/tty_char_width/wide/suite.aarch64.toml",
+        "slots/tty_char_width/wide/suite.x86_64.toml",
+        "slots/tty_char_width/suite.aarch64.toml",
+        "slots/tty_char_width/suite.x86_64.toml",
+        "slots/sanitize_bytes/suite.aarch64.toml",
+        "slots/sanitize_bytes/suite.x86_64.toml",
+    ];
+    for rel in suites {
+        let rep = gate
+            .verify_candidate(&GateRequest::new(repo_root().join(rel), &store_dir))
+            .unwrap_or_else(|e| panic!("live mukoz verification failed for {rel}: {e}"));
+        assert_eq!(
+            rep.scope.cases_skipped, 0,
+            "{rel} had skipped cases"
+        );
+    }
+
+    // Boot AgentLoopHost with auto_load=true -> both dogfooded slots verify & activate live!
+    let core = TrustedCore::new(tmp.path().join("journal")).expect("core");
+    let cfg = LoopHostConfig::new(
+        repo_root().join("slots"),
+        &store_dir,
+        tmp.path().join("work"),
+    )
+    .auto_load(true);
+    let mut host = AgentLoopHost::new(core, gate, cfg).expect("auto_load host");
+
+    assert_eq!(
+        host.resolve_char_display_width('あ'),
+        2,
+        "tty.char_width must be active via auto_load"
+    );
+    assert!(
+        host.catalog()
+            .get("tty.char_width")
+            .unwrap()
+            .stats
+            .dispatches
+            >= 1
+    );
+
+    assert_eq!(
+        host.core()
+            .slot_status("core.sanitize_bytes")
+            .unwrap()
+            .active_generation
+            .as_u64(),
+        1
+    );
+    let clean = host.sanitize_untrusted_via_slot("ok\x07\x7f!", 32);
+    assert_eq!(clean, "ok??!");
+    assert_eq!(
+        host.catalog()
+            .get("core.sanitize_bytes")
+            .unwrap()
+            .stats
+            .dispatches,
+        1
+    );
+    assert_eq!(pal::target_info().pal_id, pal::target_info().pal_id);
+}

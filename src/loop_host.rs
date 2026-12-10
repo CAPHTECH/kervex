@@ -668,6 +668,7 @@ pub struct AgentLoopHost {
     catalog: SlotCatalog,
     config: LoopHostConfig,
     linked_assemblies: BTreeMap<String, LinkedAssembly>,
+    linked_code_bases: BTreeMap<String, usize>,
     planner_session_id: Option<String>,
     turn_counter: u64,
     last_panic: Option<String>,
@@ -676,7 +677,8 @@ pub struct AgentLoopHost {
 impl AgentLoopHost {
     /// Initialize an [`AgentLoopHost`], discovering slots under `config.slots_dir`
     /// and registering them in `core` at safe-mode `gen-0` (optionally verifying
-    /// and promoting existing default binaries when `config.auto_load == true`).
+    /// and promoting existing default binaries and `mukoz.link/1` assemblies when
+    /// `config.auto_load == true`).
     pub fn new(
         core: TrustedCore,
         gate: VerificationGate,
@@ -685,7 +687,7 @@ impl AgentLoopHost {
         for target in [&config.work_dir, &config.store_dir] {
             crate::paths::validate_outside_twin(target).map_err(LoopHostError::Catalog)?;
         }
-        let mut catalog = SlotCatalog::discover_layered(
+        let catalog = SlotCatalog::discover_layered(
             config.seed_dir(),
             config.writable_dir(),
             core.target().pal_id,
@@ -699,35 +701,162 @@ impl AgentLoopHost {
             }
         }
 
-        if config.auto_load {
-            for slot_id in &slot_ids {
-                let (suite_path, artifact_path) = {
-                    let s = catalog.get(slot_id).unwrap();
-                    (s.suite_path.clone(), s.default_artifact_path.clone())
-                };
-                if let Some(art) = artifact_path {
-                    if art.is_file() {
-                        let req = GateRequest::new(&suite_path, &config.store_dir).artifact(&art);
-                        if let Err(err) = core.verify_and_promote_slot(slot_id, &gate, &req) {
-                            if let Some(slot) = catalog.get_mut(slot_id) {
-                                slot.stats.last_error = Some(format!("auto-load denied: {err}"));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(Self {
+        let auto_load = config.auto_load;
+        let mut host = Self {
             core,
             gate,
             catalog,
             config,
             linked_assemblies: BTreeMap::new(),
+            linked_code_bases: BTreeMap::new(),
             planner_session_id: None,
             turn_counter: 0,
             last_panic: None,
-        })
+        };
+
+        if auto_load {
+            for slot_id in &slot_ids {
+                if let Err(err) = host.verify_and_activate_slot(slot_id) {
+                    if let Some(slot) = host.catalog.get_mut(slot_id) {
+                        slot.stats.last_error = Some(format!("auto-load denied: {err}"));
+                    }
+                }
+            }
+        }
+
+        Ok(host)
+    }
+
+    /// Fail-closed verification & activation for either a `SlotEntryFn` slot or a
+    /// `mukoz.link/1` multi-module assembly using its declared suite & artifact.
+    pub fn verify_and_activate_slot(&mut self, slot_id: &str) -> Result<(), String> {
+        let slot_info = self
+            .catalog
+            .get(slot_id)
+            .ok_or_else(|| format!("slot '{slot_id}' not found"))?
+            .clone();
+
+        if slot_info.link_path.is_some() {
+            let req = GateRequest::new(&slot_info.suite_path, &self.config.store_dir);
+            self.gate
+                .verify_candidate(&req)
+                .map_err(|e| e.to_string())?;
+            let _ = self.ensure_linked_assembly(&slot_info)?;
+            return Ok(());
+        }
+
+        if let Some(ref art) = slot_info.default_artifact_path {
+            if art.is_file() {
+                let req = GateRequest::new(&slot_info.suite_path, &self.config.store_dir)
+                    .artifact(art);
+                self.core
+                    .verify_and_promote_slot(slot_id, &self.gate, &req)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Compute terminal display width (0, 1, or 2) via the verified `tty.char_width`
+    /// `mukoz.link/1` assembly when loaded, falling back safely to [`char_display_width`].
+    pub fn resolve_char_display_width(&mut self, ch: char) -> usize {
+        let timeout_ms = self.config.dispatch_timeout_ms;
+        if let Some(assembly) = self.linked_assemblies.get("tty.char_width") {
+            match unsafe { assembly.call_u64_1("main.width", ch as u64, timeout_ms) } {
+                Ok(w) if w <= 2 => {
+                    if let Some(s) = self.catalog.get_mut("tty.char_width") {
+                        s.stats.dispatches += 1;
+                    }
+                    return w as usize;
+                }
+                Ok(w) => {
+                    if let Some(s) = self.catalog.get_mut("tty.char_width") {
+                        s.stats.faults += 1;
+                        s.stats.last_error =
+                            Some(format!("invalid tty.char_width result {w} (expected 0..=2)"));
+                    }
+                }
+                Err(err) => {
+                    if let Some(s) = self.catalog.get_mut("tty.char_width") {
+                        s.stats.faults += 1;
+                        s.stats.last_error = Some(err.to_string());
+                    }
+                }
+            }
+        }
+        char_display_width(ch)
+    }
+
+    /// Sanitize untrusted text through the promoted `core.sanitize_bytes` `W^X` slot
+    /// when active, falling back seamlessly to [`sanitize_untrusted_text`] if unpromoted
+    /// or on any runtime trap/validation error.
+    pub fn sanitize_untrusted_via_slot(&mut self, input: &str, max_chars: usize) -> String {
+        let active_gen = self
+            .core
+            .slot_status("core.sanitize_bytes")
+            .map(|s| s.active_generation.as_u64())
+            .unwrap_or(0);
+        if active_gen > 0 {
+            let pre = strip_ansi_csi_and_cr(input);
+            if pre.len() <= self.config.dispatch_out_cap {
+                let mut out_buf = vec![0u8; self.config.dispatch_out_cap];
+                // Safety: only active generations promoted for `core.sanitize_bytes`
+                // are dispatched here under bounded input/output buffers and `pal_trap`.
+                let disp = unsafe {
+                    self.core.dispatch_with_hostcalls(
+                        "core.sanitize_bytes",
+                        pre.as_bytes(),
+                        &mut out_buf,
+                        self.config.dispatch_timeout_ms,
+                    )
+                };
+                match disp {
+                    Ok((ret, _)) if ret >= 0 && (ret as usize) == pre.len() => {
+                        if let Ok(clean) = std::str::from_utf8(&out_buf[..ret as usize]) {
+                            if let Some(s) = self.catalog.get_mut("core.sanitize_bytes") {
+                                s.stats.dispatches += 1;
+                            }
+                            return truncate_chars_with_suffix(clean, max_chars);
+                        }
+                    }
+                    Ok((ret, _)) => {
+                        if let Some(s) = self.catalog.get_mut("core.sanitize_bytes") {
+                            s.stats.faults += 1;
+                            s.stats.last_error = Some(format!(
+                                "sanitize_bytes length mismatch: ret={ret}, expected={}",
+                                pre.len()
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(s) = self.catalog.get_mut("core.sanitize_bytes") {
+                            s.stats.faults += 1;
+                            s.stats.last_error = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        sanitize_untrusted_text(input, max_chars)
+    }
+
+    /// Live-replace one module inside an already-registered `mukoz.link/1` slot
+    /// without restarting Kervex or disturbing sibling modules.
+    pub fn hot_swap_linked_module(
+        &mut self,
+        slot_id: &str,
+        module_name: &str,
+        new_bytes: &[u8],
+    ) -> Result<String, String> {
+        let slot_info = self
+            .catalog
+            .get(slot_id)
+            .ok_or_else(|| format!("slot '{slot_id}' not found"))?
+            .clone();
+        let assembly = self.ensure_linked_assembly(&slot_info)?;
+        assembly
+            .hot_swap_module(module_name, new_bytes)
+            .map_err(|e| e.to_string())
     }
 
     pub fn core(&self) -> &TrustedCore {
@@ -816,13 +945,13 @@ impl AgentLoopHost {
         mut reader: R,
         writer: W,
     ) -> std::io::Result<bool> {
-        self.run_repl_input(writer, |writer| read_pipe_line(&mut reader, writer))
+        self.run_repl_input(writer, |_, writer| read_pipe_line(&mut reader, writer))
     }
 
     fn run_repl_input<W: Write>(
         &mut self,
         mut writer: W,
-        mut read_line: impl FnMut(&mut W) -> std::io::Result<Option<String>>,
+        mut read_line: impl FnMut(&mut Self, &mut W) -> std::io::Result<Option<String>>,
     ) -> std::io::Result<bool> {
         writeln!(
             writer,
@@ -840,7 +969,7 @@ impl AgentLoopHost {
         loop {
             write!(writer, "kervex> ")?;
             writer.flush()?;
-            let line = match read_line(&mut writer) {
+            let line = match read_line(self, &mut writer) {
                 Ok(Some(line)) => line,
                 Ok(None) => return Ok(false),
                 Err(err) if is_recoverable_read_error(&err) => {
@@ -868,10 +997,10 @@ impl AgentLoopHost {
     ///
     /// When stdin is a real interactive TTY (`pal::tty::is_stdin_tty()`), enters
     /// non-canonical raw mode (`RawModeGuard::enter_raw_mode()`) during each line
-    /// read and uses [`read_tty_line_from_bytes`] so a single Backspace cleanly
-    /// deletes one complete UTF-8 / 2-column CJK character in both memory and
-    /// terminal display, restoring original `termios` settings before executing
-    /// each turn (and unconditionally on `Drop`).
+    /// read and uses [`read_tty_line_from_bytes_with_width`] backed by
+    /// [`Self::resolve_char_display_width`] (native `tty.char_width` when loaded,
+    /// Rust fallback otherwise) so a single Backspace cleanly deletes one complete
+    /// UTF-8 / 2-column CJK character in both memory and terminal display.
     ///
     /// When stdin is piped or redirected, falls back cleanly to
     /// [`Self::run_repl_with_handoff`].
@@ -884,9 +1013,13 @@ impl AgentLoopHost {
         }
 
         let mut reader = stdin.lock();
-        self.run_repl_input(stdout.lock(), |writer| {
+        self.run_repl_input(stdout.lock(), |host, writer| {
             match crate::pal::tty::RawModeGuard::enter_raw_mode() {
-                Ok(Some(_raw_guard)) => read_tty_line_from_bytes(&mut reader, writer),
+                Ok(Some(_raw_guard)) => read_tty_line_from_bytes_with_width(
+                    &mut reader,
+                    writer,
+                    |ch| host.resolve_char_display_width(ch),
+                ),
                 Ok(None) | Err(_) => read_pipe_line(&mut reader, writer),
             }
         })
@@ -1039,15 +1172,17 @@ impl AgentLoopHost {
             self.planner_session_id = Some(sid);
         }
 
-        let action = try_parse_loop_action(&resp.proposed_summary)
+        let action = match try_parse_loop_action(&resp.proposed_summary)
             .or_else(|| try_parse_loop_action(&resp.raw_output))
-            .unwrap_or_else(|| {
+        {
+            Some(act) => act,
+            None => {
                 let fallback = if !resp.proposed_summary.trim().is_empty() {
                     &resp.proposed_summary
                 } else {
                     &resp.raw_output
                 };
-                let safe_msg = sanitize_untrusted_text(fallback.trim(), 1024);
+                let safe_msg = self.sanitize_untrusted_via_slot(fallback.trim(), 1024);
                 LoopAction::Respond {
                     message: if safe_msg.is_empty() {
                         "(no response from agent)".to_string()
@@ -1055,7 +1190,8 @@ impl AgentLoopHost {
                         safe_msg
                     },
                 }
-            });
+            }
+        };
 
         match action {
             LoopAction::Dispatch {
@@ -1493,8 +1629,17 @@ impl AgentLoopHost {
             };
             let manifest = parse_link_manifest(link_path)
                 .map_err(|e| format!("failed to parse link manifest '{}': {e}", link_path.display()))?;
-            let assembly = LinkedAssembly::load_from_manifest(&manifest, &BTreeMap::new())
-                .map_err(|e| format!("failed to load linked assembly '{slot_id}': {e}"))?;
+            let code_base = if let Some(&existing_base) = self.linked_code_bases.get(&slot_id) {
+                existing_base
+            } else {
+                let idx = self.linked_code_bases.len();
+                let base = crate::pal::target_info().default_code_base + idx * 0x0100_0000;
+                self.linked_code_bases.insert(slot_id.clone(), base);
+                base
+            };
+            let assembly =
+                LinkedAssembly::load_from_manifest_at_base(&manifest, &BTreeMap::new(), code_base)
+                    .map_err(|e| format!("failed to load linked assembly '{slot_id}': {e}"))?;
             self.linked_assemblies.insert(slot_id.clone(), assembly);
         }
         self.linked_assemblies
@@ -2438,9 +2583,51 @@ fn erase_terminal_columns<W: Write>(writer: &mut W, cols: usize) -> std::io::Res
 /// - Enter (`\r` / `\n`) echoes `\n` and returns `Ok(Some(line))`.
 /// - Ignores ANSI escape sequences (`\x1b[...`, `\x1bO.`) and invalid/truncated
 ///   UTF-8 byte sequences cleanly without crashing.
+fn strip_ansi_csi_and_cr(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if ch != '\r' {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn truncate_chars_with_suffix(input: &str, max_chars: usize) -> String {
+    if input.chars().count() <= max_chars {
+        return input.to_string();
+    }
+    let mut out: String = input.chars().take(max_chars).collect();
+    out.push_str("...[truncated]");
+    out
+}
+
 pub fn read_tty_line_from_bytes<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
+) -> std::io::Result<Option<String>> {
+    read_tty_line_from_bytes_with_width(reader, writer, char_display_width)
+}
+
+/// Interactive raw-mode line reader parameterized by a character display-width
+/// callback so `AgentLoopHost` can delegate width decisions to the verified
+/// `tty.char_width` peripheral assembly with safe Rust fallback.
+pub fn read_tty_line_from_bytes_with_width<R: Read, W: Write, F: FnMut(char) -> usize>(
+    reader: &mut R,
+    writer: &mut W,
+    mut width_fn: F,
 ) -> std::io::Result<Option<String>> {
     let mut chars: Vec<char> = Vec::new();
     let mut pending: Option<u8> = None;
@@ -2477,12 +2664,13 @@ pub fn read_tty_line_from_bytes<R: Read, W: Write>(
             0x7F | 0x08 => {
                 // Backspace / DEL: pop one complete Unicode scalar value & erase its exact width
                 if let Some(ch) = chars.pop() {
-                    erase_terminal_columns(writer, char_display_width(ch))?;
+                    let cols = width_fn(ch);
+                    erase_terminal_columns(writer, cols)?;
                 }
             }
             0x15 => {
                 // Ctrl-U: clear entire line visually and in memory
-                let total_cols: usize = chars.iter().map(|&c| char_display_width(c)).sum();
+                let total_cols: usize = chars.iter().map(|&c| width_fn(c)).sum();
                 chars.clear();
                 erase_terminal_columns(writer, total_cols)?;
             }

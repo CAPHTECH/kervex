@@ -1,0 +1,27 @@
+schema = "mukoz.contract/1"
+id = "core.sanitize_bytes"
+boundary = "routine"
+modifies = ["dst"]
+
+[inputs]
+src = { type = "bytes", max_len = 64 }
+
+[state]
+dst = { type = "bytes", max_len = 64 }
+
+[results]
+written = "bv64"
+
+[[ensures]]
+id = "written_or_error"
+expr = "result.written == ite(ule(len(input.src), len(before.dst)), len(input.src), bv64(0xffffffffffffffff))"
+
+[[ensures]]
+id = "dst_sanitized_or_untouched"
+expr = "ite(ule(len(input.src), len(before.dst)), (forall i in bv64(0)..len(input.src): after.dst[i] == ite((ult(input.src[i], bv8(0x20)) and input.src[i] != bv8(0x09) and input.src[i] != bv8(0x0a)) or input.src[i] == bv8(0x7f), bv8(0x3f), input.src[i])) and slice(after.dst, len(input.src), len(before.dst) - len(input.src)) == slice(before.dst, len(input.src), len(before.dst) - len(input.src)), after.dst == before.dst)"
+
+[effects]
+allow = []
+
+[termination]
+kind = "must_return"

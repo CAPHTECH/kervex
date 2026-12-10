@@ -1,0 +1,23 @@
+schema = "mukoz.contract/1"
+id = "tty.char_width.wide"
+boundary = "routine"
+
+[inputs]
+cp = "bv64"
+
+[results]
+is_wide = "bv64"
+
+[[requires]]
+id = "unicode_scalar_bound"
+expr = "ule(input.cp, bv64(0x10ffff))"
+
+[[ensures]]
+id = "is_wide_classification"
+expr = "result.is_wide == ite((ule(bv64(0x1100), input.cp) and ule(input.cp, bv64(0x115f))) or (ule(bv64(0x2329), input.cp) and ule(input.cp, bv64(0x232a))) or (ule(bv64(0x2e80), input.cp) and ule(input.cp, bv64(0x303e))) or (ule(bv64(0x3040), input.cp) and ule(input.cp, bv64(0xa4cf))) or (ule(bv64(0xa960), input.cp) and ule(input.cp, bv64(0xa97c))) or (ule(bv64(0xac00), input.cp) and ule(input.cp, bv64(0xd7a3))) or (ule(bv64(0xf900), input.cp) and ule(input.cp, bv64(0xfaff))) or (ule(bv64(0xfe10), input.cp) and ule(input.cp, bv64(0xfe19))) or (ule(bv64(0xfe30), input.cp) and ule(input.cp, bv64(0xfe6f))) or (ule(bv64(0xff00), input.cp) and ule(input.cp, bv64(0xff60))) or (ule(bv64(0xffe0), input.cp) and ule(input.cp, bv64(0xffe6))) or (ule(bv64(0x1f300), input.cp) and ule(input.cp, bv64(0x1f64f))) or (ule(bv64(0x1f680), input.cp) and ule(input.cp, bv64(0x1f6ff))) or (ule(bv64(0x1f900), input.cp) and ule(input.cp, bv64(0x1f9ff))) or (ule(bv64(0x1fa70), input.cp) and ule(input.cp, bv64(0x1faff))) or (ule(bv64(0x20000), input.cp) and ule(input.cp, bv64(0x2fffd))) or (ule(bv64(0x30000), input.cp) and ule(input.cp, bv64(0x3fffd))), bv64(1), bv64(0))"
+
+[effects]
+allow = []
+
+[termination]
+kind = "must_return"

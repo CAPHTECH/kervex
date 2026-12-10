@@ -316,7 +316,7 @@ fn offline_catalog_discovers_reference_slots() {
     let catalog = SlotCatalog::discover(&slots_dir, pal::target_info().pal_id)
         .expect("discover reference slots");
 
-    assert_eq!(catalog.len(), 3);
+    assert_eq!(catalog.len(), 5);
     let cb = catalog
         .get("slot.copy_bounded")
         .expect("slot.copy_bounded discovered");
@@ -334,6 +334,14 @@ fn offline_catalog_discovers_reference_slots() {
     assert!(
         catalog.get("pipeline.double_inc").is_some(),
         "linked_pipeline slot should be discovered"
+    );
+    assert!(
+        catalog.get("tty.char_width").is_some(),
+        "dogfood tty.char_width slot should be discovered"
+    );
+    assert!(
+        catalog.get("core.sanitize_bytes").is_some(),
+        "dogfood core.sanitize_bytes slot should be discovered"
     );
 }
 

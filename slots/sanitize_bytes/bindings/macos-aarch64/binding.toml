@@ -1,0 +1,35 @@
+schema = "mukoz.binding/1"
+id = "core.sanitize_bytes@macos-aarch64"
+contract = "core.sanitize_bytes"
+target = "aarch64/raw/apple-arm64/none"
+
+[entry]
+kind = "raw_offset"
+offset = 0
+
+[regions.src]
+size = "len(input.src)"
+init = "input.src"
+access = "r"
+
+[regions.dst]
+size = "len(before.dst)"
+init = "before.dst"
+access = "rw"
+observe_as = "after.dst"
+
+[arguments]
+x0 = "bv64(0)"
+x1 = "addr(src)"
+x2 = "len(input.src)"
+x3 = "addr(dst)"
+x4 = "len(before.dst)"
+
+[results]
+written = "x0"
+
+[stack]
+bytes = 16384
+
+[completion]
+kind = "return_to_sentinel"

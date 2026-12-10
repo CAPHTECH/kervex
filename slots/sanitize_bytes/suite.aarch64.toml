@@ -1,0 +1,30 @@
+schema = "mukoz.suite/1"
+id = "core.sanitize_bytes.aarch64"
+contract = "contract.toml"
+binding = "bindings/macos-aarch64/binding.toml"
+executors = ["emulated"]
+
+[artifact]
+path = "bindings/macos-aarch64/sanitize_bytes.bin"
+max_bytes = 256
+sfi_profile = "aarch64-leaf-v1"
+
+[generate]
+seed = "20261210"
+boundary = "product"
+random_cases = 256
+placement = "varied"
+
+[generate.vars.src]
+values = [
+  "",
+  "00",
+  "090a0d1b207e7f",
+  "000108090a0b0d1f20",
+  "48656c6c6f07090a7f21",
+  "e38182e3818407e38186"
+]
+
+[limits]
+instructions_per_case = 10000
+wall_ms_per_case = 1000

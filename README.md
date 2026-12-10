@@ -149,7 +149,9 @@ cargo run -- self-test
 
 ### Verify, Promote & Self-Rewrite Peripheral Slots with `mukoz`
 
-Three verified cross-platform reference slots (`macos-aarch64` + `linux-x86_64`) are included:
+Five verified cross-platform reference slots (`macos-aarch64` + `linux-x86_64`) are included—two of which are **dogfooded live by Kervex itself** at runtime (with automatic safe-mode Rust fallback when unpromoted or on fault):
+- [`slots/tty_char_width`](slots/tty_char_width/README.md) — **Live Dogfooded REPL Display Width (`tty.char_width`)**: two-module `mukoz.link/1` assembly (`main` + `wide`, `[monitors] wide.is_wide`) called natively during Backspace / Ctrl-U line editing and hot-swappable without restarting Kervex.
+- [`slots/sanitize_bytes`](slots/sanitize_bytes/README.md) — **Live Dogfooded Byte Sanitizer (`core.sanitize_bytes`)**: `SlotEntryFn` leaf routine (`sfi_profile = "aarch64-leaf-v1"`) invoked natively by `AgentLoopHost` to neutralize unsafe control/DEL bytes in untrusted planner responses.
 - [`slots/copy_bounded`](slots/copy_bounded/README.md) — bounded byte copy (`SlotEntryFn`, `sfi_profile = "aarch64-leaf-v1"`).
 - [`slots/slot_surgery`](slots/slot_surgery/README.md) — static slot surgery (`[artifact] base` + `slot`, ADR-33).
 - [`slots/linked_pipeline`](slots/linked_pipeline/README.md) — multi-module `mukoz.link/1` assembly with `[monitors]` caller/callee blame (`--module <name>=<file>`) and `policy.example.toml` (`[[native_trial_zones]]`).
