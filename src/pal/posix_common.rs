@@ -14,7 +14,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -451,6 +451,7 @@ extern "C" {
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn close(fd: i32) -> i32;
 }
 
 fn set_nonblocking(fd: i32) -> Result<(), PalError> {
@@ -1232,9 +1233,124 @@ pub(crate) const ISOLATED_TAG_TRAP: u8 = 2;
 pub(crate) const ISOLATED_TAG_SETUP_ERR: u8 = 3;
 pub(crate) const ISOLATED_HEADER_LEN: usize = 24;
 
-pub(crate) const ISO_FLAG_SANDBOX_APPLIED: u8 = 1 << 0;
-pub(crate) const ISO_FLAG_FDS_CLOSED: u8 = 1 << 1;
-pub(crate) const ISO_FLAG_RLIMITS_APPLIED: u8 = 1 << 2;
+// Setup-error steps carried in a SETUP_ERR frame.
+const STEP_MAP: u8 = 1;
+const STEP_SEAL: u8 = 2;
+const STEP_SANDBOX: u8 = 3;
+const STEP_RLIMIT: u8 = 4;
+const STEP_HOSTCALL: u8 = 5;
+const STEP_CLOSE_FDS: u8 = 6;
+const STEP_TRAP_HANDLER: u8 = 7;
+const STEP_SETUP_FAULT: u8 = 8;
+
+pub(crate) fn isolated_call(
+    code_bytes: &[u8],
+    input: &[u8],
+    out_cap: usize,
+    cfg: &IsolatedCallConfig,
+) -> Result<Result<IsolatedCallOutcome, TrapInfo>, PalError> {
+    if code_bytes.is_empty() {
+        return Err(PalError::InvalidArgument("isolated_call requires non-empty code_bytes"));
+    }
+    let out_cap = out_cap.min(cfg.max_output_bytes);
+    // Darwin: hold the creation boundary through fork until the parent has
+    // closed its writer (see fork_at_boundary); the child never unlocks it.
+    #[cfg(target_os = "macos")]
+    let creation = lock_process_creation();
+    let (pipe_rd, pipe_wr) = sys::isolated_pipe()?;
+    let pid = unsafe { fork_at_boundary() };
+    if pid == 0 {
+        unsafe { isolated_child(pipe_wr, code_bytes, input, out_cap, cfg) }
+    }
+    let fork_errno = sys::last_errno();
+    unsafe { close(pipe_wr) };
+    #[cfg(target_os = "macos")]
+    drop(creation);
+    if pid < 0 {
+        unsafe { close(pipe_rd) };
+        return Err(PalError::OsError { op: "fork(isolated_call)", errno: fork_errno });
+    }
+    isolated_parent_wait(pid, pipe_rd, out_cap, cfg)
+}
+
+static ISOLATED_CHILD_PIPE_FD: AtomicI32 = AtomicI32::new(-1);
+static ISOLATED_GUEST_ENTERED: AtomicBool = AtomicBool::new(false);
+
+/// Only a fault after guest entry is a guest TRAP; an earlier one is a worker
+/// setup error and must never roll back a healthy generation.
+unsafe extern "C" fn isolated_child_trap_handler(sig: i32, info: *const c_void, ucontext: *const c_void) {
+    let hdr = if ISOLATED_GUEST_ENTERED.load(Ordering::Acquire) {
+        let kind = sys::signal_to_trap_kind(sig);
+        encode_isolated_trap_header(kind, sys::extract_fault_addr(sig, info), sys::extract_fault_pc(ucontext))
+    } else {
+        encode_isolated_setup_err_header(STEP_SETUP_FAULT, sig)
+    };
+    raw_write_all(ISOLATED_CHILD_PIPE_FD.load(Ordering::Acquire), &hdr);
+    sys::raw_sys_exit(0)
+}
+
+unsafe fn child_fail(pipe_wr: i32, step: u8, errno: i32) -> ! {
+    raw_write_all(pipe_wr, &encode_isolated_setup_err_header(step, errno));
+    sys::raw_sys_exit(0)
+}
+
+fn pal_errno(err: PalError) -> i32 {
+    match err {
+        PalError::OsError { errno, .. } => errno,
+        _ => 22, // EINVAL
+    }
+}
+
+/// Forked worker. Fail closed: the guest runs only after its trap handler, FD
+/// closure, rlimits and OS sandbox all succeeded, so an OK frame proves all of
+/// them. Raw mappings only: no Rust allocation after a multithreaded fork.
+unsafe fn isolated_child(
+    pipe_wr: i32,
+    code_bytes: &[u8],
+    input: &[u8],
+    out_cap: usize,
+    cfg: &IsolatedCallConfig,
+) -> ! {
+    // Handlers first, so any later setup fault is reported as setup, not guest.
+    ISOLATED_CHILD_PIPE_FD.store(pipe_wr, Ordering::Release);
+    let mut alt_stack = sys::data_alloc_rw(0, ALT_STACK_SIZE)
+        .unwrap_or_else(|e| child_fail(pipe_wr, STEP_TRAP_HANDLER, pal_errno(e)));
+    let handler = isolated_child_trap_handler as *const () as usize;
+    if !sys::set_alt_stack(Some((alt_stack.base_mut(), alt_stack.size())))
+        || sys::FAULT_SIGNALS.into_iter().any(|sig| sys::set_handler(sig, handler).is_none())
+    {
+        child_fail(pipe_wr, STEP_TRAP_HANDLER, sys::last_errno());
+    }
+    if !sys::child_close_fds_except(pipe_wr) {
+        child_fail(pipe_wr, STEP_CLOSE_FDS, sys::last_errno());
+    }
+    sys::child_scrub_env();
+    if !sys::child_apply_rlimits(cfg.cpu_limit_secs) {
+        child_fail(pipe_wr, STEP_RLIMIT, sys::last_errno());
+    }
+    // The same W^X path as in-process generations (incl. macos-hardened-jit).
+    let mut code = sys::mem_alloc_rw(0, code_bytes.len())
+        .unwrap_or_else(|e| child_fail(pipe_wr, STEP_MAP, pal_errno(e)));
+    let entry = sys::mem_write(&mut code, 0, code_bytes)
+        .and_then(|()| sys::mem_seal_rx(&mut code))
+        .and_then(|()| code.entry_fn())
+        .unwrap_or_else(|e| child_fail(pipe_wr, STEP_SEAL, pal_errno(e)));
+    let mut out = sys::data_alloc_rw(0, out_cap)
+        .unwrap_or_else(|e| child_fail(pipe_wr, STEP_MAP, pal_errno(e)));
+    if let Err(errno) = sys::child_enter_sandbox() {
+        child_fail(pipe_wr, STEP_SANDBOX, errno);
+    }
+
+    ISOLATED_GUEST_ENTERED.store(true, Ordering::Release);
+    let mut host_ctx = isolated_host_ctx(pipe_wr);
+    let status = sys::abi_call_trampoline(
+        entry, &mut host_ctx, input.as_ptr(), input.len(), out.base_mut(), out_cap,
+    );
+    let out_len = super::status_output_len(status, out_cap);
+    raw_write_all(pipe_wr, &encode_isolated_ok_header(status, out_len as u32));
+    raw_write_all(pipe_wr, &out.as_slice()[..out_len]);
+    sys::raw_sys_exit(0)
+}
 
 /// The child has no Core hostcall state. Reject an attempted callback explicitly
 /// instead of passing a null context and blaming the resulting SEGV on its code.
@@ -1248,8 +1364,7 @@ pub(crate) fn isolated_host_ctx(pipe_fd: i32) -> super::HostCtx {
 }
 
 unsafe fn reject_isolated_hostcall(data: *mut c_void) -> ! {
-    raw_write_all(data as usize as i32, &encode_isolated_setup_err_header(5, 0));
-    sys::raw_sys_exit(0)
+    child_fail(data as usize as i32, STEP_HOSTCALL, 0)
 }
 
 extern "C" fn reject_log(data: *mut c_void, _: u32, _: *const u8, _: usize) -> i64 {
@@ -1341,14 +1456,9 @@ pub(crate) unsafe fn raw_write_all(fd: i32, buf: &[u8]) {
     }
 }
 
-pub(crate) fn encode_isolated_ok_header(
-    status: i64,
-    out_len: u32,
-    flags: u8,
-) -> [u8; ISOLATED_HEADER_LEN] {
+fn encode_isolated_ok_header(status: i64, out_len: u32) -> [u8; ISOLATED_HEADER_LEN] {
     let mut hdr = [0u8; ISOLATED_HEADER_LEN];
     hdr[0] = ISOLATED_TAG_OK;
-    hdr[1] = flags;
     hdr[4..8].copy_from_slice(&out_len.to_le_bytes());
     hdr[8..16].copy_from_slice(&status.to_le_bytes());
     hdr
@@ -1384,7 +1494,6 @@ pub(crate) fn isolated_parent_wait(
     pipe_rd: i32,
     effective_out_cap: usize,
     cfg: &IsolatedCallConfig,
-    sandbox_mechanism: &'static str,
 ) -> Result<Result<IsolatedCallOutcome, TrapInfo>, PalError> {
     let mut child = IsolatedChild {
         pid: child_pid,
@@ -1465,11 +1574,11 @@ pub(crate) fn isolated_parent_wait(
         std::thread::sleep(Duration::from_millis(2));
     };
 
-    decode_isolated_result(&buf, wstatus, effective_out_cap, sandbox_mechanism)
+    decode_isolated_result(&buf, wstatus, effective_out_cap)
 }
 
 fn decode_isolated_result(
-    buf: &[u8], wstatus: i32, effective_out_cap: usize, sandbox_mechanism: &'static str,
+    buf: &[u8], wstatus: i32, effective_out_cap: usize,
 ) -> Result<Result<IsolatedCallOutcome, TrapInfo>, PalError> {
     if buf.len() < ISOLATED_HEADER_LEN {
         // Child was killed by kernel before writing a frame (e.g., Linux SECCOMP_MODE_STRICT
@@ -1495,7 +1604,6 @@ fn decode_isolated_result(
     let tag = buf[0];
     match tag {
         ISOLATED_TAG_OK => {
-            let flags = buf[1];
             let out_len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
             let status = i64::from_le_bytes([
                 buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
@@ -1507,12 +1615,13 @@ fn decode_isolated_result(
             Ok(Ok(IsolatedCallOutcome {
                 status,
                 output,
+                // The worker writes OK only after every control was applied.
                 isolation: IsolationStatus {
                     worker_process: true,
-                    sandbox_mechanism,
-                    sandbox_applied: (flags & ISO_FLAG_SANDBOX_APPLIED) != 0,
-                    fds_closed: (flags & ISO_FLAG_FDS_CLOSED) != 0,
-                    rlimits_applied: (flags & ISO_FLAG_RLIMITS_APPLIED) != 0,
+                    sandbox_mechanism: sys::SANDBOX_MECHANISM,
+                    sandbox_applied: true,
+                    fds_closed: true,
+                    rlimits_applied: true,
                 },
             }))
         }
@@ -1532,15 +1641,20 @@ fn decode_isolated_result(
         }
         ISOLATED_TAG_SETUP_ERR => {
             let step = buf[1];
-            if step == 5 {
-                return Err(PalError::InvalidArgument("hostcalls unsupported in isolated worker"));
-            }
             let errno = i32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
             let op = match step {
-                1 => "isolated_mmap_code",
-                2 => "isolated_mprotect_rx",
-                3 => "isolated_sandbox_init",
-                4 => "isolated_rlimit",
+                STEP_HOSTCALL => {
+                    return Err(PalError::InvalidArgument("hostcalls unsupported in isolated worker"))
+                }
+                STEP_SETUP_FAULT => {
+                    return Err(PalError::Io(format!("isolated worker setup faulted (signal {errno})")))
+                }
+                STEP_MAP => "isolated_mmap",
+                STEP_SEAL => "isolated_seal_rx",
+                STEP_SANDBOX => "isolated_sandbox_init",
+                STEP_RLIMIT => "isolated_rlimit",
+                STEP_CLOSE_FDS => "isolated_close_fds",
+                STEP_TRAP_HANDLER => "isolated_trap_handler",
                 _ => "isolated_setup",
             };
             Err(PalError::OsError { op, errno })
@@ -1555,7 +1669,7 @@ fn decode_isolated_result(
 mod isolation_tests {
     use super::*;
     use std::os::fd::IntoRawFd;
-    extern "C" { fn pause() -> i32; fn close(fd: i32) -> i32; }
+    extern "C" { fn pause() -> i32; }
 
     #[test]
     fn isolated_parent_read_error_cleans_up_child_and_pipe() {
@@ -1568,7 +1682,7 @@ mod isolation_tests {
         let pid = unsafe { fork_test_child() };
         assert!(pid >= 0);
         if pid == 0 { loop { unsafe { pause(); } } }
-        let result = isolated_parent_wait(pid, fd, 0, &IsolatedCallConfig::default(), "test");
+        let result = isolated_parent_wait(pid, fd, 0, &IsolatedCallConfig::default());
         // Observe both resources even before asserting the original error, so a
         // failing pre-fix test cleans up its deliberately created probe child.
         let fd_closed = unsafe { fcntl(fd, sys::F_GETFL) } < 0 && sys::last_errno() == 9;
@@ -1584,8 +1698,24 @@ mod isolation_tests {
 
     #[test]
     fn isolated_sigxcpu_is_timeout() {
-        let result = decode_isolated_result(&[], 24, 0, "test").unwrap().unwrap_err();
+        let result = decode_isolated_result(&[], 24, 0).unwrap().unwrap_err();
         assert_eq!(result.kind, TrapKind::Timeout, "production empty-frame decoder must map SIGXCPU");
+    }
+
+    #[test]
+    fn isolated_fault_before_guest_entry_is_setup_error_not_trap() {
+        let (pipe_rd, pipe_wr) = sys::isolated_pipe().unwrap();
+        let pid = unsafe { fork_test_child() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                ISOLATED_CHILD_PIPE_FD.store(pipe_wr, Ordering::Release);
+                isolated_child_trap_handler(sys::FAULT_SIGNALS[0], std::ptr::null(), std::ptr::null());
+            }
+        }
+        unsafe { close(pipe_wr) };
+        let result = isolated_parent_wait(pid, pipe_rd, 0, &IsolatedCallConfig::default());
+        assert!(matches!(result, Err(PalError::Io(ref m)) if m.contains("setup faulted")), "{result:?}");
     }
 
     #[test]

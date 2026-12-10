@@ -611,8 +611,9 @@ pub struct IsolatedCallConfig {
     pub cpu_limit_secs: u64,
     /// Maximum output buffer bytes transferred back from the worker child.
     pub max_output_bytes: usize,
-    /// Fail closed (`Err(PalError)`) if the OS sandbox (`sandbox_init` / `SECCOMP_MODE_STRICT`)
-    /// cannot be applied (for example when already nested inside an outer Seatbelt sandbox).
+    /// Reject execution paths that cannot enter the OS sandbox: Core's in-process
+    /// trusted baseline (`TrustedCore::dispatch_isolated`). The PAL worker itself
+    /// always fails closed when its sandbox cannot be applied.
     pub require_sandbox: bool,
 }
 
@@ -650,8 +651,15 @@ pub struct IsolationStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IsolatedCallOutcome {
     pub status: i64,
+    /// The first `status` output bytes (see [`status_output_len`]).
     pub output: Vec<u8>,
     pub isolation: IsolationStatus,
+}
+
+/// Length of a slot's result in its output buffer: the first `status` bytes,
+/// clamped to `out_cap`; none for a non-positive status.
+pub(crate) fn status_output_len(status: i64, out_cap: usize) -> usize {
+    usize::try_from(status).map_or(0, |len| len.min(out_cap))
 }
 
 pub mod trap {
@@ -659,7 +667,7 @@ pub mod trap {
     //! worker-process execution (`isolated_call`).
 
     pub use super::{IsolatedCallConfig, IsolatedCallOutcome, IsolationStatus};
-    use super::{sys, PalError, TrapInfo};
+    use super::{PalError, TrapInfo};
 
     /// Execute `f` under synchronous hardware trap (`SIGSEGV`/`SIGBUS`/`SIGILL`/`SIGFPE`/`SIGTRAP`)
     /// and optional watchdog timeout (`timeout_ms > 0`) containment.
@@ -689,15 +697,17 @@ pub mod trap {
     }
 
     /// Execute raw peripheral machine code inside an OS-isolated forked worker child
-    /// (attempted FD closure, removed environment enumeration, rlimits, trap handler, and Seatbelt
+    /// (trap handler, FD closure, removed environment enumeration, rlimits, and Seatbelt
     /// deny-default on `macos-aarch64` or `SECCOMP_MODE_STRICT` on `linux-x86_64`).
     ///
-    /// - `Ok(Ok(outcome))`: peripheral returned cleanly with `status`, `output`, and `isolation`.
+    /// - `Ok(Ok(outcome))`: peripheral returned cleanly with `status`, the first `status`
+    ///   output bytes, and `isolation` (every control above was applied).
     /// - `Ok(Err(trap))`: peripheral faulted (`SIGILL`/`SIGSEGV`/`SIGBUS`/`SIGFPE`/`SIGTRAP`)
     ///   or exceeded `cfg.timeout_ms` (`TrapKind::Timeout`) and was contained without affecting
     ///   the Trusted Core process.
-    /// - `Err(pal_err)`: worker setup failed (or `cfg.require_sandbox` was requested and the
-    ///   OS sandbox could not be entered).
+    /// - `Err(pal_err)`: worker setup failed, fail closed: FD closure, rlimits, trap handler
+    ///   or OS sandbox could not be applied (e.g. Seatbelt nested in an outer sandbox),
+    ///   or setup faulted before the guest was entered.
     ///
     /// `cfg.timeout_ms` must be nonzero. Workers inherit Core memory: this is fault
     /// containment, not confidentiality, and environment removal is not erasure.
@@ -711,7 +721,7 @@ pub mod trap {
         cfg: &IsolatedCallConfig,
     ) -> Result<Result<IsolatedCallOutcome, TrapInfo>, PalError> {
         cfg.validate()?;
-        sys::isolated_call(code_bytes, input, out_cap, cfg)
+        super::posix_common::isolated_call(code_bytes, input, out_cap, cfg)
     }
 }
 
@@ -1300,14 +1310,19 @@ mod tests {
             .expect("isolated_call setup ok")
             .expect("valid routine should succeed");
         assert_eq!(outcome.status, 13); // 6 + 7
-        assert_eq!(outcome.output.len(), 16);
+        assert_eq!(outcome.output.len(), 13, "output is the first `status` bytes");
         assert!(outcome.isolation.worker_process);
+        assert!(outcome.isolation.sandbox_applied);
         assert!(outcome.isolation.fds_closed);
         assert!(outcome.isolation.rlimits_applied);
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         assert_eq!(outcome.isolation.sandbox_mechanism, "seatbelt_deny_default");
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         assert_eq!(outcome.isolation.sandbox_mechanism, "seccomp_strict");
+        let clamped = trap::isolated_call(code_return_in_len_plus_7(), b"kervex", 8, &cfg)
+            .expect("isolated_call setup ok")
+            .expect("valid routine should succeed");
+        assert_eq!((clamped.status, clamped.output.len()), (13, 8), "output is clamped to out_cap");
 
         // 2. SIGILL contained cleanly in worker child
         let ill = trap::isolated_call(code_illegal_insn(), b"", 8, &cfg)
@@ -1333,6 +1348,27 @@ mod tests {
             .expect("isolated_call setup ok")
             .expect_err("infinite loop must time out");
         assert_eq!(to.kind, TrapKind::Timeout);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn isolated_call_fails_closed_when_sandbox_cannot_be_entered() {
+        // Sandboxes this process permanently: run alone.
+        if !probe_child("pal::tests::isolated_call_fails_closed_when_sandbox_cannot_be_entered", |_| None) {
+            return;
+        }
+        extern "C" {
+            fn sandbox_init(profile: *const std::ffi::c_char, flags: u64, err: *mut *mut std::ffi::c_char) -> i32;
+        }
+        let mut err = ptr::null_mut();
+        let outer = unsafe { sandbox_init(c"(version 1)(allow default)".as_ptr(), 0, &mut err) };
+        assert_eq!(outer, 0, "outer sandbox must apply");
+        // Seatbelt cannot be re-entered: the worker must refuse to run the guest.
+        let result = trap::isolated_call(code_return_in_len_plus_7(), b"", 8, &IsolatedCallConfig::default());
+        assert!(
+            matches!(result, Err(PalError::OsError { op: "isolated_sandbox_init", .. })),
+            "{result:?}"
+        );
     }
 
     #[test]

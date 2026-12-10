@@ -167,8 +167,9 @@ fn offline_isolated_dispatch_executes_and_rolls_back_on_faults() {
         .expect("isolated dispatch of valid copy_bounded must succeed");
 
     assert_eq!(outcome.status, 12);
-    assert_eq!(&outcome.output[..12], b"isolated-ok!");
+    assert_eq!(outcome.output, b"isolated-ok!", "output is exactly the first `status` bytes");
     assert!(outcome.isolation.worker_process);
+    assert!(outcome.isolation.sandbox_applied);
     assert!(outcome.isolation.fds_closed);
     assert!(outcome.isolation.rlimits_applied);
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -243,7 +244,8 @@ fn offline_isolated_dispatch_executes_and_rolls_back_on_faults() {
         .dispatch_isolated(slot_id, b"recovered", 64, &cfg)
         .expect("post-rollback isolated dispatch must succeed");
     assert_eq!(recovered.status, 9);
-    assert_eq!(&recovered.output[..9], b"recovered");
+    assert_eq!(recovered.output, b"recovered");
+    assert!(recovered.isolation.sandbox_applied);
 }
 
 // ---------------------------------------------------------------------------

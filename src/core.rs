@@ -597,12 +597,7 @@ impl TrustedCore {
                     slot_id, active_gen, &mut ctx, (input, buf.as_mut_slice()), cfg.timeout_ms,
                 ) }
                 .map_err(CoreError::Dispatch)?;
-            let out_len = if status > 0 {
-                (status as usize).min(buf.len())
-            } else {
-                0
-            };
-            buf.truncate(out_len);
+            buf.truncate(pal::status_output_len(status, buf.len()));
             return Ok(IsolatedCallOutcome {
                 status,
                 output: buf,
