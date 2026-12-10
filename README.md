@@ -4,13 +4,23 @@
 
 Rather than acting as a conventional LLM tool-calling wrapper that pays an inference round-trip on every action, Kervex separates a living application into three distinct roles:
 
-1. **The Seed (Immutable Trust Root & Twin Core):** A tiny, zero-dependency **Micro-Supervisor** (`kervex-supervisor`) + thin **Platform Abstraction Layer (PAL)** + fail-closed **Verification Gate** + **Twin Core (A/B)** responsible for capability lifecycle management, verification gating, `W^X` artifact loading, OS-isolated execution, fault containment, and atomic rollback.
+1. **The Seed (Immutable Trust Root & Twin Core):** A tiny, zero-external-dependency **Micro-Supervisor** (`kervex-supervisor`) + thin **Platform Abstraction Layer (PAL)** + fail-closed **Verification Gate** + **Twin Core (A/B)** responsible for capability lifecycle management, verification gating, `W^X` artifact loading, OS-isolated execution, fault containment, and atomic rollback.
 2. **Growth Drivers (Pluggable AI Catalysts):** Untrusted AI synthesis backends (**Codex App Server** primary, **Claude Code**, **AGY**, or custom adapters) invoked *only when growing, repairing, or evolving capabilities* in response to user instructions or runtime regressions.
 3. **Crystallized Native Capabilities (Self-Growing Periphery):** Versioned, hot-swappable peripheral slots surrounding the Seed that crystallize verified behavior into raw native machine-code routines and multi-module programs—executing deterministically at native CPU speed with zero LLM overhead on subsequent invocations.
 
 Every candidate peripheral growth must pass a fail-closed **Verification Gate** powered by **[CAPHTECH/mukoz](https://github.com/CAPHTECH/mukoz)** (`v0.1.0+`) before entering executable memory. Because `mukoz` executes and inspects machine code directly against declarative contracts (`mukoz.contract/1`, `mukoz.binding/1`, and `mukoz.suite/1`), Kervex never trusts source-to-binary equivalence or external compilers for synthesized capabilities. And when the Core itself needs to grow, Twin Core A/B handoffs (`/evolve-core` + `kervex-supervisor launch --interactive --follow-handoff`) stage, verify, and boot a standby Core without risking bricking the running Seed.
 
 By design, `mukoz` is an evidence engine—its `release_authorized` flag is always `false`, and it intentionally provides no loader (ADR-30). Kervex supplies the missing runtime half: the **App Seed loader, policy enforcement, fault containment, atomic rollback, and Twin Core supervisor**, built atop a thin **PAL** targeting **macOS (Apple Silicon / AArch64)** and **x86-64 Linux**.
+
+---
+
+## Research Experiment — Safety Model & Non-Goals
+
+Kervex is an open research experiment investigating the **Verified Self-Growing App Seed** architecture: software that starts from a minimal immutable core and grows contract-verified native capabilities inside itself rather than outsourcing every operation to repeated LLM round-trips.
+
+- **Self-Contained, Pure-Compute Periphery:** Synthesized peripheral capabilities are strictly **pure-compute, syscall-free, memory-bounded** machine-code routines loaded exclusively into Kervex's own `W^X` memory regions after fail-closed `mukoz` verification (`ACCEPT_WITHIN_SCOPE`, AArch64 static `sfi` leaf allowlist where applicable, emulated byte-level memory contracts, and runtime `pal::trap` / `isolated_call` with macOS Seatbelt deny-default and Linux `SECCOMP_MODE_STRICT`).
+- **Read-Only AI Proposers & Isolated Source-Level Core Evolution:** Built-in AI synthesis backends run strictly read-only / plan-only by default (`codex` `sandbox=read-only` + `approvalPolicy=never`, `claude` `--restricted --tools Read,Grep,Glob --permission-mode plan`, `agy` `--mode plan --sandbox`). Core upgrades (`/evolve-core` and `kervex upgrade`) operate on isolated scratch copies of existing `.rs` files under `src/` and `tests/` only (enforced by `validate_editable_path`, blocking `kervex-supervisor.rs`, `twin.rs`, `Cargo.toml`, `build.rs`, `slots/**`, `crates/**`) and validate with `cargo test` + `clippy` before Twin Core A/B handoff. Note: as with any local `cargo test` invocation, running `/evolve-core` executes synthesized Rust unit/integration tests on the host unless Kervex itself is run inside an OS container or sandbox.
+- **Explicit Non-Goals:** Kervex does **not** patch external binaries, inject code into other processes, bypass OS code-signing or iOS/App Store execution policies (research targets are macOS and x86-64 Linux only), or execute unverified machine code.
 
 ---
 
@@ -279,7 +289,8 @@ kervex upgrade --new-source /path/to/new-kervex [--new-bin /path/to/new-kervex-b
 To reuse a warm `mukoz-emu-icicle` worker in-process via `mukoz::api::check_with_options` without adding dependencies to the standalone `kervex` crate, use the excluded companion crate [`crates/kervex-mukoz-api`](crates/kervex-mukoz-api/Cargo.toml) (requires Rust 1.97+ and a sibling `../mukoz` checkout):
 
 ```sh
-MUKOZ_EMU=../mukoz/target/release/mukoz-emu-icicle \
+MUKOZ_EMU="$PWD/../mukoz/target/release/mukoz-emu-icicle" \
+MUKOZ_BIN="$PWD/../mukoz/target/release/mukoz" \
   cargo +1.98.0 test --manifest-path crates/kervex-mukoz-api/Cargo.toml
 ```
 

@@ -298,6 +298,7 @@ impl MukozDriver for CliMukozDriver {
     }
 
     fn show(&self, id: &str, disasm: bool, store: &Path) -> Result<String, GateError> {
+        validate_diagnostic_id("show", id)?;
         let mut args = vec![
             "show".to_string(),
             "--store".to_string(),
@@ -306,7 +307,7 @@ impl MukozDriver for CliMukozDriver {
         if disasm {
             args.push("--disasm".to_string());
         }
-        args.extend(["--".into(), id.into()]);
+        args.push(id.to_string());
         let (exit_code, stdout, stderr) = self.run_mukoz("show", args, 0)?;
         let data = self.parse_envelope("show", exit_code, &stdout, &stderr)?;
         Ok(data.to_json_string())
@@ -318,6 +319,7 @@ impl MukozDriver for CliMukozDriver {
         budget: Option<usize>,
         store: &Path,
     ) -> Result<String, GateError> {
+        validate_diagnostic_id("shrink", counterexample_id)?;
         let mut args = vec![
             "shrink".to_string(),
             "--store".to_string(),
@@ -327,7 +329,7 @@ impl MukozDriver for CliMukozDriver {
             args.push("--budget".to_string());
             args.push(b.to_string());
         }
-        args.extend(["--".into(), counterexample_id.into()]);
+        args.push(counterexample_id.to_string());
         let (exit_code, stdout, stderr) = self.run_mukoz("shrink", args, 0)?;
         let data = self.parse_envelope("shrink", exit_code, &stdout, &stderr)?;
         Ok(data.to_json_string())
@@ -339,6 +341,7 @@ impl MukozDriver for CliMukozDriver {
         artifact: Option<&Path>,
         store: &Path,
     ) -> Result<String, GateError> {
+        validate_diagnostic_id("replay", counterexample_id)?;
         let mut args = vec![
             "replay".to_string(),
             "--store".to_string(),
@@ -348,7 +351,7 @@ impl MukozDriver for CliMukozDriver {
             args.push("--artifact".to_string());
             args.push(art.to_string_lossy().into_owned());
         }
-        args.extend(["--".into(), counterexample_id.into()]);
+        args.push(counterexample_id.to_string());
         let (exit_code, stdout, stderr) = self.run_mukoz("replay", args, 0)?;
         let data = self.parse_envelope("replay", exit_code, &stdout, &stderr)?;
         Ok(data.to_json_string())
@@ -412,6 +415,18 @@ impl MukozDriver for CliMukozDriver {
         }
         Ok(data.to_json_string())
     }
+}
+
+fn validate_diagnostic_id(op: &'static str, id: &str) -> Result<(), GateError> {
+    if id.is_empty()
+        || id.starts_with('-')
+        || id.bytes().any(|b| b == 0 || b.is_ascii_whitespace())
+    {
+        return Err(GateError::Protocol(format!(
+            "{op}: invalid diagnostic id '{id}' (must be non-empty, not start with '-', and contain no whitespace/NUL)"
+        )));
+    }
+    Ok(())
 }
 
 fn exit_code_to_default_code(exit_code: Option<i32>) -> &'static str {
@@ -537,24 +552,44 @@ mod tests {
     }
 
     #[test]
-    fn diagnostic_ids_are_positional_after_delimiter() {
+    fn diagnostic_ids_reject_option_like_values_and_pass_valid_ids() {
         let dir = super::super::tests::temp_dir("diagnostic_argv");
         let verifier = dir.join("mock-verifier");
         std::fs::write(
             &verifier,
             r#"#!/bin/sh
-while [ "$#" -gt 2 ]; do shift; done
-[ "$1" = -- ] && [ "$2" = --help ] || exit 2
+last=""
+for arg in "$@"; do
+  [ "$arg" = "--" ] && exit 2
+  last="$arg"
+done
+[ "$last" = "cex-001" ] || exit 2
 printf '%s\n' '{"api_version":"mukoz/1","ok":true,"data":{}}'
 "#,
         )
         .unwrap();
         std::fs::set_permissions(&verifier, std::fs::Permissions::from_mode(0o700)).unwrap();
         let driver = CliMukozDriver::with_binary(verifier);
-        assert!(driver.show("--help", true, &dir).is_ok());
-        assert!(driver.shrink("--help", Some(1), &dir).is_ok());
+
+        for invalid in ["", "-h", "--help", "cex 1", "cex\n1"] {
+            assert!(matches!(
+                driver.show(invalid, true, &dir),
+                Err(GateError::Protocol(_))
+            ));
+            assert!(matches!(
+                driver.shrink(invalid, Some(1), &dir),
+                Err(GateError::Protocol(_))
+            ));
+            assert!(matches!(
+                driver.replay(invalid, Some(Path::new("fixture.bin")), &dir),
+                Err(GateError::Protocol(_))
+            ));
+        }
+
+        assert!(driver.show("cex-001", true, &dir).is_ok());
+        assert!(driver.shrink("cex-001", Some(1), &dir).is_ok());
         assert!(driver
-            .replay("--help", Some(Path::new("fixture.bin")), &dir)
+            .replay("cex-001", Some(Path::new("fixture.bin")), &dir)
             .is_ok());
         std::fs::remove_dir_all(dir).unwrap();
     }
