@@ -39,6 +39,8 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, Cursor, Read};
 use std::path::{Path, PathBuf};
 mod common;
+#[path = "common/repl_pty.rs"]
+mod repl_pty;
 use common::find_live_mukoz_bin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -425,6 +427,123 @@ fn offline_natural_language_auto_heal_promotes_and_dispatches_xor() {
             .active_generation,
         GenerationId::new(1)
     );
+}
+
+#[test]
+fn offline_disabled_slot_is_not_auto_healed_or_advertised_as_a_fresh_baseline() {
+    let (mut host, _dir, requests) = host_with_faulting_baseline();
+    let initial = host.handle_line("/call slot.copy_bounded first");
+    assert!(!initial.ok);
+    assert!(!host.core().slot_status("slot.copy_bounded").unwrap().dispatchable);
+
+    let status = host.handle_line("/slots");
+    let report = host.handle_line("Copy bytes");
+    let requests = requests.lock().unwrap();
+    let prompt = requests[0].render_prompt();
+    assert!(status.output.contains("disabled"), "{}", status.output);
+    assert!(prompt.contains("disabled") && !prompt.contains("unpromoted"), "{prompt}");
+    assert_eq!(report.action_taken, "call", "{}", report.output);
+    assert!(report.output.contains("disabled"), "{}", report.output);
+    assert_eq!(requests.len(), 1, "disabled slot must not start a rewrite");
+}
+
+#[test]
+fn offline_no_fallback_trap_is_captured_without_claiming_a_rollback() {
+    let (mut host, _dir, _) = host_with_faulting_baseline();
+    let report = host.handle_line("/call slot.copy_bounded first");
+    assert!(!report.ok);
+    assert_eq!(report.action_taken, "call_trapped", "{}", report.output);
+    assert!(report.output.contains("execution disabled"), "{}", report.output);
+    assert!(!report.output.contains("TRAPPED & ROLLED BACK"), "{}", report.output);
+    let slot = host.catalog().get("slot.copy_bounded").unwrap();
+    assert_eq!(slot.stats.dispatches, 1);
+    assert_eq!(slot.stats.faults, 1);
+    let suite = std::fs::read_to_string(&slot.suite_path).unwrap();
+    let values = kervex::regression::extract_suite_var_values(&suite).unwrap();
+    assert!(values.iter().any(|(name, items)| name == &slot.regression_var && items.contains(&hex_encode(b"first"))), "{values:?}");
+}
+
+fn host_with_faulting_baseline() -> (AgentLoopHost, TempDirGuard, Arc<Mutex<Vec<SynthesisRequest>>>) {
+    unsafe extern "C" fn fault(_: *mut pal::HostCtx, _: *const u8, _: usize, _: *mut u8, _: usize) -> i64 {
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("udf #0", options(noreturn));
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!("ud2", options(noreturn));
+    }
+
+    let dir = TempDirGuard::new("disabled-baseline");
+    let slots = dir.path().join("slots");
+    copy_dir_recursive(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("slots/copy_bounded"),
+        &slots.join("copy_bounded"),
+    );
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let agent = ScriptedAgent::with_recorder(vec![mock_resp(None,
+        r#"KERVEX_ACTION: {"action":"dispatch","slot_id":"slot.copy_bounded","input":"first","auto_heal":true}"#,
+        None,
+    )], Arc::clone(&requests));
+    let core = TrustedCore::with_backend(dir.path().join("state"), Box::new(agent)).unwrap();
+    // SAFETY: intentional native trap, with no unwinding or memory access.
+    unsafe { core.register_slot_with_baseline("slot.copy_bounded", fault, "fault probe") }.unwrap();
+    let gate = VerificationGate::from_driver(MockShaDriver::accepting(vec![]));
+    let cfg = LoopHostConfig::new(slots, dir.path().join("store"), dir.path().join("work"));
+    (AgentLoopHost::new(core, gate, cfg).unwrap(), dir, requests)
+}
+
+#[test]
+fn offline_failed_auto_heal_reports_current_slot_status() {
+    let dir = TempDirGuard::new("auto-heal-status");
+    let slots = Path::new(env!("CARGO_MANIFEST_DIR")).join("slots");
+    let agent = ScriptedAgent::new(vec![mock_resp(None,
+        r#"KERVEX_ACTION: {"action":"dispatch","slot_id":"slot.copy_bounded","input":"bytes","auto_heal":true}"#,
+        None,
+    )]); // The planner responds, but the rewrite has no response.
+    let core = TrustedCore::with_backend(dir.path().join("state"), Box::new(agent)).unwrap();
+    let gate = VerificationGate::from_driver(MockShaDriver::accepting(vec![]));
+    let cfg = LoopHostConfig::new(slots, dir.path().join("store"), dir.path().join("work"));
+    let mut host = AgentLoopHost::new(core, gate, cfg).unwrap();
+    let report = host.handle_line("Copy bytes");
+    assert!(!report.ok);
+    assert_eq!(report.action_taken, "auto_heal_failed");
+    let status = host.core().slot_status("slot.copy_bounded").unwrap();
+    assert!(status.dispatchable);
+    assert!(report.output.contains(&format!("current active generation: {}", status.active_generation)), "{}", report.output);
+}
+
+#[test]
+fn offline_auto_heal_retry_fault_is_counted_and_reported() {
+    let dir = TempDirGuard::new("retry-fault");
+    let slots = dir.path().join("slots");
+    copy_dir_recursive(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("slots/copy_bounded"),
+        &slots.join("copy_bounded"),
+    );
+    #[cfg(target_arch = "aarch64")]
+    let fault_code = [0, 0, 0, 0]; // UDF
+    #[cfg(target_arch = "x86_64")]
+    let fault_code = [0x0f, 0x0b]; // UD2
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let agent = ScriptedAgent::with_recorder(vec![
+        mock_resp(None, r#"KERVEX_ACTION: {"action":"dispatch","slot_id":"slot.copy_bounded","input":"retry","auto_heal":true}"#, None),
+        mock_resp(None, "deliberate fault probe", Some(fault_code.to_vec())),
+    ], Arc::clone(&requests));
+    let core = TrustedCore::with_backend(dir.path().join("state"), Box::new(agent)).unwrap();
+    core.register_slot("slot.copy_bounded").unwrap();
+    core.stage_and_activate("slot.copy_bounded", &fault_code, "initial fault probe").unwrap();
+    let gate = VerificationGate::from_driver(MockShaDriver::accepting(vec![sha256_hex(&fault_code)]));
+    let cfg = LoopHostConfig::new(slots, dir.path().join("store"), dir.path().join("work"));
+    let mut host = AgentLoopHost::new(core, gate, cfg).unwrap();
+
+    let report = host.handle_line("Copy bytes");
+    assert!(!report.ok);
+    assert_eq!(report.action_taken, "call_trapped", "{}", report.output);
+    let stats = &host.catalog().get("slot.copy_bounded").unwrap().stats;
+    assert_eq!(stats.faults, 2, "{}", report.output);
+    assert_eq!(stats.dispatches, 2);
+    assert!(report.output.contains("gen-1 trapped") && report.output.contains("gen-2 trapped"), "{}", report.output);
+    let prompt = requests.lock().unwrap()[0].render_prompt();
+    assert!(prompt.contains("| active=gen-1 |"), "{prompt}");
 }
 
 #[test]

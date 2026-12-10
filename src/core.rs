@@ -11,7 +11,7 @@ use crate::agent::{
     AgentBackend, AgentError, BackendDescriptor, BackendHealth, BackendRegistry, SynthesisRequest,
     SynthesisResponse,
 };
-use crate::gate::{Admission, GateError, GateReport, GateRequest, VerificationGate};
+use crate::gate::{resolve_artifact_path, sha256_matches, Admission, GateError, GateReport, GateRequest, VerificationGate};
 use crate::hostcall::HostcallContext;
 use crate::journal::{
     is_valid_sha256_hex, normalize_sha256_hex, sha256_hex, AuditJournal, JournalError,
@@ -21,12 +21,12 @@ use crate::pal::{
     self, HostCtx, IsolatedCallConfig, IsolatedCallOutcome, IsolationStatus, PalTargetInfo,
     SlotEntryFn,
 };
-use crate::regression::{append_suite_regression, RegressionError, RegressionValue};
+use crate::regression::{capture_trap_regression, RegressionError, TrapRegressionTarget};
 use crate::slot::{
     DispatchError, GenerationId, SlotError, SlotGeneration, SlotRegistry, SlotStatus,
 };
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 const ZERO_SHA256: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -324,7 +324,16 @@ impl TrustedCore {
         }
 
         // Resolve candidate path, re-read bytes, and re-verify SHA-256 (TOCTOU guard).
-        let artifact_path = resolve_candidate_path(&effective_req, &report.scope.artifact_path)?;
+        let artifact_path = resolve_artifact_path(&effective_req, &report.scope.artifact_path)
+            .inspect_err(|err| {
+                let _ = self.record_gate_outcome(
+                    slot_id,
+                    Some(&report),
+                    err.error_code(),
+                    fallback_disk_sha.as_deref(),
+                    &err.to_string(),
+                );
+            })?;
         let bytes = crate::gate::read_regular_file(&artifact_path).map_err(|e| {
             let msg = format!(
                 "failed to read verified artifact {} for staging: {e}",
@@ -340,9 +349,9 @@ impl TrustedCore {
             CoreError::Io(msg)
         })?;
 
-        let expected_sha = normalize_sha256_hex(&report.scope.artifact_digest).to_string();
         let actual_sha = sha256_hex(&bytes);
-        if !is_valid_sha256_hex(&expected_sha) || actual_sha != expected_sha {
+        if !sha256_matches(&actual_sha, &report.scope.artifact_digest) {
+            let expected_sha = normalize_sha256_hex(&report.scope.artifact_digest).to_string();
             let note = format!(
                 "TOCTOU digest mismatch before W^X staging: expected={expected_sha}, actual={actual_sha}"
             );
@@ -647,7 +656,7 @@ impl TrustedCore {
     /// Execute the active generation of `slot_id` with a bounded [`HostcallContext`],
     /// and on every actual runtime fault (rollback, superseded or no-fallback),
     /// monotonically append `input` into `[generate.vars.<var_name>] values` in `suite_path`
-    /// via `pal::fs::atomic_write` before returning the structured rollback error.
+    /// via `pal::fs::atomic_write` before returning the structured fault error.
     ///
     /// # Safety
     /// Same image requirements as [`Self::dispatch_with_hostcalls`].
@@ -663,11 +672,9 @@ impl TrustedCore {
         match self.dispatch_with_hostcalls(slot_id, input, out_buf, timeout_ms) {
             Ok(ok) => Ok(ok),
             Err(CoreError::Dispatch(err)) if err.is_runtime_fault() => {
-                append_suite_regression(
-                    suite_path,
-                    var_name,
-                    &RegressionValue::Bytes(input.to_vec()),
-                )?;
+                capture_trap_regression(input, |_| {
+                    Ok(TrapRegressionTarget::Writable(suite_path.into(), var_name.into()))
+                })?;
                 Err(CoreError::Dispatch(err))
             }
             Err(other) => Err(other),
@@ -688,32 +695,11 @@ fn non_empty(s: &str) -> Option<String> {
     }
 }
 
-fn resolve_candidate_path(req: &GateRequest, scope_artifact_path: &str) -> Result<PathBuf, CoreError> {
-    if let Some(ref explicit) = req.artifact {
-        return Ok(explicit.clone());
-    }
-    if scope_artifact_path.is_empty() {
-        return Err(CoreError::Io(
-            "verification request and report scope both lack an artifact path".to_string(),
-        ));
-    }
-    let p = PathBuf::from(scope_artifact_path);
-    if p.is_absolute() || p.exists() {
-        return Ok(p);
-    }
-    if let Some(suite_dir) = req.suite.parent() {
-        let joined = suite_dir.join(&p);
-        if joined.exists() {
-            return Ok(joined);
-        }
-    }
-    Ok(p)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::agent::BackendKind;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);

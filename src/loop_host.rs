@@ -9,10 +9,10 @@
 //!   slash commands (`/help`, `/slots`, `/use`, `/call`, `/rewrite`, `/journal`,
 //!   `/quit`) and natural-language instruction routing through the active
 //!   `AgentBackend`.
-//! - Auto-healing dispatch: when a natural-language `Dispatch` targets an
-//!   unpromoted `gen-0` slot (or traps and rolls back with regression capture),
-//!   automatically triggers `SelfRewritingLoop` under `mukoz` (`ACCEPT_WITHIN_SCOPE`),
-//!   promotes into `W^X` memory, and retries the dispatch.
+//! - Auto-healing dispatch can promote a dispatchable `gen-0` baseline before
+//!   a natural-language call. After a runtime fault, it attempts repair and
+//!   retries only after an actual rollback and successful regression capture.
+//!   Both repairs use `SelfRewritingLoop` and the `mukoz` verification gate.
 
 use crate::json::{extract_object, parse_json, JsonValue};
 use crate::agent::proc_util::decode_hex as decode_hex_bytes;
@@ -26,7 +26,7 @@ use crate::gate::{parse_suite_metadata, GateRequest, SuiteMetadata, Verification
 use crate::journal::{hex_encode, sha256_hex, JournalEvent};
 use crate::linked::{default_import_table_addr, parse_link_manifest, LinkedAssembly, LinkedError};
 use crate::overlay::{materialize_slot_cow, SlotOrigin};
-use crate::regression::{append_suite_regression, RegressionValue};
+use crate::regression::{capture_trap_regression, edit_suite_regression, RegressionError, TrapRegressionTarget};
 use crate::rewrite::{
     sanitize_untrusted_text, RewriteConfig, RewriteOutcome, SelfRewritingLoop,
 };
@@ -1114,6 +1114,9 @@ impl AgentLoopHost {
                 return LoopTurnReport::err("call", format!("Slot status error: {err}"));
             }
         };
+        if !status.dispatchable {
+            return LoopTurnReport::err("call", format!("Slot '{slot_id}' is disabled (no eligible generation)."));
+        }
 
         // Auto-heal when a natural-language Dispatch targets an unpromoted safe-mode gen-0 slot.
         let mut promoted_gen: Option<u64> = None;
@@ -1137,12 +1140,16 @@ impl AgentLoopHost {
                     );
                 }
                 Err(msg) => {
+                    let current = match self.core.slot_status(slot_id) {
+                        Ok(status) if status.dispatchable => {
+                            format!("current active generation: {}", status.active_generation)
+                        }
+                        Ok(_) => "slot is disabled (no eligible generation)".to_string(),
+                        Err(err) => format!("current slot status unavailable: {err}"),
+                    };
                     return LoopTurnReport::err(
                         "auto_heal_failed",
-                        format!(
-                            "[auto-heal] Failed to promote '{slot_id}' (active generation remains {}): {msg}",
-                            status.active_generation
-                        ),
+                        format!("[auto-heal] Promotion reported an error for '{slot_id}' ({current}): {msg}"),
                     );
                 }
             }
@@ -1185,89 +1192,60 @@ impl AgentLoopHost {
                 report.promoted_generation = promoted_gen;
                 report
             }
-            Err(CoreError::Dispatch(
-                trap_err @ DispatchError::TrappedAndRolledBack { .. },
-            )) => {
-                if let Some(s) = self.catalog.get_mut(slot_id) {
-                    s.stats.dispatches += 1;
-                    s.stats.faults += 1;
-                    s.stats.last_error = Some(trap_err.to_string());
-                }
+            Err(CoreError::Dispatch(trap_err)) if trap_err.is_runtime_fault() => {
+                let (mut fault, captured) = self.record_runtime_fault(slot_id, input_bytes, &trap_err);
 
-                let recorded_suite_path;
+                if captured && allow_auto_heal && promoted_gen.is_none()
+                    && matches!(trap_err, DispatchError::TrappedAndRolledBack { .. })
                 {
-                    match self.ensure_writable_slot(slot_id) {
-                        Ok(writable) => {
-                            if let Err(reg_err) = append_suite_regression(
-                                &writable.suite_path,
-                                &writable.regression_var,
-                                &RegressionValue::Bytes(input_bytes.to_vec()),
-                            ) {
-                                return LoopTurnReport::err(
-                                    "call_trapped",
-                                    format!(
-                                        "{heal_note}[TRAPPED & ROLLED BACK] {trap_err} (failed to capture regression: {reg_err})"
-                                    ),
-                                );
-                            }
-                            recorded_suite_path = writable.suite_path;
-                        }
-                        Err(cow_err) => {
-                            return LoopTurnReport::err(
-                                "call_trapped",
-                                format!(
-                                    "{heal_note}[TRAPPED & ROLLED BACK] {trap_err} (failed to materialize writable slot: {cow_err})"
-                                ),
-                            );
-                        }
-                    }
-                }
-
-                if allow_auto_heal && promoted_gen.is_none() {
                     let objective = format!(
                         "Slot '{slot_id}' trapped at runtime ({trap_err}). \
-                         The triggering input was appended to suite.toml. \
-                         Synthesize fixed raw machine code satisfying the updated suite."
+                         The triggering input is recorded in the slot suite. \
+                         Synthesize fixed raw machine code satisfying that suite."
                     );
                     if let Ok((gen_id, iters)) = self.run_rewrite_for_slot(slot_id, &objective) {
                         let mut retry_out = vec![0u8; self.config.dispatch_out_cap];
-                        if let Ok((ret, hc)) = unsafe { self.core.dispatch_with_hostcalls(
+                        let retry = unsafe { self.core.dispatch_with_hostcalls(
                             slot_id,
                             input_bytes,
                             &mut retry_out,
                             self.config.dispatch_timeout_ms,
-                        ) } {
-                            if let Some(s) = self.catalog.get_mut(slot_id) {
-                                s.stats.dispatches += 1;
-                                s.stats.last_error = None;
+                        ) };
+                        match retry {
+                            Ok((ret, hc)) => {
+                                if let Some(s) = self.catalog.get_mut(slot_id) {
+                                    s.stats.dispatches += 1;
+                                    s.stats.last_error = None;
+                                }
+                                let out_slice = if ret > 0 {
+                                    retry_out[..(ret as usize).min(retry_out.len())].to_vec()
+                                } else {
+                                    Vec::new()
+                                };
+                                let prefix = format!(
+                                    "[auto-heal] Caught runtime fault ({trap_err}), promoted gen-{gen_id} after {iters} iteration(s), and retried.\n"
+                                );
+                                let mut rep = LoopTurnReport::ok(
+                                    "auto_heal_dispatch",
+                                    format_dispatch_result(slot_id, ret, &out_slice, &hc, &prefix),
+                                );
+                                rep.dispatch_status = Some(ret);
+                                rep.dispatch_output = Some(out_slice);
+                                rep.promoted_generation = Some(gen_id);
+                                return rep;
                             }
-                            let out_slice = if ret > 0 {
-                                retry_out[..(ret as usize).min(retry_out.len())].to_vec()
-                            } else {
-                                Vec::new()
-                            };
-                            let prefix = format!(
-                                "[auto-heal] Caught runtime fault ({trap_err}), promoted gen-{gen_id} after {iters} iteration(s), and retried.\n"
-                            );
-                            let mut rep = LoopTurnReport::ok(
-                                "auto_heal_dispatch",
-                                format_dispatch_result(slot_id, ret, &out_slice, &hc, &prefix),
-                            );
-                            rep.dispatch_status = Some(ret);
-                            rep.dispatch_output = Some(out_slice);
-                            rep.promoted_generation = Some(gen_id);
-                            return rep;
+                            Err(CoreError::Dispatch(err)) if err.is_runtime_fault() => {
+                                let (retry_fault, _) = self.record_runtime_fault(slot_id, input_bytes, &err);
+                                fault.push_str(&format!("\n[auto-heal] Retry: {retry_fault}"));
+                            }
+                            Err(err) => {
+                                fault.push_str(&format!("\n[auto-heal] Retry dispatch failed: {err}"));
+                            }
                         }
                     }
                 }
 
-                LoopTurnReport::err(
-                    "call_trapped",
-                    format!(
-                        "{heal_note}[TRAPPED & ROLLED BACK] {trap_err} (regression input recorded in {})",
-                        recorded_suite_path.display()
-                    ),
-                )
+                LoopTurnReport::err("call_trapped", format!("{heal_note}{fault}"))
             }
             Err(err) => {
                 if let Some(s) = self.catalog.get_mut(slot_id) {
@@ -1276,6 +1254,51 @@ impl AgentLoopHost {
                 LoopTurnReport::err("call", format!("{heal_note}Dispatch failed: {err}"))
             }
         }
+    }
+
+    fn record_runtime_fault(&mut self, slot_id: &str, input: &[u8], err: &DispatchError) -> (String, bool) {
+        let trap_label = if matches!(err, DispatchError::TrappedAndRolledBack { .. }) {
+            "TRAPPED & ROLLED BACK"
+        } else {
+            "TRAPPED"
+        };
+        let capture = self.capture_slot_fault(slot_id, input, err);
+        let note = match &capture {
+            Ok(result) if !result.appended => format!("regression input already present in {}", result.suite_path.display()),
+            Ok(result) => format!("regression input recorded in {}", result.suite_path.display()),
+            Err(err) => format!("failed to capture regression: {err}"),
+        };
+        (format!("[{trap_label}] {err} ({note})"), capture.is_ok())
+    }
+
+    fn capture_slot_fault(
+        &mut self, slot_id: &str, input: &[u8], err: &DispatchError,
+    ) -> Result<crate::regression::RegressionAppendOutcome, RegressionError> {
+        let slot = self.catalog.get_mut(slot_id)
+            .ok_or_else(|| RegressionError::Io(format!("slot '{slot_id}' not found")))?;
+        slot.stats.dispatches += 1;
+        slot.stats.faults += 1;
+        slot.stats.last_error = Some(err.to_string());
+        capture_trap_regression(input, |value| {
+            // Another process may have published a same-ID user slot under
+            // any directory name since this host last discovered the layers.
+            self.reload_slots().map_err(|err| {
+                RegressionError::Io(format!("failed to refresh slot catalog: {err}"))
+            })?;
+            let slot = self.catalog.get(slot_id).cloned().ok_or_else(|| {
+                RegressionError::Io(format!("slot '{slot_id}' vanished after catalog reload"))
+            })?;
+            if slot.origin == SlotOrigin::Seed {
+                let mut preview = crate::gate::read_regular_text(&slot.suite_path)?;
+                if !edit_suite_regression(&mut preview, &slot.suite_path, &slot.regression_var, value)?.0 {
+                    return Ok(TrapRegressionTarget::AlreadyPresent(slot.suite_path, slot.regression_var));
+                }
+            }
+            let writable = self.ensure_writable_slot(slot).map_err(|err| {
+                RegressionError::Io(format!("failed to materialize writable slot: {err}"))
+            })?;
+            Ok(TrapRegressionTarget::Writable(writable.suite_path, writable.regression_var))
+        })
     }
 
     /// Re-scan `config.slots_dir` (and optional `config.user_slots_dir`) and
@@ -1295,55 +1318,26 @@ impl AgentLoopHost {
         Ok(newly_discovered)
     }
 
-    fn ensure_writable_slot(&mut self, slot_id: &str) -> Result<CatalogSlot, String> {
-        let slot = self
-            .catalog
-            .get(slot_id)
-            .ok_or_else(|| format!("slot '{slot_id}' not found"))?
-            .clone();
-
+    fn ensure_writable_slot(&mut self, mut slot: CatalogSlot) -> Result<CatalogSlot, String> {
+        let user = self.config.writable_dir()
+            .ok_or_else(|| "no writable user slot layer configured".to_string())?.to_path_buf();
+        crate::paths::validate_distribution_write_root(&user)?;
         if slot.origin == SlotOrigin::Seed {
-            if let Some(user_dir) = self.config.user_slots_dir.clone() {
-                {
-                    let seed_slot_dir = slot.suite_path.parent().ok_or_else(|| {
-                        format!(
-                            "seed suite '{}' missing parent dir",
-                            slot.suite_path.display()
-                        )
-                    })?;
-                    let suite_filename = slot
-                        .suite_path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "suite.toml".to_string());
-                    let destination = materialize_slot_cow(
-                        seed_slot_dir,
-                        &user_dir,
-                        &suite_filename,
-                        slot.contract_path.as_deref(),
-                    )?;
-                    self.reload_slots().map_err(|e| e.to_string())?;
-                    let writable = self
-                        .catalog
-                        .get(slot_id)
-                        .cloned()
-                        .ok_or_else(|| format!("slot '{slot_id}' vanished after CoW reload"))?;
-                    if writable.origin == SlotOrigin::Seed
-                        || writable.suite_path.parent() != Some(destination.as_path())
-                    {
-                        return Err(format!(
-                            "slot '{slot_id}' did not resolve to its CoW destination"
-                        ));
-                    }
-                    crate::paths::validate_slot_write(self.config.seed_dir(), &user_dir, &writable.suite_path)?;
-                    return Ok(writable);
-                }
+            let seed_slot_dir = slot.suite_path.parent().ok_or_else(|| {
+                format!("seed suite '{}' missing parent dir", slot.suite_path.display())
+            })?;
+            let suite_filename = slot.suite_path.file_name().and_then(|name| name.to_str())
+                .ok_or_else(|| format!("invalid seed suite filename: '{}'", slot.suite_path.display()))?;
+            materialize_slot_cow(seed_slot_dir, &user, suite_filename, slot.contract_path.as_deref())?;
+            self.reload_slots().map_err(|e| e.to_string())?;
+            let slot_id = &slot.slot_id;
+            slot = self.catalog.get(slot_id).cloned()
+                .ok_or_else(|| format!("slot '{slot_id}' vanished after CoW reload"))?;
+            if slot.origin == SlotOrigin::Seed {
+                return Err(format!("slot '{}' did not resolve to a writable catalog entry", slot.slot_id));
             }
         }
-
-        let user = self.config.writable_dir().ok_or_else(|| "no writable user slot layer configured".to_string())?;
-        crate::paths::validate_distribution_write_root(user)?;
-        crate::paths::validate_slot_write(self.config.seed_dir(), user, &slot.suite_path)?;
+        crate::paths::validate_slot_write(self.config.seed_dir(), &user, &slot.suite_path)?;
         Ok(slot)
     }
 
@@ -1876,10 +1870,11 @@ impl AgentLoopHost {
                 } else {
                     let status = self.core.slot_status(&slot.slot_id).ok();
                     let gen_label = match status {
+                        Some(ref s) if !s.dispatchable => "disabled (no eligible generation)".to_string(),
                         Some(ref s) if s.active_generation == GenerationId::BASELINE => {
                             "gen-0 (safe-mode baseline, unpromoted)".to_string()
                         }
-                        Some(ref s) => format!("{} (verified)", s.active_generation),
+                        Some(ref s) => s.active_generation.to_string(),
                         None => "unregistered".to_string(),
                     };
                     out.push_str(&format!(
@@ -1905,7 +1900,7 @@ impl AgentLoopHost {
         out.push_str(
             "\nMulti-Module-First Strategy: for linked (`type=linked`) slots, prefer targeted single-module rewrites (`\"module\":\"<name>\"`) that reuse existing verified modules through `[imports]` rather than rewriting the whole pipeline.\n\
              \nRespond with a single KERVEX_ACTION JSON object choosing one action:\n\
-             - Dispatch a slot (auto_heal=true promotes gen-0 automatically if needed; linked slots take decimal/0x u64 input):\n\
+             - Dispatch a slot (auto_heal=true can promote a dispatchable gen-0 baseline; linked slots take decimal/0x u64 input):\n\
                KERVEX_ACTION: {\"action\":\"dispatch\",\"slot_id\":\"<id>\",\"input\":\"<utf8>\",\"auto_heal\":true}\n\
                (or use \"input_hex\":\"<hex>\" for binary input)\n\
              - Rewrite a slot or targeted module of a linked slot (and optionally dispatch verify_input afterward):\n\
@@ -2001,11 +1996,12 @@ impl AgentLoopHost {
             }
             let status = self.core.slot_status(&slot.slot_id).ok();
             let (active, fallback, sha) = match status {
-                Some(s) => (
+                Some(s) if s.dispatchable => (
                     s.active_generation.to_string(),
-                    s.fallback_generation.to_string(),
+                    if s.fallback_available { s.fallback_generation.to_string() } else { "none".to_string() },
                     s.active_sha256[..12.min(s.active_sha256.len())].to_string(),
                 ),
+                Some(_) => ("disabled".to_string(), "none".to_string(), "-".to_string()),
                 None => ("none".to_string(), "none".to_string(), "-".to_string()),
             };
             out.push_str(&format!(

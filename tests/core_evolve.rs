@@ -214,6 +214,7 @@ fn test_1_immutable_boundary_guard_and_patch_parser() {
         "slots/copy_bounded/contract.toml",
         "crates/kervex-mukoz-api/src/lib.rs",
         "docs/TWIN_CORE.md",
+        "docs/VERIFICATION.md",
         "../escape.rs",
         "/etc/passwd",
         "src/foo.toml",

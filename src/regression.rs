@@ -104,17 +104,37 @@ fn toml_literal(value: &str) -> String {
     literal
 }
 
-/// Case-insensitive equivalence shared by runtime capture and overlay inspection.
-pub fn regression_values_equal(left: &str, right: &str) -> bool {
-    left.eq_ignore_ascii_case(right)
-}
-
 pub fn append_suite_regression(
     suite: &Path,
     name: &str,
     value: &RegressionValue,
 ) -> Result<RegressionAppendOutcome, RegressionError> {
     append_suite_regression_raw(suite, name, &value.to_mukoz_value_string())
+}
+
+/// The suite and variable always come from the same resolved entry.
+pub(crate) enum TrapRegressionTarget {
+    Writable(PathBuf, String),
+    AlreadyPresent(PathBuf, String),
+}
+
+/// Capture the triggering bytes, allowing the resolver to avoid materializing
+/// a writable suite if the formatted value is already present in Seed.
+pub(crate) fn capture_trap_regression(
+    input: &[u8],
+    resolve: impl FnOnce(&str) -> Result<TrapRegressionTarget, RegressionError>,
+) -> Result<RegressionAppendOutcome, RegressionError> {
+    let value = hex_encode(input);
+    match resolve(&value)? {
+        TrapRegressionTarget::Writable(suite, var) => append_suite_regression_raw(&suite, &var, &value),
+        TrapRegressionTarget::AlreadyPresent(suite, var) => Ok(RegressionAppendOutcome {
+            suite_path: suite,
+            var_name: var,
+            formatted_value: value,
+            appended: false,
+            section_created: false,
+        }),
+    }
 }
 
 pub fn append_suite_regression_raw(
@@ -131,20 +151,40 @@ pub fn append_suite_regression_raw(
     let _lock = crate::journal::FileLock::acquire(Path::new(&lock_path), true)?;
 
     let mut text = crate::gate::read_regular_text(&canonical)?;
-    let layout = Layout::scan(&text).map_err(|err| malformed(suite, err))?;
+    let (appended, section_created) = edit_suite_regression(&mut text, suite, name, value)?;
+    if appended {
+        pal::fs::atomic_write(&canonical, text.as_bytes())?;
+    }
+    Ok(RegressionAppendOutcome {
+        suite_path: suite.into(),
+        var_name: name.into(),
+        formatted_value: value.into(),
+        appended,
+        section_created,
+    })
+}
+
+/// Apply an append to an in-memory suite, returning (appended, section_created).
+/// Preview runs the same edit without taking a write lock or persisting bytes.
+pub(crate) fn edit_suite_regression(
+    text: &mut String,
+    suite: &Path,
+    name: &str,
+    value: &str,
+) -> Result<(bool, bool), RegressionError> {
+    if name.is_empty() || !name.bytes().all(is_key_byte) {
+        return Err(RegressionError::InvalidVarName(name.into()));
+    }
+    let layout = Layout::scan(text).map_err(|err| malformed(suite, err))?;
     let literal = toml_literal(value);
-    let mut appended = true;
     let mut section_created = false;
     match layout.vars.get(name) {
         Some(var) if var.array.is_some() => {
             let array = var.array.as_ref().unwrap();
-            appended = !array
-                .values
-                .iter()
-                .any(|v| regression_values_equal(v, value));
-            if appended {
-                array.insert(&mut text, &literal);
+            if array.values.iter().any(|v| v.eq_ignore_ascii_case(value)) {
+                return Ok((false, false));
             }
+            array.insert(text, &literal);
         }
         Some(var) if var.body.is_some() && !var.sealed => {
             let (start, end) = var.body.unwrap();
@@ -174,16 +214,7 @@ pub fn append_suite_regression_raw(
             ))
         }
     }
-    if appended {
-        pal::fs::atomic_write(&canonical, text.as_bytes())?;
-    }
-    Ok(RegressionAppendOutcome {
-        suite_path: suite.into(),
-        var_name: name.into(),
-        formatted_value: value.into(),
-        appended,
-        section_created,
-    })
+    Ok((true, section_created))
 }
 
 /// Extract regression arrays in source order, returning errors rather than dropping malformed values.

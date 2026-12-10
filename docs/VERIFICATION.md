@@ -4,7 +4,7 @@
 
 When Kervex's AI **Growth Drivers** synthesize or optimize native capabilities for the **App Seed**—such as low-level parsers, transforms, or compute routines—source-level testing alone has a fundamental blind spot. Because Kervex crystallizes peripheral slots directly from raw machine-code bytes (Option B, zero assembler or compiler in the Core), source-level checks cannot prove that the final executable bytes respect memory boundaries, ABI calling conventions, or functional contracts.
 
-Kervex uses **[CAPHTECH/mukoz](https://github.com/CAPHTECH/mukoz)** (`v0.1.0+`) as its mandatory fail-closed **Verification Gate** before any synthesized capability crystallizes into executable memory:
+Kervex uses **[CAPHTECH/mukoz](https://github.com/CAPHTECH/mukoz)** (`v0.1.0+`) as its mandatory fail-closed **Verification Gate** for promotion through the synthesis loop. Lower-level staging and dispatch APIs do not themselves establish verification or native memory safety:
 
 - **Source-Free Binary & Machine-Code Inspection:** `mukoz` executes and evaluates raw machine-code routines, ELF relocatable object functions (`ET_REL`), static Linux ELF executables (`ET_EXEC`), and Mach-O arm64 executables (`MH_EXECUTE`), as well as multi-module programs (`mukoz.link/1`), directly against declarative contracts without requiring source code or debug info.
 - **Byte-Level Memory & ABI Enforcement:** In `emulated` mode (`mukoz-emu-icicle`, built on Ghidra SLEIGH/p-code), `mukoz` monitors every instruction and memory access down to a single byte (finer than hardware page protection), varies region alignment (`placement = "varied"`) to expose alignment assumptions, and checks callee-saved registers, stack pointer restoration, reserved registers (`x18` on `apple-arm64`), Apple AMX disablement (`AMX_LEFT_ENABLED`), and x86 `DF` flag hygiene.
@@ -45,21 +45,21 @@ boundary = "routine"
 modifies = ["dst"]
 
 [inputs]
-src = { type = "bytes", max_len = 256 }
+src = { type = "bytes", max_len = 64 }
 
 [state]
-dst = { type = "bytes", max_len = 256 }
+dst = { type = "bytes", max_len = 64 }
 
 [results]
 written = "bv64"
 
-[[requires]]
-id = "same_len"
-expr = "len(before.dst) == len(input.src)"
+[[ensures]]
+id = "written_or_error"
+expr = "result.written == ite(ule(len(input.src), len(before.dst)), len(input.src), bv64(0xffffffffffffffff))"
 
 [[ensures]]
-id = "copied"
-expr = "after.dst == input.src and result.written == len(input.src)"
+id = "dst_copied_or_untouched"
+expr = "ite(ule(len(input.src), len(before.dst)), slice(after.dst, bv64(0), len(input.src)) == input.src and slice(after.dst, len(input.src), len(before.dst) - len(input.src)) == slice(before.dst, len(input.src), len(before.dst) - len(input.src)), after.dst == before.dst)"
 
 [effects]
 allow = []
@@ -95,9 +95,11 @@ init = "input.src"
 access = "r"
 
 [arguments]
-x0 = "addr(dst)"
+x0 = "bv64(0)" # null HostCtx in this fixture
 x1 = "addr(src)"
 x2 = "len(input.src)"
+x3 = "addr(dst)"
+x4 = "len(before.dst)"
 
 [results]
 written = "x0"
@@ -109,7 +111,7 @@ bytes = 16384
 kind = "return_to_sentinel"
 ```
 
-For `linux-x86_64`, the companion `bindings/linux-x86_64/binding.toml` sets `target = "x86_64/raw/sysv-x86_64/none"` and maps `rdi`, `rsi`, `rdx`, and `rax` to the exact same `contract.toml`.
+For `linux-x86_64`, the companion `bindings/linux-x86_64/binding.toml` sets `target = "x86_64/raw/sysv-x86_64/none"` and maps the same arguments to `rdi`, `rsi`, `rdx`, `rcx`, and `r8`, with the result in `rax`.
 
 #### 3. `suite.toml` (`mukoz.suite/1`)
 
@@ -124,17 +126,14 @@ binding = "bindings/macos-aarch64/binding.toml"
 executors = ["emulated"]
 
 [artifact]
-path = "bindings/macos-aarch64/candidate.bin"
+path = "bindings/macos-aarch64/copy_bounded.bin"
 max_bytes = 256
 sfi_profile = "aarch64-leaf-v1"
-# Optional static slot surgery (ADR-33):
-# base = "bindings/macos-aarch64/prebuilt_host.bin"
-# slot = { offset = 0x40, len = 64 }
 
 [generate]
 seed = "20261209"
 boundary = "product"
-random_cases = 2048
+random_cases = 256
 placement = "varied"
 
 [limits]
@@ -175,7 +174,7 @@ If qualification is missing or fails, `mukoz` refuses to guess and returns `HOLD
 
 - **Supported Profiles:** `aarch64-leaf-v1`, `aarch64-leaf-nopad-v1` (omits NOP/BTI padding), and `aarch64-apple-amx-leaf-v1` (adds Apple AMX encodings).
 - **Enforced Properties:** Every 32-bit word must match the allowlist (unmatched words fail with `SFI_VIOLATION` at load time, exit `2`); writes to `x18` and `x30` (including `BL`) are forbidden; direct branches must stay 4-byte aligned inside `[0, len)`; the final word must be `B` or `RET`.
-- **Important Boundary:** `mukoz sfi` is **not** NaCl-style memory isolation, and **x86-64 SFI is intentionally omitted** because overlapping x86 instructions defeat linear-sweep decoding (ADR-28 / `docs/13` §2 B4–B5). The emulated executor checks byte-level memory accesses within its evaluated cases. At runtime, `pal_trap` contains raised faults; guard pages do not cover all mappings or dispatch buffers.
+- **Important boundary:** `mukoz sfi` is **not** memory isolation, and **x86-64 SFI is intentionally omitted** because overlapping x86 instructions defeat linear-sweep decoding (ADR-28). The emulated executor checks byte-level accesses only in evaluated cases. In-process dispatch uses the unsafe, native-only `pal::trap::trap_run` contract described below; neither it nor W^X and guard pages enforce the guest's memory bounds.
 
 ---
 
@@ -250,15 +249,16 @@ Three cross-platform reference slots verified against `mukoz check --gate` on bo
          '-- HOLD / REJECT --> Deny                                   v
                                                               Runtime Monitor (pal_trap)
                                                                       |
-                                                        Fault/Timeout |
-                                                        or Violation  v
-                                                           Atomic Rollback + Append
-                                                           input to suite.toml values
+                                                         Fault/Timeout v
+                                                    Registered slot: roll back if eligible,
+                                                    disable if none, or preserve newer state;
+                                                    capture input on regression-aware paths
+                                                    Linked call: report trap without rollback
 ```
 
 1. **Automatic Counterexample Regressions (`.mukoz/regressions/`):** Every `REJECT` counterexample is persisted automatically by `mukoz` under `.mukoz/regressions/<contract_digest>/<target>/<case_digest>.json`. Subsequent checks run these `reg-*` cases **first**. (The default cap is 1,024 stored regressions per contract/target; exceeding it fails closed with `REGRESSION_LIMIT_EXCEEDED` until pruned explicitly by an operator via `mukoz regressions prune`.)
-2. **Confirmation Without `--fail-fast`:** `--fail-fast` accelerates agent iteration, but Kervex's Trusted Core requires a full confirmation check without `--fail-fast` before promoting any slot generation.
-3. **Runtime Fault Feedback:** Because `ACCEPT_WITHIN_SCOPE` is scoped to enumerated cases, any input that triggers a `pal_trap` fault, watchdog timeout, or invariant violation at runtime triggers an immediate atomic rollback and is appended by the Core to the slot's `suite.toml` (`[generate.vars.<name>] values`) so future `mukoz check` runs cover it permanently.
+2. **Confirmation Without `--fail-fast`:** `--fail-fast` accelerates agent iteration, but Kervex requires a full confirmation check without `--fail-fast` before promotion through the synthesis loop.
+3. **Runtime fault feedback:** A fault or watchdog timeout disqualifies the invoked registered generation. If it is still active, the Core selects an eligible older generation or disables the slot; if superseded, it preserves the newer selection. The regression-aware Core API and single-artifact REPL dispatch record the triggering input under `[generate.vars.<name>] values` unless already present, and report write failures. A duplicate in a Seed suite does not create a user-layer override. Bare dispatch does not modify the suite. Linked calls report traps but do not use registered-slot rollback or suite capture.
 
 Linked candidates use `run_module`, not the single-artifact `run`; module optimization is rejected. Agent-returned artifact paths must be relative to the invocation's working directory, without parent components or symlinks, and must resolve to regular files within the candidate size limit.
 
@@ -268,10 +268,9 @@ Linked candidates use `run_module`, not the single-artifact `run`; module optimi
 
 ### Threat Model
 
-- **Invalid/privileged instructions & unclosed control flow:** Caught statically by `mukoz sfi check` (AArch64) and dynamically by `mukoz-emu-icicle` / `pal_trap` (`SIGILL`).
-- **Out-of-bounds memory accesses:** `emulated` checks byte-level accesses for evaluated cases. Some relocatable code allocations use guard pages. Fixed-address code/data mappings and ordinary dispatch buffers do not have a general guard-page guarantee; `pal_trap` handles faults that actually occur.
-- **ABI / reserved-register corruption:** Caught by `emulated` (`machine.abi.callee_saved`, `machine.abi.flags`, `machine.abi.reserved` including `x18` and `AMX_LEFT_ENABLED`) and `pal_abi` trampolines.
-- **Non-termination & runaway syscalls:** Bounded by `instructions_per_case` / `wall_ms_per_case` (`HOLD: BUDGET_EXHAUSTED`), `[effects] allow` (`UNSUPPORTED_DURING_RUN` -> `HOLD` or `effects.no_forbidden` -> `REJECT`), and `pal_trap` runtime watchdogs.
+- **In-process native execution is unsafe:** The caller must trust the image to obey the target ABI, access only permitted memory, and avoid Rust unwinding or resource-owning Rust frames while recovery is armed. Nested recovery is rejected; default hostcalls disarm recovery before entering allocating or panicking Rust code. The native assembly landing point keeps Rust resource owners outside the frames abandoned by signal recovery. The handler's `pthread_getspecific` lookup is not guaranteed async-signal-safe by POSIX (F8); a watchdog signal between guest return and disarm can still turn a successful return into a timeout (R10a). An isolated worker keeps guest memory out of the host address space; require the OS sandbox where the isolation policy needs it. See [Platform Abstraction](PLATFORM_ABSTRACTION.md) for the platform boundary.
+- **Invalid instructions, unclosed control flow, and memory access:** AArch64 SFI checks the selected static instruction/control-flow policy; emulation checks memory and ABI for evaluated cases. Runtime recovery handles supported faults that actually occur, not silent writes to mapped memory or general ABI violations. Fixed-address mappings and ordinary dispatch buffers have no general guard-page guarantee.
+- **Non-termination and effects:** Verification uses instruction/time limits and the declared `[effects]` policy. The in-process watchdog is not OS syscall sandboxing and does not undo side effects.
 - **Untrusted output / prompt injection (`docs/08` §8.6):** `mukoz` isolates subject-controlled strings in escaped fields marked `untrusted`; Kervex's Core never parses subject stdout as agent instructions or admission metadata.
 
 ### Specification Immutability & Cryptographic Attestation (`docs/08` §8.8)
