@@ -672,10 +672,15 @@ impl CoreEvolver {
         require_source_path(&cfg.source_dir)?;
         // Fail fast if Twin Core state is not initialized.
         let _ = TwinSupervisor::open(&cfg.twin_state_dir)?;
-        let prior_entries = cfg.ledger_dir.as_ref()
-            .map(|dir| LedgerStore::open_or_create(dir)?.active_entries())
-            .transpose()?
-            .unwrap_or_default();
+        let ledger = cfg.ledger_dir.as_ref().map(|dir| {
+            let store = LedgerStore::open_or_create(dir)?;
+            let admitted = store.admit(Some(&cfg.twin_state_dir))?;
+            Ok::<_, LedgerError>((store, admitted))
+        }).transpose()?;
+        let prior_entries = match &ledger {
+            Some((_, admitted)) => admitted.entries(false)?.1,
+            None => Vec::new(),
+        };
         let focus_paths = cfg.focus_files.iter().map(|path| {
             let rel = validate_editable_path(path.to_str().ok_or_else(|| {
                 EvolveError::InvalidConfig(format!("focus file {} is not UTF-8", path.display()))
@@ -688,7 +693,13 @@ impl CoreEvolver {
         }).collect::<Result<Vec<_>, _>>()?;
         source_package_version(&cfg.source_dir, cfg.cargo_timeout_ms)
             .map_err(EvolveError::InvalidConfig)?;
+        if let Some((_, admitted)) = &ledger {
+            admitted.check_before_ready()?;
+        }
         ready();
+        if let Some((store, admitted)) = &ledger {
+            admitted.require_current(store)?;
+        }
 
         // Snapshot source_dir into an isolated scratch directory (NEVER mutates source_dir).
         std::fs::create_dir_all(&cfg.work_dir)?;
@@ -893,12 +904,12 @@ impl CoreEvolver {
                 cfg.twin_state_dir.display()
             );
             let mut sup = TwinSupervisor::open(&cfg.twin_state_dir)?;
-            let ledger_record = if let Some(ref ledger_dir) = cfg.ledger_dir {
-                let store = LedgerStore::open_or_create(ledger_dir)?;
+            let ledger_record = if let Some((store, admitted)) = &ledger {
                 let version = source_package_version(&cfg.source_dir, cfg.cargo_timeout_ms)
                     .map_err(EvolveError::Io)?;
                 let fingerprint = compute_source_fingerprint(&cfg.source_dir)?;
                 store.validate_evolve_baseline(&version, &fingerprint)?;
+                admitted.require_current(store)?;
                 store.prepare_stage(&cfg.twin_state_dir)?;
                 Some((store, version, fingerprint))
             } else {

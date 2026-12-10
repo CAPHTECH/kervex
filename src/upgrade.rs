@@ -312,7 +312,7 @@ impl CoreUpgrader {
         let seed = upgrade_seed(cfg);
         let store = LedgerStore::open_or_create(&cfg.ledger_dir)?;
         store.validate_write_path(Some(&seed))?;
-        store.validate_binding(&cfg.twin_state_dir)?;
+        let admitted = store.admit(Some(&cfg.twin_state_dir))?;
         if let Some(seed) = cfg.seed_slots_dir.as_deref() {
             crate::paths::validate_explicit_seed(seed).map_err(UpgradeError::InvalidConfig)?;
         }
@@ -325,7 +325,7 @@ impl CoreUpgrader {
             }
             .map_err(UpgradeError::InvalidConfig)?;
         }
-        let (mut all_entries, active_entries) = store.upgrade_entries()?;
+        let (mut all_entries, active_entries) = admitted.entries(true)?;
         let fast_path = active_entries.is_empty();
         if fast_path && !cfg.dry_run {
             let new_bin = cfg.new_bin.as_ref().ok_or_else(|| UpgradeError::InvalidConfig(
@@ -342,7 +342,9 @@ impl CoreUpgrader {
             crate::paths::validate_output_path(Some(&seed), &cfg.work_dir)
                 .map_err(UpgradeError::InvalidConfig)?;
         }
+        admitted.check_before_ready()?;
         ready(fast_path)?;
+        admitted.require_current(&store)?;
         let now_ms = now_unix_ms();
         let mut entry_results = Vec::with_capacity(all_entries.len());
         for entry in &mut all_entries {
@@ -381,6 +383,7 @@ impl CoreUpgrader {
             }
             let sup = sup.as_mut().expect("non-dry-run state was opened");
             let new_bin = cfg.new_bin.as_ref().expect("fast-path binary was validated");
+            admitted.require_current(&store)?;
             store.prepare_stage(&cfg.twin_state_dir)?;
             let staged = sup.stage_candidate(
                 new_bin,
@@ -557,6 +560,7 @@ impl CoreUpgrader {
 
         // Stage verified binary into Twin Core standby slot BEFORE committing ledger updates.
         let sup = sup.as_mut().expect("non-dry-run state was opened");
+        admitted.require_current(&store)?;
         store.prepare_stage(&cfg.twin_state_dir)?;
         let active_count = pending_updates
             .iter()

@@ -640,6 +640,9 @@ pub(crate) fn import_slot_bundle_checked(
             "unsafe target slot directory name '{custom}'"
         )));
     }
+    if let Some(name) = custom_name {
+        validate_import_destination(seed, &req.slots_dir, &req.slots_dir.join(name))?;
+    }
     if let Some(verify) = &req.verify_gate {
         crate::paths::validate_output_path(seed, verify.store_dir)
             .map_err(AuditError::BundleInvalid)?;
@@ -730,9 +733,7 @@ pub(crate) fn import_slot_bundle_checked(
         .into_iter()
         .chain(replace_existing.then_some(&backup_dir))
     {
-        crate::paths::validate_twin_replacement(path).map_err(AuditError::BundleInvalid)?;
-        crate::paths::validate_slot_write(seed, &req.slots_dir, path)
-            .map_err(AuditError::BundleInvalid)?;
+        validate_import_destination(seed, &req.slots_dir, path)?;
     }
     if replace_existing {
         match backup_dir.symlink_metadata() {
@@ -899,6 +900,11 @@ fn suite_filename_for_target(target: &str) -> &'static str {
             _ => "suite.toml",
         }
     }
+}
+
+fn validate_import_destination(seed: Option<&Path>, user: &Path, target: &Path) -> Result<(), AuditError> {
+    crate::paths::validate_twin_replacement(target).map_err(AuditError::BundleInvalid)?;
+    crate::paths::validate_slot_write(seed, user, target).map_err(AuditError::BundleInvalid)
 }
 
 fn sanitize_slot_dir_name(slot_id: &str) -> String {

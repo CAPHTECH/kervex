@@ -1868,20 +1868,19 @@ fn upgrade_consumes_explicit_source_metadata_in_apply_and_preview() {
         cmd.output().unwrap()
     };
     let mut failures = Vec::new();
-    for (explicit, contents) in [
-        (&tmp.path().join("missing-source"), ""),
-        (&source, "[package]\nname = \"fixture\"\n[workspace]\n"),
-        (&source, "[package]\nname = \"fixture\"\nversion = \"not-semver\"\n[workspace]\n"),
-        (&source, "[package]\nname = \"fixture\"\ndescription = \"\"\"\nversion = \"8.9.1\"\n\"\"\"\n[workspace]\n"),
-        (&source, "[package]\nname = \"fixture\"\nversion = \"8.9.1\"\ndescription = '''\nambiguous after a real version\n'''\n[workspace]\n"),
-        (&source, "[package]\nname = \"fixture\"\nversion = \"8.9.1\"\nmetadata = {\nkey = \"value\"\n}\n[workspace]\n"),
-        (&PathBuf::new(), "[package]\nname = \"fixture\"\nversion = \"8.9.1\"\n[workspace]\n"),
+    for (explicit, contents, expected_error) in [
+        (&tmp.path().join("missing-source"), "", "missing-source/Cargo.toml: No such file"),
+        (&source, "[package]\nname = \"kervex\"\n[workspace]\n", "an explicit [package] version is required"),
+        (&source, "[package]\nname = \"kervex\"\nversion = \"not-semver\"\n[workspace]\n", "while parsing major version number"),
+        (&source, "[package]\nname = \"kervex\"\ndescription = \"\"\"\nversion = \"8.9.1\"\n\"\"\"\n[workspace]\n", "ambiguous TOML before or inside [package]"),
+        (&source, "[package]\nname = \"kervex\"\nversion = \"8.9.1\"\ndescription = '''\nambiguous after a real version\n'''\n[workspace]\n", "ambiguous TOML before or inside [package]"),
+        (&source, "[package]\nname = \"kervex\"\nversion = \"8.9.1\"\nmetadata = {\nkey = \"value\"\n}\n[workspace]\n", "ambiguous TOML before or inside [package]"),
+        (&PathBuf::new(), "[package]\nname = \"kervex\"\nversion = \"8.9.1\"\n[workspace]\n", "--new-source path must not be empty"),
     ] {
         std::fs::write(&cargo, contents).unwrap();
         for preview in [false, true] {
             let out = invoke(preview, Some(explicit));
             let diagnostic = String::from_utf8_lossy(&out.stderr);
-            let expected_error = if explicit.as_os_str().is_empty() { "--new-source path must not be empty" } else { "Cargo.toml" };
             if out.status.success() || !diagnostic.contains(expected_error) || ready.exists()
                 || preflight.exists() || ledger.exists() || std::fs::read(&manifest).unwrap() != before
                 || std::fs::read_dir(&user_slots).unwrap().next().is_some()

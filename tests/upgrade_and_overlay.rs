@@ -1923,6 +1923,39 @@ fn import_cannot_replace_populated_twin_storage_or_an_ancestor() {
 }
 
 #[test]
+fn explicitly_named_protected_import_is_rejected_before_ready() {
+    let tmp = TempDirGuard::new("import-target-ready");
+    let seed_slot = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots/copy_bounded");
+    let bundle = export_reference_bundle(tmp.path(), &seed_slot);
+    let user = tmp.path().join("user");
+    let protected = user.join("protected");
+    let core = Path::new(env!("CARGO_BIN_EXE_kervex"));
+    TwinSupervisor::init(&protected, core, "protected").unwrap();
+    let before = tree_bytes(&user);
+    let home = tmp.path().join("home");
+    let ready = tmp.path().join("ready");
+    let args = ["import-bundle", "--bundle", bundle.to_str().unwrap(), "--home", home.to_str().unwrap(),
+        "--user-slots-dir", user.to_str().unwrap(), "--name", "protected", "--overwrite"];
+    let direct = Command::new(core).args(args)
+        .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test")
+        .output().unwrap();
+    assert!(!direct.status.success());
+    let diagnostic = String::from_utf8_lossy(&direct.stderr);
+    assert!(diagnostic.contains("is inside Twin state directory"), "{diagnostic}");
+    assert!(!ready.exists());
+
+    let state = tmp.path().join("supervised");
+    let mut sup = TwinSupervisor::init(&state, core, "A").unwrap();
+    sup.stage_candidate(core, "B", &PreflightPolicy::default().run_self_test(false)).unwrap();
+    let pending = std::fs::read(state.join("twin_state.json")).unwrap();
+    let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+    let result = sup.supervise_launch(&args, 5_000).unwrap();
+    assert!(matches!(result, kervex::twin::SuperviseOutcome::ActiveRan { exit_code: 1, .. }), "{result:?}");
+    assert_eq!(std::fs::read(state.join("twin_state.json")).unwrap(), pending);
+    assert_eq!(tree_bytes(&user), before);
+}
+
+#[test]
 fn relocated_distribution_cannot_be_used_as_home_even_with_an_explicit_seed() {
     let tmp = TempDirGuard::new("relocated-distribution");
     let prefix = tmp.path().join("installation");
@@ -2924,13 +2957,9 @@ fn cli_selection_writes_only_the_exact_committed_entry_id() {
     let twin = tmp.path().join("twin");
     let ledger = tmp.path().join("ledger");
     let mut sup = TwinSupervisor::init(&twin, &bin, "initial").unwrap();
-    let outcome = CoreUpgrader::upgrade(
-        None,
-        &UpgradeConfig::new(&twin, &ledger, tmp.path().join("work"))
-            .new_source_dir(&source)
-            .new_bin(bin),
-    )
-    .unwrap();
+    let cfg = UpgradeConfig::new(&twin, &ledger, tmp.path().join("work"))
+        .new_source_dir(&source).new_bin(&bin);
+    let outcome = CoreUpgrader::upgrade(None, &cfg).unwrap();
     let record = outcome.staged_record.unwrap();
     let store = LedgerStore::open_or_create(&ledger).unwrap();
     let entry = store.record_evolution(&twin, NewEvolutionRecord {
@@ -2946,7 +2975,57 @@ fn cli_selection_writes_only_the_exact_committed_entry_id() {
         twin_generation: record.generation,
         rebased_history: vec![],
     }).unwrap();
-    sup.supervise_launch(&[], 5_000).unwrap();
+    let ledger_path = ledger.join("ledger.json");
+    let before = std::fs::read(&ledger_path).unwrap();
+    let twin_manifest = twin.join("twin_state.json");
+    let pending_manifest = std::fs::read(&twin_manifest).unwrap();
+    let boot_ready = tmp.path().join("pending-ready");
+    let core = Path::new(env!("CARGO_BIN_EXE_kervex"));
+    let same_home = Command::new(core).args(["upgrade", "--no-ai"])
+        .arg("--home").arg(tmp.path().join("home"))
+        .arg("--new-source").arg(&source)
+        .arg("--new-bin").arg(&bin)
+        .arg("--ledger").arg(&ledger).arg("--twin-state").arg(&twin)
+        .env("KERVEX_TWIN_STATE", &twin).env("KERVEX_TWIN_GENERATION", record.generation.to_string())
+        .env("KERVEX_TWIN_READY_FILE", &boot_ready).env("KERVEX_TWIN_TOKEN", "test")
+        .output().unwrap();
+    let diagnostic = String::from_utf8_lossy(&same_home.stderr);
+    assert!(!same_home.status.success() && diagnostic.contains("boot awaiting readiness"), "{diagnostic}");
+    assert!(!boot_ready.exists());
+    assert_eq!(std::fs::read(&twin_manifest).unwrap(), pending_manifest);
+    assert_eq!(std::fs::read(&ledger_path).unwrap(), before);
+
+    let mut committed_manifest = None;
+    assert!(store.active_entries().unwrap().is_empty(), "A selects nothing");
+    let upgrade = CoreUpgrader::upgrade_with_ready(None, &cfg, |fast_path| {
+        assert!(fast_path, "A admits the binary path");
+        sup.supervise_launch(&[], 5_000).unwrap();
+        assert_eq!(store.active_entries().unwrap()[0].id, entry.id, "B selects the evolution");
+        committed_manifest = Some(std::fs::read(&twin_manifest).unwrap());
+        Ok(())
+    });
+    assert!(upgrade.unwrap_err().to_string().contains("admitted ledger snapshot changed"));
+    assert_eq!(std::fs::read(&twin_manifest).unwrap(), committed_manifest.unwrap(), "must not stage into A");
+    assert_eq!(std::fs::read(&ledger_path).unwrap(), before, "no new ledger snapshot");
+
+    let foreign = tmp.path().join("foreign-twin");
+    let mut foreign_sup = TwinSupervisor::init(&foreign, core, "A").unwrap();
+    foreign_sup.stage_candidate(core, "B", &PreflightPolicy::default().run_self_test(false)).unwrap();
+    let manifest = foreign.join("twin_state.json");
+    let pending = std::fs::read(&manifest).unwrap();
+    let scratch = tmp.path().join("no-scratch");
+    let foreign_ready = tmp.path().join("foreign-ready");
+    let result = Command::new(core).args(["evolve-core", "--goal", "fixture", "--backend", "codex"])
+        .arg("--ledger").arg(&ledger).arg("--twin-state").arg(&foreign)
+        .arg("--source-dir").arg(&source).arg("--work-dir").arg(&scratch)
+        .env("KERVEX_CODEX_BIN", "/usr/bin/false")
+        .env("KERVEX_TWIN_READY_FILE", &foreign_ready).env("KERVEX_TWIN_TOKEN", "test")
+        .output().unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("ledger belongs to a different Twin state directory"));
+    assert!(!foreign_ready.exists() && !scratch.exists());
+    assert_eq!(std::fs::read(&manifest).unwrap(), pending);
+    assert_eq!(std::fs::read(&ledger_path).unwrap(), before);
 
     let ready = tmp.path().join("ready");
     let invoke = |action: &str| {

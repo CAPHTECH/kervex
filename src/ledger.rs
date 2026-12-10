@@ -172,10 +172,67 @@ pub struct LedgerStore {
 
 #[derive(Default)]
 struct LedgerState {
+    file_digest: Option<String>,
     twin_dir: Option<PathBuf>,
     next_seq: u64,
     snapshots: Vec<LedgerSnapshot>,
     selection: BTreeMap<String, bool>,
+}
+
+pub(crate) struct AdmittedLedger {
+    state: LedgerState,
+    twin_dir: Option<PathBuf>,
+    active: Option<CoreSlotRecord>,
+}
+
+impl AdmittedLedger {
+    pub(crate) fn entries(&self, upgrade: bool) -> Result<(Vec<EvolutionEntry>, Vec<EvolutionEntry>), LedgerError> {
+        let entries = self.snapshot()?.map_or(&[][..], |snapshot| snapshot.entries.as_slice());
+        let replay = entries.iter().filter(|entry| {
+            if upgrade { self.state.selected(entry) }
+            else { self.state.effective_status(entry) == EvolutionStatus::Active }
+        }).cloned().collect();
+        Ok((entries.to_vec(), replay))
+    }
+
+    fn snapshot(&self) -> Result<Option<&LedgerSnapshot>, LedgerError> {
+        match (&self.state.twin_dir, &self.active) {
+            (Some(_), Some(active)) => self.state.snapshot_for(active).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    // The ready file is a notification, not a synchronous commit acknowledgment.
+    // A child that would commit its own pending generation must not send it
+    // for a mutation admitted against this same home's older active generation.
+    pub(crate) fn check_before_ready(&self) -> Result<(), LedgerError> {
+        use crate::twin::{ENV_TWIN_GENERATION, ENV_TWIN_READY_FILE, ENV_TWIN_STATE, ENV_TWIN_TOKEN};
+        if let (Some(dir), Some(boot_home), Some(_), Some(_)) = (
+            &self.twin_dir, std::env::var_os(ENV_TWIN_STATE),
+            std::env::var_os(ENV_TWIN_READY_FILE).filter(|v| !v.is_empty()),
+            std::env::var_os(ENV_TWIN_TOKEN).filter(|v| !v.is_empty()),
+        ) {
+            let boot_home = crate::paths::resolved_path(Path::new(&boot_home)).map_err(LedgerError::Io)?;
+            if *dir == boot_home {
+                let boot_generation = std::env::var(ENV_TWIN_GENERATION).ok().and_then(|v| v.parse::<u64>().ok());
+                if boot_generation != self.active.as_ref().map(|active| active.generation) {
+                    return Err(LedgerError::Parse("cannot mutate the ledger while this Twin home has a boot awaiting readiness".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_current(&self, store: &LedgerStore) -> Result<(), LedgerError> {
+        let current = store.admit(self.twin_dir.as_deref())?;
+        let identity = |record: &Option<CoreSlotRecord>| record.as_ref().map(|r| (r.generation, r.sha256.clone()));
+        if self.twin_dir != current.twin_dir || self.state.file_digest != current.state.file_digest
+            || identity(&self.active) != identity(&current.active)
+        {
+            return Err(LedgerError::Parse("admitted ledger snapshot changed; refusing to mutate".into()));
+        }
+        Ok(())
+    }
 }
 
 struct LedgerSnapshot {
@@ -203,9 +260,15 @@ impl LedgerStore {
 
     /// Read-only admission: never stage into a different or unrepresentable Twin home.
     pub(crate) fn validate_binding(&self, twin_dir: &Path) -> Result<(), LedgerError> {
+        self.admit(Some(twin_dir)).map(|_| ())
+    }
+
+    pub(crate) fn admit(&self, twin_dir: Option<&Path>) -> Result<AdmittedLedger, LedgerError> {
         self.validate_write_path(None)?;
-        let twin_dir = crate::paths::resolved_path(twin_dir).map_err(LedgerError::Io)?;
-        if twin_dir.to_str().is_none() {
+        let state = self.read_state()?;
+        let twin_dir = twin_dir.map(crate::paths::resolved_path).transpose().map_err(LedgerError::Io)?
+            .or_else(|| state.twin_dir.clone());
+        if twin_dir.as_ref().is_some_and(|dir| dir.to_str().is_none()) {
             return Err(LedgerError::Parse(
                 "Twin state path must be UTF-8".to_string(),
             ));
@@ -215,14 +278,20 @@ impl LedgerStore {
                 "ledger root is not a directory".to_string(),
             ));
         }
-        let state = self.read_state()?;
-        if state.twin_dir.as_ref().is_some_and(|dir| dir != &twin_dir) {
+        if state.twin_dir.is_some() && state.twin_dir != twin_dir {
             return Err(LedgerError::Parse(
                 "ledger belongs to a different Twin state directory".to_string(),
             ));
         }
-        state.applied()?;
-        Ok(())
+        let active = match twin_dir.as_deref().map(TwinSupervisor::open).transpose() {
+            Ok(sup) => sup.as_ref().map(committed_record).transpose()?.cloned(),
+            // An unused ledger can be inspected for a preview before Twin is initialized.
+            Err(crate::twin::TwinError::NotInitialized(_)) if state.twin_dir.is_none() => None,
+            Err(err) => return Err(twin_error(err)),
+        };
+        let admitted = AdmittedLedger { state, twin_dir, active };
+        admitted.snapshot()?;
+        Ok(admitted)
     }
 
     /// Persist the old committed binding/view BEFORE the first candidate can be published.
@@ -295,20 +364,6 @@ impl LedgerStore {
                 entry
             })
             .collect())
-    }
-
-    /// Keep recorded applicability separate from the replay projection when staging an upgrade.
-    pub(crate) fn upgrade_entries(
-        &self,
-    ) -> Result<(Vec<EvolutionEntry>, Vec<EvolutionEntry>), LedgerError> {
-        let state = self.read_state()?;
-        let entries = state.applied_entries()?;
-        let active = entries
-            .iter()
-            .filter(|entry| state.selected(entry))
-            .cloned()
-            .collect();
-        Ok((entries.to_vec(), active))
     }
 
     /// Load all entries currently marked [`EvolutionStatus::Active`].
@@ -389,14 +444,16 @@ impl LedgerStore {
                 ))
             }
         };
-        let mut state = self.read_state()?;
-        let mut entry = state
-            .applied()?
+        let admitted = self.admit(None)?;
+        let mut entry = admitted
+            .snapshot()?
             .and_then(|s| s.entries.iter().find(|entry| entry.id == id))
             .cloned()
             .ok_or_else(|| LedgerError::NotFound(id.to_string()))?;
-        self.validate_write_path(None)?;
+        admitted.check_before_ready()?;
         ready();
+        admitted.require_current(self)?;
+        let mut state = admitted.state;
         state.selection.insert(id.to_string(), enabled);
         entry.status = state.effective_status(&entry);
         self.write_state(&mut state)?;
@@ -480,7 +537,12 @@ impl LedgerStore {
     fn read_state(&self) -> Result<LedgerState, LedgerError> {
         let path = self.ledger_path();
         match path.symlink_metadata() {
-            Ok(metadata) if metadata.is_file() => parse_state(&std::fs::read_to_string(&path)?),
+            Ok(metadata) if metadata.is_file() => {
+                let raw = std::fs::read_to_string(&path)?;
+                let mut state = parse_state(&raw)?;
+                state.file_digest = Some(sha256_hex(raw.as_bytes()));
+                Ok(state)
+            }
             Ok(_) => Err(LedgerError::Io(format!(
                 "ledger is not a regular file: {}",
                 path.display()
@@ -574,6 +636,14 @@ fn twin_error(err: crate::twin::TwinError) -> LedgerError {
     LedgerError::Io(err.to_string())
 }
 
+fn committed_record(sup: &TwinSupervisor) -> Result<&CoreSlotRecord, LedgerError> {
+    let active = sup.status().active_record().expect("validated Twin active record");
+    if active.committed_at_unix_ms.is_none() {
+        return Err(LedgerError::Parse("Twin active generation is not committed".into()));
+    }
+    Ok(active)
+}
+
 fn validate_entry(entry: &EvolutionEntry) -> Result<(), LedgerError> {
     validate_entry_id(&entry.id)?;
     for edit in &entry.edits {
@@ -610,19 +680,13 @@ impl LedgerState {
             return Ok(None);
         };
         let sup = TwinSupervisor::open(dir).map_err(twin_error)?;
-        let active = sup
-            .status()
-            .active_record()
-            .expect("validated Twin active record");
-        if active.committed_at_unix_ms.is_none() {
-            return Err(LedgerError::Parse(
-                "Twin active generation is not committed".to_string(),
-            ));
-        }
+        self.snapshot_for(committed_record(&sup)?).map(Some)
+    }
+
+    fn snapshot_for(&self, active: &CoreSlotRecord) -> Result<&LedgerSnapshot, LedgerError> {
         self.snapshots
             .iter()
             .find(|s| s.generation == active.generation && s.sha256 == active.sha256)
-            .map(Some)
             .ok_or_else(|| {
                 LedgerError::Parse("no ledger snapshot for committed Twin generation".to_string())
             })
@@ -703,6 +767,7 @@ fn parse_state(raw: &str) -> Result<LedgerState, LedgerError> {
         });
     }
     Ok(LedgerState {
+        file_digest: None,
         twin_dir: Some(PathBuf::from(twin_dir)),
         next_seq,
         snapshots,
@@ -753,11 +818,8 @@ fn read_source_version(source: &Path, timeout_ms: u64) -> Result<String, String>
         .env("RUSTUP_AUTO_INSTALL", "0")
         .timeout_ms(timeout_ms);
     let result = proc_run(&spec).map_err(|err| err.to_string())?;
-    if result.timed_out || result.stdout_truncated || result.exit_code != Some(0) {
-        return Err(format!(
-            "could not resolve Cargo metadata: {}",
-            String::from_utf8_lossy(&result.stderr).trim()
-        ));
+    if let Some(error) = metadata_failure(&result) {
+        return Err(error);
     }
     let output = std::str::from_utf8(&result.stdout).map_err(|_| invalid())?;
     let metadata = parse_json(output)?;
@@ -778,6 +840,46 @@ fn read_source_version(source: &Path, timeout_ms: u64) -> Result<String, String>
         .and_then(JsonValue::as_str)
         .map(str::to_string)
         .ok_or_else(invalid)
+}
+
+fn metadata_failure(result: &crate::pal::ProcResult) -> Option<String> {
+    const MAX_EXCERPT_CHARS: usize = 4_096;
+    let reason = if result.timed_out {
+        "command timed out".to_owned()
+    } else if result.exit_code != Some(0) {
+        format!("exit {:?}, signal {:?}", result.exit_code, result.signal)
+    } else if result.stdout_truncated {
+        "stdout exceeded capture limit".to_owned()
+    } else {
+        return None;
+    };
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    let mut detail = crate::rewrite::sanitize_untrusted_text(stderr.trim(), MAX_EXCERPT_CHARS);
+    if let Some((end, _)) = detail.char_indices().nth(MAX_EXCERPT_CHARS) {
+        detail.truncate(end);
+    }
+    Some(format!("could not resolve Cargo metadata ({reason}): {detail}"))
+}
+
+#[cfg(test)]
+#[test]
+fn metadata_errors_distinguish_exit_and_timeout_with_a_safe_excerpt() {
+    let mut result = crate::pal::ProcResult {
+        exit_code: Some(101),
+        signal: None,
+        timed_out: false,
+        stdout: Vec::new(),
+        stderr: format!("\x1b[31m{}\x07", "é".repeat(5_000)).into_bytes(),
+        stdout_truncated: false,
+        stderr_truncated: false,
+    };
+    let error = metadata_failure(&result).unwrap();
+    let (header, excerpt) = error.split_once(": ").unwrap();
+    assert!(header.contains("exit Some(101)"));
+    assert_eq!(excerpt.chars().count(), 4_096);
+    assert!(excerpt.chars().all(|ch| ch == 'é'));
+    result.timed_out = true;
+    assert!(metadata_failure(&result).unwrap().starts_with("could not resolve Cargo metadata (command timed out)"));
 }
 
 /// Computes a deterministic SHA-256 fingerprint across all `.rs` files under
