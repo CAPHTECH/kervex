@@ -18,7 +18,9 @@
 //!    optional `ssh-keygen` attestation).
 
 use crate::agent::{AgentBackend, AgentError, SynthesisRequest, SynthesisResponse};
-use crate::ledger::{compute_source_fingerprint, LedgerError, LedgerStore, NewEvolutionRecord};
+use crate::ledger::{
+    compute_source_fingerprint, source_package_version, LedgerError, LedgerStore, NewEvolutionRecord,
+};
 use crate::pal::fs::atomic_write;
 use crate::pal::proc::{proc_run, ProcSpec};
 use crate::rewrite::sanitize_untrusted_text;
@@ -757,10 +759,12 @@ impl CoreEvolver {
             let mut sup = TwinSupervisor::open(&cfg.twin_state_dir)?;
             let ledger_record = if let Some(ref ledger_dir) = cfg.ledger_dir {
                 let store = LedgerStore::open_or_create(ledger_dir)?;
+                let version = source_package_version(&cfg.source_dir, cfg.cargo_timeout_ms)
+                    .map_err(EvolveError::Io)?;
                 let fingerprint = compute_source_fingerprint(&cfg.source_dir)?;
-                store.validate_evolve_baseline(&fingerprint)?;
+                store.validate_evolve_baseline(&version, &fingerprint)?;
                 store.prepare_stage(&cfg.twin_state_dir)?;
-                Some((store, fingerprint))
+                Some((store, version, fingerprint))
             } else {
                 None
             };
@@ -786,8 +790,7 @@ impl CoreEvolver {
             );
             let _ = atomic_write(&scratch_dir.join("verified_patch.json"), summary_json.as_bytes());
 
-            let ledger_entry_id = if let Some((store, base_fp)) = ledger_record {
-                let base_version = read_package_version(&cfg.source_dir);
+            let ledger_entry_id = if let Some((store, base_version, base_fp)) = ledger_record {
                 let focus_strs: Vec<String> = cfg
                     .focus_files
                     .iter()
@@ -847,33 +850,6 @@ pub(crate) fn detect_default_developer_dir() -> Option<PathBuf> {
         }
     }
     None
-}
-
-pub(crate) fn read_package_version(source_dir: &Path) -> String {
-    let cargo_toml = source_dir.join("Cargo.toml");
-    let Ok(raw) = std::fs::read_to_string(cargo_toml) else {
-        return env!("CARGO_PKG_VERSION").to_string();
-    };
-    let mut in_pkg = false;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_pkg = trimmed == "[package]";
-            continue;
-        }
-        if in_pkg {
-            if let Some(rest) = trimmed.strip_prefix("version") {
-                let rest = rest.trim_start();
-                if let Some(val_part) = rest.strip_prefix('=') {
-                    let v = val_part.trim().trim_matches('"');
-                    if !v.is_empty() {
-                        return v.to_string();
-                    }
-                }
-            }
-        }
-    }
-    env!("CARGO_PKG_VERSION").to_string()
 }
 
 pub(crate) fn snapshot_source_tree(source_dir: &Path, scratch_dir: &Path) -> Result<(), EvolveError> {

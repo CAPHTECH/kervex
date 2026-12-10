@@ -1,10 +1,10 @@
 //! Upstream Kervex upgrade engine (`kervex upgrade`) preserving both
 //! Periphery User Layer slots and Core Evolution Ledger customizations.
 //!
-//! - When no active Core evolutions exist in `<home>/evolutions/`, `upgrade`
+//! - When no Core evolutions are operator-selected, `upgrade`
 //!   takes a **Fast Path**: it stages `--new-bin` directly into the standby
 //!   Twin Core slot with zero recompilation and zero AI calls.
-//! - When active Core evolutions exist, `upgrade` snapshots `--new-source` into
+//! - When Core evolutions are operator-selected, `upgrade` snapshots `--new-source` into
 //!   an isolated scratch workspace, detects evolutions already absorbed upstream,
 //!   clean-applies non-conflicting patches, and (unless `--no-ai`) runs an
 //!   intent-based AI rebase for conflicting entries using their original `goal`,
@@ -20,8 +20,8 @@ use crate::evolve::{
 };
 use crate::journal::now_unix_ms;
 use crate::ledger::{
-    compute_source_fingerprint, EvolutionEntry, EvolutionStatus, LedgerError, LedgerStore,
-    NewEvolutionRecord, RebaseRecord,
+    compute_source_fingerprint, source_package_version, EvolutionEntry, EvolutionStatus,
+    LedgerError, LedgerStore, NewEvolutionRecord, RebaseRecord,
 };
 use crate::overlay::{inspect_all_user_slots, SlotSyncStatus};
 use crate::pal;
@@ -203,7 +203,7 @@ impl fmt::Display for EntryUpgradeAction {
     }
 }
 
-/// Summary for one active ledger entry processed during upgrade.
+/// Summary for one ledger entry assessed during upgrade.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryUpgradeResult {
     pub id: String,
@@ -287,7 +287,7 @@ pub struct CoreUpgrader;
 
 impl CoreUpgrader {
     /// Upgrade Kervex safely onto a new upstream binary or source tree while
-    /// preserving Periphery User Layer slots and active Core Evolution Ledger entries.
+    /// preserving Periphery User Layer slots and reassessing Core Evolution Ledger entries.
     pub fn upgrade(
         backend: Option<&dyn AgentBackend>,
         cfg: &UpgradeConfig,
@@ -394,7 +394,7 @@ impl CoreUpgrader {
             });
         }
 
-        // Rebase path: active Core evolutions must be replayed on the new upstream source tree.
+        // Rebase path: verify operator-selected Core evolutions against the new upstream source tree.
         if !cfg.dry_run {
             let _ = TwinSupervisor::open(&cfg.twin_state_dir)?;
         }
@@ -652,68 +652,16 @@ fn upgrade_seed(cfg: &UpgradeConfig) -> PathBuf {
 }
 
 fn target_package_version(source: &Path, timeout_ms: u64) -> Result<String, UpgradeError> {
-    use crate::gate::json::{parse_json, JsonValue};
-    use crate::pal::proc::{proc_run, ProcSpec};
-
-    let source = source.canonicalize()?;
-    let manifest = source.join("Cargo.toml");
-    let invalid = || {
-        UpgradeError::InvalidConfig("--new-source must name the manifest directory of a Kervex package with nonempty Rust source".to_string())
-    };
-    let manifest_arg = manifest.to_str().ok_or_else(invalid)?;
-    let spec = ProcSpec::new("cargo")
-        .args([
-            "metadata",
-            "--no-deps",
-            "--format-version",
-            "1",
-            "--frozen",
-            "--manifest-path",
-            manifest_arg,
-        ])
-        .env_allowlist([
-            "PATH",
-            "HOME",
-            "USER",
-            "TMPDIR",
-            "CARGO_HOME",
-            "RUSTUP_HOME",
-        ])
-        .env("RUSTUP_AUTO_INSTALL", "0")
-        .timeout_ms(timeout_ms);
-    let result = proc_run(&spec).map_err(|err| UpgradeError::Io(err.to_string()))?;
-    if result.timed_out || result.stdout_truncated || result.exit_code != Some(0) {
-        return Err(UpgradeError::InvalidConfig(format!(
-            "could not resolve Cargo metadata for --new-source: {}",
-            String::from_utf8_lossy(&result.stderr).trim()
-        )));
-    }
-    let output = std::str::from_utf8(&result.stdout).map_err(|_| invalid())?;
-    let metadata = parse_json(output).map_err(UpgradeError::InvalidConfig)?;
-    let package = metadata
-        .get("packages")
-        .and_then(JsonValue::as_array)
-        .and_then(|packages| {
-            packages.iter().find(|package| {
-                package
-                    .get("manifest_path")
-                    .and_then(JsonValue::as_str)
-                    .map(Path::new)
-                    == Some(manifest.as_path())
-                    && package.get("name").and_then(JsonValue::as_str) == Some("kervex")
-            })
-        })
-        .ok_or_else(invalid)?;
+    let version = source_package_version(source, timeout_ms)
+        .map_err(|err| UpgradeError::InvalidConfig(format!("--new-source: {err}")))?;
     if !["src/main.rs", "src/lib.rs"].iter().any(|path| {
         std::fs::read_to_string(source.join(path)).is_ok_and(|text| !text.trim().is_empty())
     }) {
-        return Err(invalid());
+        return Err(UpgradeError::InvalidConfig(
+            "--new-source must contain nonempty Rust source".to_string(),
+        ));
     }
-    package
-        .get("version")
-        .and_then(JsonValue::as_str)
-        .map(str::to_string)
-        .ok_or_else(invalid)
+    Ok(version)
 }
 
 #[derive(PartialEq, Eq)]

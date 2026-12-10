@@ -1522,6 +1522,11 @@ fn round5_evolve_cannot_relabel_absorbed_entry_on_different_checkout() {
 }
 
 #[test]
+fn round6_evolve_cannot_change_only_the_baseline_package_version() {
+    check_absorption_after_upgrade("baseline-version");
+}
+
+#[test]
 fn skipped_patch_is_reclassified_before_fast_upgrade_commit() {
     check_absorption_after_upgrade("fast");
 }
@@ -1584,7 +1589,7 @@ fn check_absorption_after_upgrade(mode: &str) {
         .iter()
         .any(|entry| entry.id == first.id));
 
-    if matches!(mode, "enabled" | "baseline") {
+    if matches!(mode, "enabled" | "baseline" | "baseline-version") {
         assert_eq!(
             store
                 .set_status(&first.id, EvolutionStatus::Active)
@@ -1596,6 +1601,14 @@ fn check_absorption_after_upgrade(mode: &str) {
 
     let new = tmp.path().join("new");
     let mut binary = write_synthetic_v1(&new, "0.2.0");
+    let manifest_path = new.join("Cargo.toml");
+    if mode == "baseline-version" {
+        // Cargo recognizes quoted keys; the pre-existing line scanner does not.
+        let manifest = std::fs::read_to_string(&manifest_path).unwrap();
+        let quoted = manifest.replace("version = \"0.2.0\"", "\"version\" = \"0.2.0\"");
+        assert_ne!(quoted, manifest);
+        std::fs::write(&manifest_path, quoted).unwrap();
+    }
     let new_main = new.join("src/main.rs");
     let mut upstream = std::fs::read_to_string(&new_main).unwrap();
     if absorbed {
@@ -1662,13 +1675,26 @@ fn check_absorption_after_upgrade(mode: &str) {
         .iter()
         .any(|entry| entry.id == first.id));
 
-    if mode == "baseline" {
+    if matches!(mode, "baseline" | "baseline-version") {
         let wrong = tmp.path().join("changed-checkout");
-        write_synthetic_v1(&wrong, "0.2.0");
-        assert_ne!(
-            kervex::ledger::compute_source_fingerprint(&wrong).unwrap(),
-            fingerprint
-        );
+        if mode == "baseline-version" {
+            assert_eq!(store.load_ledger().unwrap().base_kervex_version, "0.2.0");
+            copy_dir_all(&new.join("src"), &wrong.join("src"));
+            let manifest = std::fs::read_to_string(&manifest_path).unwrap();
+            let changed = manifest.replace("\"version\" = \"0.2.0\"", "\"version\" = \"0.3.0\"");
+            assert_ne!(changed, manifest);
+            std::fs::write(wrong.join("Cargo.toml"), changed).unwrap();
+            assert_eq!(
+                kervex::ledger::compute_source_fingerprint(&wrong).unwrap(),
+                fingerprint
+            );
+        } else {
+            write_synthetic_v1(&wrong, "0.2.0");
+            assert_ne!(
+                kervex::ledger::compute_source_fingerprint(&wrong).unwrap(),
+                fingerprint
+            );
+        }
         let unrelated =
             || ScriptedBackend::new(vec![main_patch(&[("\"base-b\"", "\"unrelated-b\"")])]);
         let twin_before = tree_bytes(&twin);

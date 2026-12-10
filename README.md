@@ -268,7 +268,7 @@ kervex evolutions list
 # Preview an upstream upgrade without modifying Twin Core or Ledger
 kervex upgrade --dry-run --new-source /path/to/new-kervex
 
-# Upgrade: Fast-Path binary stage if no evolutions are active, or cumulative rebase
+# Upgrade: fast-path binary stage if no evolutions are operator-selected, or cumulative rebase
 # (absorbs upstream duplicates cleanly, clean-applies non-conflicting patches, and
 #  uses AI intent-based rebase under Immutable Boundary Guard for conflicts)
 kervex upgrade --new-source /path/to/new-kervex [--new-bin /path/to/new-kervex-bin] [--no-ai]

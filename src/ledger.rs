@@ -324,11 +324,9 @@ impl LedgerStore {
     pub fn record_evolution(
         &self,
         twin_dir: &Path,
-        mut rec: NewEvolutionRecord,
+        rec: NewEvolutionRecord,
     ) -> Result<EvolutionEntry, LedgerError> {
-        if let Some(version) = self.evolve_baseline_version(&rec.base_source_fingerprint)? {
-            rec.base_kervex_version = version;
-        }
+        self.validate_evolve_baseline(&rec.base_kervex_version, &rec.base_source_fingerprint)?;
         let sup = TwinSupervisor::open(twin_dir).map_err(twin_error)?;
         let record = [&sup.status().slot_a, &sup.status().slot_b]
             .into_iter()
@@ -345,25 +343,24 @@ impl LedgerStore {
         Ok(added.into_iter().next().expect("one new evolution"))
     }
 
-    pub(crate) fn validate_evolve_baseline(&self, fingerprint: &str) -> Result<(), LedgerError> {
-        self.evolve_baseline_version(fingerprint).map(|_| ())
-    }
-
-    fn evolve_baseline_version(&self, fingerprint: &str) -> Result<Option<String>, LedgerError> {
+    pub(crate) fn validate_evolve_baseline(
+        &self,
+        version: &str,
+        fingerprint: &str,
+    ) -> Result<(), LedgerError> {
         let baseline = self.load_ledger()?;
-        if baseline.base_kervex_version.is_empty()
-            && baseline.base_source_fingerprint.is_empty()
-            && baseline.entry_ids.is_empty()
-        {
-            return Ok(None);
-        }
-        if fingerprint != baseline.base_source_fingerprint {
+        let committed = (
+            baseline.base_kervex_version.as_str(),
+            baseline.base_source_fingerprint.as_str(),
+        );
+        let unused = committed == ("", "") && baseline.entry_ids.is_empty();
+        if !unused && (version, fingerprint) != committed {
             return Err(LedgerError::Parse(
-                "evolve source differs from the committed ledger baseline; use `kervex upgrade` to change baselines"
+                "evolve package version or source fingerprint differs from the committed ledger baseline; use `kervex upgrade` to change baselines"
                     .to_string(),
             ));
         }
-        Ok(Some(baseline.base_kervex_version))
+        Ok(())
     }
 
     /// Update an entry's [`EvolutionStatus`] atomically.
@@ -698,6 +695,64 @@ fn parse_state(raw: &str) -> Result<LedgerState, LedgerError> {
         snapshots,
         selection,
     })
+}
+
+/// Read the exact Kervex manifest's package version from offline Cargo metadata.
+pub(crate) fn source_package_version(source: &Path, timeout_ms: u64) -> Result<String, String> {
+    use crate::pal::proc::{proc_run, ProcSpec};
+
+    let manifest = source
+        .canonicalize()
+        .map_err(|err| err.to_string())?
+        .join("Cargo.toml");
+    let invalid = || "expected the manifest directory of a Kervex package".to_string();
+    let manifest_arg = manifest.to_str().ok_or_else(invalid)?;
+    let spec = ProcSpec::new("cargo")
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--frozen",
+            "--manifest-path",
+            manifest_arg,
+        ])
+        .env_allowlist([
+            "PATH",
+            "HOME",
+            "USER",
+            "TMPDIR",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+        ])
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .timeout_ms(timeout_ms);
+    let result = proc_run(&spec).map_err(|err| err.to_string())?;
+    if result.timed_out || result.stdout_truncated || result.exit_code != Some(0) {
+        return Err(format!(
+            "could not resolve Cargo metadata: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        ));
+    }
+    let output = std::str::from_utf8(&result.stdout).map_err(|_| invalid())?;
+    let metadata = parse_json(output)?;
+    metadata
+        .get("packages")
+        .and_then(JsonValue::as_array)
+        .and_then(|packages| {
+            packages.iter().find(|package| {
+                package
+                    .get("manifest_path")
+                    .and_then(JsonValue::as_str)
+                    .map(Path::new)
+                    == Some(manifest.as_path())
+                    && package.get("name").and_then(JsonValue::as_str) == Some("kervex")
+            })
+        })
+        .and_then(|package| package.get("version"))
+        .and_then(JsonValue::as_str)
+        .map(str::to_string)
+        .ok_or_else(invalid)
 }
 
 /// Computes a deterministic SHA-256 fingerprint across all `.rs` files under
@@ -1055,11 +1110,18 @@ mod review_tests {
                 .unwrap();
         }
         fn record(&self, record: &CoreSlotRecord) -> EvolutionEntry {
+            self.record_with_version(record, "0.1.0").unwrap()
+        }
+        fn record_with_version(
+            &self,
+            record: &CoreSlotRecord,
+            version: &str,
+        ) -> Result<EvolutionEntry, LedgerError> {
             self.store
                 .record_evolution(
                     &self.twin,
                     NewEvolutionRecord {
-                        base_kervex_version: "0.1.0".to_string(),
+                        base_kervex_version: version.to_string(),
                         base_source_fingerprint: "base".to_string(),
                         goal: "intent".to_string(),
                         summary: "verified patch".to_string(),
@@ -1076,13 +1138,28 @@ mod review_tests {
                         rebased_history: Vec::new(),
                     },
                 )
-                .unwrap()
         }
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn round6_recorder_refuses_version_only_baseline_change() {
+        let f = Fixture::new("version-only");
+        f.store.prepare_stage(&f.twin).unwrap();
+        f.record(&f.stage());
+        f.commit();
+        let pending = f.stage();
+        let before = std::fs::read(f.store.ledger_path()).unwrap();
+        let result = f.record_with_version(&pending, "0.2.0");
+        assert!(
+            std::fs::read(f.store.ledger_path()).unwrap() == before,
+            "the recorder must not publish a version-mismatched snapshot"
+        );
+        assert!(result.unwrap_err().to_string().contains("kervex upgrade"));
     }
 
     #[test]
