@@ -8,9 +8,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -937,28 +938,21 @@ fn backend_cleanup_terminates_descendants_even_after_parent_exit() {
                 marker.display(),
                 ready.display()
             );
-            let body = if codex {
-                format!("#!/bin/sh\nwhile IFS= read -r line; do\ncase \"$line\" in\n*'\"method\":\"initialize\"'*) printf '%s\\n' '{{\"id\":1,\"result\":{{}}}}';;\n*'\"method\":\"thread/start\"'*) printf '%s\\n' '{{\"id\":2,\"result\":{{\"thread\":{{\"id\":\"t\"}}}}}}';;\n*'\"method\":\"turn/start\"'*) {launch}{};;\nesac\ndone\n", if parent_exits { "printf '%s\\n' '{\"id\":3,\"result\":{}}' '{\"method\":\"turn/completed\",\"params\":{}}'; exit 0" } else { "sleep 3; exit 0" })
+            let finish = if !parent_exits {
+                "sleep 3"
+            } else if codex {
+                "printf '%s\\n' '{\"id\":3,\"result\":{}}' '{\"method\":\"turn/completed\",\"params\":{}}'"
             } else {
-                format!(
-                    "#!/bin/sh\n{launch}{}\n",
-                    if parent_exits {
-                        "printf '%s\\n' '{\"result\":\"ok\"}'; exit 0"
-                    } else {
-                        "sleep 3"
-                    }
-                )
+                "printf '%s\\n' '{\"result\":\"ok\"}'"
+            };
+            let action = format!("{launch}{finish}\n");
+            let body = if codex {
+                codex_script_at_phase("turn/start", &action)
+            } else {
+                format!("#!/bin/sh\n{action}")
             };
             let script = tmp.write_script("mock", &body);
-            let backend: Box<dyn AgentBackend> = if codex {
-                Box::new(CodexAppServerBackend::with_config(
-                    CodexConfig::default().with_binary(script),
-                ))
-            } else {
-                Box::new(AgyBackend::with_config(
-                    AgyConfig::default().with_binary(script),
-                ))
-            };
+            let backend = mock_backend(if codex { "codex" } else { "agy" }, &script);
             let mut req = sample_request();
             req.timeout_ms = 1_500;
             let result = backend.synthesize(&req);
@@ -984,24 +978,41 @@ fn backend_cleanup_terminates_descendants_even_after_parent_exit() {
 #[test]
 fn codex_nonreading_stdin_times_out() {
     let tmp = TempDir::new("blocked-write");
-    let script = tmp.write_script("mock", r#"#!/bin/sh
-while IFS= read -r line; do
-case "$line" in
-*'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{}}';;
-*'"method":"thread/start"'*) printf '%s\n' '{"id":2,"result":{"thread":{"id":"t"}}}'; sleep 1; exit 0;;
-esac
-done
-"#);
-    let backend = CodexAppServerBackend::with_config(CodexConfig::default().with_binary(script));
-    let mut req = sample_request();
-    req.prompt = "x".repeat(4 * 1024 * 1024);
-    req.timeout_ms = 150;
-    let started = Instant::now();
-    let err = backend.synthesize(&req).unwrap_err();
-    assert!(matches!(err, AgentError::Timeout { .. }), "{err:?}");
+    let script = tmp.write_script(
+        "mock",
+        &codex_script_at_phase(
+            "thread/start",
+            r#"
+# Observe a prefix of the actual turn frame, then stop consuming the pipe.
+dd bs=1 count=64 of=/dev/null 2>/dev/null
+printf '%s\n' "$$" > write-phase
+sleep 8
+printf voluntary > voluntary-exit
+exit 0
+"#,
+        ),
+    );
+    let mut host = HostFixture::spawn(&tmp, "blocked-write", "codex", &script, 1);
+    let group = host.groups[0].clone();
     assert!(
-        started.elapsed().as_millis() < 700,
-        "write escaped deadline"
+        wait_until(Duration::from_secs(5), || group
+            .join("write-phase")
+            .exists()),
+        "turn frame never reached the nonreading pipe"
+    );
+    let status = host
+        .wait(Duration::from_secs(3))
+        .expect("blocked-write watchdog: host did not return by the I/O deadline");
+    assert!(
+        status.success(),
+        "{}",
+        fs::read_to_string(tmp.path().join("host.log")).unwrap()
+    );
+    let result = fs::read_to_string(group.join("result")).unwrap();
+    assert!(result.contains("Timeout"), "{result}");
+    assert!(
+        !group.join("voluntary-exit").exists(),
+        "mock must not end the write by voluntarily exiting"
     );
 }
 
@@ -1073,5 +1084,263 @@ fn codex_stdio_limits_unterminated_frames_and_joins_bounded_reader() {
         let err = backend.synthesize(&req).unwrap_err();
         assert!(matches!(err, AgentError::Protocol { .. } | AgentError::Io { .. }), "{err:?}");
         assert!(started.elapsed().as_millis() < 2_500);
+    }
+}
+
+fn mock_backend(kind: &str, script: &Path) -> Box<dyn AgentBackend> {
+    match kind {
+        "claude" => Box::new(ClaudeCodeBackend::with_config(
+            ClaudeConfig::default().with_binary(script),
+        )),
+        "agy" => Box::new(AgyBackend::with_config(
+            AgyConfig::default().with_binary(script),
+        )),
+        "codex" => Box::new(CodexAppServerBackend::with_config(
+            CodexConfig::default().with_binary(script),
+        )),
+        _ => panic!("unknown fixture backend"),
+    }
+}
+
+fn codex_script_at_phase(phase: &str, body: &str) -> String {
+    let on_start = if phase == "thread/start" { body } else { "" };
+    let on_turn = if phase == "turn/start" { body } else { "" };
+    format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+case "$line" in
+*'"method":"initialize"'*) printf '%s\n' '{{"id":1,"result":{{}}}}';;
+*'"method":"thread/start"'*) printf '%s\n' '{{"id":2,"result":{{"thread":{{"id":"t"}}}}}}'
+{on_start}
+;;
+*'"method":"turn/start"'*) {on_turn}
+exit 0;;
+esac
+done
+"#
+    )
+}
+
+fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while !condition() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+fn send_signal(pid: i32, signal: i32) {
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    unsafe {
+        kill(pid, signal);
+    }
+}
+
+/// A real host process, with an independent watchdog and cleanup even when a
+/// deliberately regressed host leaves its backend groups alive.
+struct HostFixture {
+    child: Child,
+    groups: Vec<PathBuf>,
+}
+
+impl HostFixture {
+    fn spawn(tmp: &TempDir, mode: &str, kind: &str, script: &Path, count: usize) -> Self {
+        let groups: Vec<_> = (0..count)
+            .map(|i| tmp.path().join(format!("group-{i}")))
+            .collect();
+        for group in &groups {
+            fs::create_dir(group).unwrap();
+        }
+        let log = fs::File::create(tmp.path().join("host.log")).unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "backend_host_fixture", "--nocapture"])
+            .env("KERVEX_TEST_HOST_MODE", mode)
+            .env("KERVEX_TEST_HOST_KIND", kind)
+            .env("KERVEX_TEST_HOST_SCRIPT", script)
+            .env("KERVEX_TEST_HOST_ROOT", tmp.path())
+            .env("KERVEX_TEST_HOST_COUNT", count.to_string())
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        Self { child, groups }
+    }
+
+    fn wait(&mut self, timeout: Duration) -> Option<ExitStatus> {
+        let mut status = None;
+        wait_until(timeout, || {
+            status = self.child.try_wait().unwrap();
+            status.is_some()
+        });
+        status
+    }
+}
+
+impl Drop for HostFixture {
+    fn drop(&mut self) {
+        let cleanup_groups = self.child.try_wait().unwrap().is_none() || std::thread::panicking();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if !cleanup_groups {
+            return;
+        }
+        for group in &self.groups {
+            for name in ["ready", "write-phase"] {
+                if let Ok(pid) = fs::read_to_string(group.join(name)) {
+                    if let Ok(pid) = pid.trim().parse::<i32>() {
+                        if pid > 0 {
+                            send_signal(-pid, 9);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn backend_host_fixture() {
+    let Ok(mode) = std::env::var("KERVEX_TEST_HOST_MODE") else {
+        return;
+    };
+    let root = PathBuf::from(std::env::var_os("KERVEX_TEST_HOST_ROOT").unwrap());
+    let script = PathBuf::from(std::env::var_os("KERVEX_TEST_HOST_SCRIPT").unwrap());
+    let kind = std::env::var("KERVEX_TEST_HOST_KIND").unwrap();
+    let count: usize = std::env::var("KERVEX_TEST_HOST_COUNT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    std::thread::scope(|scope| {
+        for i in 0..count {
+            let (root, script, kind, mode) = (&root, &script, &kind, &mode);
+            scope.spawn(move || {
+                let mut req = sample_request();
+                req.working_dir = Some(root.join(format!("group-{i}")));
+                req.timeout_ms = if mode == "blocked-write" {
+                    2_000
+                } else {
+                    10_000
+                };
+                if mode == "blocked-write" {
+                    req.prompt = "x".repeat(8 * 1024 * 1024);
+                }
+                let backend = mock_backend(kind, script);
+                let result = backend.synthesize(&req);
+                if mode == "blocked-write" {
+                    fs::write(
+                        req.working_dir.as_ref().unwrap().join("result"),
+                        format!("{result:?}"),
+                    )
+                    .unwrap();
+                    return;
+                }
+                panic!("interrupt fixture unexpectedly returned: mode={mode}, result={result:?}");
+            });
+        }
+    });
+}
+
+#[test]
+fn host_termination_kills_every_backend_group_before_exit() {
+    use std::os::unix::process::ExitStatusExt;
+    for kind in ["claude", "agy", "codex"] {
+        for signal in [2, 15, 1] {
+            let tmp = TempDir::new("host-signal");
+            let body = r#"(
+i=0
+while [ ! -f release ] && [ "$i" -lt 200 ]; do sleep 0.02; i=$((i+1)); done
+if [ -f release ]; then sleep 0.2; printf mutation > sentinel; fi
+) &
+printf '%s\n' "$$" > ready
+sleep 10
+"#;
+            let source = if kind == "codex" {
+                codex_script_at_phase("turn/start", body)
+            } else {
+                format!("#!/bin/sh\n{body}")
+            };
+            let script = tmp.write_script("mock", &source);
+            let mut host = HostFixture::spawn(&tmp, "interrupt", kind, &script, 2);
+            assert!(
+                wait_until(Duration::from_secs(5), || host
+                    .groups
+                    .iter()
+                    .all(|dir| dir.join("ready").exists())),
+                "both backend groups must be running"
+            );
+            assert!(host.groups.iter().all(|dir| !dir.join("sentinel").exists()));
+            send_signal(host.child.id() as i32, signal);
+            let status = host
+                .wait(Duration::from_secs(2))
+                .expect("host termination watchdog");
+            assert_eq!(
+                status.signal(),
+                Some(signal),
+                "preserve default signal termination"
+            );
+            for dir in &host.groups {
+                fs::write(dir.join("release"), "go").unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(600));
+            assert!(
+                host.groups.iter().all(|dir| !dir.join("sentinel").exists()),
+                "orphaned backend mutated after host signal: {kind}, signal={signal}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cli_process_cwd_is_the_supplied_scratch_on_fresh_and_resumed_turns() {
+    let tmp = TempDir::new("cli-cwd");
+    let scratch = tmp.path().join("authorized-scratch");
+    fs::create_dir(&scratch).unwrap();
+    let observed = tmp.path().join("observed-cwd");
+    let script = tmp.write_script(
+        "mock",
+        &format!(
+            "#!/bin/sh\ncat > /dev/null\npwd > '{}'\nprintf '%s\\n' '{{\"result\":\"ok\"}}'\n",
+            observed.display()
+        ),
+    );
+    for kind in ["claude", "agy"] {
+        for session in [None, Some("resumed".into())] {
+            let mut req = sample_request();
+            req.working_dir = Some(scratch.clone());
+            req.session_id = session;
+            mock_backend(kind, &script).synthesize(&req).unwrap();
+            let actual = fs::read_to_string(&observed).unwrap();
+            assert_eq!(
+                Path::new(actual.trim()),
+                fs::canonicalize(&scratch).unwrap(),
+                "backend={kind}, session={:?}",
+                req.session_id
+            );
+        }
+    }
+}
+
+#[test]
+fn spawned_backends_do_not_inherit_the_spawn_signal_block() {
+    let tmp = TempDir::new("child-signal-mask");
+    for kind in ["claude", "agy", "codex"] {
+        let body = if kind == "codex" {
+            codex_script_at_phase("turn/start", "kill -TERM $$\nprintf '%s\\n' '{\"id\":3,\"result\":{}}' '{\"method\":\"turn/completed\",\"params\":{}}'")
+        } else {
+            "#!/bin/sh\nkill -TERM $$\nprintf '%s\\n' '{\"result\":\"SIGTERM was incorrectly blocked\"}'\n".into()
+        };
+        let script = tmp.write_script("mock", &body);
+        assert!(
+            mock_backend(kind, &script)
+                .synthesize(&sample_request())
+                .is_err(),
+            "{kind} must receive its own SIGTERM normally"
+        );
     }
 }

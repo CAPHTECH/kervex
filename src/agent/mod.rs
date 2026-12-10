@@ -464,23 +464,185 @@ pub(crate) mod proc_util {
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
     use std::sync::mpsc::{self, SyncSender};
+    use std::sync::OnceLock;
     use std::thread;
     use std::time::{Duration, Instant};
 
     /// Maximum bytes captured from stdout or stderr per CLI invocation (8 MiB).
     pub(crate) const MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 
+    const TERMINATION_SIGNALS: [i32; 3] = [2, 15, 1]; // SIGINT, SIGTERM, SIGHUP
+    const SIGKILL: i32 = 9;
+    static LIVE_GROUPS: [AtomicI32; 64] = [const { AtomicI32::new(0) }; 64];
+    static SPAWNING: AtomicUsize = AtomicUsize::new(0);
+    static TERMINATING: AtomicI32 = AtomicI32::new(0);
+    static SIGNAL_HANDLERS: OnceLock<Result<(), String>> = OnceLock::new();
+
+    // Opaque, aligned storage sufficient for sigset_t on both supported PALs
+    // (Darwin u32, Linux x86_64 128 bytes). Only libc interprets its contents.
+    #[derive(Clone, Copy)]
+    #[repr(C)]
+    struct SignalSet([u64; 16]);
+
+    #[cfg(target_os = "macos")]
+    const SIG_BLOCK: i32 = 1;
+    #[cfg(target_os = "linux")]
+    const SIG_BLOCK: i32 = 0;
+    #[cfg(target_os = "macos")]
+    const SIG_SETMASK: i32 = 3;
+    #[cfg(target_os = "linux")]
+    const SIG_SETMASK: i32 = 2;
+
+    unsafe extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+        fn kill(pid: i32, signal: i32) -> i32;
+        fn getpid() -> i32;
+        fn sigemptyset(set: *mut SignalSet) -> i32;
+        fn sigaddset(set: *mut SignalSet, signal: i32) -> i32;
+        fn pthread_sigmask(how: i32, set: *const SignalSet, old: *mut SignalSet) -> i32;
+        fn sigprocmask(how: i32, set: *const SignalSet, old: *mut SignalSet) -> i32;
+    }
+
+    fn kill_live_backend_groups() {
+        for group in &LIVE_GROUPS {
+            let pgid = group.load(Ordering::SeqCst);
+            if pgid > 0 {
+                unsafe {
+                    kill(-pgid, SIGKILL);
+                }
+            }
+        }
+    }
+
+    fn reraise_host_signal(signum: i32) {
+        unsafe {
+            signal(signum, 0); // SIG_DFL
+            kill(getpid(), signum);
+        }
+    }
+
+    extern "C" fn terminate_backend_groups(signum: i32) {
+        if TERMINATING
+            .compare_exchange(0, signum, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        // No allocation, locks, waiting, Rust teardown, or non-signal-safe I/O.
+        // Both supported targets have native lock-free i32/usize atomics.
+        kill_live_backend_groups();
+        if SPAWNING.load(Ordering::SeqCst) == 0 {
+            reraise_host_signal(signum);
+        }
+        // Otherwise the last publisher completes cleanup and re-raises. It
+        // blocks these signals itself, so it cannot be interrupted halfway
+        // through publishing. New spawns are refused after TERMINATING is set.
+    }
+
+    struct SpawnSignals {
+        original: SignalSet,
+    }
+
+    impl SpawnSignals {
+        fn enter(backend: &str) -> Result<Self, AgentError> {
+            let io_error = |detail| AgentError::Io {
+                backend: backend.into(),
+                detail,
+            };
+            SIGNAL_HANDLERS
+                .get_or_init(|| {
+                    for signum in TERMINATION_SIGNALS {
+                        if unsafe { signal(signum, terminate_backend_groups as *const () as usize) }
+                            == usize::MAX
+                        {
+                            return Err(io::Error::last_os_error().to_string());
+                        }
+                    }
+                    Ok(())
+                })
+                .as_ref()
+                .map_err(|err| io_error(err.clone()))?;
+            let mut blocked = SignalSet([0; 16]);
+            let mut original = SignalSet([0; 16]);
+            unsafe {
+                if sigemptyset(&mut blocked) != 0 {
+                    return Err(io_error(io::Error::last_os_error().to_string()));
+                }
+                for signum in TERMINATION_SIGNALS {
+                    if sigaddset(&mut blocked, signum) != 0 {
+                        return Err(io_error(io::Error::last_os_error().to_string()));
+                    }
+                }
+                let error = pthread_sigmask(SIG_BLOCK, &blocked, &mut original);
+                if error != 0 {
+                    return Err(io_error(io::Error::from_raw_os_error(error).to_string()));
+                }
+            }
+            SPAWNING.fetch_add(1, Ordering::SeqCst);
+            let guard = Self { original };
+            if TERMINATING.load(Ordering::SeqCst) != 0 {
+                return Err(io_error("host is terminating".into()));
+            }
+            Ok(guard)
+        }
+    }
+
+    impl Drop for SpawnSignals {
+        fn drop(&mut self) {
+            if SPAWNING.fetch_sub(1, Ordering::SeqCst) == 1 {
+                let signum = TERMINATING.load(Ordering::SeqCst);
+                if signum != 0 {
+                    kill_live_backend_groups();
+                    reraise_host_signal(signum);
+                }
+            }
+            unsafe {
+                pthread_sigmask(SIG_SETMASK, &self.original, std::ptr::null_mut());
+            }
+        }
+    }
+
     /// Owns the entire backend process group, even if its leader exits first.
     pub(crate) struct ProcessGroup {
         pub child: Child,
-        stopped: bool,
+        registry_slot: Option<usize>,
     }
 
     impl ProcessGroup {
         pub(crate) fn spawn(cmd: &mut Command, backend: &str) -> Result<Self, AgentError> {
+            let signals = SpawnSignals::enter(backend)?;
+            let slot = LIVE_GROUPS
+                .iter()
+                .position(|entry| {
+                    entry
+                        .compare_exchange(0, -1, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                })
+                .ok_or_else(|| AgentError::SpawnFailed {
+                    backend: backend.into(),
+                    detail: "live backend group registry is full".into(),
+                })?;
             cmd.process_group(0);
+            let original = signals.original;
+            unsafe {
+                cmd.pre_exec(move || {
+                    // Do not run the parent's registry handler in the forked
+                    // child (its copied SPAWNING count cannot be completed).
+                    for signum in TERMINATION_SIGNALS {
+                        if signal(signum, 0) == usize::MAX {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    if sigprocmask(SIG_SETMASK, &original, std::ptr::null_mut()) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
             let child = cmd.spawn().map_err(|err| {
+                LIVE_GROUPS[slot].store(0, Ordering::SeqCst);
                 if err.kind() == io::ErrorKind::NotFound {
                     AgentError::BinaryNotFound {
                         backend: backend.into(),
@@ -493,24 +655,23 @@ pub(crate) mod proc_util {
                     }
                 }
             })?;
+            LIVE_GROUPS[slot].store(child.id() as i32, Ordering::SeqCst);
+            drop(signals);
             Ok(Self {
                 child,
-                stopped: false,
+                registry_slot: Some(slot),
             })
         }
 
         pub(crate) fn stop(&mut self) {
-            if !self.stopped {
-                self.stopped = true;
-                unsafe extern "C" {
-                    fn kill(pid: i32, signal: i32) -> i32;
-                }
+            if let Some(slot) = self.registry_slot.take() {
                 // SIGKILL, on both supported Unix PALs. The negative pid targets
                 // ordinary tool descendants as well as the group leader.
                 unsafe {
-                    kill(-(self.child.id() as i32), 9);
+                    kill(-(self.child.id() as i32), SIGKILL);
                 }
                 let _ = self.child.wait();
+                LIVE_GROUPS[slot].store(0, Ordering::SeqCst);
             }
         }
     }
@@ -803,6 +964,120 @@ pub(crate) mod proc_util {
 
     pub(crate) fn decode_artifact_hex(input: &str) -> Option<Vec<u8>> {
         decode_hex(input).filter(|bytes| !bytes.is_empty())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::os::unix::process::ExitStatusExt;
+
+        #[test]
+        fn spawn_signal_fixture() {
+            let Some(root) = env::var_os("KERVEX_TEST_SPAWN_SIGNAL_ROOT") else {
+                return;
+            };
+            let root = PathBuf::from(root);
+            let listener = UnixListener::bind(root.join("socket")).unwrap();
+            let (mut release, _) = listener.accept().unwrap();
+            let mut ready = std::fs::File::create(root.join("child-pid")).unwrap();
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "sleep 0.2; printf mutation > sentinel"])
+                .current_dir(&root)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            unsafe {
+                cmd.pre_exec(move || {
+                    ready.write_all(&getpid().to_ne_bytes())?;
+                    let mut byte = [0];
+                    // EOF also releases the child, so killing the host before
+                    // publication cannot falsely pass by cancelling this read.
+                    let _ = release.read(&mut byte)?;
+                    Ok(())
+                });
+            }
+            let _process = ProcessGroup::spawn(&mut cmd, "spawn-signal-fixture").unwrap();
+            panic!("host must terminate after publishing the in-flight group");
+        }
+
+        #[test]
+        fn termination_during_spawn_waits_for_published_group_cleanup() {
+            struct Fixture {
+                host: Child,
+                root: PathBuf,
+            }
+            impl Drop for Fixture {
+                fn drop(&mut self) {
+                    let _ = self.host.kill();
+                    let _ = self.host.wait();
+                    if std::thread::panicking() {
+                        if let Ok(bytes) = std::fs::read(self.root.join("child-pid")) {
+                            if let Ok(bytes) = <[u8; 4]>::try_from(bytes.as_slice()) {
+                                let pid = i32::from_ne_bytes(bytes);
+                                if pid > 0 {
+                                    unsafe {
+                                        kill(-pid, SIGKILL);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = std::fs::remove_dir_all(&self.root);
+                }
+            }
+            fn wait_for(mut condition: impl FnMut() -> bool) -> bool {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !condition() {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                true
+            }
+            let root = env::temp_dir().join(format!("kervex-spawn-signal-{}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            let host = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "agent::proc_util::tests::spawn_signal_fixture",
+                    "--nocapture",
+                ])
+                .env("KERVEX_TEST_SPAWN_SIGNAL_ROOT", &root)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut fixture = Fixture { host, root };
+            assert!(wait_for(|| fixture.root.join("socket").exists()));
+            let mut release = UnixStream::connect(fixture.root.join("socket")).unwrap();
+            assert!(wait_for(|| std::fs::metadata(
+                fixture.root.join("child-pid")
+            )
+            .is_ok_and(|meta| meta.len() == 4)));
+            unsafe {
+                kill(fixture.host.id() as i32, 15);
+            }
+            thread::sleep(Duration::from_millis(100));
+            assert!(
+                fixture.host.try_wait().unwrap().is_none(),
+                "must not die before in-flight group publication"
+            );
+            release.write_all(&[1]).unwrap();
+            let mut status = None;
+            assert!(wait_for(|| {
+                status = fixture.host.try_wait().unwrap();
+                status.is_some()
+            }));
+            assert_eq!(status.unwrap().signal(), Some(15));
+            thread::sleep(Duration::from_millis(500));
+            assert!(
+                !fixture.root.join("sentinel").exists(),
+                "in-flight backend escaped termination cleanup"
+            );
+        }
     }
 }
 
