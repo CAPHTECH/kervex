@@ -136,7 +136,7 @@ impl AgyBackend {
 
     /// Creates an AGY backend with explicit [`AgyConfig`].
     pub fn with_config(config: AgyConfig) -> Self {
-        let binary = proc_util::PinnedBinary::new(&config.binary);
+        let binary = proc_util::PinnedBinary::new(&config.binary, &config.env);
         Self { config, binary }
     }
 

@@ -7,7 +7,6 @@ use crate::journal::hex_encode;
 use crate::pal::{self, PalError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 
 /// Input formatted for `generate.vars.<name>.values`.
@@ -132,12 +131,7 @@ pub fn append_suite_regression_raw(
     let canonical = std::fs::canonicalize(suite)?;
     let mut lock_path = canonical.as_os_str().to_owned();
     lock_path.push(".lock");
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path)?;
-    lock.lock()?;
+    let _lock = crate::journal::FileLock::acquire(Path::new(&lock_path), true)?;
 
     let mut text = crate::gate::read_regular_text(&canonical)?;
     let layout = Layout::scan(&text).map_err(|err| malformed(suite, err))?;

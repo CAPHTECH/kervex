@@ -16,6 +16,7 @@ pub const DEFAULT_ATTESTATION_NAMESPACE: &str = "mukoz-attestation";
 /// Operator attestation verification inputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttestationRequirement {
+    ssh_keygen: Option<PathBuf>,
     /// Detached signature produced by `ssh-keygen -Y sign -n mukoz-attestation`.
     pub signature_path: PathBuf,
     /// OpenSSH `allowed_signers` file mapping signer identities to trusted public keys.
@@ -36,12 +37,22 @@ impl AttestationRequirement {
         signed_check_json_path: impl Into<PathBuf>,
     ) -> Self {
         Self {
+            ssh_keygen: None,
             signature_path: signature_path.into(),
             allowed_signers_path: allowed_signers_path.into(),
             signer_identity: signer_identity.into(),
             signed_check_json_path: signed_check_json_path.into(),
             namespace: DEFAULT_ATTESTATION_NAMESPACE.to_string(),
         }
+    }
+
+    /// Select the executable at admission; later verification launches this path.
+    pub fn admit_tool(&mut self) -> Result<(), GateError> {
+        if self.ssh_keygen.is_none() {
+            self.ssh_keygen = Some(crate::paths::require_tool("ssh-keygen")
+                .map_err(GateError::AttestationFailed)?);
+        }
+        Ok(())
     }
 
     pub fn namespace(mut self, ns: impl Into<String>) -> Self {
@@ -121,7 +132,9 @@ pub fn verify_attestation(
         ))
     })?;
 
-    let spec = ProcSpec::new("ssh-keygen")
+    let mut admitted = req.clone();
+    admitted.admit_tool()?;
+    let spec = ProcSpec::new(admitted.ssh_keygen.expect("attestation tool was admitted"))
         .args([
             "-Y",
             "verify",

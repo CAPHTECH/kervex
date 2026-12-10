@@ -2003,6 +2003,19 @@ fn explicit_import_rejections_leave_ready_and_destination_untouched() {
     let missing_mukoz = tmp.path().join("missing-mukoz");
     let missing_manifest = tmp.path().join("missing-manifest");
     std::fs::create_dir(&missing_manifest).unwrap();
+    let missing_suite = tmp.path().join("missing-suite");
+    let wrong_suite = tmp.path().join("wrong-suite");
+    let missing_artifact = tmp.path().join("missing-artifact");
+    let wrong_artifact = tmp.path().join("wrong-artifact");
+    for (path, leaf, wrong_type) in [
+        (&missing_suite, "suite.toml", false), (&wrong_suite, "suite.toml", true),
+        (&missing_artifact, "artifact.bin", false), (&wrong_artifact, "artifact.bin", true),
+    ] {
+        std::fs::create_dir(path).unwrap();
+        copy_dir_all(&bundle, path);
+        std::fs::remove_file(path.join(leaf)).unwrap();
+        if wrong_type { std::fs::create_dir(path.join(leaf)).unwrap(); }
+    }
     for file in [&bad_bundle, &bad_store] { std::fs::write(file, "sentinel").unwrap(); }
     for (input, name, extra, expected, exit_code) in [
         (&bundle, "protected", &["--overwrite"][..], "is inside Twin state directory", 1),
@@ -2010,6 +2023,10 @@ fn explicit_import_rejections_leave_ready_and_destination_untouched() {
         (&bundle, "new", &["--verify", "--mukoz", missing_mukoz.to_str().unwrap()], "configured mukoz binary not found or not executable", 2),
         (&bad_bundle, "new", &[], "not-a-bundle-directory must be a directory", 1),
         (&missing_manifest, "new", &[], "bundle_manifest.json must be a regular file", 1),
+        (&missing_suite, "new", &[], "suite.toml must be a regular file", 1),
+        (&wrong_suite, "new", &[], "suite.toml must be a regular file", 1),
+        (&missing_artifact, "new", &[], "artifact.bin must be a regular file", 1),
+        (&wrong_artifact, "new", &[], "artifact.bin must be a regular file", 1),
         (&bundle, "new", &["--verify", "--mukoz", "/usr/bin/false", "--store", bad_store.to_str().unwrap()], "not-a-store-directory must be a directory", 1),
     ] {
         let args: Vec<_> = ["import-bundle", "--bundle", input.to_str().unwrap(), "--home", home.to_str().unwrap(),

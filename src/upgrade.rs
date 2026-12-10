@@ -307,7 +307,8 @@ impl CoreUpgrader {
                 "--new-source <dir> is required for every upgrade mode".to_string(),
             )
         })?;
-        let new_version = target_package_version(new_source, cfg.cargo_timeout_ms)?;
+        let cargo = crate::paths::require_tool("cargo").map_err(UpgradeError::InvalidConfig)?;
+        let new_version = target_package_version(&cargo, new_source, cfg.cargo_timeout_ms)?;
         let new_fp = compute_source_fingerprint(new_source)?;
         let seed = upgrade_seed(cfg);
         let store = LedgerStore::open_or_create(&cfg.ledger_dir)?;
@@ -556,6 +557,7 @@ impl CoreUpgrader {
 
         // Verify stacked upstream + rebased source via cargo test, clippy, and build.
         let (built_bin, repair) = verify_and_build_with_optional_repair(
+            &cargo,
             backend,
             &scratch_dir,
             &active_entries,
@@ -667,8 +669,8 @@ fn upgrade_seed(cfg: &UpgradeConfig) -> PathBuf {
     })
 }
 
-fn target_package_version(source: &Path, timeout_ms: u64) -> Result<String, UpgradeError> {
-    let version = source_package_version(source, timeout_ms)
+fn target_package_version(cargo: &Path, source: &Path, timeout_ms: u64) -> Result<String, UpgradeError> {
+    let version = source_package_version(cargo, source, timeout_ms)
         .map_err(|err| UpgradeError::InvalidConfig(format!("--new-source: {err}")))?;
     if !["src/main.rs", "src/lib.rs"].iter().any(|path| {
         crate::gate::read_regular_text(&source.join(path)).is_ok_and(|text| !text.trim().is_empty())
@@ -796,13 +798,14 @@ fn rebase_entry_with_ai(
 }
 
 fn verify_and_build_with_optional_repair(
+    cargo: &Path,
     backend: Option<&dyn AgentBackend>,
     scratch_dir: &Path,
     active_entries: &[EvolutionEntry],
     new_version: &str,
     cfg: &UpgradeConfig,
 ) -> Result<(PathBuf, Option<CorePatch>), UpgradeError> {
-    match verify_and_build_once(scratch_dir, cfg) {
+    match verify_and_build_once(cargo, scratch_dir, cfg) {
         Ok(bin) => Ok((bin, None)),
         Err(first_err) => {
             if !cfg.allow_ai_rebase {
@@ -859,7 +862,7 @@ fn verify_and_build_with_optional_repair(
                     continue;
                 }
 
-                match verify_and_build_once(scratch_dir, cfg) {
+                match verify_and_build_once(cargo, scratch_dir, cfg) {
                     Ok(bin) => {
                         return Ok((bin, Some(patch)));
                     }
@@ -875,9 +878,10 @@ fn verify_and_build_with_optional_repair(
     }
 }
 
-fn verify_and_build_once(scratch_dir: &Path, cfg: &UpgradeConfig) -> Result<PathBuf, String> {
+fn verify_and_build_once(cargo: &Path, scratch_dir: &Path, cfg: &UpgradeConfig) -> Result<PathBuf, String> {
     if cfg.run_tests {
         run_cargo(
+            cargo,
             scratch_dir,
             &["test", "--offline", "--all-targets"],
             cfg.cargo_timeout_ms,
@@ -886,6 +890,7 @@ fn verify_and_build_once(scratch_dir: &Path, cfg: &UpgradeConfig) -> Result<Path
     }
     if !cfg.skip_clippy {
         run_cargo(
+            cargo,
             scratch_dir,
             &[
                 "clippy",
@@ -905,6 +910,7 @@ fn verify_and_build_once(scratch_dir: &Path, cfg: &UpgradeConfig) -> Result<Path
         &["build", "--offline", "--bin", "kervex"]
     };
     run_cargo(
+        cargo,
         scratch_dir,
         build_args,
         cfg.cargo_timeout_ms,

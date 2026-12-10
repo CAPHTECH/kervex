@@ -338,21 +338,19 @@ fn set_nonblocking(fd: i32) -> Result<(), PalError> {
 }
 
 fn build_command(spec: &ProcSpec, pipe_stdin: bool) -> Result<Command, PalError> {
-    let program = crate::paths::resolve_executable(Path::new(&spec.program)).ok_or_else(|| {
+    use std::ffi::{OsStr, OsString};
+    let env: std::collections::BTreeMap<OsString, OsString> = spec.env_allowlist.iter()
+        .filter_map(|key| std::env::var_os(key).map(|value| (key.into(), value)))
+        .chain(spec.env_extra.iter().map(|(key, value)| (key.into(), value.into())))
+        .collect();
+    let program = crate::paths::resolve_executable_with_path(
+        Path::new(&spec.program), env.get(OsStr::new("PATH")).map(OsString::as_os_str),
+    ).ok_or_else(|| {
         PalError::Io(format!("executable not found or not executable: {:?}", spec.program))
     })?;
     let mut cmd = Command::new(program);
     cmd.args(&spec.args);
-    cmd.env_clear();
-
-    for key in &spec.env_allowlist {
-        if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
-        }
-    }
-    for (k, v) in &spec.env_extra {
-        cmd.env(k, v);
-    }
+    cmd.env_clear().envs(env);
 
     if let Some(dir) = &spec.working_dir {
         cmd.current_dir(dir);

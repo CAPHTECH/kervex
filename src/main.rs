@@ -224,20 +224,22 @@ fn attestation_files(req: &AttestationRequirement) -> [&Path; 3] {
     [&req.signature_path, &req.allowed_signers_path, &req.signed_check_json_path]
 }
 
-fn admit_attestation_tool(required: bool) -> bool {
-    if required && kervex::paths::executable_on_path(std::ffi::OsStr::new("ssh-keygen")).is_none() {
-        eprintln!("Error: attestation requires an executable ssh-keygen on PATH");
-        return false;
+fn admit_attestation_tool(req: Option<&mut AttestationRequirement>) -> bool {
+    if let Some(req) = req {
+        if let Err(err) = req.admit_tool() {
+            eprintln!("Error: {err}");
+            return false;
+        }
     }
     true
 }
 
-fn admit_gate_paths(req: &GateRequest) -> bool {
+fn admit_gate_paths(req: &mut GateRequest) -> bool {
     let files: Vec<_> = std::iter::once(req.suite.as_path())
         .chain(req.artifact.as_deref()).chain(req.policy.as_deref())
         .chain(req.attestation.iter().flat_map(attestation_files))
         .collect();
-    admit_paths(&files, &[], &[&req.store]) && admit_attestation_tool(req.attestation.is_some())
+    admit_paths(&files, &[], &[&req.store]) && admit_attestation_tool(req.attestation.as_mut())
 }
 
 fn next_arg<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str, String> {
@@ -534,7 +536,7 @@ fn cmd_gate_check(args: &[String]) -> ExitCode {
         req = req.attestation(att);
     }
 
-    if !admit_gate_paths(&req) { return ExitCode::from(2); }
+    if !admit_gate_paths(&mut req) { return ExitCode::from(2); }
     let Ok(gate) = admit_cli_gate(mukoz_bin.as_deref()) else { return ExitCode::from(2); };
     signal_twin_ready_if_supervised();
     if fail_fast {
@@ -729,7 +731,7 @@ fn run_promote(
     if let Some(att) = attestation {
         req = req.attestation(att);
     }
-    if !admit_gate_paths(&req) || !admit_paths(&[], &[], &[state_dir]) { return ExitCode::from(2); }
+    if !admit_gate_paths(&mut req) || !admit_paths(&[], &[], &[state_dir]) { return ExitCode::from(2); }
     let Ok(gate) = admit_cli_gate(mukoz_bin) else { return ExitCode::from(2); };
     let core = match TrustedCore::new(state_dir) {
         Ok(c) => c,
@@ -1887,7 +1889,7 @@ fn cmd_audit(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let attestation = if let Some(att_req) = attestation {
+    let mut attestation = if let Some(att_req) = attestation {
         let Some(exp_digest) = expected_digest.as_deref() else {
             eprintln!("Error: --expected-digest <hex> is required with --attest-sig");
             return ExitCode::from(2);
@@ -1953,7 +1955,7 @@ fn cmd_audit(args: &[String]) -> ExitCode {
         .chain(attestation.iter().flat_map(|(req, _)| attestation_files(req)))
         .collect();
     let dirs: Vec<_> = std::iter::once(journal_dir.as_path()).chain(twin_state.as_deref()).collect();
-    if !admit_paths(&files, &dirs, &[]) || !admit_attestation_tool(attestation.is_some()) {
+    if !admit_paths(&files, &dirs, &[]) || !admit_attestation_tool(attestation.as_mut().map(|(req, _)| req)) {
         return ExitCode::from(2);
     }
     if !admit_inspection(&journal_dir, twin_state.as_deref()) { return ExitCode::from(2); }

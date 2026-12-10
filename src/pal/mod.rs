@@ -711,7 +711,8 @@ pub mod trap {
 /// bounded stdout/stderr capture, and deadline enforcement.
 #[derive(Debug, Clone)]
 pub struct ProcSpec {
-    /// Native OS string so an executable path need not be valid UTF-8.
+    /// Native OS string. A bare name requires PATH in the final child environment;
+    /// a slash-bearing selection is resolved in the caller's working directory.
     pub program: std::ffi::OsString,
     pub args: Vec<String>,
     pub working_dir: Option<std::path::PathBuf>,

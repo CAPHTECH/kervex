@@ -255,17 +255,29 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
 }
 
 pub fn executable_on_path(name: &std::ffi::OsStr) -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
-    env::split_paths(&path).find_map(|dir| executable_path(&dir.join(name)))
+    lookup_on_path(name, env::var_os("PATH").as_deref())
+}
+
+pub(crate) fn require_tool(name: &str) -> Result<PathBuf, String> {
+    executable_on_path(std::ffi::OsStr::new(name))
+        .ok_or_else(|| format!("requires an executable {name} on PATH"))
+}
+
+fn lookup_on_path(name: &std::ffi::OsStr, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    env::split_paths(path?).find_map(|dir| executable_path(&dir.join(name)))
 }
 
 /// Resolve a bare name on PATH, or a slash-bearing selection in the caller's
 /// directory. Return the accepted absolute spelling, not the symlink referent.
 pub(crate) fn resolve_executable(binary: &Path) -> Option<PathBuf> {
+    resolve_executable_with_path(binary, env::var_os("PATH").as_deref())
+}
+
+pub(crate) fn resolve_executable_with_path(binary: &Path, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     if binary.as_os_str().as_encoded_bytes().contains(&b'/') {
         executable_path(binary)
     } else {
-        executable_on_path(binary.as_os_str())
+        lookup_on_path(binary.as_os_str(), path)
     }
 }
 

@@ -651,6 +651,12 @@ pub(crate) fn import_slot_bundle_checked(
         validate_import_target(seed, req, &req.slots_dir.join(name))?;
     }
     validate_bundle_inputs(&req.bundle_dir)?;
+    for member in ["suite.toml", "artifact.bin"] {
+        let path = req.bundle_dir.join(member);
+        crate::gate::open_regular_file(&path).map_err(|err| {
+            AuditError::BundleInvalid(format!("{} must be a regular file: {err}", path.display()))
+        })?;
+    }
     crate::paths::validate_operation_paths(&[], &[], &[&req.slots_dir])
         .map_err(AuditError::BundleInvalid)?;
     if let Some(verify) = &req.verify_gate {

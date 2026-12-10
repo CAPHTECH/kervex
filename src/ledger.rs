@@ -794,12 +794,12 @@ fn parse_state(raw: &str) -> Result<LedgerState, LedgerError> {
 }
 
 /// Read the exact Kervex manifest's package version from offline Cargo metadata.
-pub(crate) fn source_package_version(source: &Path, timeout_ms: u64) -> Result<String, String> {
-    read_source_version(source, timeout_ms)
+pub(crate) fn source_package_version(cargo: &Path, source: &Path, timeout_ms: u64) -> Result<String, String> {
+    read_source_version(cargo, source, timeout_ms)
         .map_err(|err| format!("{}: {err}", source.join("Cargo.toml").display()))
 }
 
-fn read_source_version(source: &Path, timeout_ms: u64) -> Result<String, String> {
+fn read_source_version(cargo: &Path, source: &Path, timeout_ms: u64) -> Result<String, String> {
     use crate::pal::proc::{proc_run, ProcSpec};
     use std::io::Read;
 
@@ -814,7 +814,7 @@ fn read_source_version(source: &Path, timeout_ms: u64) -> Result<String, String>
     crate::evolve::require_package_version_declaration(&raw).map_err(str::to_owned)?;
     let invalid = || "expected the manifest directory of a Kervex package".to_string();
     let manifest_arg = manifest.to_str().ok_or_else(invalid)?;
-    let spec = ProcSpec::new("cargo")
+    let spec = ProcSpec::new(cargo)
         .args([
             "metadata",
             "--no-deps",

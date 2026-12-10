@@ -1344,11 +1344,27 @@ pub fn read_regular_text(path: &Path) -> io::Result<String> {
 }
 
 pub(crate) fn copy_regular_file(src: &Path, dst: &Path) -> io::Result<u64> {
+    copy_regular_with(src, dst, io::copy::<File, File>)
+}
+
+fn copy_regular_with(
+    src: &Path, dst: &Path, copy: impl FnOnce(&mut File, &mut File) -> io::Result<u64>,
+) -> io::Result<u64> {
+    use std::os::unix::fs::OpenOptionsExt;
     let (mut input, metadata) = open_regular_file(src)?;
-    let mut output = File::create(dst)?;
-    let copied = io::copy(&mut input, &mut output)?;
-    output.set_permissions(metadata.permissions())?;
-    Ok(copied)
+    let mut output = File::options().write(true).create_new(true).mode(0o600).open(dst)?;
+    let result = copy(&mut input, &mut output).and_then(|copied| {
+        output.set_permissions(metadata.permissions())?;
+        Ok(copied)
+    });
+    if let Err(err) = result {
+        drop(output);
+        std::fs::remove_file(dst).map_err(|cleanup| io::Error::other(format!(
+            "{err}; failed to remove partial copy {}: {cleanup}", dst.display()
+        )))?;
+        return Err(err);
+    }
+    result
 }
 
 fn artifact_error(path: &Path, err: io::Error) -> GateError {
@@ -2824,5 +2840,85 @@ slot = { offset = 0x40, len = 0x10 }
             .expect("parse copy_bounded suite metadata");
         assert_eq!(copy_meta.link_path, None);
         assert_eq!(copy_meta.entry_symbol, None);
+    }
+}
+
+#[cfg(test)]
+mod launch_copy_tests {
+    use super::*;
+    use super::tests::temp_dir;
+
+    #[test]
+    fn pal_uses_only_the_effective_child_path_and_attestation_keeps_its_pin() {
+        use std::os::unix::fs::PermissionsExt;
+        use crate::pal::proc::{PalChild, ProcSpec, proc_run};
+
+        let Some(root) = std::env::var_os("KERVEX_TEST_EFFECTIVE_PATH") else {
+            let dir = temp_dir("child-env-tools");
+            let parent_path = std::env::join_paths([dir.join("earlier"), dir.join("parent")]).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "gate::launch_copy_tests::pal_uses_only_the_effective_child_path_and_attestation_keeps_its_pin"])
+                .env("KERVEX_TEST_EFFECTIVE_PATH", &dir).env("PATH", parent_path)
+                .output().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
+            return;
+        };
+        let dir = PathBuf::from(root);
+        let parent = dir.join("parent");
+        let child = dir.join("child");
+        let earlier = dir.join("earlier");
+        for path in [&parent, &child, &earlier] { std::fs::create_dir(path).unwrap(); }
+        let script = |path: &Path, mark: &str, code: u8| {
+            std::fs::write(path, format!("#!/bin/sh\nprintf '%s\\n' '{mark}'\nexit {code}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        script(&parent.join("shared-tool"), "parent", 0);
+        script(&child.join("shared-tool"), "child", 0);
+        script(&child.join("child-only"), "child-only", 0);
+        for (tool, marker) in [("shared-tool", "child"), ("child-only", "child-only")] {
+            let spec = ProcSpec::new(tool).env("PATH", child.to_str().unwrap());
+            let output = proc_run(&spec).unwrap();
+            assert_eq!(output.exit_code, Some(0));
+            assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), marker);
+            let mut live = PalChild::spawn(&spec).unwrap();
+            assert_eq!(live.read_line_timeout(2_000, 128).unwrap().as_deref(), Some(marker));
+        }
+        let no_path = ProcSpec::new("shared-tool").env_allowlist(std::iter::empty::<&str>());
+        assert!(proc_run(&no_path).is_err());
+        assert!(PalChild::spawn(&no_path).is_err());
+
+        let fixture = dir.join("payload");
+        std::fs::write(&fixture, "").unwrap();
+        script(&parent.join("ssh-keygen"), "admitted-keygen", 17);
+        let mut att = AttestationRequirement::new(&fixture, &fixture, "identity", &fixture);
+        att.admit_tool().unwrap();
+        script(&earlier.join("ssh-keygen"), "late-decoy", 19);
+        let error = verify_attestation(&att, AttestationScope {
+            artifact_digest: "unused", contract_digest: "unused", binding_digest: "unused",
+            suite_digest: "unused", target: "unused",
+        }).unwrap_err().to_string();
+        assert!(error.contains("admitted-keygen") && !error.contains("late-decoy"), "{error}");
+    }
+
+    #[test]
+    fn private_copy_checks_creation_mode_and_removes_partial_output() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("private-copy");
+        let src = dir.join("source");
+        let dst = dir.join("dest");
+        std::fs::write(&src, "private contents").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let error = copy_regular_with(&src, &dst, |input, output| {
+            assert_eq!(output.metadata()?.permissions().mode() & 0o077, 0);
+            io::copy(input, output)?;
+            Err(io::Error::other("injected copy failure after bytes written"))
+        }).unwrap_err();
+        assert!(error.to_string().contains("injected copy failure"));
+        assert!(!dst.exists());
+        copy_regular_file(&src, &dst).unwrap();
+        assert_eq!(std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

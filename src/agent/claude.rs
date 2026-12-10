@@ -119,7 +119,7 @@ impl ClaudeCodeBackend {
 
     /// Creates a Claude Code backend with explicit [`ClaudeConfig`].
     pub fn with_config(config: ClaudeConfig) -> Self {
-        let binary = proc_util::PinnedBinary::new(&config.binary);
+        let binary = proc_util::PinnedBinary::new(&config.binary, &config.env);
         Self { config, binary }
     }
 

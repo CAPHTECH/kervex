@@ -147,7 +147,8 @@ fn isolated_home() {
 "#,
         )
         .unwrap();
-        let result = run_cargo(&scratch, &["test", "--offline"], 60_000, None);
+        let cargo = crate::paths::require_tool("cargo").unwrap();
+        let result = run_cargo(&cargo, &scratch, &["test", "--offline"], 60_000, None);
         assert!(result.is_ok(), "{result:?}");
         assert!(scratch.join("environment-checked").exists());
         assert!(!std::fs::read_dir(&scratch).unwrap().any(|e| e
@@ -693,7 +694,8 @@ impl CoreEvolver {
             read_focus_file(&cfg.source_dir, &rel)?;
             Ok::<_, EvolveError>(rel)
         }).collect::<Result<Vec<_>, _>>()?;
-        source_package_version(&cfg.source_dir, cfg.cargo_timeout_ms)
+        let cargo = crate::paths::require_tool("cargo").map_err(EvolveError::InvalidConfig)?;
+        source_package_version(&cargo, &cfg.source_dir, cfg.cargo_timeout_ms)
             .map_err(EvolveError::InvalidConfig)?;
         if let Some((_, admitted)) = &ledger {
             admitted.check_before_ready()?;
@@ -832,6 +834,7 @@ impl CoreEvolver {
                     iter, cfg.max_iterations
                 );
                 if let Err(err_msg) = run_cargo(
+                    &cargo,
                     &scratch_dir,
                     &["test", "--offline", "--all-targets"],
                     cfg.cargo_timeout_ms,
@@ -850,6 +853,7 @@ impl CoreEvolver {
                     iter, cfg.max_iterations
                 );
                 if let Err(err_msg) = run_cargo(
+                    &cargo,
                     &scratch_dir,
                     &["clippy", "--offline", "--all-targets", "--", "-D", "warnings"],
                     cfg.cargo_timeout_ms,
@@ -872,6 +876,7 @@ impl CoreEvolver {
                 iter, cfg.max_iterations
             );
             if let Err(err_msg) = run_cargo(
+                &cargo,
                 &scratch_dir,
                 build_args,
                 cfg.cargo_timeout_ms,
@@ -910,7 +915,7 @@ impl CoreEvolver {
                 None => TwinSupervisor::open(&cfg.twin_state_dir)?,
             };
             let ledger_record = if let Some((store, admitted)) = &mut ledger {
-                let version = source_package_version(&cfg.source_dir, cfg.cargo_timeout_ms)
+                let version = source_package_version(&cargo, &cfg.source_dir, cfg.cargo_timeout_ms)
                     .map_err(EvolveError::Io)?;
                 let fingerprint = compute_source_fingerprint(&cfg.source_dir)?;
                 admitted.validate_evolve_baseline(&version, &fingerprint)?;
@@ -1229,6 +1234,7 @@ pub(crate) fn apply_patch_in_scratch(
 }
 
 pub(crate) fn run_cargo(
+    cargo: &Path,
     scratch_dir: &Path,
     args: &[&str],
     timeout_ms: u64,
@@ -1246,7 +1252,7 @@ pub(crate) fn run_cargo(
             tool_homes.push((key, path));
         }
     }
-    let mut spec = ProcSpec::new("cargo")
+    let mut spec = ProcSpec::new(cargo)
         .args(args.iter().copied())
         .working_dir(&scratch_dir)
         .env_allowlist(["PATH", "USER", "DEVELOPER_DIR", "SDKROOT"])

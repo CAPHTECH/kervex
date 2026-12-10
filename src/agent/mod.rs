@@ -932,8 +932,11 @@ pub(crate) mod proc_util {
     }
 
     impl PinnedBinary {
-        pub(crate) fn new(requested: &Path) -> Self {
-            Self { requested: requested.to_path_buf(), resolved: crate::paths::resolve_executable(requested) }
+        pub(crate) fn new(requested: &Path, overrides: &[(String, String)]) -> Self {
+            let path = overrides.iter().rev().find(|(key, _)| key == "PATH")
+                .map(|(_, value)| std::ffi::OsString::from(value)).or_else(|| std::env::var_os("PATH"));
+            let resolved = crate::paths::resolve_executable_with_path(requested, path.as_deref());
+            Self { requested: requested.to_path_buf(), resolved }
         }
 
         pub(crate) fn path(&self, backend: &str) -> Result<&Path, AgentError> {

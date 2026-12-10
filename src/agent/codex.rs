@@ -407,7 +407,7 @@ impl CodexAppServerBackend {
 
     /// Creates a Codex App Server backend using explicit [`CodexConfig`].
     pub fn with_config(config: CodexConfig) -> Self {
-        let binary = proc_util::PinnedBinary::new(&config.binary);
+        let binary = proc_util::PinnedBinary::new(&config.binary, &config.env);
         let factory = Arc::new(StdioProcessTransportFactory {
             config: config.clone(),
             binary: binary.clone(),
@@ -425,7 +425,7 @@ impl CodexAppServerBackend {
         config: CodexConfig,
         factory: Arc<dyn CodexTransportFactory>,
     ) -> Self {
-        let binary = proc_util::PinnedBinary::new(&config.binary);
+        let binary = proc_util::PinnedBinary::new(&config.binary, &config.env);
         Self {
             config,
             binary,
