@@ -39,6 +39,8 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, Cursor, Read};
 use std::path::{Path, PathBuf};
 mod common;
+#[path = "common/repl_pty.rs"]
+mod repl_pty;
 use common::find_live_mukoz_bin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
