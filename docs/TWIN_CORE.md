@@ -258,37 +258,44 @@ kervex-supervisor launch \
 
 ## Core Evolution Ledger & Upstream Upgrades (`kervex evolutions` / `kervex upgrade`)
 
-When a user customizes the Core via `/evolve-core` (with `<home>/evolutions/` configured), Kervex records each verified patch in an append-oriented **Evolution Ledger**:
+When a user customizes the Core via `/evolve-core` (with `<home>/evolutions/` configured), Kervex records each verified patch in a generation-bound **Evolution Ledger**:
 
-- **`<home>/evolutions/ledger.json`**: baseline upstream version/source fingerprint (`compute_source_fingerprint`), sequence counter, and ordered entry list.
-- **`<home>/evolutions/entries/evo-NNNN.json`**: immutable evolution record storing `goal`, `summary`, `focus_files`, exact `FileEdit` hunks, verification status, `status` (`active`, `absorbed_by_upstream`, `disabled`), and `rebased_history`.
+- **`<home>/evolutions/ledger.json`**: one atomically replaced file containing the sequence counter, explicit Twin state directory, and snapshots of baseline upstream version/source fingerprint (`compute_source_fingerprint`) and ordered entries for Twin's A/B generations. Snapshots no longer referenced by the A/B records are pruned on ledger writes.
+- Entries (`evo-NNNN`) retain `goal`, `summary`, `focus_files`, exact `FileEdit` hunks, verification status, `status` (`active`, `absorbed_by_upstream`, `disabled`), and `rebased_history`. Rebase can revise hunks, summaries, and status; records are not immutable. A successful stacked semantic repair is a single final ordered entry, so replay includes the repair exactly once.
+- Reads select the snapshot matching the committed active Twin record's generation **and SHA-256**. Staging a candidate alone does not apply its ledger changes; failed or superseded candidates do not change the running generation's ledger view. Twin boot commit and rollback determine that view, independently of when a child exits.
+- This is ledger schema **2**. Legacy schema-1 manifests and separate `entries/evo-NNNN.json` files are not migrated or accepted automatically. Preserve an old ledger separately before adopting this format; do not discard it expecting an automatic conversion.
 
 ### Cumulative Evolution Stacking
 
-Subsequent `/evolve-core` runs snapshot `source_dir` into an isolated scratch directory and **replay all `active` ledger entries in order before invoking the synthesis agent**. Users can also inspect or toggle individual entries cleanly with `kervex evolutions list`, `kervex evolutions show <id>`, and `kervex evolutions disable|enable <id>`.
+Subsequent `/evolve-core` runs snapshot `source_dir` into an isolated scratch directory and **replay the committed generation's selected `active` ledger entries in order before invoking the synthesis agent**. Inspect entries with `kervex evolutions list` or `kervex evolutions show <id>`. `kervex evolutions disable|enable <id>` changes selection for a future evolve/upgrade; it does not rebuild or alter the running core. The change affects the binary only after a subsequent successful build and Twin commit. Dependencies between later entries are not checked, so changing selection can cause replay conflicts.
 
 ### Upstream Upgrade Flow (`CoreUpgrader::upgrade` / `kervex upgrade`)
 
 ```text
-  kervex upgrade [--new-bin <bin>] [--new-source <dir>] [--dry-run] [--no-ai]
+  kervex upgrade --new-source <dir> [--new-bin <bin>] [--dry-run] [--no-ai]
         |
         +--> 0 active evolutions? --> Fast Path: stage --new-bin into standby Twin Core slot
         |
         +--> 1+ active evolutions? -> Rebase Path on isolated snapshot of --new-source:
                For each active entry (evo-0001..N):
-                 1. Absorbed upstream (`replace` present, `find` gone) -> mark absorbed_by_upstream
+                  1. Absorbed upstream (replacement present; no independent find remains,
+                     including find text embedded in an insertion replacement) -> mark absorbed_by_upstream
                  2. Clean apply (`find` uniquely matches)               -> apply with zero LLM calls
                  3. Conflict:
-                      - `--dry-run`: report ConflictNeedsAi with zero disk mutation
+                       - `--dry-run`: report ConflictNeedsAi without changing Twin, ledger, or user slots;
+                         a scratch source snapshot can be created and retained under work_dir
                       - `--no-ai`:   fail-closed with ConflictRequiresAi
                       - AI rebase:   prompt with original `goal`, `summary`, old `edits`, and new file
                                      under `validate_editable_path` (Immutable Boundary Guard)
                -> Verify offline (`cargo test`, `cargo clippy -- -D warnings`, `cargo build`)
                -> Stage candidate into standby Twin Core slot (`self-test` preflight)
-               -> Atomically commit updated ledger entries & baseline version only AFTER stage passes
+               -> Atomically persist pending entries & baseline together after stage passes
+               -> Twin's committed active generation selects the applied ledger snapshot
 ```
 
-Meanwhile, peripheral slots use a matching **Two-Layer Overlay** (`src/overlay.rs`): bundled `slots/` remains read-only (`SlotOrigin::Seed`), while `/rewrite`, `/import-bundle`, and runtime-trap regression captures materialize Copy-on-Write copies in `<home>/slots/` (`SlotOrigin::UserOverride` + `.kervex-origin.json`) and safely merge non-breaking upstream test additions via `kervex slots sync`.
+Every upgrade mode, including preview and the binary fast path, requires an explicit `--new-source` checkout; the old running checkout is never auto-selected. Upgrade slot sync defaults to that checkout's `slots/` (override with `--seed-slots`) and writes user suites only after upgrade validation and Twin preflight/staging succeed. These are separate file operations, not one transaction spanning Twin, ledger, and slot suites; a later I/O failure can leave an already-staged candidate pending.
+
+Meanwhile, peripheral slots use a matching **Two-Layer Overlay** (`src/overlay.rs`): bundled `slots/` remains read-only (`SlotOrigin::Seed`). `--slots-dir` selects the seed, while run/slots/doctor/import use the default `<home>/slots/` user layer (run/slots/import allow `--user-slots-dir`). Runtime-trap regression writes materialize Copy-on-Write copies in the user layer (`SlotOrigin::UserOverride` + `.kervex-origin.json`); rewrite-only work in work_dir/store does not copy or pin seed slots. CLI and REPL bundle imports install directly in the user layer: new IDs are `User`, and matching seed IDs are `UserOverride` by overlay precedence, without manufacturing seed CoW provenance. `kervex slots status` reports pending additions without applying them; `kervex slots sync` merges non-breaking upstream test additions while preserving private regressions and warning on changed contracts.
 
 ---
 

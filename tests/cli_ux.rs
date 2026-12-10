@@ -2,7 +2,7 @@
 //! `kervex doctor`, `kervex --no-supervisor`, `kervex-supervisor start`, and
 //! `kervex::paths` / `TwinSupervisor::open_or_init`).
 
-use kervex::paths::{detect_source_dir, resolve_home, resolve_slots_dir, KervexPaths};
+use kervex::paths::{detect_source_dir, resolve_home, resolve_seed_slots_dir, KervexPaths};
 use kervex::twin::TwinSupervisor;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -47,8 +47,8 @@ fn test_paths_resolution_and_source_detection() {
     assert_eq!(paths.mukoz_store, explicit_home.join("mukoz"));
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let slots = resolve_slots_dir(None, &explicit_home);
-    assert_eq!(slots, manifest_dir.join("slots"));
+    let slots = resolve_seed_slots_dir(None);
+    assert_eq!(slots, Some(manifest_dir.join("slots")));
 
     let detected_source = detect_source_dir(None);
     assert_eq!(detected_source, Some(manifest_dir));

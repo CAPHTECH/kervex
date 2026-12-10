@@ -38,7 +38,7 @@ use kervex::overlay::inspect_all_user_slots;
 use kervex::pal::{self, HostCtx, TrapKind};
 use kervex::paths::{
     auto_detect_backend, detect_source_dir, find_sibling_or_path_binary, resolve_home,
-    resolve_seed_slots_dir, resolve_slots_dir, KervexPaths,
+    resolve_seed_slots_dir, validate_slot_layers, KervexPaths,
 };
 use kervex::rewrite::{RewriteConfig, RewriteError, RewriteOutcome, SelfRewritingLoop};
 use kervex::slot::{DispatchError, GenerationId};
@@ -1145,7 +1145,8 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
 
     let target = pal::target_info();
     let paths = KervexPaths::from_home(resolve_home(home_opt.as_deref()));
-    let slots_dir = resolve_slots_dir(slots_opt.as_deref(), &paths.home);
+    let slots_dir = resolve_seed_slots_dir(slots_opt.as_deref())
+        .unwrap_or_else(|| paths.user_slots_dir.clone());
     let source_dir = detect_source_dir(source_opt.as_deref());
     let user_slot_count = SlotCatalog::discover(&paths.user_slots_dir, target.pal_id)
         .map(|c| c.len())
@@ -1440,14 +1441,14 @@ fn cmd_run(args: &[String]) -> ExitCode {
     }
 
     let paths = KervexPaths::from_home(resolve_home(home_opt.as_deref()));
-    let (slots_dir, effective_user_slots_dir) = match slots_dir_opt {
-        Some(explicit_seed) => (explicit_seed, user_slots_opt),
-        None => {
-            let user_dir = user_slots_opt.unwrap_or_else(|| paths.user_slots_dir.clone());
-            let seed_dir = resolve_seed_slots_dir(None).unwrap_or_else(|| user_dir.clone());
-            (seed_dir, Some(user_dir))
-        }
-    };
+    let user_dir = user_slots_opt.unwrap_or_else(|| paths.user_slots_dir.clone());
+    let seed_dir = resolve_seed_slots_dir(slots_dir_opt.as_deref());
+    if let Err(err) = validate_slot_layers(seed_dir.as_deref(), &user_dir) {
+        eprintln!("[FAIL] {err}");
+        return ExitCode::from(2);
+    }
+    let slots_dir = seed_dir.unwrap_or_else(|| user_dir.clone());
+    let effective_user_slots_dir = Some(user_dir);
     let store = store_opt.unwrap_or_else(|| paths.mukoz_store.clone());
     let source_dir = detect_source_dir(source_dir_opt.as_deref());
     let (backend, backend_available) = auto_detect_backend(backend_opt.as_deref());
@@ -1941,6 +1942,8 @@ fn cmd_verify_bundle(args: &[String]) -> ExitCode {
 fn cmd_import_bundle(args: &[String]) -> ExitCode {
     let mut bundle_dir: Option<PathBuf> = None;
     let mut slots_dir: Option<PathBuf> = None;
+    let mut home: Option<PathBuf> = None;
+    let mut user_slots: Option<PathBuf> = None;
     let mut slot_dir_name: Option<String> = None;
     let mut overwrite = false;
     let mut run_verify = false;
@@ -1964,6 +1967,22 @@ fn cmd_import_bundle(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
+            "--home" | "--user-slots-dir" => {
+                let flag = args[i].as_str();
+                match next_arg(args, &mut i, flag) {
+                    Ok(value) => {
+                        if flag == "--home" {
+                            home = Some(PathBuf::from(value));
+                        } else {
+                            user_slots = Some(PathBuf::from(value));
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--name" => match next_arg(args, &mut i, "--name") {
                 Ok(v) => slot_dir_name = Some(v.to_string()),
                 Err(e) => {
@@ -1989,7 +2008,7 @@ fn cmd_import_bundle(args: &[String]) -> ExitCode {
             },
             "-h" | "--help" => {
                 println!(
-                    "USAGE: kervex import-bundle --bundle <dir> --slots-dir <dir> [--name <slot_dir>] [--verify --store <dir> [--mukoz <bin>]] [--overwrite]"
+                    "USAGE: kervex import-bundle --bundle <dir> [--home <dir>] [--slots-dir <seed-dir>] [--user-slots-dir <dir>] [--name <slot_dir>] [--verify --store <dir> [--mukoz <bin>]] [--overwrite]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -2001,10 +2020,17 @@ fn cmd_import_bundle(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let (Some(bundle_dir), Some(slots_dir)) = (bundle_dir, slots_dir) else {
-        eprintln!("Error: --bundle <dir> and --slots-dir <dir> are required");
+    let Some(bundle_dir) = bundle_dir else {
+        eprintln!("Error: --bundle <dir> is required");
         return ExitCode::from(2);
     };
+    let paths = KervexPaths::from_home(resolve_home(home.as_deref()));
+    let seed = resolve_seed_slots_dir(slots_dir.as_deref());
+    let slots_dir = user_slots.unwrap_or(paths.user_slots_dir);
+    if let Err(err) = validate_slot_layers(seed.as_deref(), &slots_dir) {
+        eprintln!("Error: {err}");
+        return ExitCode::from(2);
+    }
 
     let gate_holder = if run_verify {
         Some(make_cli_gate(mukoz_bin.as_deref()))
@@ -2486,7 +2512,7 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
             },
             "-h" | "--help" => {
                 println!(
-                    "USAGE: kervex upgrade [--home <dir>] [--twin-state <dir>] [--ledger <dir>] [--work-dir <dir>] [--new-bin <path>] [--new-source <dir>] [--seed-slots <dir>] [--user-slots <dir>] [--backend auto|codex|claude|agy] [--no-ai] [--dry-run] [--debug-build] [--skip-clippy] [--no-tests] [--max-iters N]"
+                    "USAGE: kervex upgrade --new-source <dir> [--home <dir>] [--twin-state <dir>] [--ledger <dir>] [--work-dir <dir>] [--new-bin <path>] [--seed-slots <dir>] [--user-slots <dir>] [--backend auto|codex|claude|agy] [--no-ai] [--dry-run] [--debug-build] [--skip-clippy] [--no-tests] [--max-iters N]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -2502,9 +2528,12 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
     let twin_dir = twin_opt.unwrap_or_else(|| paths.twin_dir.clone());
     let ledger_dir = ledger_opt.unwrap_or_else(|| paths.evolutions_dir.clone());
     let work_dir = work_opt.unwrap_or_else(|| paths.work_dir.join("upgrade"));
-    let seed_slots = resolve_seed_slots_dir(seed_slots_opt.as_deref());
+    let seed_slots = seed_slots_opt;
     let user_slots = user_slots_opt.unwrap_or_else(|| paths.user_slots_dir.clone());
-    let new_source = new_source_opt.or_else(|| detect_source_dir(None));
+    let Some(new_source) = new_source_opt else {
+        eprintln!("Error: --new-source <dir> is required for every upgrade mode");
+        return ExitCode::from(2);
+    };
 
     let mut cfg = UpgradeConfig::new(twin_dir, ledger_dir, work_dir)
         .allow_ai_rebase(!no_ai)
@@ -2518,9 +2547,7 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
     if let Some(bin) = new_bin_opt {
         cfg = cfg.new_bin(bin);
     }
-    if let Some(src) = new_source {
-        cfg = cfg.new_source_dir(src);
-    }
+    cfg = cfg.new_source_dir(new_source);
     if let Some(seed) = seed_slots {
         cfg = cfg.seed_slots_dir(seed);
     }

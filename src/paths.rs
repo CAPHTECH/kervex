@@ -88,66 +88,17 @@ pub fn resolve_home(explicit: Option<&Path>) -> PathBuf {
     PathBuf::from(".kervex")
 }
 
-/// Resolves the Peripheral Slots directory (`slots/`).
-///
-/// Precedence:
-/// 1. Explicit `--slots-dir <dir>`
-/// 2. `./slots` in the current working directory
-/// 3. `<home>/slots`
-/// 4. `<exe_dir>`, `<exe_dir>/..`, `<exe_dir>/../..` containing `slots/`
-/// 5. Compile-time `CARGO_MANIFEST_DIR/slots` (for `cargo install --path .` or dev runs)
-/// 6. Fallback `<home>/slots`
-pub fn resolve_slots_dir(explicit: Option<&Path>, home: &Path) -> PathBuf {
-    if let Some(dir) = explicit {
-        return dir.to_path_buf();
-    }
-    if let Ok(cwd) = env::current_dir() {
-        let cwd_slots = cwd.join("slots");
-        if cwd_slots.is_dir() {
-            return cwd_slots;
-        }
-    }
-    let home_slots = home.join("slots");
-    if home_slots.is_dir() {
-        return home_slots;
-    }
-    if let Ok(exe) = env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            for candidate_root in [
-                Some(exe_dir),
-                exe_dir.parent(),
-                exe_dir.parent().and_then(Path::parent),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                let slots = candidate_root.join("slots");
-                if slots.is_dir() {
-                    return slots;
-                }
-            }
-        }
-    }
-    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
-        let manifest_slots = Path::new(manifest_dir).join("slots");
-        if manifest_slots.is_dir() {
-            return manifest_slots;
-        }
-    }
-    home_slots
-}
-
 /// Resolves the read-only Seed Slots directory distributed with Kervex.
 ///
 /// Checks `explicit`, `./slots`, ancestors of `current_exe()` (`exe_dir`,
 /// `exe_dir/..`, `exe_dir/../..`), and `CARGO_MANIFEST_DIR/slots`.
 pub fn resolve_seed_slots_dir(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = explicit {
-        return Some(dir.to_path_buf());
+        return (!is_twin_slots(dir)).then(|| dir.to_path_buf());
     }
     if let Ok(cwd) = env::current_dir() {
         let cwd_slots = cwd.join("slots");
-        if cwd_slots.is_dir() {
+        if is_seed_candidate(&cwd_slots) {
             return Some(cwd_slots);
         }
     }
@@ -162,7 +113,7 @@ pub fn resolve_seed_slots_dir(explicit: Option<&Path>) -> Option<PathBuf> {
             .flatten()
             {
                 let slots = candidate_root.join("slots");
-                if slots.is_dir() {
+                if is_seed_candidate(&slots) {
                     return Some(slots);
                 }
             }
@@ -170,11 +121,42 @@ pub fn resolve_seed_slots_dir(explicit: Option<&Path>) -> Option<PathBuf> {
     }
     if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
         let manifest_slots = Path::new(manifest_dir).join("slots");
-        if manifest_slots.is_dir() {
+        if is_seed_candidate(&manifest_slots) {
             return Some(manifest_slots);
         }
     }
     None
+}
+
+fn is_twin_slots(dir: &Path) -> bool {
+    dir.canonicalize().ok().is_some_and(|dir| {
+        dir.file_name().is_some_and(|name| name == "slots")
+            && dir
+                .parent()
+                .is_some_and(|parent| parent.join("twin_state.json").is_file())
+    })
+}
+
+fn is_seed_candidate(dir: &Path) -> bool {
+    dir.is_dir() && !is_twin_slots(dir)
+}
+
+/// A seed and writable user layer must never name the same directory.
+pub fn validate_slot_layers(seed: Option<&Path>, user: &Path) -> Result<(), String> {
+    if let Some(seed) = seed {
+        let absolute = |path: &Path| -> Result<PathBuf, String> {
+            if let Ok(real) = path.canonicalize() {
+                return Ok(real);
+            }
+            std::path::absolute(path).map_err(|e| e.to_string())
+        };
+        if absolute(seed)? == absolute(user)? {
+            return Err(
+                "seed slots and writable user slots must be different directories".to_string(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Returns `true` when `dir` looks like a Kervex Rust source root (`src/lib.rs` + `Cargo.toml`).
@@ -308,10 +290,16 @@ mod tests {
         let p = KervexPaths::from_home(PathBuf::from("/tmp/kervex-home-test"));
         assert_eq!(p.home, PathBuf::from("/tmp/kervex-home-test"));
         assert_eq!(p.twin_dir, PathBuf::from("/tmp/kervex-home-test/twin"));
-        assert_eq!(p.journal_dir, PathBuf::from("/tmp/kervex-home-test/journal"));
+        assert_eq!(
+            p.journal_dir,
+            PathBuf::from("/tmp/kervex-home-test/journal")
+        );
         assert_eq!(p.work_dir, PathBuf::from("/tmp/kervex-home-test/work"));
         assert_eq!(p.mukoz_store, PathBuf::from("/tmp/kervex-home-test/mukoz"));
-        assert_eq!(p.user_slots_dir, PathBuf::from("/tmp/kervex-home-test/slots"));
+        assert_eq!(
+            p.user_slots_dir,
+            PathBuf::from("/tmp/kervex-home-test/slots")
+        );
         assert_eq!(
             p.evolutions_dir,
             PathBuf::from("/tmp/kervex-home-test/evolutions")
@@ -334,8 +322,21 @@ mod tests {
 
         let explicit_slots = PathBuf::from("/tmp/custom-kervex-slots");
         assert_eq!(
-            resolve_slots_dir(Some(&explicit_slots), &explicit_home),
-            explicit_slots
+            resolve_seed_slots_dir(Some(&explicit_slots)),
+            Some(explicit_slots)
         );
+    }
+
+    #[test]
+    fn twin_binary_storage_is_not_a_seed_candidate() {
+        let root = env::temp_dir().join(format!("kervex-paths-twin-{}", std::process::id()));
+        let slots = root.join("slots");
+        std::fs::create_dir_all(&slots).unwrap();
+        assert!(is_seed_candidate(&slots));
+        std::fs::write(root.join("twin_state.json"), "{}").unwrap();
+        assert!(!is_seed_candidate(&slots));
+        assert_eq!(resolve_seed_slots_dir(Some(&slots)), None);
+        assert!(validate_slot_layers(Some(&slots), &slots).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

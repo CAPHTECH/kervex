@@ -1,7 +1,7 @@
 //! Core Evolution Ledger (`<home>/evolutions/`) for cumulative `/evolve-core`
 //! stacking and upstream `kervex upgrade` intent-based rebasing.
 //!
-//! Each verified `/evolve-core` patch is stored immutably in `entries/evo-NNNN.json`
+//! Verified patches and generation-bound snapshots are stored in one atomic `ledger.json`
 //! alongside its natural-language `goal`, verified `FileEdit` hunks, focus files,
 //! and verification status. Subsequent `/evolve-core` invocations replay all
 //! active entries on top of the clean source tree before proposing new edits,
@@ -12,15 +12,15 @@ use crate::evolve::{validate_editable_path, FileEdit};
 use crate::gate::json::{parse_json, JsonValue};
 use crate::journal::{now_unix_ms, sha256_hex};
 use crate::pal::fs::atomic_write;
+use crate::twin::{CoreSlotRecord, TwinSupervisor};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-pub const LEDGER_SCHEMA_VERSION: u32 = 1;
+pub const LEDGER_SCHEMA_VERSION: u32 = 2;
 
 const LEDGER_FILENAME: &str = "ledger.json";
-const ENTRIES_DIRNAME: &str = "entries";
 
 /// Lifecycle status of a single Core evolution entry in the ledger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,7 +109,7 @@ pub struct NewEvolutionRecord {
     pub twin_generation: u64,
 }
 
-/// Root manifest stored in `<evolutions_dir>/ledger.json`.
+/// Applied baseline and entry index projected from the generation-bound manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvolutionLedger {
     pub schema_version: u32,
@@ -165,6 +165,21 @@ pub struct LedgerStore {
     root: PathBuf,
 }
 
+#[derive(Default)]
+struct LedgerState {
+    twin_dir: Option<PathBuf>,
+    next_seq: u64,
+    snapshots: Vec<LedgerSnapshot>,
+}
+
+struct LedgerSnapshot {
+    generation: u64,
+    sha256: String,
+    base_kervex_version: String,
+    base_source_fingerprint: String,
+    entries: Vec<EvolutionEntry>,
+}
+
 impl LedgerStore {
     /// Bind to `root` (`<home>/evolutions/`). Does not create files on disk until
     /// an evolution is recorded or metadata is updated.
@@ -180,45 +195,42 @@ impl LedgerStore {
         self.root.join(LEDGER_FILENAME)
     }
 
-    fn entry_path(&self, id: &str) -> Result<PathBuf, LedgerError> {
-        validate_entry_id(id)?;
-        Ok(self.root.join(ENTRIES_DIRNAME).join(format!("{id}.json")))
-    }
-
-    /// Load `ledger.json`, returning an empty default manifest if not yet created.
+    /// Load the baseline selected by Twin's committed active generation.
     pub fn load_ledger(&self) -> Result<EvolutionLedger, LedgerError> {
-        let path = self.ledger_path();
-        if !path.is_file() {
-            return Ok(EvolutionLedger::default());
-        }
-        let raw = std::fs::read_to_string(&path)?;
-        parse_ledger_json(&raw)
+        let state = self.read_state()?;
+        let applied = state.applied()?;
+        Ok(EvolutionLedger {
+            next_seq: state.next_seq.max(1),
+            base_kervex_version: applied
+                .map(|s| s.base_kervex_version.clone())
+                .unwrap_or_default(),
+            base_source_fingerprint: applied
+                .map(|s| s.base_source_fingerprint.clone())
+                .unwrap_or_default(),
+            entry_ids: applied
+                .map(|s| s.entries.iter().map(|e| e.id.clone()).collect())
+                .unwrap_or_default(),
+            ..EvolutionLedger::default()
+        })
     }
 
     /// Load and validate an individual `EvolutionEntry` by ID (re-checking every
     /// edit path against the Immutable Boundary Guard).
     pub fn load_entry(&self, id: &str) -> Result<EvolutionEntry, LedgerError> {
-        let path = self.entry_path(id)?;
-        if !path.is_file() {
-            return Err(LedgerError::NotFound(id.to_string()));
-        }
-        let raw = std::fs::read_to_string(&path)?;
-        let entry = parse_entry_json(&raw)?;
-        for edit in &entry.edits {
-            validate_editable_path(&edit.path)
-                .map_err(|e| LedgerError::InvalidEdit(format!("{id}: {e}")))?;
-        }
-        Ok(entry)
+        validate_entry_id(id)?;
+        self.list_entries()?
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .ok_or_else(|| LedgerError::NotFound(id.to_string()))
     }
 
     /// Load all entries in deterministic ledger order.
     pub fn list_entries(&self) -> Result<Vec<EvolutionEntry>, LedgerError> {
-        let ledger = self.load_ledger()?;
-        let mut out = Vec::with_capacity(ledger.entry_ids.len());
-        for id in &ledger.entry_ids {
-            out.push(self.load_entry(id)?);
-        }
-        Ok(out)
+        let state = self.read_state()?;
+        Ok(state
+            .applied()?
+            .map(|s| s.entries.clone())
+            .unwrap_or_default())
     }
 
     /// Load all entries currently marked [`EvolutionStatus::Active`].
@@ -230,86 +242,328 @@ impl LedgerStore {
             .collect())
     }
 
-    /// Persist a newly verified Core evolution atomically and append it to `ledger.json`.
-    pub fn record_evolution(&self, rec: NewEvolutionRecord) -> Result<EvolutionEntry, LedgerError> {
-        for edit in &rec.edits {
-            validate_editable_path(&edit.path)
-                .map_err(|e| LedgerError::InvalidEdit(e.to_string()))?;
-        }
-
-        let mut ledger = self.load_ledger()?;
-        let seq = ledger.next_seq.max(1);
-        let id = format!("evo-{seq:04}");
-        ledger.next_seq = seq.saturating_add(1);
-        if ledger.base_kervex_version.is_empty() {
-            ledger.base_kervex_version = rec.base_kervex_version.clone();
-        }
-        if ledger.base_source_fingerprint.is_empty() {
-            ledger.base_source_fingerprint = rec.base_source_fingerprint.clone();
-        }
-        ledger.entry_ids.push(id.clone());
-
-        let entry = EvolutionEntry {
-            schema_version: LEDGER_SCHEMA_VERSION,
-            id: id.clone(),
-            created_at_unix_ms: now_unix_ms(),
-            status: EvolutionStatus::Active,
-            base_kervex_version: rec.base_kervex_version,
-            base_source_fingerprint: rec.base_source_fingerprint,
-            goal: rec.goal,
-            summary: rec.summary,
-            focus_files: rec.focus_files,
-            edits: rec.edits,
-            tests_passed: rec.tests_passed,
-            clippy_passed: rec.clippy_passed,
-            resulting_core_sha256: rec.resulting_core_sha256,
-            twin_generation: rec.twin_generation,
-            rebased_history: Vec::new(),
-        };
-
-        std::fs::create_dir_all(self.root.join(ENTRIES_DIRNAME))?;
-        let entry_path = self.entry_path(&id)?;
-        atomic_write(&entry_path, serialize_entry_json(&entry).as_bytes())
-            .map_err(|e| LedgerError::Io(e.to_string()))?;
-        atomic_write(&self.ledger_path(), serialize_ledger_json(&ledger).as_bytes())
-            .map_err(|e| LedgerError::Io(e.to_string()))?;
-
-        Ok(entry)
+    /// Record a staged evolution; it participates in replay only when committed by Twin.
+    pub fn record_evolution(
+        &self,
+        twin_dir: &Path,
+        rec: NewEvolutionRecord,
+    ) -> Result<EvolutionEntry, LedgerError> {
+        let sup = TwinSupervisor::open(twin_dir).map_err(twin_error)?;
+        let record = [&sup.status().slot_a, &sup.status().slot_b]
+            .into_iter()
+            .flatten()
+            .find(|r| r.generation == rec.twin_generation && r.sha256 == rec.resulting_core_sha256)
+            .ok_or_else(|| {
+                LedgerError::Parse("evolution does not match a Twin generation".to_string())
+            })?;
+        let version = rec.base_kervex_version.clone();
+        let fingerprint = rec.base_source_fingerprint.clone();
+        let entries = self.list_entries()?;
+        let added =
+            self.stage_snapshot(twin_dir, record, &version, &fingerprint, entries, vec![rec])?;
+        Ok(added.into_iter().next().expect("one new evolution"))
     }
 
-    /// Atomically overwrite an existing `EvolutionEntry` after validating its edits.
+    /// Atomically update future replay selection in the current generation's snapshot.
     pub fn update_entry(&self, entry: &EvolutionEntry) -> Result<(), LedgerError> {
-        for edit in &entry.edits {
-            validate_editable_path(&edit.path)
-                .map_err(|e| LedgerError::InvalidEdit(format!("{}: {e}", entry.id)))?;
-        }
-        let path = self.entry_path(&entry.id)?;
-        if !path.is_file() {
-            return Err(LedgerError::NotFound(entry.id.clone()));
-        }
-        atomic_write(&path, serialize_entry_json(entry).as_bytes())
-            .map_err(|e| LedgerError::Io(e.to_string()))?;
-        Ok(())
+        validate_entry(entry)?;
+        let mut state = self.read_state()?;
+        let generation = state
+            .applied()?
+            .ok_or_else(|| LedgerError::NotFound(entry.id.clone()))?
+            .generation;
+        let snapshot = state
+            .snapshots
+            .iter_mut()
+            .find(|s| s.generation == generation)
+            .expect("applied snapshot");
+        let target = snapshot
+            .entries
+            .iter_mut()
+            .find(|e| e.id == entry.id)
+            .ok_or_else(|| LedgerError::NotFound(entry.id.clone()))?;
+        *target = entry.clone();
+        self.write_state(&mut state)
     }
 
     /// Update an entry's [`EvolutionStatus`] atomically.
-    pub fn set_status(&self, id: &str, status: EvolutionStatus) -> Result<EvolutionEntry, LedgerError> {
+    pub fn set_status(
+        &self,
+        id: &str,
+        status: EvolutionStatus,
+    ) -> Result<EvolutionEntry, LedgerError> {
         let mut entry = self.load_entry(id)?;
         entry.status = status;
         self.update_entry(&entry)?;
         Ok(entry)
     }
 
-    /// Update the root ledger's baseline upstream version and source fingerprint.
-    pub fn update_base_metadata(&self, version: &str, fingerprint: &str) -> Result<(), LedgerError> {
-        let mut ledger = self.load_ledger()?;
-        ledger.base_kervex_version = version.to_string();
-        ledger.base_source_fingerprint = fingerprint.to_string();
-        std::fs::create_dir_all(&self.root)?;
-        atomic_write(&self.ledger_path(), serialize_ledger_json(&ledger).as_bytes())
-            .map_err(|e| LedgerError::Io(e.to_string()))?;
-        Ok(())
+    /// Replace entries and baseline together, bound to a staged Twin binary.
+    pub fn stage_snapshot(
+        &self,
+        twin_dir: &Path,
+        record: &CoreSlotRecord,
+        version: &str,
+        fingerprint: &str,
+        mut entries: Vec<EvolutionEntry>,
+        new_entries: Vec<NewEvolutionRecord>,
+    ) -> Result<Vec<EvolutionEntry>, LedgerError> {
+        let twin_dir = twin_dir.canonicalize()?;
+        let sup = TwinSupervisor::open(&twin_dir).map_err(twin_error)?;
+        if sup
+            .status()
+            .slot_record(record.slot)
+            .is_none_or(|r| r.generation != record.generation || r.sha256 != record.sha256)
+        {
+            return Err(LedgerError::Parse(
+                "staged ledger does not match Twin state".to_string(),
+            ));
+        }
+        let mut state = self.read_state()?;
+        if state.twin_dir.as_ref().is_some_and(|dir| dir != &twin_dir) {
+            return Err(LedgerError::Parse(
+                "ledger belongs to a different Twin state directory".to_string(),
+            ));
+        }
+        state.twin_dir = Some(twin_dir);
+        if state.snapshots.is_empty() {
+            let active = sup
+                .status()
+                .active_record()
+                .expect("validated Twin active record");
+            state.snapshots.push(LedgerSnapshot {
+                generation: active.generation,
+                sha256: active.sha256.clone(),
+                base_kervex_version: String::new(),
+                base_source_fingerprint: String::new(),
+                entries: Vec::new(),
+            });
+        }
+        let mut added = Vec::new();
+        for rec in new_entries {
+            let seq = state.next_seq.max(1);
+            state.next_seq = seq
+                .checked_add(1)
+                .ok_or_else(|| LedgerError::Parse("evolution sequence exhausted".to_string()))?;
+            let entry = EvolutionEntry {
+                schema_version: LEDGER_SCHEMA_VERSION,
+                id: format!("evo-{seq:04}"),
+                created_at_unix_ms: now_unix_ms(),
+                status: EvolutionStatus::Active,
+                base_kervex_version: rec.base_kervex_version,
+                base_source_fingerprint: rec.base_source_fingerprint,
+                goal: rec.goal,
+                summary: rec.summary,
+                focus_files: rec.focus_files,
+                edits: rec.edits,
+                tests_passed: rec.tests_passed,
+                clippy_passed: rec.clippy_passed,
+                resulting_core_sha256: rec.resulting_core_sha256,
+                twin_generation: rec.twin_generation,
+                rebased_history: Vec::new(),
+            };
+            added.push(entry.clone());
+            entries.push(entry);
+        }
+        for entry in &entries {
+            validate_entry(entry)?;
+        }
+        state
+            .snapshots
+            .retain(|s| s.generation != record.generation);
+        state.snapshots.push(LedgerSnapshot {
+            generation: record.generation,
+            sha256: record.sha256.clone(),
+            base_kervex_version: version.to_string(),
+            base_source_fingerprint: fingerprint.to_string(),
+            entries,
+        });
+        self.write_state(&mut state)?;
+        Ok(added)
     }
+
+    fn read_state(&self) -> Result<LedgerState, LedgerError> {
+        match std::fs::read_to_string(self.ledger_path()) {
+            Ok(raw) => parse_state(&raw),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(LedgerState::default()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn write_state(&self, state: &mut LedgerState) -> Result<(), LedgerError> {
+        let sup = TwinSupervisor::open(state.twin_dir.as_ref().expect("bound ledger"))
+            .map_err(twin_error)?;
+        state.snapshots.retain(|s| {
+            [&sup.status().slot_a, &sup.status().slot_b]
+                .into_iter()
+                .flatten()
+                .any(|r| r.generation == s.generation && r.sha256 == s.sha256)
+        });
+        let mut map = BTreeMap::new();
+        map.insert(
+            "schema_version".to_string(),
+            JsonValue::Number(LEDGER_SCHEMA_VERSION.to_string()),
+        );
+        map.insert(
+            "next_seq".to_string(),
+            JsonValue::Number(state.next_seq.max(1).to_string()),
+        );
+        map.insert(
+            "twin_state_dir".to_string(),
+            JsonValue::String(
+                state
+                    .twin_dir
+                    .as_ref()
+                    .expect("bound ledger")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        );
+        map.insert(
+            "snapshots".to_string(),
+            JsonValue::Array(
+                state
+                    .snapshots
+                    .iter()
+                    .map(|s| {
+                        let mut map = BTreeMap::new();
+                        map.insert(
+                            "generation".to_string(),
+                            JsonValue::Number(s.generation.to_string()),
+                        );
+                        map.insert("sha256".to_string(), JsonValue::String(s.sha256.clone()));
+                        map.insert(
+                            "base_kervex_version".to_string(),
+                            JsonValue::String(s.base_kervex_version.clone()),
+                        );
+                        map.insert(
+                            "base_source_fingerprint".to_string(),
+                            JsonValue::String(s.base_source_fingerprint.clone()),
+                        );
+                        map.insert(
+                            "entries".to_string(),
+                            JsonValue::Array(s.entries.iter().map(entry_to_json).collect()),
+                        );
+                        JsonValue::Object(map)
+                    })
+                    .collect(),
+            ),
+        );
+        std::fs::create_dir_all(&self.root)?;
+        atomic_write(
+            &self.ledger_path(),
+            JsonValue::Object(map).to_json_string().as_bytes(),
+        )
+        .map_err(|e| LedgerError::Io(e.to_string()))
+    }
+}
+
+fn twin_error(err: crate::twin::TwinError) -> LedgerError {
+    LedgerError::Io(err.to_string())
+}
+
+fn validate_entry(entry: &EvolutionEntry) -> Result<(), LedgerError> {
+    validate_entry_id(&entry.id)?;
+    for edit in &entry.edits {
+        validate_editable_path(&edit.path)
+            .map_err(|e| LedgerError::InvalidEdit(format!("{}: {e}", entry.id)))?;
+    }
+    Ok(())
+}
+
+impl LedgerState {
+    fn applied(&self) -> Result<Option<&LedgerSnapshot>, LedgerError> {
+        let Some(dir) = &self.twin_dir else {
+            return Ok(None);
+        };
+        let sup = TwinSupervisor::open(dir).map_err(twin_error)?;
+        let active = sup
+            .status()
+            .active_record()
+            .expect("validated Twin active record");
+        if active.committed_at_unix_ms.is_none() {
+            return Err(LedgerError::Parse(
+                "Twin active generation is not committed".to_string(),
+            ));
+        }
+        self.snapshots
+            .iter()
+            .find(|s| s.generation == active.generation && s.sha256 == active.sha256)
+            .map(Some)
+            .ok_or_else(|| {
+                LedgerError::Parse("no ledger snapshot for committed Twin generation".to_string())
+            })
+    }
+}
+
+fn parse_state(raw: &str) -> Result<LedgerState, LedgerError> {
+    let value = parse_json(raw).map_err(LedgerError::Parse)?;
+    let invalid = || {
+        LedgerError::Parse(
+            "invalid ledger schema (version 2 required; no legacy migration)".to_string(),
+        )
+    };
+    if value.get("schema_version").and_then(JsonValue::as_u64) != Some(LEDGER_SCHEMA_VERSION as u64)
+    {
+        return Err(invalid());
+    }
+    let twin_dir = value
+        .get("twin_state_dir")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(invalid)?;
+    let next_seq = value
+        .get("next_seq")
+        .and_then(JsonValue::as_u64)
+        .filter(|n| *n > 0)
+        .ok_or_else(invalid)?;
+    let mut snapshots = Vec::new();
+    for snapshot in value
+        .get("snapshots")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(invalid)?
+    {
+        let generation = snapshot
+            .get("generation")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(invalid)?;
+        let sha256 = snapshot
+            .get("sha256")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(invalid)?
+            .to_string();
+        let base_kervex_version = snapshot
+            .get("base_kervex_version")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(invalid)?
+            .to_string();
+        let base_source_fingerprint = snapshot
+            .get("base_source_fingerprint")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(invalid)?
+            .to_string();
+        let mut entries = Vec::new();
+        for entry in snapshot
+            .get("entries")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(invalid)?
+        {
+            let entry = parse_entry_value(entry)?;
+            validate_entry(&entry)?;
+            entries.push(entry);
+        }
+        snapshots.push(LedgerSnapshot {
+            generation,
+            sha256,
+            base_kervex_version,
+            base_source_fingerprint,
+            entries,
+        });
+    }
+    Ok(LedgerState {
+        twin_dir: Some(PathBuf::from(twin_dir)),
+        next_seq,
+        snapshots,
+    })
 }
 
 /// Computes a deterministic SHA-256 fingerprint across all `.rs` files under
@@ -374,80 +628,7 @@ fn validate_entry_id(id: &str) -> Result<(), LedgerError> {
     Ok(())
 }
 
-fn serialize_ledger_json(ledger: &EvolutionLedger) -> String {
-    let mut map = BTreeMap::new();
-    map.insert(
-        "schema_version".to_string(),
-        JsonValue::Number(ledger.schema_version.to_string()),
-    );
-    map.insert(
-        "base_kervex_version".to_string(),
-        JsonValue::String(ledger.base_kervex_version.clone()),
-    );
-    map.insert(
-        "base_source_fingerprint".to_string(),
-        JsonValue::String(ledger.base_source_fingerprint.clone()),
-    );
-    map.insert(
-        "next_seq".to_string(),
-        JsonValue::Number(ledger.next_seq.to_string()),
-    );
-    map.insert(
-        "entry_ids".to_string(),
-        JsonValue::Array(
-            ledger
-                .entry_ids
-                .iter()
-                .cloned()
-                .map(JsonValue::String)
-                .collect(),
-        ),
-    );
-    let mut out = JsonValue::Object(map).to_json_string();
-    out.push('\n');
-    out
-}
-
-fn parse_ledger_json(raw: &str) -> Result<EvolutionLedger, LedgerError> {
-    let val = parse_json(raw).map_err(LedgerError::Parse)?;
-    let schema_version = val
-        .get("schema_version")
-        .and_then(JsonValue::as_u64)
-        .unwrap_or(LEDGER_SCHEMA_VERSION as u64) as u32;
-    let base_kervex_version = val
-        .get("base_kervex_version")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("")
-        .to_string();
-    let base_source_fingerprint = val
-        .get("base_source_fingerprint")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("")
-        .to_string();
-    let next_seq = val
-        .get("next_seq")
-        .and_then(JsonValue::as_u64)
-        .unwrap_or(1);
-    let entry_ids = val
-        .get("entry_ids")
-        .and_then(JsonValue::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    Ok(EvolutionLedger {
-        schema_version,
-        base_kervex_version,
-        base_source_fingerprint,
-        next_seq,
-        entry_ids,
-    })
-}
-
-fn serialize_entry_json(entry: &EvolutionEntry) -> String {
+fn entry_to_json(entry: &EvolutionEntry) -> JsonValue {
     let edits = entry
         .edits
         .iter()
@@ -543,13 +724,10 @@ fn serialize_entry_json(entry: &EvolutionEntry) -> String {
     map.insert("verification".to_string(), JsonValue::Object(verification));
     map.insert("rebased_history".to_string(), JsonValue::Array(rebased));
 
-    let mut out = JsonValue::Object(map).to_json_string();
-    out.push('\n');
-    out
+    JsonValue::Object(map)
 }
 
-fn parse_entry_json(raw: &str) -> Result<EvolutionEntry, LedgerError> {
-    let val = parse_json(raw).map_err(LedgerError::Parse)?;
+fn parse_entry_value(val: &JsonValue) -> Result<EvolutionEntry, LedgerError> {
     let schema_version = val
         .get("schema_version")
         .and_then(JsonValue::as_u64)

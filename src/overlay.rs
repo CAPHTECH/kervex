@@ -130,6 +130,7 @@ impl SlotOriginMetadata {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlotSyncStatus {
     UpToDate,
+    PendingRegressions(Vec<String>),
     MergedRegressions(Vec<String>),
     ContractChanged {
         seed_sha256: String,
@@ -143,6 +144,9 @@ impl fmt::Display for SlotSyncStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SlotSyncStatus::UpToDate => f.write_str("up-to-date"),
+            SlotSyncStatus::PendingRegressions(items) => {
+                write!(f, "pending {} regression(s)", items.len())
+            }
             SlotSyncStatus::MergedRegressions(items) => {
                 write!(f, "merged {} regression(s)", items.len())
             }
@@ -175,14 +179,12 @@ pub fn materialize_slot_cow(
             seed_slot_dir.display()
         ));
     }
-    let dir_name = seed_slot_dir
-        .file_name()
-        .ok_or_else(|| {
-            format!(
-                "seed slot directory missing directory name: {}",
-                seed_slot_dir.display()
-            )
-        })?;
+    let dir_name = seed_slot_dir.file_name().ok_or_else(|| {
+        format!(
+            "seed slot directory missing directory name: {}",
+            seed_slot_dir.display()
+        )
+    })?;
     let dest = user_slots_dir.join(dir_name);
     std::fs::create_dir_all(user_slots_dir).map_err(|e| {
         format!(
@@ -203,19 +205,6 @@ pub fn materialize_slot_cow(
             let _ = std::fs::remove_dir_all(&stage);
             return Err(err);
         }
-        if let Err(err) = std::fs::rename(&stage, &dest) {
-            let _ = std::fs::remove_dir_all(&stage);
-            if !dest.exists() {
-                return Err(format!(
-                    "failed to finalize CoW slot '{}': {err}",
-                    dest.display()
-                ));
-            }
-        }
-    }
-
-    let origin_path = dest.join(ORIGIN_FILENAME);
-    if !origin_path.is_file() {
         let contract_sha = contract_path
             .and_then(|p| std::fs::read(p).ok())
             .map(|b| sha256_hex(&b))
@@ -231,11 +220,68 @@ pub fn materialize_slot_cow(
             seed_suite_sha256: suite_sha,
             materialized_at_unix_ms: now_unix_ms(),
         };
-        atomic_write(&origin_path, meta.to_json_string().as_bytes())
-            .map_err(|e| format!("failed to write {}: {e}", origin_path.display()))?;
+        let origin_path = stage.join(ORIGIN_FILENAME);
+        if let Err(err) = atomic_write(&origin_path, meta.to_json_string().as_bytes()) {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(format!("failed to write {}: {err}", origin_path.display()));
+        }
+        if let Err(err) = std::fs::rename(&stage, &dest) {
+            let _ = std::fs::remove_dir_all(&stage);
+            if !dest.exists() {
+                return Err(format!(
+                    "failed to finalize CoW slot '{}': {err}",
+                    dest.display()
+                ));
+            }
+        }
     }
-
+    validate_cow_destination(seed_slot_dir, &dest)?;
     Ok(dest)
+}
+
+fn validate_cow_destination(seed: &Path, dest: &Path) -> Result<(), String> {
+    let raw = std::fs::read_to_string(dest.join(ORIGIN_FILENAME)).map_err(|e| {
+        format!(
+            "CoW destination '{}' has no valid origin: {e}",
+            dest.display()
+        )
+    })?;
+    let origin = SlotOriginMetadata::from_json_str(&raw)?;
+    if Some(std::ffi::OsStr::new(&origin.seed_dir_name)) != seed.file_name() {
+        return Err(format!(
+            "CoW destination '{}' belongs to another seed",
+            dest.display()
+        ));
+    }
+    let identity = |dir: &Path| -> Result<String, String> {
+        let catalog = crate::loop_host::SlotCatalog::discover(
+            dir.parent()
+                .ok_or_else(|| "slot has no parent".to_string())?,
+            crate::pal::target_info().pal_id,
+        )
+        .map_err(|e| e.to_string())?;
+        let id = catalog
+            .slots()
+            .find(|slot| slot.suite_path.parent() == Some(dir))
+            .map(|slot| slot.slot_id.clone())
+            .ok_or_else(|| format!("slot identity missing in '{}'", dir.display()));
+        id
+    };
+    if identity(seed)? != identity(dest)? {
+        return Err(format!(
+            "CoW destination '{}' has a different slot ID",
+            dest.display()
+        ));
+    }
+    Ok(())
+}
+
+pub fn preferred_suite(host_pal_id: &str) -> &'static str {
+    match host_pal_id {
+        "macos-aarch64" => "suite.aarch64.toml",
+        "linux-x86_64" => "suite.x86_64.toml",
+        _ => "suite.toml",
+    }
 }
 
 /// Monotonically append any new `[generate.vars.*] values` entries from `seed_suite_path`
@@ -333,7 +379,7 @@ pub fn inspect_or_sync_user_slot(
         if pending.is_empty() {
             Ok(SlotSyncStatus::UpToDate)
         } else {
-            Ok(SlotSyncStatus::MergedRegressions(pending))
+            Ok(SlotSyncStatus::PendingRegressions(pending))
         }
     }
 }
@@ -345,14 +391,11 @@ pub fn inspect_all_user_slots(
     host_pal_id: &str,
     apply_safe_merge: bool,
 ) -> Result<Vec<(String, SlotSyncStatus)>, String> {
+    crate::paths::validate_slot_layers(Some(seed_slots_dir), user_slots_dir)?;
     if !user_slots_dir.is_dir() {
         return Ok(Vec::new());
     }
-    let preferred_suite = match host_pal_id {
-        "macos-aarch64" => "suite.aarch64.toml",
-        "linux-x86_64" => "suite.x86_64.toml",
-        _ => "suite.toml",
-    };
+    let preferred_suite = preferred_suite(host_pal_id);
 
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(user_slots_dir)
         .map_err(|e| format!("failed to read '{}': {e}", user_slots_dir.display()))?
@@ -379,7 +422,8 @@ pub fn inspect_all_user_slots(
         } else {
             continue;
         };
-        let status = inspect_or_sync_user_slot(seed_slots_dir, &dir, suite_filename, apply_safe_merge)?;
+        let status =
+            inspect_or_sync_user_slot(seed_slots_dir, &dir, suite_filename, apply_safe_merge)?;
         results.push((name, status));
     }
     Ok(results)

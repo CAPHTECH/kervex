@@ -159,11 +159,7 @@ impl SlotCatalog {
             )));
         }
 
-        let preferred_suite = match host_pal_id {
-            "macos-aarch64" => "suite.aarch64.toml",
-            "linux-x86_64" => "suite.x86_64.toml",
-            _ => "suite.toml",
-        };
+        let preferred_suite = crate::overlay::preferred_suite(host_pal_id);
 
         let mut dirs: Vec<PathBuf> = std::fs::read_dir(slots_dir)?
             .filter_map(|e| e.ok().map(|ent| ent.path()))
@@ -1438,18 +1434,26 @@ impl AgentLoopHost {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "suite.toml".to_string());
-                    let _ = materialize_slot_cow(
+                    let destination = materialize_slot_cow(
                         seed_slot_dir,
                         user_dir,
                         &suite_filename,
                         slot.contract_path.as_deref(),
                     )?;
                     self.reload_slots().map_err(|e| e.to_string())?;
-                    return self
+                    let writable = self
                         .catalog
                         .get(slot_id)
                         .cloned()
-                        .ok_or_else(|| format!("slot '{slot_id}' vanished after CoW reload"));
+                        .ok_or_else(|| format!("slot '{slot_id}' vanished after CoW reload"))?;
+                    if writable.origin == SlotOrigin::Seed
+                        || writable.suite_path.parent() != Some(destination.as_path())
+                    {
+                        return Err(format!(
+                            "slot '{slot_id}' did not resolve to its CoW destination"
+                        ));
+                    }
+                    return Ok(writable);
                 }
             }
         }
@@ -1806,13 +1810,6 @@ impl AgentLoopHost {
             );
         }
 
-        let writable_slot = match self.ensure_writable_slot(slot_id) {
-            Ok(s) => s,
-            Err(err) => {
-                return LoopTurnReport::err("rewrite", format!("[DENIED] CoW materialize failed: {err}"));
-            }
-        };
-
         let turn_work = self.config.work_dir.join(format!(
             "turn_{}_{}_{}",
             self.turn_counter,
@@ -1822,7 +1819,7 @@ impl AgentLoopHost {
 
         let mut rw_cfg = RewriteConfig::new(
             slot_id,
-            &writable_slot.suite_path,
+            &slot_info.suite_path,
             &self.config.store_dir,
             &turn_work,
             objective,
@@ -1832,10 +1829,10 @@ impl AgentLoopHost {
         .enable_optimize(self.config.enable_optimize)
         .optimize_budget(self.config.optimize_budget);
 
-        if let Some(ref cp) = writable_slot.contract_path {
+        if let Some(ref cp) = slot_info.contract_path {
             rw_cfg = rw_cfg.contract_path(cp);
         }
-        if let Some(ref bp) = writable_slot.binding_path {
+        if let Some(ref bp) = slot_info.binding_path {
             rw_cfg = rw_cfg.binding_path(bp);
         }
 
@@ -1861,7 +1858,7 @@ impl AgentLoopHost {
         );
 
         let swapped_sha = {
-            let assembly = match self.ensure_linked_assembly(&writable_slot) {
+            let assembly = match self.ensure_linked_assembly(slot_info) {
                 Ok(a) => a,
                 Err(err) => {
                     if let Some(s) = self.catalog.get_mut(slot_id) {
@@ -1898,7 +1895,7 @@ impl AgentLoopHost {
         let mut report = LoopTurnReport::ok("rewrite", "");
 
         if let Some(input_bytes) = verify_input {
-            let disp = self.execute_linked_dispatch(&writable_slot, input_bytes);
+            let disp = self.execute_linked_dispatch(slot_info, input_bytes);
             if disp.ok {
                 msg.push_str("\n[verify-dispatch] ");
                 msg.push_str(&disp.output);
@@ -1919,7 +1916,11 @@ impl AgentLoopHost {
         slot_id: &str,
         objective: &str,
     ) -> Result<(u64, usize), String> {
-        let slot = self.ensure_writable_slot(slot_id)?;
+        let slot = self
+            .catalog
+            .get(slot_id)
+            .ok_or_else(|| format!("slot '{slot_id}' not found"))?
+            .clone();
 
         let turn_work = self.config.work_dir.join(format!(
             "turn_{}_{}",

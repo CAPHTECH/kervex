@@ -15,14 +15,13 @@
 use crate::agent::{AgentBackend, SynthesisRequest};
 use crate::evolve::{
     apply_patch_in_scratch, detect_default_developer_dir, parse_core_patch_from_response,
-    read_package_version, restore_backups, run_cargo, snapshot_source_tree,
-    validate_editable_path, CorePatch, EvolveError, DEFAULT_EVOLVE_CARGO_TIMEOUT_MS,
-    DEFAULT_EVOLVE_TURN_TIMEOUT_MS,
+    read_package_version, restore_backups, run_cargo, snapshot_source_tree, validate_editable_path,
+    CorePatch, EvolveError, DEFAULT_EVOLVE_CARGO_TIMEOUT_MS, DEFAULT_EVOLVE_TURN_TIMEOUT_MS,
 };
 use crate::journal::now_unix_ms;
 use crate::ledger::{
     compute_source_fingerprint, EvolutionEntry, EvolutionStatus, LedgerError, LedgerStore,
-    RebaseRecord,
+    NewEvolutionRecord, RebaseRecord,
 };
 use crate::overlay::{inspect_all_user_slots, SlotSyncStatus};
 use crate::pal;
@@ -187,7 +186,10 @@ impl fmt::Display for EntryUpgradeAction {
         match self {
             EntryUpgradeAction::CleanApplied => f.write_str("clean-applied"),
             EntryUpgradeAction::AbsorbedByUpstream => f.write_str("absorbed-by-upstream"),
-            EntryUpgradeAction::AiRebased { iterations, summary } => {
+            EntryUpgradeAction::AiRebased {
+                iterations,
+                summary,
+            } => {
                 write!(f, "ai-rebased ({iterations} iter): {summary}")
             }
             EntryUpgradeAction::ConflictNeedsAi { detail } => {
@@ -221,7 +223,6 @@ pub struct UpgradeOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpgradeError {
     InvalidConfig(String),
-    MissingSourceForRebase(String),
     ConflictRequiresAi { entry_id: String, detail: String },
     BackendRequired(String),
     Evolve(EvolveError),
@@ -235,9 +236,6 @@ impl fmt::Display for UpgradeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             UpgradeError::InvalidConfig(msg) => write!(f, "invalid upgrade config: {msg}"),
-            UpgradeError::MissingSourceForRebase(msg) => {
-                write!(f, "missing source tree for rebase: {msg}")
-            }
             UpgradeError::ConflictRequiresAi { entry_id, detail } => write!(
                 f,
                 "evolution '{entry_id}' conflicts with new upstream (--no-ai prevents AI rebase): {detail}"
@@ -290,29 +288,33 @@ impl CoreUpgrader {
         backend: Option<&dyn AgentBackend>,
         cfg: &UpgradeConfig,
     ) -> Result<UpgradeOutcome, UpgradeError> {
-        let slot_syncs = match (cfg.seed_slots_dir.as_deref(), cfg.user_slots_dir.as_deref()) {
-            (Some(seed), Some(user)) if seed != user => {
-                inspect_all_user_slots(seed, user, pal::target_info().pal_id, !cfg.dry_run)
-                    .map_err(UpgradeError::Io)?
-            }
-            _ => Vec::new(),
-        };
-
+        let new_source = cfg.new_source_dir.as_ref().ok_or_else(|| {
+            UpgradeError::InvalidConfig(
+                "--new-source <dir> is required for every upgrade mode".to_string(),
+            )
+        })?;
+        if !new_source.join("Cargo.toml").is_file() {
+            return Err(UpgradeError::InvalidConfig(format!(
+                "new_source_dir does not contain Cargo.toml: {}",
+                new_source.display()
+            )));
+        }
+        let new_version = read_package_version(new_source);
+        let new_fp = compute_source_fingerprint(new_source)?;
         let store = LedgerStore::open_or_create(&cfg.ledger_dir)?;
-        let active_entries = store.active_entries()?;
+        let all_entries = store.list_entries()?;
+        let active_entries: Vec<_> = all_entries
+            .iter()
+            .filter(|entry| entry.status == EvolutionStatus::Active)
+            .cloned()
+            .collect();
 
         if active_entries.is_empty() {
-            let new_version = cfg
-                .new_source_dir
-                .as_deref()
-                .map(read_package_version)
-                .unwrap_or_else(|| "binary".to_string());
-
             if cfg.dry_run {
                 return Ok(UpgradeOutcome {
                     mode: UpgradeMode::DryRunPreview,
                     entries: Vec::new(),
-                    slot_syncs,
+                    slot_syncs: sync_slots(cfg, false)?,
                     staged_slot: None,
                     staged_record: None,
                     new_version,
@@ -340,17 +342,19 @@ impl CoreUpgrader {
                 &cfg.preflight,
             )?;
 
-            if let Some(ref src) = cfg.new_source_dir {
-                if src.join("Cargo.toml").is_file() {
-                    let fp = compute_source_fingerprint(src)?;
-                    store.update_base_metadata(&new_version, &fp)?;
-                }
-            }
+            store.stage_snapshot(
+                &cfg.twin_state_dir,
+                &staged,
+                &new_version,
+                &new_fp,
+                all_entries,
+                Vec::new(),
+            )?;
 
             return Ok(UpgradeOutcome {
                 mode: UpgradeMode::FastPathBinary,
                 entries: Vec::new(),
-                slot_syncs,
+                slot_syncs: sync_slots(cfg, true)?,
                 staged_slot: Some(staged.slot),
                 staged_record: Some(staged),
                 new_version,
@@ -359,27 +363,9 @@ impl CoreUpgrader {
         }
 
         // Rebase path: active Core evolutions must be replayed on the new upstream source tree.
-        let Some(ref new_source) = cfg.new_source_dir else {
-            return Err(UpgradeError::MissingSourceForRebase(
-                format!(
-                    "{} active Core evolution(s) exist in {}; pass --new-source <dir> pointing to the updated Kervex source tree (Kervex never fetches network sources automatically).",
-                    active_entries.len(),
-                    cfg.ledger_dir.display()
-                ),
-            ));
-        };
-        if !new_source.join("Cargo.toml").is_file() {
-            return Err(UpgradeError::InvalidConfig(format!(
-                "new_source_dir does not contain Cargo.toml: {}",
-                new_source.display()
-            )));
-        }
         if !cfg.dry_run {
             let _ = TwinSupervisor::open(&cfg.twin_state_dir)?;
         }
-
-        let new_version = read_package_version(new_source);
-        let new_fp = compute_source_fingerprint(new_source)?;
 
         std::fs::create_dir_all(&cfg.work_dir)?;
         let seq = UPGRADE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -504,7 +490,7 @@ impl CoreUpgrader {
             return Ok(UpgradeOutcome {
                 mode: UpgradeMode::DryRunPreview,
                 entries: entry_results,
-                slot_syncs,
+                slot_syncs: sync_slots(cfg, false)?,
                 staged_slot: None,
                 staged_record: None,
                 new_version,
@@ -513,13 +499,11 @@ impl CoreUpgrader {
         }
 
         // Verify stacked upstream + rebased source via cargo test, clippy, and build.
-        let built_bin = verify_and_build_with_optional_repair(
+        let (built_bin, repair) = verify_and_build_with_optional_repair(
             backend,
             &scratch_dir,
             &active_entries,
-            &mut pending_updates,
             &new_version,
-            &new_fp,
             cfg,
         )?;
 
@@ -535,26 +519,73 @@ impl CoreUpgrader {
             &cfg.preflight,
         )?;
 
-        // Commit updated ledger entries & baseline version atomically after stage passes.
+        // Persist a pending snapshot atomically; Twin's committed active record selects it.
         for updated in &mut pending_updates {
             if updated.status == EvolutionStatus::Active {
                 updated.resulting_core_sha256 = staged.sha256.clone();
                 updated.twin_generation = staged.generation;
             }
-            store.update_entry(updated)?;
         }
-        store.update_base_metadata(&new_version, &new_fp)?;
+        let entries = all_entries
+            .into_iter()
+            .map(|entry| {
+                pending_updates
+                    .iter()
+                    .find(|updated| updated.id == entry.id)
+                    .cloned()
+                    .unwrap_or(entry)
+            })
+            .collect();
+        let repairs = repair
+            .into_iter()
+            .map(|patch| NewEvolutionRecord {
+                base_kervex_version: new_version.clone(),
+                base_source_fingerprint: new_fp.clone(),
+                goal: format!("Preserve stacked evolution intents on upstream {new_version}"),
+                summary: patch.summary,
+                focus_files: patch.edits.iter().map(|e| e.path.clone()).collect(),
+                edits: patch.edits,
+                tests_passed: cfg.run_tests,
+                clippy_passed: !cfg.skip_clippy,
+                resulting_core_sha256: staged.sha256.clone(),
+                twin_generation: staged.generation,
+            })
+            .collect();
+        store.stage_snapshot(
+            &cfg.twin_state_dir,
+            &staged,
+            &new_version,
+            &new_fp,
+            entries,
+            repairs,
+        )?;
 
         Ok(UpgradeOutcome {
             mode: UpgradeMode::RebasedSource,
             entries: entry_results,
-            slot_syncs,
+            slot_syncs: sync_slots(cfg, true)?,
             staged_slot: Some(staged.slot),
             staged_record: Some(staged),
             new_version,
             scratch_dir: Some(scratch_dir),
         })
     }
+}
+
+fn sync_slots(
+    cfg: &UpgradeConfig,
+    apply: bool,
+) -> Result<Vec<(String, SlotSyncStatus)>, UpgradeError> {
+    let Some(user) = cfg.user_slots_dir.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let seed = cfg.seed_slots_dir.clone().unwrap_or_else(|| {
+        cfg.new_source_dir
+            .as_ref()
+            .expect("validated source")
+            .join("slots")
+    });
+    inspect_all_user_slots(&seed, user, pal::target_info().pal_id, apply).map_err(UpgradeError::Io)
 }
 
 fn is_entry_absorbed(scratch_dir: &Path, entry: &EvolutionEntry) -> bool {
@@ -572,7 +603,17 @@ fn is_entry_absorbed(scratch_dir: &Path, entry: &EvolutionEntry) -> bool {
         if !text.contains(&edit.replace) {
             return false;
         }
-        if edit.find != edit.replace && text.contains(&edit.find) {
+        let replacements: Vec<_> = text
+            .match_indices(&edit.replace)
+            .map(|(start, _)| start..start + edit.replace.len())
+            .collect();
+        if edit.find != edit.replace
+            && text.match_indices(&edit.find).any(|(start, _)| {
+                !replacements
+                    .iter()
+                    .any(|range| range.start <= start && start + edit.find.len() <= range.end)
+            })
+        {
             return false;
         }
     }
@@ -645,13 +686,11 @@ fn verify_and_build_with_optional_repair(
     backend: Option<&dyn AgentBackend>,
     scratch_dir: &Path,
     active_entries: &[EvolutionEntry],
-    pending_updates: &mut [EvolutionEntry],
     new_version: &str,
-    new_fp: &str,
     cfg: &UpgradeConfig,
-) -> Result<PathBuf, UpgradeError> {
+) -> Result<(PathBuf, Option<CorePatch>), UpgradeError> {
     match verify_and_build_once(scratch_dir, cfg) {
-        Ok(bin) => Ok(bin),
+        Ok(bin) => Ok((bin, None)),
         Err(first_err) => {
             if !cfg.allow_ai_rebase {
                 return Err(UpgradeError::VerificationFailed(first_err));
@@ -709,19 +748,7 @@ fn verify_and_build_with_optional_repair(
 
                 match verify_and_build_once(scratch_dir, cfg) {
                     Ok(bin) => {
-                        let now_ms = now_unix_ms();
-                        for updated in pending_updates.iter_mut() {
-                            if updated.status == EvolutionStatus::Active {
-                                updated.rebased_history.push(RebaseRecord {
-                                    rebased_at_unix_ms: now_ms,
-                                    target_kervex_version: new_version.to_string(),
-                                    target_source_fingerprint: new_fp.to_string(),
-                                    method: "ai_semantic_repair".to_string(),
-                                    summary: patch.summary.clone(),
-                                });
-                            }
-                        }
-                        return Ok(bin);
+                        return Ok((bin, Some(patch)));
                     }
                     Err(err) => {
                         last_err = err.clone();
@@ -747,7 +774,14 @@ fn verify_and_build_once(scratch_dir: &Path, cfg: &UpgradeConfig) -> Result<Path
     if !cfg.skip_clippy {
         run_cargo(
             scratch_dir,
-            &["clippy", "--offline", "--all-targets", "--", "-D", "warnings"],
+            &[
+                "clippy",
+                "--offline",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
             cfg.cargo_timeout_ms,
             cfg.developer_dir.as_deref(),
         )?;
@@ -844,11 +878,58 @@ fn build_repair_prompt(
     ));
     out.push_str("[Active User Evolutions That Must Keep Working]\n");
     for entry in active_entries {
-        out.push_str(&format!("- {}: {} ({})\n", entry.id, entry.goal, entry.summary));
+        out.push_str(&format!(
+            "- {}: {} ({})\n",
+            entry.id, entry.goal, entry.summary
+        ));
     }
     out.push_str("\n[Immutable Boundary Rules]\n");
     out.push_str("- You may ONLY edit existing `.rs` files under `src/` or `tests/`.\n");
     out.push_str("- NEVER edit `src/bin/kervex-supervisor.rs`, `src/twin.rs`, `Cargo.toml`, `Cargo.lock`, `build.rs`, `slots/**`, or `crates/**`.\n");
     out.push_str("- Return a single `KERVEX_CORE_PATCH: {...}` fixing the test/compile issue described in Prior Feedback.\n");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evolve::FileEdit;
+
+    #[test]
+    fn insertion_absorption_accounts_for_embedded_find_only() {
+        let root = std::env::temp_dir().join(format!("kervex-absorption-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let entry = EvolutionEntry {
+            schema_version: crate::ledger::LEDGER_SCHEMA_VERSION,
+            id: "evo-0001".to_string(),
+            created_at_unix_ms: 0,
+            status: EvolutionStatus::Active,
+            base_kervex_version: "0.1.0".to_string(),
+            base_source_fingerprint: String::new(),
+            goal: "add b".to_string(),
+            summary: "add b".to_string(),
+            focus_files: Vec::new(),
+            edits: vec![FileEdit {
+                path: "src/main.rs".to_string(),
+                find: "a();".to_string(),
+                replace: "a(); b();".to_string(),
+            }],
+            tests_passed: true,
+            clippy_passed: true,
+            resulting_core_sha256: String::new(),
+            twin_generation: 1,
+            rebased_history: Vec::new(),
+        };
+        std::fs::write(root.join("src/main.rs"), "a(); b();").unwrap();
+        assert!(
+            is_entry_absorbed(&root, &entry),
+            "find inside the inserted replacement is already absorbed"
+        );
+        std::fs::write(root.join("src/main.rs"), "a(); b(); a();").unwrap();
+        assert!(
+            !is_entry_absorbed(&root, &entry),
+            "independent find must not be hidden by replacement elsewhere"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

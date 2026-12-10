@@ -786,18 +786,21 @@ impl CoreEvolver {
                     .iter()
                     .map(|p| p.to_string_lossy().replace('\\', "/"))
                     .collect();
-                let entry = store.record_evolution(NewEvolutionRecord {
-                    base_kervex_version: base_version,
-                    base_source_fingerprint: base_fp,
-                    goal: cfg.goal.clone(),
-                    summary: patch.summary.clone(),
-                    focus_files: focus_strs,
-                    edits: patch.edits.clone(),
-                    tests_passed: cfg.run_tests,
-                    clippy_passed: !cfg.skip_clippy,
-                    resulting_core_sha256: staged_record.sha256.clone(),
-                    twin_generation: staged_record.generation,
-                })?;
+                let entry = store.record_evolution(
+                    &cfg.twin_state_dir,
+                    NewEvolutionRecord {
+                        base_kervex_version: base_version,
+                        base_source_fingerprint: base_fp,
+                        goal: cfg.goal.clone(),
+                        summary: patch.summary.clone(),
+                        focus_files: focus_strs,
+                        edits: patch.edits.clone(),
+                        tests_passed: cfg.run_tests,
+                        clippy_passed: !cfg.skip_clippy,
+                        resulting_core_sha256: staged_record.sha256.clone(),
+                        twin_generation: staged_record.generation,
+                    },
+                )?;
                 Some(entry.id)
             } else {
                 None
