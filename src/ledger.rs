@@ -209,6 +209,19 @@ impl AdmittedLedger {
         }
     }
 
+    pub(crate) fn validate_evolve_baseline(&self, version: &str, fingerprint: &str) -> Result<(), LedgerError> {
+        if let Some(snapshot) = self.snapshot()? {
+            let committed = (snapshot.base_kervex_version.as_str(), snapshot.base_source_fingerprint.as_str());
+            let unused = committed == ("", "") && snapshot.entries.is_empty();
+            if !unused && (version, fingerprint) != committed {
+                return Err(LedgerError::Parse(
+                    "evolve package version or source fingerprint differs from the committed ledger baseline; use `kervex upgrade` to change baselines".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     // The ready file is a notification, not a synchronous commit acknowledgment.
     // A child that would commit its own pending generation must not send it
     // for a mutation admitted against this same home's older active generation.
@@ -231,6 +244,10 @@ impl AdmittedLedger {
     }
 
     pub(crate) fn require_current(&self, store: &LedgerStore) -> Result<(), LedgerError> {
+        self.checked_current(store).map(|_| ())
+    }
+
+    fn checked_current(&self, store: &LedgerStore) -> Result<Self, LedgerError> {
         let current = store.admit(self.twin_dir.as_deref())?;
         let identity = |record: &Option<CoreSlotRecord>| record.as_ref().map(|r| (r.generation, r.sha256.clone()));
         if self.twin_dir != current.twin_dir || self.state.file_digest != current.state.file_digest
@@ -238,7 +255,7 @@ impl AdmittedLedger {
         {
             return Err(LedgerError::Parse("admitted ledger snapshot changed; refusing to mutate".into()));
         }
-        Ok(())
+        Ok(current)
     }
 
     /// Bind the old committed view before staging and advance the expected
@@ -391,8 +408,17 @@ impl LedgerStore {
         twin_dir: &Path,
         rec: NewEvolutionRecord,
     ) -> Result<EvolutionEntry, LedgerError> {
-        self.validate_evolve_baseline(&rec.base_kervex_version, &rec.base_source_fingerprint)?;
-        let sup = TwinSupervisor::open(twin_dir).map_err(twin_error)?;
+        let mut expected = self.admit(Some(twin_dir))?;
+        self.record_admitted_evolution(&mut expected, rec)
+    }
+
+    pub(crate) fn record_admitted_evolution(
+        &self,
+        expected: &mut AdmittedLedger,
+        rec: NewEvolutionRecord,
+    ) -> Result<EvolutionEntry, LedgerError> {
+        expected.validate_evolve_baseline(&rec.base_kervex_version, &rec.base_source_fingerprint)?;
+        let sup = expected.open_twin()?;
         let record = [&sup.status().slot_a, &sup.status().slot_b]
             .into_iter()
             .flatten()
@@ -402,30 +428,10 @@ impl LedgerStore {
             })?;
         let version = rec.base_kervex_version.clone();
         let fingerprint = rec.base_source_fingerprint.clone();
-        let entries = self.read_state()?.applied_entries()?.to_vec();
+        let entries = expected.snapshot()?.map_or_else(Vec::new, |s| s.entries.clone());
         let added =
-            self.stage_snapshot(sup.state_dir(), record, &version, &fingerprint, entries, vec![rec])?;
+            self.stage_snapshot(expected, record, &version, &fingerprint, entries, vec![rec])?;
         Ok(added.into_iter().next().expect("one new evolution"))
-    }
-
-    pub(crate) fn validate_evolve_baseline(
-        &self,
-        version: &str,
-        fingerprint: &str,
-    ) -> Result<(), LedgerError> {
-        let baseline = self.load_ledger()?;
-        let committed = (
-            baseline.base_kervex_version.as_str(),
-            baseline.base_source_fingerprint.as_str(),
-        );
-        let unused = committed == ("", "") && baseline.entry_ids.is_empty();
-        if !unused && (version, fingerprint) != committed {
-            return Err(LedgerError::Parse(
-                "evolve package version or source fingerprint differs from the committed ledger baseline; use `kervex upgrade` to change baselines"
-                    .to_string(),
-            ));
-        }
-        Ok(())
     }
 
     /// Update an entry's [`EvolutionStatus`] atomically.
@@ -462,8 +468,7 @@ impl LedgerStore {
             .ok_or_else(|| LedgerError::NotFound(id.to_string()))?;
         admitted.check_before_ready()?;
         ready();
-        admitted.require_current(self)?;
-        let mut state = admitted.state;
+        let mut state = admitted.checked_current(self)?.state;
         state.selection.insert(id.to_string(), enabled);
         entry.status = state.effective_status(&entry);
         self.write_state(&mut state)?;
@@ -473,14 +478,14 @@ impl LedgerStore {
     /// Replace entries and baseline together, bound to a staged Twin binary.
     pub(crate) fn stage_snapshot(
         &self,
-        twin_dir: &Path,
+        expected: &mut AdmittedLedger,
         record: &CoreSlotRecord,
         version: &str,
         fingerprint: &str,
         mut entries: Vec<EvolutionEntry>,
         new_entries: Vec<NewEvolutionRecord>,
     ) -> Result<Vec<EvolutionEntry>, LedgerError> {
-        let mut admitted = self.admit(Some(twin_dir))?;
+        let mut admitted = expected.checked_current(self)?;
         let sup = admitted.open_twin()?;
         if sup.status().pending_slot != Some(record.slot)
             || sup.status().active_slot == record.slot
@@ -540,6 +545,7 @@ impl LedgerStore {
             entries,
         });
         self.write_state(state)?;
+        expected.state = admitted.state;
         Ok(added)
     }
 
@@ -1327,7 +1333,7 @@ mod review_tests {
         assert!(f
             .store
             .stage_snapshot(
-                &f.twin,
+                &mut f.store.admit(Some(&f.twin)).unwrap(),
                 &active,
                 "invented",
                 "invented",
@@ -1342,7 +1348,7 @@ mod review_tests {
         assert!(f
             .store
             .stage_snapshot(
-                &f.twin,
+                &mut f.store.admit(Some(&f.twin)).unwrap(),
                 &pending,
                 "invented",
                 "invented",
@@ -1362,7 +1368,7 @@ mod review_tests {
         let second = f.stage();
         f.store
             .stage_snapshot(
-                &f.twin,
+                &mut f.store.admit(Some(&f.twin)).unwrap(),
                 &second,
                 "0.2.0",
                 "new-base",

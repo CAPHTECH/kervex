@@ -923,39 +923,13 @@ pub(crate) mod proc_util {
         pub stderr: String,
     }
 
-    /// Checks whether `path` points to an existing executable file.
-    pub(crate) fn is_executable_file(path: &Path) -> bool {
-        let Ok(meta) = std::fs::metadata(path) else {
-            return false;
-        };
-        if !meta.is_file() {
-            return false;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            (meta.permissions().mode() & 0o111) != 0
-        }
-        #[cfg(not(unix))]
-        {
-            true
-        }
-    }
-
     /// Resolves `binary` either directly (if it contains a path separator) or across `PATH`.
     pub(crate) fn find_in_path(binary: &Path) -> Option<PathBuf> {
         if binary.components().count() > 1 || binary.is_absolute() {
-            return is_executable_file(binary).then(|| binary.to_path_buf());
+            return crate::paths::is_executable_file(binary).then(|| binary.to_path_buf());
         }
 
-        let path_var = env::var_os("PATH")?;
-        for dir in env::split_paths(&path_var) {
-            let candidate = dir.join(binary);
-            if is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-        None
+        crate::paths::executable_on_path(binary.as_os_str())
     }
 
     /// Builds a [`BackendHealth`] report by probing `binary`.

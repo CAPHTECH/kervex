@@ -439,7 +439,7 @@ pub fn inspect_all_user_slots(
     )
 }
 
-pub(crate) fn validate_sync_targets(
+pub fn validate_sync_targets(
     seed: &Path,
     user: &Path,
     host_pal_id: &str,

@@ -1,7 +1,6 @@
 //! Default zero-dependency CLI driver invoking the `mukoz` binary via `pal::proc::proc_run`.
 
 use std::ffi::OsStr;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{self, Path, PathBuf};
 
 use crate::pal::proc::{proc_run, ProcSpec};
@@ -67,6 +66,16 @@ impl CliMukozDriver {
 
     pub fn config(&self) -> &CliMukozConfig {
         &self.config
+    }
+
+    pub fn has_explicit_binary(&self) -> bool {
+        self.config.mukoz_bin.is_some() || std::env::var_os("MUKOZ_BIN").is_some_and(|v| !v.is_empty())
+    }
+
+    /// Admit the verifier without running it and pin the resolved executable for operation time.
+    pub fn admit(mut self) -> Result<Self, GateError> {
+        self.config.mukoz_bin = Some(self.resolve_binary()?);
+        Ok(self)
     }
 
     /// Resolve the absolute `mukoz` executable path using deterministic precedence:
@@ -468,8 +477,7 @@ pub fn discover_binary(binary: &str) -> Option<PathBuf> {
 }
 
 fn find_in_path(binary: &OsStr) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    std::env::split_paths(&path_var).find_map(|dir| executable_path(dir.join(binary)))
+    crate::paths::executable_on_path(binary).and_then(executable_path)
 }
 
 fn executable_path(candidate: impl AsRef<Path>) -> Option<PathBuf> {
@@ -481,8 +489,7 @@ fn executable_path(candidate: impl AsRef<Path>) -> Option<PathBuf> {
     };
     // Check the spelling the operator supplied before normalizing `.`. For
     // example, a regular file named `tool` cannot be selected as `tool/.`.
-    let metadata = path.metadata().ok()?;
-    if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 {
+    if crate::paths::is_executable_file(&path) {
         path::absolute(path).ok()
     } else {
         None
@@ -492,6 +499,7 @@ fn executable_path(candidate: impl AsRef<Path>) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn path_verifier_precedes_development_candidates() {

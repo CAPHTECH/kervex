@@ -195,8 +195,49 @@ fn make_cli_driver(mukoz_bin: Option<&Path>) -> CliMukozDriver {
     )
 }
 
-fn make_cli_gate(mukoz_bin: Option<&Path>) -> VerificationGate {
-    VerificationGate::with_cli(make_cli_driver(mukoz_bin))
+fn admit_cli_gate(mukoz_bin: Option<&Path>) -> Result<VerificationGate, ExitCode> {
+    make_cli_driver(mukoz_bin).admit().map(VerificationGate::with_cli).map_err(|err| {
+        eprintln!("Error: {err}");
+        ExitCode::from(2)
+    })
+}
+
+fn admit_paths(files: &[&Path], dirs: &[&Path], outputs: &[&Path]) -> bool {
+    if let Err(err) = kervex::paths::validate_operation_paths(files, dirs, outputs) {
+        eprintln!("Error: {err}");
+        return false;
+    }
+    true
+}
+
+fn admit_inspection(journal: &Path, twin: Option<&Path>) -> bool {
+    let admitted = AuditJournal::validate_inspection_path(journal).map_err(|err| err.to_string())
+        .and_then(|()| twin.map(TwinSupervisor::open).transpose().map(|_| ()).map_err(|err| err.to_string()));
+    if let Err(err) = admitted {
+        eprintln!("Error: {err}");
+        return false;
+    }
+    true
+}
+
+fn attestation_files(req: &AttestationRequirement) -> [&Path; 3] {
+    [&req.signature_path, &req.allowed_signers_path, &req.signed_check_json_path]
+}
+
+fn admit_attestation_tool(required: bool) -> bool {
+    if required && kervex::paths::executable_on_path(std::ffi::OsStr::new("ssh-keygen")).is_none() {
+        eprintln!("Error: attestation requires an executable ssh-keygen on PATH");
+        return false;
+    }
+    true
+}
+
+fn admit_gate_paths(req: &GateRequest) -> bool {
+    let files: Vec<_> = std::iter::once(req.suite.as_path())
+        .chain(req.artifact.as_deref()).chain(req.policy.as_deref())
+        .chain(req.attestation.iter().flat_map(attestation_files))
+        .collect();
+    admit_paths(&files, &[], &[&req.store]) && admit_attestation_tool(req.attestation.is_some())
 }
 
 fn next_arg<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str, String> {
@@ -351,7 +392,8 @@ fn cmd_qualify(args: &[String]) -> ExitCode {
         eprintln!("Error: --isa must be aarch64 or x86_64");
         return ExitCode::from(2);
     }
-    let gate = make_cli_gate(mukoz_bin.as_deref());
+    if !admit_paths(&[], &[], &[&store]) { return ExitCode::from(2); }
+    let Ok(gate) = admit_cli_gate(mukoz_bin.as_deref()) else { return ExitCode::from(2); };
     signal_twin_ready_if_supervised();
     match gate.ensure_qualified(&isa, &store) {
         Ok(rep) => {
@@ -492,7 +534,8 @@ fn cmd_gate_check(args: &[String]) -> ExitCode {
         req = req.attestation(att);
     }
 
-    let gate = make_cli_gate(mukoz_bin.as_deref());
+    if !admit_gate_paths(&req) { return ExitCode::from(2); }
+    let Ok(gate) = admit_cli_gate(mukoz_bin.as_deref()) else { return ExitCode::from(2); };
     signal_twin_ready_if_supervised();
     if fail_fast {
         match gate.diagnose_fast(&req) {
@@ -682,6 +725,12 @@ fn run_promote(
     mukoz_bin: Option<&Path>,
     attestation: Option<AttestationRequirement>,
 ) -> ExitCode {
+    let mut req = GateRequest::new(suite_path, store).artifact(artifact_path);
+    if let Some(att) = attestation {
+        req = req.attestation(att);
+    }
+    if !admit_gate_paths(&req) || !admit_paths(&[], &[], &[state_dir]) { return ExitCode::from(2); }
+    let Ok(gate) = admit_cli_gate(mukoz_bin) else { return ExitCode::from(2); };
     let core = match TrustedCore::new(state_dir) {
         Ok(c) => c,
         Err(err) => {
@@ -694,12 +743,6 @@ fn run_promote(
         return ExitCode::FAILURE;
     }
 
-    let mut req = GateRequest::new(suite_path, store).artifact(artifact_path);
-    if let Some(att) = attestation {
-        req = req.attestation(att);
-    }
-
-    let gate = make_cli_gate(mukoz_bin);
     signal_twin_ready_if_supervised();
     match core.verify_and_promote_slot(slot_id, &gate, &req) {
         Ok(promo) => {
@@ -937,6 +980,9 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
         ),
     };
 
+    let files: Vec<_> = std::iter::once(suite_path.as_path()).chain(policy.as_deref()).collect();
+    if !admit_paths(&files, &[], &[&store, &state_dir, &work_path]) { return ExitCode::from(2); }
+    let Ok(gate) = admit_cli_gate(mukoz_bin.as_deref()) else { return ExitCode::from(2); };
     let core = match TrustedCore::with_backend_name(&state_dir, &backend) {
         Ok(c) => c,
         Err(err) => {
@@ -947,6 +993,14 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let health = core.probe_agent();
+    if !health.available {
+        eprintln!("Error: {}", health.detail);
+        if cleanup_journal {
+            let _ = std::fs::remove_dir_all(&state_dir);
+        }
+        return ExitCode::from(2);
+    }
     if let Err(err) = core.register_slot(&slot_id) {
         eprintln!("[FAIL] register_slot failed: {err}");
         if cleanup_journal {
@@ -971,7 +1025,6 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
         cfg = cfg.policy_path(p);
     }
 
-    let gate = make_cli_gate(mukoz_bin.as_deref());
     signal_twin_ready_if_supervised();
     let code = if module_name.is_some() {
         match SelfRewritingLoop::run_module(core.agent(), &gate, &cfg) {
@@ -1113,6 +1166,9 @@ fn cmd_start(args: &[String]) -> ExitCode {
         .is_some_and(|s| !s.trim().is_empty());
 
     if !no_supervisor && !already_supervised {
+        if !admit_paths(&[], &[], &[&resolve_home(home_opt.as_deref())]) {
+            return ExitCode::from(2);
+        }
         if let Some(sup_bin) = find_sibling_or_path_binary("kervex-supervisor") {
             let self_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("kervex"));
             let mut cmd = std::process::Command::new(&sup_bin);
@@ -1221,7 +1277,9 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
         Err(code) => return code,
     };
     let source_dir = detect_source_dir(source_opt.as_deref());
-    signal_twin_ready_if_supervised();
+    if !admit_paths(&[], &source_opt.as_deref().into_iter().collect::<Vec<_>>(), &[&paths.home]) {
+        return ExitCode::from(2);
+    }
     let user_slot_count = SlotCatalog::discover(&paths.user_slots_dir, target.pal_id)
         .map(|c| c.len())
         .unwrap_or(0);
@@ -1244,7 +1302,11 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
         .unwrap_or((0, 0));
 
     let sup_bin = find_sibling_or_path_binary("kervex-supervisor");
-    let mukoz_res = make_cli_driver(mukoz_opt.as_deref()).resolve_binary();
+    let driver = make_cli_driver(mukoz_opt.as_deref());
+    let mukoz_res = driver.resolve_binary();
+    if !driver.has_explicit_binary() || mukoz_res.is_ok() {
+        signal_twin_ready_if_supervised();
+    }
     let mukoz_ok = mukoz_res.is_ok();
 
     let registry = BackendRegistry::new();
@@ -1516,8 +1578,21 @@ fn cmd_run(args: &[String]) -> ExitCode {
         Err(code) => return code,
     };
     let store = store_opt.unwrap_or_else(|| paths.mukoz_store.clone());
+    let dirs: Vec<_> = source_dir_opt.as_deref().into_iter().chain(twin_state_dir.as_deref()).collect();
+    if !admit_paths(&[], &dirs, &[&paths.home, &store]) { return ExitCode::from(2); }
     let source_dir = detect_source_dir(source_dir_opt.as_deref());
     let (backend, backend_available) = auto_detect_backend(backend_opt.as_deref());
+    let driver = make_cli_driver(mukoz_bin.as_deref());
+    let explicit_verifier = driver.has_explicit_binary();
+    let (driver, mukoz_available) = match driver.clone().admit() {
+        Ok(admitted) => (admitted, true),
+        Err(err) if explicit_verifier => {
+            eprintln!("Error: {err}");
+            return ExitCode::from(2);
+        }
+        Err(_) => (driver, false),
+    };
+    let gate = VerificationGate::with_cli(driver);
 
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1540,6 +1615,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         ),
         None => (paths.work_dir.clone(), false),
     };
+    if !admit_paths(&[], &[], &[&state_dir, &work_path]) { return ExitCode::from(2); }
 
     for target in [&work_path, &state_dir, &store] {
         if let Err(err) = kervex::paths::validate_outside_twin(target) {
@@ -1563,9 +1639,6 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     };
 
-    let driver = make_cli_driver(mukoz_bin.as_deref());
-    let mukoz_available = driver.resolve_binary().is_ok();
-    let gate = VerificationGate::with_cli(driver);
 
     let mut cfg = LoopHostConfig::new(&user_dir, store, &work_path)
         .with_seed_slots(slots_dir.clone())
@@ -1850,9 +1923,19 @@ fn cmd_audit(args: &[String]) -> ExitCode {
             eprintln!("Error: --counterexample must not be blank");
             return ExitCode::from(2);
         }
-        Some((make_cli_gate(mukoz_bin.as_deref()), store))
+        if !admit_paths(&[], &[&store], &[]) { return ExitCode::from(2); }
+        let Ok(gate) = admit_cli_gate(mukoz_bin.as_deref()) else { return ExitCode::from(2); };
+        Some((gate, store))
     };
 
+    let files: Vec<_> = artifact.as_deref().into_iter()
+        .chain(attestation.iter().flat_map(|(req, _)| attestation_files(req)))
+        .collect();
+    let dirs: Vec<_> = std::iter::once(journal_dir.as_path()).chain(twin_state.as_deref()).collect();
+    if !admit_paths(&files, &dirs, &[]) || !admit_attestation_tool(attestation.is_some()) {
+        return ExitCode::from(2);
+    }
+    if !admit_inspection(&journal_dir, twin_state.as_deref()) { return ExitCode::from(2); }
     signal_twin_ready_if_supervised();
     let mut report = match audit_journal(&journal_dir, twin_state.as_deref()) {
         Ok(r) => r,
@@ -1995,6 +2078,10 @@ fn cmd_export_bundle(args: &[String]) -> ExitCode {
         out_dir,
     };
 
+    if !admit_paths(&[&req.suite_path, &req.artifact_path], &[&req.journal_dir], &[&req.out_dir]) {
+        return ExitCode::from(2);
+    }
+    if !admit_inspection(&req.journal_dir, None) { return ExitCode::from(2); }
     signal_twin_ready_if_supervised();
     match export_slot_bundle(&req) {
         Ok(manifest) => {
@@ -2046,6 +2133,7 @@ fn cmd_verify_bundle(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
+    if !admit_paths(&[], &[&bundle_dir], &[]) { return ExitCode::from(2); }
     signal_twin_ready_if_supervised();
     match verify_slot_bundle(&bundle_dir) {
         Ok(report) => {
@@ -2170,7 +2258,8 @@ fn cmd_import_bundle(args: &[String]) -> ExitCode {
     }
 
     let gate_holder = if run_verify {
-        Some(make_cli_gate(mukoz_bin.as_deref()))
+        let Ok(gate) = admit_cli_gate(mukoz_bin.as_deref()) else { return ExitCode::from(2); };
+        Some(gate)
     } else {
         None
     };
@@ -2520,6 +2609,11 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let health = backend.probe();
+    if !health.available {
+        eprintln!("Error: {}", health.detail);
+        return ExitCode::from(2);
+    }
 
     let mut cfg = CoreEvolveConfig::new(source_dir, twin_state, work_dir, goal)
         .focus_files(focus_files)
@@ -3020,6 +3114,13 @@ fn cmd_slots(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if !admit_paths(&[], &[], &[&paths.home, &user_dir]) { return ExitCode::from(2); }
+    if let Some(seed) = seed_dir.as_deref().filter(|_| apply_sync) {
+        if let Err(err) = kervex::overlay::validate_sync_targets(seed, &user_dir, target.pal_id) {
+            eprintln!("[FAIL] slot sync admission failed: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
 
     let catalog = match SlotCatalog::discover_layered(
         seed_dir.as_deref(),

@@ -212,6 +212,53 @@ pub(crate) fn validate_output_path(seed: Option<&Path>, target: &Path) -> Result
     validate_seed_writes(seed, target, &location)
 }
 
+/// Check the known type of command paths without opening contents or creating outputs.
+pub fn validate_operation_paths(
+    files: &[&Path],
+    input_dirs: &[&Path],
+    output_dirs: &[&Path],
+) -> Result<(), String> {
+    for (paths, directory, allow_missing) in [
+        (files, false, false),
+        (input_dirs, true, false),
+        (output_dirs, true, true),
+    ] {
+        for path in paths {
+            let kind = if directory { "directory" } else { "regular file" };
+            match path.metadata() {
+                Ok(meta) if if directory { meta.is_dir() } else { meta.is_file() } => {}
+                Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => {
+                    for parent in path.ancestors().take_while(|p| !p.as_os_str().is_empty()) {
+                        if parent.is_dir() { break; }
+                        match parent.symlink_metadata() {
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                            _ => return Err(format!("{} must be a directory", parent.display())),
+                        }
+                    }
+                }
+                Ok(_) => return Err(format!("{} must be a {kind}", path.display())),
+                Err(err) => return Err(format!("{} must be a {kind}: {err}", path.display())),
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    if !path.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0) {
+        return false;
+    }
+    unsafe extern "C" { fn access(path: *const std::ffi::c_char, mode: i32) -> i32; }
+    std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+        .is_ok_and(|name| unsafe { access(name.as_ptr(), 1) == 0 }) // X_OK
+}
+
+pub fn executable_on_path(name: &std::ffi::OsStr) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    env::split_paths(&path).map(|dir| dir.join(name)).find(|path| is_executable_file(path))
+}
+
 fn validate_seed_writes(
     seed: Option<&Path>,
     target: &Path,
@@ -480,19 +527,12 @@ pub fn find_sibling_or_path_binary(name: &str) -> Option<PathBuf> {
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
             let candidate = dir.join(name);
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Some(candidate);
             }
         }
     }
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    executable_on_path(std::ffi::OsStr::new(name))
 }
 
 /// Auto-detects which AI synthesis backend to use and whether its CLI is locally available.

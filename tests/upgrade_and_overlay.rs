@@ -1998,13 +1998,20 @@ fn explicit_import_rejections_leave_ready_and_destination_untouched() {
     let mut sup = TwinSupervisor::init(&state, core, "A").unwrap();
     sup.stage_candidate(core, "B", &PreflightPolicy::default().run_self_test(false)).unwrap();
     let pending = std::fs::read(state.join("twin_state.json")).unwrap();
-    for (name, overwrite, expected) in [
-        ("protected", Some("--overwrite"), "is inside Twin state directory"),
-        ("existing", None, "target slot directory already exists"),
+    let bad_bundle = tmp.path().join("not-a-bundle-directory");
+    let bad_store = tmp.path().join("not-a-store-directory");
+    let missing_mukoz = tmp.path().join("missing-mukoz");
+    for file in [&bad_bundle, &bad_store] { std::fs::write(file, "sentinel").unwrap(); }
+    for (input, name, extra, expected, exit_code) in [
+        (&bundle, "protected", &["--overwrite"][..], "is inside Twin state directory", 1),
+        (&bundle, "existing", &[][..], "target slot directory already exists", 1),
+        (&bundle, "new", &["--verify", "--mukoz", missing_mukoz.to_str().unwrap()], "configured mukoz binary not found or not executable", 2),
+        (&bad_bundle, "new", &[], "not-a-bundle-directory must be a directory", 1),
+        (&bundle, "new", &["--verify", "--mukoz", "/usr/bin/false", "--store", bad_store.to_str().unwrap()], "not-a-store-directory must be a directory", 1),
     ] {
-        let args: Vec<_> = ["import-bundle", "--bundle", bundle.to_str().unwrap(), "--home", home.to_str().unwrap(),
+        let args: Vec<_> = ["import-bundle", "--bundle", input.to_str().unwrap(), "--home", home.to_str().unwrap(),
             "--user-slots-dir", user.to_str().unwrap(), "--name", name]
-            .into_iter().chain(overwrite).map(str::to_owned).collect();
+            .into_iter().chain(extra.iter().copied()).map(str::to_owned).collect();
         let direct = Command::new(core).args(&args)
             .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test")
             .output().unwrap();
@@ -2013,10 +2020,19 @@ fn explicit_import_rejections_leave_ready_and_destination_untouched() {
         assert!(diagnostic.contains(expected), "{diagnostic}");
         assert!(!ready.exists());
         let result = sup.supervise_launch(&args, 5_000).unwrap();
-        assert!(matches!(result, kervex::twin::SuperviseOutcome::ActiveRan { exit_code: 1, .. }), "{result:?}");
+        assert!(matches!(result, kervex::twin::SuperviseOutcome::ActiveRan { exit_code: actual, .. } if actual == exit_code), "{result:?}");
         assert_eq!(std::fs::read(state.join("twin_state.json")).unwrap(), pending);
         assert_eq!(tree_bytes(&user), before);
     }
+    let direct = Command::new(core)
+        .args(["import-bundle", "--verify", "--bundle", bundle.to_str().unwrap(), "--home", home.to_str().unwrap(), "--user-slots-dir", user.to_str().unwrap(), "--name", "new"])
+        .env("MUKOZ_BIN", missing_mukoz)
+        .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test")
+        .output().unwrap();
+    assert_eq!(direct.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&direct.stderr).contains("MUKOZ_BIN binary not found or not executable"));
+    assert!(!ready.exists());
+    assert_eq!(tree_bytes(&user), before);
 }
 
 #[test]
@@ -3061,6 +3077,34 @@ fn pending_child_can_preview_but_cannot_apply_an_upgrade_to_its_home() {
     assert_eq!(disk.status().active_record().unwrap().sha256, pending.sha256);
     assert!(disk.status().pending_slot.is_none(), "preview staged another generation");
     assert_eq!(std::fs::read_to_string(&ledger_path).unwrap(), aliased);
+}
+
+#[test]
+fn successful_candidate_preflight_cannot_replace_the_admitted_ledger() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDirGuard::new("ledger-final-preflight");
+    let source = tmp.path().join("source");
+    let initial = write_synthetic_v1(&source, "0.2.0");
+    let twin = tmp.path().join("twin");
+    let ledger = tmp.path().join("ledger");
+    let ledger_path = ledger.join("ledger.json");
+    TwinSupervisor::init(&twin, &initial, "A").unwrap();
+    let candidate = tmp.path().join("candidate.sh");
+    std::fs::write(&candidate, format!("#!/bin/sh\n[ \"$1\" = self-test ] || exit 1\nprintf '\\n' >> '{}' || exit 1\nexit 0\n", ledger_path.display())).unwrap();
+    std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let outcome = CoreUpgrader::upgrade(None,
+        &UpgradeConfig::new(&twin, &ledger, tmp.path().join("work"))
+            .new_source_dir(&source).new_bin(candidate),
+    );
+    let error = outcome.unwrap_err().to_string();
+    assert!(error.contains("admitted ledger snapshot changed"), "{error}");
+    let raw = std::fs::read_to_string(&ledger_path).unwrap();
+    assert!(raw.ends_with('\n'), "the edit made by successful preflight must be preserved");
+    assert!(!raw.contains("0.2.0"), "must not append the pending ledger revision");
+    let sup = TwinSupervisor::open(&twin).unwrap();
+    assert_eq!(sup.status().active_slot, CoreSlot::A);
+    assert_eq!(sup.status().pending_slot, Some(CoreSlot::B), "preflight succeeded and staging may remain pending");
 }
 
 #[test]

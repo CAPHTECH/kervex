@@ -317,6 +317,7 @@ impl CoreUpgrader {
             crate::paths::validate_explicit_seed(seed).map_err(UpgradeError::InvalidConfig)?;
         }
         if let Some(user) = cfg.user_slots_dir.as_deref() {
+            crate::paths::validate_operation_paths(&[], &[], &[user]).map_err(UpgradeError::InvalidConfig)?;
             if cfg.dry_run {
                 crate::paths::validate_distribution_write_root(user)
                     .and_then(|()| crate::paths::validate_slot_layers(Some(&seed), user))
@@ -339,6 +340,7 @@ impl CoreUpgrader {
         }
         let mut sup = if cfg.dry_run { None } else { Some(admitted.open_twin()?) };
         if !fast_path {
+            crate::paths::validate_operation_paths(&[], &[], &[&cfg.work_dir]).map_err(UpgradeError::InvalidConfig)?;
             crate::paths::validate_output_path(Some(&seed), &cfg.work_dir)
                 .map_err(UpgradeError::InvalidConfig)?;
         }
@@ -395,7 +397,7 @@ impl CoreUpgrader {
             )?;
 
             store.stage_snapshot(
-                sup.state_dir(),
+                &mut admitted,
                 &staged,
                 &new_version,
                 &new_fp,
@@ -614,7 +616,7 @@ impl CoreUpgrader {
             })
             .collect();
         store.stage_snapshot(
-            sup.state_dir(),
+            &mut admitted,
             &staged,
             &new_version,
             &new_fp,

@@ -643,7 +643,11 @@ pub(crate) fn import_slot_bundle_checked(
     if let Some(name) = custom_name {
         validate_import_target(seed, req, &req.slots_dir.join(name))?;
     }
+    crate::paths::validate_operation_paths(&[], &[&req.bundle_dir], &[&req.slots_dir])
+        .map_err(AuditError::BundleInvalid)?;
     if let Some(verify) = &req.verify_gate {
+        crate::paths::validate_operation_paths(&[], &[], &[verify.store_dir])
+            .map_err(AuditError::BundleInvalid)?;
         crate::paths::validate_output_path(seed, verify.store_dir)
             .map_err(AuditError::BundleInvalid)?;
     }

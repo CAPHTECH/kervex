@@ -852,6 +852,13 @@ pub struct AuditJournal {
 }
 
 impl AuditJournal {
+    /// Validate the required read-only journal input without reading or repairing records.
+    pub fn validate_inspection_path(state_dir: &Path) -> Result<(), JournalError> {
+        journal_directory(state_dir, false)?;
+        open_regular(&state_dir.join(JOURNAL_FILENAME), false, false)?;
+        Ok(())
+    }
+
     /// Open or create an Audit Journal inside `state_dir`, loading and validating
     /// any existing JSONL records from disk.
     pub fn open(state_dir: impl AsRef<Path>) -> Result<Self, JournalError> {

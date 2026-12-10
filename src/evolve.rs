@@ -670,6 +670,8 @@ impl CoreEvolver {
             ));
         }
         require_source_path(&cfg.source_dir)?;
+        crate::paths::validate_operation_paths(&[], &[&cfg.source_dir, &cfg.twin_state_dir], &[&cfg.work_dir])
+            .map_err(EvolveError::InvalidConfig)?;
         // Fail fast if Twin Core state is not initialized.
         let _ = TwinSupervisor::open(&cfg.twin_state_dir)?;
         let mut ledger = cfg.ledger_dir.as_ref().map(|dir| {
@@ -911,9 +913,9 @@ impl CoreEvolver {
                 let version = source_package_version(&cfg.source_dir, cfg.cargo_timeout_ms)
                     .map_err(EvolveError::Io)?;
                 let fingerprint = compute_source_fingerprint(&cfg.source_dir)?;
-                store.validate_evolve_baseline(&version, &fingerprint)?;
+                admitted.validate_evolve_baseline(&version, &fingerprint)?;
                 admitted.prepare_stage(store)?;
-                Some((store, version, fingerprint))
+                Some((store, admitted, version, fingerprint))
             } else {
                 None
             };
@@ -939,14 +941,14 @@ impl CoreEvolver {
             );
             let _ = atomic_write(&scratch_dir.join("verified_patch.json"), summary_json.as_bytes());
 
-            let ledger_entry_id = if let Some((store, base_version, base_fp)) = ledger_record {
+            let ledger_entry_id = if let Some((store, admitted, base_version, base_fp)) = ledger_record {
                 let focus_strs: Vec<String> = cfg
                     .focus_files
                     .iter()
                     .map(|p| p.to_string_lossy().replace('\\', "/"))
                     .collect();
-                let entry = store.record_evolution(
-                    sup.state_dir(),
+                let entry = store.record_admitted_evolution(
+                    admitted,
                     NewEvolutionRecord {
                         base_kervex_version: base_version,
                         base_source_fingerprint: base_fp,
