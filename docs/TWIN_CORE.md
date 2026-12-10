@@ -243,6 +243,7 @@ Beyond operator-driven binary upgrades, Twin Core supports **supervised Core sel
 - **Source Boundary Guard (`validate_editable_path`):** Structured patches may touch only existing `.rs` files under `src/` and `tests/` in the scratch snapshot. Protected paths include:
    - `src/bin/kervex-supervisor.rs`, `src/twin.rs` (Layer 0.5 Micro-Supervisor & A/B state machine)
    - `src/evolve.rs` (the guard itself), `src/journal.rs` (hashing/journal/locks), `src/pal/**` (process/persistence primitives), `src/lib.rs` (module wiring), `src/paths.rs` (state-path discovery)
+   - `src/json.rs`, `src/toml.rs` (shared parsing for state, journal, and source-manifest admission)
    - `Cargo.toml`, `Cargo.lock`, `build.rs` (dependency manifests & build scripts)
    - `LICENSE`, `.gitignore`, `.git/**`, `.github/**`, `slots/**`, `crates/**`, `docs/**`
    - Absolute paths, `..` traversal, backslashes, or NUL bytes

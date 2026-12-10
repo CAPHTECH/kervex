@@ -62,6 +62,15 @@ const FORBIDDEN_EXACT_PATHS: &[&str] = &[
 #[cfg(test)]
 mod environment_tests {
     #[test]
+    fn core_patch_json_scalar_depth_boundary() {
+        crate::json::test_support::assert_scalar_depth_boundary(
+            r#"{"summary":"test","edits":[{"path":"src/example.rs","find":"old","replace":"new"}]}"#,
+            64,
+            |input| matches!(try_parse_core_patch(input), Ok(Some(_))),
+        );
+    }
+
+    #[test]
     fn core_patch_uses_strict_json_grammar() {
         use super::try_parse_core_patch as parse;
         let patch = |extra, summary| format!(r#"KERVEX_CORE_PATCH: {{"summary":"{summary}","extra":{extra},"edits":[{{"path":"src/example.rs","find":"old","replace":"new"}}]}}"#);

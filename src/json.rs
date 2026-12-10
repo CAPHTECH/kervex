@@ -156,12 +156,12 @@ pub(crate) fn parse_json(input: &str, max_depth: usize) -> Result<JsonValue, Str
     parse_json_checked(input, max_depth, |_| Ok(()))
 }
 
-/// Validate values against a consumer's schema before inserting them into an
-/// object, so a later duplicate member cannot hide a disallowed value.
+/// Token checks run as soon as a restricted kind is recognizable, before
+/// constructing its value. A later duplicate member cannot mask a rejection.
 pub(crate) fn parse_json_checked(
     input: &str,
     max_depth: usize,
-    check: impl Fn(&JsonValue) -> Result<(), &'static str>,
+    check: impl Fn(SchemaToken<'_>) -> Result<(), &'static str>,
 ) -> Result<JsonValue, String> {
     let mut parser = Parser {
         input,
@@ -178,12 +178,29 @@ pub(crate) fn parse_json_checked(
     Ok(val)
 }
 
+pub(crate) enum SchemaToken<'a> {
+    ArrayStart,
+    NegativeNumberStart,
+    NonIntegerNumber,
+    /// The lexeme is valid JSON number syntax but has not been allocated yet.
+    Number(&'a str),
+}
+
+pub(crate) fn require_unsigned_integer(token: SchemaToken<'_>) -> Result<(), &'static str> {
+    let valid = match token {
+        SchemaToken::NegativeNumberStart | SchemaToken::NonIntegerNumber => false,
+        SchemaToken::Number(raw) => raw.parse::<u64>().is_ok(),
+        _ => true,
+    };
+    valid.then_some(()).ok_or("expected an unsigned integer")
+}
+
 struct Parser<'a> {
     input: &'a str,
     bytes: &'a [u8],
     pos: usize,
     max_depth: usize,
-    check: &'a dyn Fn(&JsonValue) -> Result<(), &'static str>,
+    check: &'a dyn Fn(SchemaToken<'_>) -> Result<(), &'static str>,
 }
 
 impl<'a> Parser<'a> {
@@ -206,12 +223,15 @@ impl<'a> Parser<'a> {
             return Err("JSON nesting depth exceeded".to_string());
         }
         self.skip_ws();
-        let value = match self.peek() {
+        match self.peek() {
             Some(b'n') => self.parse_literal(b"null", JsonValue::Null),
             Some(b't') => self.parse_literal(b"true", JsonValue::Bool(true)),
             Some(b'f') => self.parse_literal(b"false", JsonValue::Bool(false)),
             Some(b'"') => self.parse_string().map(JsonValue::String),
-            Some(b'[') => self.parse_array(depth + 1),
+            Some(b'[') => {
+                (self.check)(SchemaToken::ArrayStart)?;
+                self.parse_array(depth + 1)
+            }
             Some(b'{') => self.parse_object(depth + 1),
             Some(b'-') | Some(b'0'..=b'9') => self.parse_number(),
             Some(other) => Err(format!(
@@ -219,9 +239,7 @@ impl<'a> Parser<'a> {
                 other as char, self.pos
             )),
             None => Err("unexpected end of JSON input".to_string()),
-        }?;
-        (self.check)(&value)?;
-        Ok(value)
+        }
     }
 
     fn parse_literal(&mut self, lit: &[u8], val: JsonValue) -> Result<JsonValue, String> {
@@ -323,6 +341,7 @@ impl<'a> Parser<'a> {
     fn parse_number(&mut self) -> Result<JsonValue, String> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
+            (self.check)(SchemaToken::NegativeNumberStart)?;
             self.pos += 1;
         }
         match self.peek() {
@@ -334,6 +353,9 @@ impl<'a> Parser<'a> {
                 }
             }
             _ => return Err(format!("invalid number at offset {start}")),
+        }
+        if matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
+            (self.check)(SchemaToken::NonIntegerNumber)?;
         }
         if self.peek() == Some(b'.') {
             self.pos += 1;
@@ -356,7 +378,9 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             }
         }
-        Ok(JsonValue::Number(self.input[start..self.pos].to_owned()))
+        let raw = &self.input[start..self.pos];
+        (self.check)(SchemaToken::Number(raw))?;
+        Ok(JsonValue::Number(raw.to_owned()))
     }
 
     fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
@@ -482,4 +506,67 @@ fn extract_balanced_json_object(s: &str) -> Option<&str> {
         }
     }
     None
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    pub(crate) fn append_members(object: &str, members: &str) -> String {
+        format!("{},{members}}}", object.strip_suffix('}').unwrap())
+    }
+
+    /// Use an ignored member so a required field's type checker cannot make
+    /// these tests pass when the global schema check is absent.
+    pub(crate) fn assert_ignored_member_schema(
+        object: &str,
+        accepts: impl Fn(&str) -> bool,
+        valid: &str,
+        forbidden: &[&str],
+    ) {
+        for members in [
+            format!(r#""extra":{valid}"#),
+            format!(r#""extra":{valid},"extra":0"#),
+        ] {
+            assert!(accepts(&append_members(object, &members)), "{members}");
+        }
+        let admitted: Vec<_> = forbidden
+            .iter()
+            .flat_map(|value| {
+                [
+                    format!(r#""extra":{value}"#),
+                    format!(r#""extra":{value},"extra":0"#),
+                ]
+            })
+            .filter(|members| accepts(&append_members(object, members)))
+            .collect();
+        assert!(admitted.is_empty(), "unexpectedly accepted {admitted:?}");
+    }
+
+    /// The outer object is depth zero, so the ignored member starts at one.
+    pub(crate) fn scalar_leaf_at_depth(object: &str, depth: usize) -> String {
+        let containers = depth - 1;
+        append_members(
+            object,
+            &format!(
+                r#""extra":{}0{}"#,
+                r#"{"nested":"#.repeat(containers),
+                "}".repeat(containers)
+            ),
+        )
+    }
+
+    pub(crate) fn assert_scalar_depth_boundary(
+        object: &str,
+        limit: usize,
+        accepts: impl Fn(&str) -> bool,
+    ) {
+        assert!(
+            accepts(&scalar_leaf_at_depth(object, limit)),
+            "leaf at depth {limit}"
+        );
+        assert!(
+            !accepts(&scalar_leaf_at_depth(object, limit + 1)),
+            "leaf at depth {}",
+            limit + 1
+        );
+    }
 }

@@ -9,7 +9,7 @@
 //! - Startup reload and integrity validation (schema, monotonic sequence numbers,
 //!   and SHA-256 hex digest formatting).
 
-use crate::json::{parse_json_checked, write_string as write_json_str, JsonValue};
+use crate::json::{parse_json_checked, write_string as write_json_str, JsonValue, SchemaToken};
 use crate::pal::{self, PalError};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -1108,11 +1108,13 @@ fn req_usize(
 }
 
 fn parse_journal_json(input: &str) -> Result<JsonValue, String> {
-    parse_json_checked(input, 64, |value| match value.as_number() {
-        Some(n) if n.parse::<i64>().is_err() && value.as_u64().is_none() => {
-            Err("expected a signed or unsigned integer")
-        }
-        _ => Ok(()),
+    parse_json_checked(input, 64, |token| {
+        let valid = match token {
+            SchemaToken::NonIntegerNumber => false,
+            SchemaToken::Number(raw) => raw.parse::<i64>().is_ok() || raw.parse::<u64>().is_ok(),
+            _ => true,
+        };
+        valid.then_some(()).ok_or("expected a signed or unsigned integer")
     })
 }
 
@@ -1123,6 +1125,41 @@ fn journal_u64(value: &JsonValue) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    const PARSER_RECORD: &str = r#"{"seq":1,"timestamp_ms":0,"kind":"SlotRegistered","slot_id":"slot.test"}"#;
+    const PARSER_SNAPSHOT: &str = r#"{"updated_at_ms":1,"target":"test","slots":[]}"#;
+
+    #[test]
+    fn journal_record_schema_applies_to_ignored_and_shadowed_members() {
+        use crate::json::test_support::assert_ignored_member_schema;
+        assert_ignored_member_schema(
+            PARSER_RECORD,
+            |input| JournalRecord::from_json_line(4, input).is_ok(),
+            JOURNAL_NUMERIC_CONTROL,
+            FORBIDDEN_JOURNAL_NUMBERS,
+        );
+    }
+
+    #[test]
+    fn journal_snapshot_schema_applies_to_ignored_and_shadowed_members() {
+        use crate::json::test_support::assert_ignored_member_schema;
+        assert_ignored_member_schema(
+            PARSER_SNAPSHOT,
+            |input| SlotManifestSnapshot::from_json_str(input).is_ok(),
+            JOURNAL_NUMERIC_CONTROL,
+            FORBIDDEN_JOURNAL_NUMBERS,
+        );
+    }
+
+    const JOURNAL_NUMERIC_CONTROL: &str = "[-9223372036854775808,18446744073709551615]";
+    const FORBIDDEN_JOURNAL_NUMBERS: &[&str] = &["1.0", "1e0", "-9223372036854775809", "18446744073709551616"];
+
+    #[test]
+    fn journal_json_scalar_depth_boundary() {
+        use crate::json::test_support::assert_scalar_depth_boundary;
+        assert_scalar_depth_boundary(PARSER_RECORD, 64, |input| JournalRecord::from_json_line(4, input).is_ok());
+        assert_scalar_depth_boundary(PARSER_SNAPSHOT, 64, |input| SlotManifestSnapshot::from_json_str(input).is_ok());
+    }
+
     #[test]
     fn journal_rejects_leading_zero_in_records_and_snapshots() {
         let record = r#"{"seq":01,"timestamp_ms":0,"kind":"SlotRegistered","slot_id":"slot.test"}"#;

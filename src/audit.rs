@@ -3,7 +3,7 @@
 //!
 //! Pure `std` (zero external dependencies).
 
-use crate::json::{parse_json_checked, write_string as write_json_str, JsonValue};
+use crate::json::{parse_json_checked, require_unsigned_integer, write_string as write_json_str, JsonValue};
 use crate::gate::{
     parse_suite_metadata, verify_attestation, AttestationReport, AttestationRequirement, GateError,
     GateRequest, ReplayReport, VerificationGate,
@@ -1050,10 +1050,7 @@ fn parse_bundle_manifest(input: &str) -> Result<BundleManifest, AuditError> {
 }
 
 fn parse_bundle_json(input: &str) -> Result<JsonValue, String> {
-    parse_json_checked(input, 32, |value| match value {
-        JsonValue::Number(_) if value.as_u64().is_none() => Err("expected an unsigned integer"),
-        _ => Ok(()),
-    })
+    parse_json_checked(input, 32, require_unsigned_integer)
 }
 
 fn req_str<'a>(obj: &'a BTreeMap<String, JsonValue>, key: &str) -> Result<&'a str, AuditError> {
@@ -1071,6 +1068,25 @@ fn req_u64(obj: &BTreeMap<String, JsonValue>, key: &str) -> Result<u64, AuditErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PARSER_MANIFEST: &str = r#"{"schema":"bundle","slot_id":"slot","created_at_unix_ms":0,"target":"target","files":[]}"#;
+
+    #[test]
+    fn audit_schema_applies_to_ignored_and_shadowed_members() {
+        crate::json::test_support::assert_ignored_member_schema(
+            PARSER_MANIFEST,
+            |input| parse_bundle_manifest(input).is_ok(),
+            "[18446744073709551615]",
+            &["-0", "-1", "1.0", "1e0", "18446744073709551616"],
+        );
+    }
+
+    #[test]
+    fn audit_json_scalar_depth_boundary() {
+        crate::json::test_support::assert_scalar_depth_boundary(PARSER_MANIFEST, 32, |input| {
+            parse_bundle_manifest(input).is_ok()
+        });
+    }
 
     #[test]
     fn bundle_checks_json_syntax_and_keeps_unsigned_schema() {

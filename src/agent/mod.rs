@@ -1491,6 +1491,13 @@ mod tests {
     }
 
     #[test]
+    fn agent_envelope_json_scalar_depth_boundary() {
+        json::test_support::assert_scalar_depth_boundary(r#"{"result":"ok"}"#, 128, |input| {
+            parse_json_payload(input).is_ok()
+        });
+    }
+
+    #[test]
     fn agent_json_long_strings_preserve_scalars_and_escapes() {
         for content in ["ascii", "日本語🙂", "escaped\n\t\"\\"] {
             let text = content.repeat(32_000);

@@ -197,6 +197,8 @@ fn test_1_immutable_boundary_guard_and_patch_parser() {
     let forbidden = [
         "src/evolve.rs",
         "src/journal.rs",
+        "src/json.rs",
+        "src/toml.rs",
         "src/pal/mod.rs",
         "src/pal/posix_common.rs",
         "src/lib.rs",

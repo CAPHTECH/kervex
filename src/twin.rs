@@ -15,7 +15,7 @@
 //! - Runtime recovery classifies signal deaths and exit101 as crashes, not ordinary errors.
 //! - Host permissions must protect the installed supervisor; this is not a same-UID sandbox.
 
-use crate::json::{parse_json_checked, write_string as write_json_str, JsonValue};
+use crate::json::{parse_json_checked, require_unsigned_integer, write_string as write_json_str, JsonValue, SchemaToken};
 use crate::journal::{
     append_sync_file, is_valid_sha256_hex, now_unix_ms, open_append, open_regular, random_hex,
     sha256_hex, FileLock, PrivateDir, NONBLOCK,
@@ -2021,10 +2021,9 @@ fn load_twin_state(state_dir: &Path) -> Result<TwinCoreState, TwinError> {
 }
 
 fn parse_twin_state(input: &str) -> Result<TwinCoreState, TwinError> {
-    let val = parse_json_checked(input, 32, |value| match value {
-        JsonValue::Array(_) => Err("Twin state does not support arrays"),
-        JsonValue::Number(_) if value.as_u64().is_none() => Err("expected an unsigned integer"),
-        _ => Ok(()),
+    let val = parse_json_checked(input, 32, |token| match token {
+        SchemaToken::ArrayStart => Err("Twin state does not support arrays"),
+        _ => require_unsigned_integer(token),
     })
     .map_err(TwinError::StateCorrupt)?;
     let obj = val
@@ -2125,6 +2124,33 @@ mod tests {
     use std::sync::atomic::AtomicU64;
 
     static HANDOFF_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    const PARSER_STATE: &str = r#"{"active_slot":"A","total_promotions":0,"total_rollbacks":0,"last_event":"test"}"#;
+
+    #[test]
+    fn twin_schema_applies_to_ignored_and_shadowed_members() {
+        crate::json::test_support::assert_ignored_member_schema(
+            PARSER_STATE,
+            |input| parse_twin_state(input).is_ok(),
+            "18446744073709551615",
+            &["[0]", "-0", "-1", "1.0", "1e0", "18446744073709551616"],
+        );
+    }
+
+    #[test]
+    fn twin_rejects_array_before_traversing_its_contents() {
+        // The malformed first element would produce a different error if read.
+        let input = crate::json::test_support::append_members(PARSER_STATE, r#""extra":[!"#);
+        assert!(matches!(parse_twin_state(&input), Err(TwinError::StateCorrupt(detail))
+            if detail == "Twin state does not support arrays"));
+    }
+
+    #[test]
+    fn twin_json_scalar_depth_boundary() {
+        crate::json::test_support::assert_scalar_depth_boundary(PARSER_STATE, 32, |input| {
+            parse_twin_state(input).is_ok()
+        });
+    }
 
     #[test]
     fn twin_state_checks_json_syntax_and_keeps_unsigned_schema() {

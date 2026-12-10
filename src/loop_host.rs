@@ -2566,6 +2566,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn routing_json_scalar_depth_boundary() {
+        crate::json::test_support::assert_scalar_depth_boundary(r#"{"action":"status"}"#, 64, |input| {
+            try_parse_loop_action(input) == Some(LoopAction::Status)
+        });
+    }
+
+    #[test]
     fn routing_rejects_non_json_numbers_and_lone_surrogates() {
         for number in ["01", "-", "1e", "1e+", "1.", "1-2"] {
             let raw = format!(r#"{{"action":"status","extra":{number}}}"#);
