@@ -1263,7 +1263,9 @@ pub(crate) mod proc_util {
                 }
                 // Thread-directed signal guarantees the termination handler
                 // runs on the same thread as the armed PAL trap frame.
-                let _ = crate::pal::trap::trap_run(2_000, || unsafe { raise(15) });
+                // SAFETY: The closure owns no resources, cannot unwind, and only
+                // raises SIGTERM; it does not modify signal masks or handlers.
+                let _ = unsafe { crate::pal::trap::trap_run(2_000, || raise(15)) };
                 panic!("SIGTERM must terminate inside a PAL trap frame");
             }
 
