@@ -83,7 +83,7 @@ fn make_crashing_core_script(dir: &Path, name: &str) -> PathBuf {
           exit 0\n\
         fi\n\
         echo \"simulated crash before ready\" >&2\n\
-        kill -KILL $$\n";
+        kill -SEGV $$\n";
     write_exec_script(dir, name, body)
 }
 
@@ -395,6 +395,18 @@ fn test_6_manual_rollback_flips_b_to_a_with_sha256_check() {
         SuperviseOutcome::ActiveRan { slot: CoreSlot::A, generation: 1, exit_code: 0, ref stdout, .. }
             if stdout.contains("label=core-v1 slot=A gen=1 args=after-rb")
     ));
+
+    // A tampered rollback target is refused and the active generation is kept.
+    let standby = sup.status().slot_record(CoreSlot::B).unwrap().binary_path.clone();
+    std::fs::remove_file(&standby).unwrap();
+    std::fs::write(&standby, b"#!/bin/sh\nexit 0\n").unwrap();
+    let before = std::fs::read(state_dir.join("twin_state.json")).unwrap();
+    assert!(matches!(
+        sup.manual_rollback(),
+        Err(TwinError::DigestMismatch { slot: CoreSlot::B, .. })
+    ));
+    assert_eq!(sup.status().active_slot, CoreSlot::A);
+    assert_eq!(std::fs::read(state_dir.join("twin_state.json")).unwrap(), before);
 }
 
 // ---------------------------------------------------------------------------
@@ -761,7 +773,7 @@ fn test_11_auto_recover_respects_max_restarts_cap() {
              fi\n\
              echo run >> '{}'\n\
              echo \"persistent crash\" >&2\n\
-              kill -KILL $$\n",
+              kill -SEGV $$\n",
             run_log.display()
         ),
     );
@@ -781,9 +793,9 @@ fn test_11_auto_recover_respects_max_restarts_cap() {
             slot, exit_code, ..
         } => {
             assert_eq!(slot, CoreSlot::A);
-            assert_eq!(exit_code, -1);
+            assert_eq!(exit_code, -11, "a signal death reports the negated signal number");
         }
-        other => panic!("expected ActiveRan(A, exit 101) when cap exhausted, got {other:?}"),
+        other => panic!("expected ActiveRan(A, SIGSEGV) when cap exhausted, got {other:?}"),
     }
 
     // 1 initial launch + 2 restarts = exactly 3 total executions.
@@ -1205,7 +1217,7 @@ fn manifest_rejects_slot_symlinks_and_relative_cli_state_works() {
 }
 
 #[test]
-fn ordinary_pending_failure_is_returned_without_promotion() {
+fn ordinary_pending_failure_rolls_back_to_active() {
     let tmp = TempDirGuard::new("ordinary-pending");
     let binary = make_healthy_core_script(tmp.path(), "good.sh", "good");
     let failing = write_exec_script(tmp.path(), "failure.sh", "#!/bin/sh\nexit 42\n");
@@ -1216,20 +1228,25 @@ fn ordinary_pending_failure_is_returned_without_promotion() {
         &PreflightPolicy::default().run_self_test(false),
     )
     .unwrap();
-    let out = sup
-        .supervise_loop(&[], &SuperviseLoopOptions::default().auto_recover(true))
-        .unwrap();
-    assert!(matches!(
-        out,
-        SuperviseOutcome::ActiveRan {
-            slot: CoreSlot::B,
-            exit_code: 42,
-            ..
-        }
-    ));
+    for _ in 0..2 {
+        let out = sup
+            .supervise_loop(&[], &SuperviseLoopOptions::default().auto_recover(true))
+            .unwrap();
+        assert!(matches!(
+            out,
+            SuperviseOutcome::ActiveRan { slot: CoreSlot::A, exit_code: 0, .. }
+                | SuperviseOutcome::RolledBackToActive {
+                    failed_slot: CoreSlot::B,
+                    active_slot: CoreSlot::A,
+                    fallback_exit_code: 0,
+                    ..
+                }
+        ), "{out:?}");
+        assert_eq!(sup.status().pending_slot, None, "an unready exit must not stay pending");
+    }
     assert_eq!(sup.status().active_slot, CoreSlot::A);
     assert_eq!(sup.status().total_promotions, 0);
-    assert_eq!(sup.status().total_rollbacks, 0);
+    assert_eq!(sup.status().total_rollbacks, 1, "the candidate is retried exactly once");
 }
 
 #[test]
@@ -1305,8 +1322,8 @@ fn unready_handoff_does_not_relaunch_its_own_pending_slot() {
     let out = sup.supervise_with_handoff(&[], 3000, 4).unwrap();
     assert!(matches!(
         out,
-        SuperviseOutcome::ActiveRan { exit_code: 75, .. }
-    ));
+        SuperviseOutcome::RolledBackToActive { failed_slot: CoreSlot::B, active_slot: CoreSlot::A, .. }
+    ), "{out:?}");
     assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 1);
 }
 
@@ -1440,7 +1457,7 @@ fn pre_ready_termination_does_not_wait_for_inherited_capture_pipes() {
                     late
                 }
             };
-            if pending && exit != "exit 2" {
+            if pending {
                 assert!(
                     matches!(
                         result,
@@ -1466,7 +1483,7 @@ fn pre_ready_termination_does_not_wait_for_inherited_capture_pipes() {
                 )),
                 _ => assert!(matches!(
                     result,
-                    Ok(SuperviseOutcome::ActiveRan { exit_code: -1, .. })
+                    Ok(SuperviseOutcome::ActiveRan { exit_code: -9, .. })
                 )),
             }
         }
@@ -1492,7 +1509,7 @@ fn crash_recovery_never_dispatches_an_uncommitted_pending_generation() {
         } else {
             ":"
         };
-        let candidate = write_exec_script(tmp.path(), "candidate.sh", &format!("#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\n[ \"$1\" = boot ] && exit 0\nif [ ! -f '{first}' ]; then\ntouch '{first}'\n'{supervisor}' stage --state-dir \"$KERVEX_TWIN_STATE\" --candidate '{}' --skip-self-test || exit 9\nchmod u+w \"$KERVEX_TWIN_STATE/slots/core-b\"\n{tamper_command}\nkill -KILL $$\nfi\necho RESTARTED_B\nexit 0\n", pending.display(), first = first_run.display()));
+        let candidate = write_exec_script(tmp.path(), "candidate.sh", &format!("#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\n[ \"$1\" = boot ] && exit 0\nif [ ! -f '{first}' ]; then\ntouch '{first}'\n'{supervisor}' stage --state-dir \"$KERVEX_TWIN_STATE\" --candidate '{}' --skip-self-test || exit 9\nchmod u+w \"$KERVEX_TWIN_STATE/slots/core-b\"\n{tamper_command}\nkill -SEGV $$\nfi\necho RESTARTED_B\nexit 0\n", pending.display(), first = first_run.display()));
         let mut sup = TwinSupervisor::init(&state, &good, "initial").unwrap();
         sup.stage_candidate(
             &candidate,
@@ -1617,9 +1634,13 @@ fn fifo_inputs_fail_before_readiness_without_hanging() {
         assert!(!result.timed_out && matches!(result.exit_code, Some(1 | 2)), "{result:?}");
         assert!(diagnostic.contains("regular file"), "{diagnostic}");
         assert!(!ready.exists());
+        // An unready pending candidate is rejected; the active Core runs the same request.
         let supervised = sup.supervise_launch(&args, 2_000).unwrap();
-        assert!(matches!(supervised, SuperviseOutcome::ActiveRan { exit_code: 1 | 2, .. }), "{supervised:?}");
-        assert_eq!(std::fs::read(state.join("twin_state.json")).unwrap(), before);
+        assert!(matches!(supervised, SuperviseOutcome::RolledBackToActive {
+            failed_slot: CoreSlot::B, active_slot: CoreSlot::A, fallback_exit_code: 1 | 2, ..
+        }), "{supervised:?}");
+        assert_eq!(sup.status().active_slot, CoreSlot::A);
+        std::fs::write(state.join("twin_state.json"), &before).unwrap();
     }
 }
 
@@ -1696,12 +1717,13 @@ fn invalid_audit_option_combinations_never_signal_or_promote() {
             .supervise_loop(&args, &SuperviseLoopOptions::default().auto_recover(true))
             .unwrap();
         if direct_code != Some(2) || signalled
-            || std::fs::read(&manifest).unwrap() != before
+            || sup.status().active_slot != CoreSlot::A
             || !matches!(
                 outcome,
-                SuperviseOutcome::ActiveRan {
-                    slot: CoreSlot::B,
-                    exit_code: 2,
+                SuperviseOutcome::RolledBackToActive {
+                    failed_slot: CoreSlot::B,
+                    active_slot: CoreSlot::A,
+                    fallback_exit_code: 2,
                     ..
                 }
             )
@@ -1729,8 +1751,9 @@ fn inadmissible_evolution_inputs_never_signal_or_create_scratch() {
     let core = env!("CARGO_BIN_EXE_kervex");
     std::fs::create_dir_all(source.join("src")).unwrap();
     std::fs::create_dir(&ledger).unwrap();
-    std::fs::write(source.join("Cargo.toml"), "[package]\nname='test'\nversion='0.1.0'\n[workspace]\n").unwrap();
+    std::fs::write(source.join("Cargo.toml"), "[package]\nname='kervex'\nversion='0.1.0'\n[workspace]\n").unwrap();
     std::fs::write(source.join("src/example.rs"), "// valid focus\n").unwrap();
+    std::fs::write(source.join("src/lib.rs"), "").unwrap();
     std::fs::write(&sentinel, "// harmless sentinel\n").unwrap();
     std::os::unix::fs::symlink(&sentinel, source.join("src/alias.rs")).unwrap();
     TwinSupervisor::init(&state, Path::new(core), "initial").unwrap();
@@ -1751,10 +1774,13 @@ fn inadmissible_evolution_inputs_never_signal_or_create_scratch() {
         }
         if work.exists() { std::fs::remove_dir_all(&work).unwrap(); }
     }
+    // A committed generation the ledger did not stage has an unknown baseline: evolve
+    // refuses it before readiness (only `kervex upgrade` re-establishes a baseline).
     let missing_snapshot = format!(r#"{{"schema_version":4,"twin_state_dir":"{}","next_seq":2,"selection":{{"evo-0001":true}},"snapshots":[]}}"#, state.display());
-    for (bytes, diagnostic) in [("{", "ledger parse error"), (&missing_snapshot, "no ledger snapshot for committed Twin generation")] {
+    let list = &["evolutions", "list"][..];
+    for (bytes, commands, diagnostic) in [("{", &[&evolve[..], list][..], "ledger parse error"), (&missing_snapshot, &[&evolve[..]][..], "use `kervex upgrade`")] {
         std::fs::write(ledger.join("ledger.json"), bytes).unwrap();
-        for args in [&evolve[..], &["evolutions", "list"][..]] {
+        for args in commands.iter().copied() {
             let (out, signalled) = invoke(&[args, &["--ledger", ledger.to_str().unwrap()]].concat());
             let stderr = String::from_utf8_lossy(&out.stderr);
             if out.status.success() || signalled || !stderr.contains(diagnostic) || work.exists() {
@@ -1873,8 +1899,9 @@ fn unused_verification_options_and_unknown_modules_are_not_admitted() {
         let stderr = String::from_utf8_lossy(&direct.stderr);
         if direct.status.code() != Some(2) || !stderr.contains(&diagnostic) || signalled
             || !direct.stdout.is_empty() || installed || destination.exists()
-            || std::fs::read(&manifest).unwrap() != pending
-            || outcome.as_ref().is_some_and(|r| !matches!(r, SuperviseOutcome::ActiveRan { slot: CoreSlot::B, exit_code: 2, stdout, .. } if stdout.is_empty()))
+            || sup.status().active_slot != CoreSlot::A
+            || outcome.is_none() && std::fs::read(&manifest).unwrap() != pending
+            || outcome.as_ref().is_some_and(|r| !matches!(r, SuperviseOutcome::RolledBackToActive { failed_slot: CoreSlot::B, active_slot: CoreSlot::A, fallback_exit_code: 2, fallback_stdout, .. } if fallback_stdout.is_empty()))
         {
             failures.push((args, direct.status.code(), signalled, installed, outcome, stderr.into_owned()));
         }
@@ -2634,4 +2661,80 @@ fn supervisor_start_sync_core_stages_and_promotes_newer_binary() {
     let sup = TwinSupervisor::open(home.join("twin")).unwrap();
     assert_eq!(sup.status().active_slot, CoreSlot::B);
     assert_eq!(sup.status().total_promotions, 1);
+}
+
+#[test]
+fn termination_signals_are_not_crashes_and_never_flip_generations() {
+    for signal in ["TERM", "KILL", "INT", "HUP"] {
+        let tmp = TempDirGuard::new("termination");
+        let good = make_healthy_core_script(tmp.path(), "good.sh", "good");
+        let core = write_exec_script(
+            tmp.path(),
+            "core.sh",
+            &format!("#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\n[ \"$1\" = boot ] && exit 0\nkill -{signal} $$\n"),
+        );
+        let mut sup = TwinSupervisor::init(tmp.path().join("state"), &good, "initial").unwrap();
+        sup.stage_candidate(&core, "second", &PreflightPolicy::default().run_self_test(false))
+            .unwrap();
+        sup.supervise_launch(&["boot".into()], 3000).unwrap();
+        let out = sup
+            .supervise_loop(&["work".into()], &SuperviseLoopOptions::default().auto_recover(true))
+            .unwrap();
+        assert!(
+            matches!(out, SuperviseOutcome::ActiveRan { slot: CoreSlot::B, exit_code, .. } if exit_code < 0),
+            "{signal}: {out:?}"
+        );
+        assert_eq!(sup.status().active_slot, CoreSlot::B, "{signal} flipped the active generation");
+        assert!(!sup.journal_events().unwrap().iter().any(|e| e.contains("RuntimeCrashRestarted")));
+    }
+}
+
+#[test]
+fn one_shot_handoff_boots_the_candidate_without_replaying_the_command() {
+    let tmp = TempDirGuard::new("once-handoff");
+    let log = tmp.path().join("one-shot-runs");
+    let supervisor = env!("CARGO_BIN_EXE_kervex-supervisor");
+    let record = format!("case \" $* \" in *' --once '*) echo \"$KERVEX_TWIN_SLOT\" >> '{}';; esac\n", log.display());
+    let candidate = write_exec_script(
+        tmp.path(),
+        "candidate.sh",
+        &format!("#!/bin/sh\n{record}printf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\necho \"args=$* install=$KERVEX_TWIN_INSTALL_DIR\"\nexit 0\n"),
+    );
+    let core = write_exec_script(
+        tmp.path(),
+        "core.sh",
+        &format!("#!/bin/sh\n{record}'{supervisor}' stage --state-dir \"$KERVEX_TWIN_STATE\" --candidate '{}' --skip-self-test >&2 || exit 9\nexit 75\n", candidate.display()),
+    );
+    let mut sup = TwinSupervisor::init(tmp.path().join("state"), &core, "initial").unwrap();
+    let out = sup
+        .supervise_with_handoff(&["--once".into(), "/evolve-core".into()], 3000, 4)
+        .unwrap();
+    let install = std::env::current_exe().unwrap().parent().unwrap().display().to_string();
+    assert!(
+        matches!(&out, SuperviseOutcome::Promoted { slot: CoreSlot::B, exit_code: 0, stdout, .. }
+            if stdout.trim() == format!("args=twin-status install={install}")),
+        "{out:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "A\n", "the one-shot command ran more than once");
+}
+
+#[test]
+fn twin_journal_append_repairs_a_torn_final_line() {
+    let tmp = TempDirGuard::new("twin-torn");
+    let good = make_healthy_core_script(tmp.path(), "good.sh", "good");
+    let state = tmp.path().join("state");
+    let mut sup = TwinSupervisor::init(&state, &good, "initial").unwrap();
+    let before = sup.journal_events().unwrap();
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(state.join("twin_journal.jsonl"))
+        .unwrap()
+        .write_all(b"{\"torn\":")
+        .unwrap();
+    sup.supervise_launch(&[], 3000).unwrap();
+    let after = sup.journal_events().unwrap();
+    assert_eq!(after[..before.len()], before[..], "complete lines must be kept");
+    assert!(after.len() > before.len());
+    assert!(after.iter().all(|line| !line.contains("torn") && line.ends_with('}')), "{after:?}");
 }

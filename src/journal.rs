@@ -801,15 +801,39 @@ fn journal_directory(path: &Path, create: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Read a JSONL journal through its admitted descriptor. Bytes after the final
+/// newline are a torn append; returns the contents and the complete-line length.
+fn read_journal(file: &mut File) -> io::Result<(Vec<u8>, usize)> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    Ok((bytes, end))
+}
+
+/// Truncate a torn final append on the same descriptor, keeping complete lines.
+fn truncate_torn_tail(file: &File, path: &Path, end: usize, len: usize) -> io::Result<()> {
+    file.set_len(end as u64)?;
+    file.sync_all()?;
+    eprintln!("[kervex-journal] recovered torn final line in {}: truncated at byte {end}, discarded {} bytes", path.display(), len - end);
+    Ok(())
+}
+
+/// Drop a torn final append before appending. The caller holds the journal's append lock.
+pub(crate) fn repair_torn_tail(file: &mut File, path: &Path) -> io::Result<()> {
+    let (bytes, end) = read_journal(file)?;
+    if end != bytes.len() {
+        truncate_torn_tail(file, path, end, bytes.len())?;
+    }
+    Ok(())
+}
+
 /// Runtime caller holds audit.lock; inspection validates a read-only snapshot without repair.
 fn load_journal(file: &mut File, path: &Path, repair: bool) -> Result<JournalState, JournalError> {
     let mut records = Vec::new();
     let mut next_seq = 1;
     {
-        file.seek(SeekFrom::Start(0))?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let (bytes, end) = read_journal(file)?;
         let content =
             std::str::from_utf8(&bytes[..end]).map_err(|e| JournalError::InvalidFormat {
                 line: 1,
@@ -836,9 +860,7 @@ fn load_journal(file: &mut File, path: &Path, repair: bool) -> Result<JournalSta
                     line: content.lines().count() + 1,
                 });
             }
-            file.set_len(end as u64)?;
-            file.sync_all()?;
-            eprintln!("[kervex-journal] recovered torn final line in {}: truncated at byte {end}, discarded {} bytes", path.display(), bytes.len() - end);
+            truncate_torn_tail(file, path, end, bytes.len())?;
         }
     }
     Ok(JournalState { records, next_seq })
