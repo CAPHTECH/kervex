@@ -1356,7 +1356,9 @@ impl AgentLoopHost {
                     return Ok(None);
                 }
             }
-            let writable = self.ensure_writable_slot(slot_id).map_err(RegressionError::Io)?;
+            let writable = self.ensure_writable_slot(slot_id).map_err(|err| {
+                RegressionError::Io(format!("failed to materialize writable slot: {err}"))
+            })?;
             Ok(Some(writable.suite_path))
         })
     }
