@@ -2349,6 +2349,22 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_twin_boot_guards_creation() {
+        if !crate::pal::probe_child("twin::tests::darwin_twin_boot_guards_creation", |_| None) { return; }
+        let dir = temp_dir("boot-creation");
+        let source = dir.join("source");
+        write_exec(&source, "#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\necho BOOTED\n");
+        let mut sup = TwinSupervisor::init(dir.join("state"), &source, "initial").unwrap();
+        let record = sup.state.active_record().unwrap().clone();
+        crate::pal::assert_one_guarded_creation(|| {
+            let out = sup.run_monitored_child(&record, &[], 1000, false).unwrap();
+            assert_eq!(out.stdout, "BOOTED\n");
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn launch_snapshot_survives_source_slot_replacement() {
         let dir = temp_dir("snapshot");

@@ -1,5 +1,7 @@
 //! Default zero-dependency CLI driver invoking the `mukoz` binary via `pal::proc::proc_run`.
 
+#[cfg(test)]
+use crate::pal::TestCommandExt;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use crate::paths::{executable_on_path, executable_path, resolve_executable};
@@ -528,7 +530,7 @@ mod tests {
             .env("PATH", std::env::join_paths([non_executable, bin.clone()]).unwrap())
             .env("HOME", &dir)
             .env("KERVEX_TEST_EXPECTED_MUKOZ", bin.join("mukoz"))
-            .status()
+            .status_guarded()
             .unwrap();
         std::fs::remove_dir_all(dir).unwrap();
         assert!(status.success());

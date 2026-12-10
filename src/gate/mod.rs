@@ -19,6 +19,8 @@ pub mod cli;
 pub use attest::{verify_attestation, AttestationReport, AttestationRequirement, AttestationScope};
 pub use cli::{CliMukozConfig, CliMukozDriver};
 
+#[cfg(test)]
+use crate::pal::TestCommandExt;
 use crate::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -2493,7 +2495,7 @@ mod launch_copy_tests {
                 .args(["--exact", "gate::launch_copy_tests::pal_uses_only_the_effective_child_path_and_attestation_keeps_its_pin"])
                 .current_dir(&dir)
                 .env("KERVEX_TEST_EFFECTIVE_PATH", &dir).env("PATH", parent_path)
-                .output().unwrap();
+                .output_guarded().unwrap();
             std::fs::remove_dir_all(dir).unwrap();
             assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));

@@ -33,6 +33,13 @@ mod posix_common;
 
 pub use posix_common::PalChild;
 pub(crate) use posix_common::spawn_command;
+pub(crate) use posix_common::spawn_at_boundary;
+#[doc(hidden)]
+pub use posix_common::{open_test_pty, TestCommandExt};
+#[cfg(test)]
+pub(crate) use posix_common::fork_test_child;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use posix_common::assert_one_guarded_creation;
 #[cfg(target_os = "macos")]
 pub(crate) use posix_common::lock_process_creation;
 #[cfg(all(test, target_os = "macos"))]
@@ -1250,6 +1257,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_pal_proc_run_guards_creation() {
+        if !probe_child("pal::tests::darwin_pal_proc_run_guards_creation", |_| None) { return; }
+        assert_one_guarded_creation(|| {
+            assert_eq!(proc::proc_run(&ProcSpec::new("/usr/bin/true")).unwrap().exit_code, Some(0));
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_pal_child_guards_creation() {
+        if !probe_child("pal::tests::darwin_pal_child_guards_creation", |_| None) { return; }
+        assert_one_guarded_creation(|| {
+            let _child = PalChild::spawn(&ProcSpec::new("/usr/bin/true")).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_isolated_fork_guards_creation() {
+        if !probe_child("pal::tests::darwin_isolated_fork_guards_creation", |_| None) { return; }
+        assert_one_guarded_creation(|| {
+            let outcome = trap::isolated_call(code_return_in_len_plus_7(), b"", 8, &IsolatedCallConfig::default()).unwrap().unwrap();
+            assert_eq!(outcome.status, 7);
+        });
+    }
+
     #[test]
     fn test_pal_trap_isolated_call_ok_and_fault_containment() {
         let cfg = IsolatedCallConfig::default();
@@ -1305,17 +1340,11 @@ mod tests {
 
     #[test]
     fn raw_mode_clears_isig_and_restores_original_termios() {
-        use std::os::fd::FromRawFd;
         extern "C" {
-            fn openpty(master: *mut i32, slave: *mut i32, name: *mut u8,
-                term: *const c_void, size: *const c_void) -> i32;
             fn tcgetattr(fd: i32, term: *mut sys::Termios) -> i32;
         }
         if !posix_common::probe_child("pal::tests::raw_mode_clears_isig_and_restores_original_termios", |command| {
-            let (mut master, mut slave) = (-1, -1);
-            assert_eq!(unsafe { openpty(&mut master, &mut slave, ptr::null_mut(), ptr::null(), ptr::null()) }, 0);
-            let master = unsafe { std::fs::File::from_raw_fd(master) };
-            let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+            let (master, slave) = open_test_pty().unwrap();
             command.stdin(slave);
             Some(master)
         }) {

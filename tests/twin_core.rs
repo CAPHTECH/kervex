@@ -10,6 +10,7 @@
 //! 7. Real `ssh-keygen -Y sign/verify -n kervex-core-attestation` preflight test (valid sig stages; tampered binary or bad sig rejected).
 //! 8. Real compiled `kervex` binary (`env!("CARGO_BIN_EXE_kervex")`) supervised end-to-end (`init` -> `launch self-test` -> `stage` -> `launch twin-status` confirming `slot=B`).
 
+use kervex::pal::TestCommandExt;
 use kervex::journal::sha256_hex;
 use kervex::twin::{
     CoreAttestationSpec, CoreSlot, PreflightPolicy, SuperviseLoopOptions, SuperviseOutcome,
@@ -418,7 +419,7 @@ fn test_7_real_ssh_keygen_core_attestation_preflight() {
             "-f",
             key_path.to_str().unwrap(),
         ])
-        .status()
+        .status_guarded()
         .expect("run ssh-keygen");
     assert!(st.success(), "ssh-keygen failed");
 
@@ -443,7 +444,7 @@ fn test_7_real_ssh_keygen_core_attestation_preflight() {
             "kervex-core-attestation",
             core_v2.to_str().unwrap(),
         ])
-        .status()
+        .status_guarded()
         .expect("run ssh-keygen -Y sign");
     assert!(sign.success(), "ssh-keygen -Y sign failed");
     assert!(sig_path.is_file());
@@ -597,7 +598,7 @@ fn test_9_interactive_mode_promotes_and_forwards_stdin() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_guarded()
         .expect("spawn kervex-supervisor --interactive");
 
     {
@@ -991,7 +992,7 @@ fn trusted_core_init_failure_never_signals_ready() {
         .env("KERVEX_TWIN_READY_FILE", &ready)
         .env("KERVEX_TWIN_TOKEN", "test-token")
         .env("KERVEX_HOME", tmp.path().join("home"))
-        .output()
+        .output_guarded()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
     assert!(
@@ -1028,7 +1029,7 @@ fn chained_interactive_handoffs_preserve_slots_and_digests() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_guarded()
         .unwrap();
     child.stdin.take().unwrap().write_all(b"go\ngo\n").unwrap();
     let out = child.wait_with_output().unwrap();
@@ -1099,7 +1100,7 @@ fn ready_pending_commits_and_second_supervisor_fails() {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_guarded()
             .unwrap(),
     );
     wait_file(&info);
@@ -1120,7 +1121,7 @@ fn ready_pending_commits_and_second_supervisor_fails() {
     );
     let second = Command::new(supervisor)
         .args(["launch", "--state-dir", dir.to_str().unwrap()])
-        .output()
+        .output_guarded()
         .unwrap();
     assert!(!second.status.success(), "second supervisor must fail");
     assert!(String::from_utf8_lossy(&second.stderr).contains("already supervising"));
@@ -1143,7 +1144,7 @@ fn ready_pending_commits_and_second_supervisor_fails() {
     );
     let relaunched = Command::new(supervisor)
         .args(["launch", "--state-dir", dir.to_str().unwrap()])
-        .output()
+        .output_guarded()
         .unwrap();
     assert!(
         relaunched.status.success(),
@@ -1168,7 +1169,7 @@ fn manifest_rejects_slot_symlinks_and_relative_cli_state_works() {
             "--core-bin",
             binary.to_str().unwrap(),
         ])
-        .output()
+        .output_guarded()
         .unwrap();
     assert!(
         output.status.success(),
@@ -1198,7 +1199,7 @@ fn manifest_rejects_slot_symlinks_and_relative_cli_state_works() {
     let status = Command::new(env!("CARGO_BIN_EXE_kervex-supervisor"))
         .current_dir(tmp.path())
         .args(["status", "--state-dir", "state"])
-        .output()
+        .output_guarded()
         .unwrap();
     assert!(status.status.success());
 }
@@ -1595,7 +1596,7 @@ fn fifo_inputs_fail_before_readiness_without_hanging() {
     std::fs::create_dir(&fifo_state).unwrap();
     kervex::journal::AuditJournal::open(&journal).unwrap();
     let module = tmp.path().join("module.bin");
-    assert!(Command::new("/usr/bin/mkfifo").args([fifo_state.join("twin_state.json"), module.clone()]).status().unwrap().success());
+    assert!(Command::new("/usr/bin/mkfifo").args([fifo_state.join("twin_state.json"), module.clone()]).status_guarded().unwrap().success());
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("slots/linked_pipeline")
         .join(format!("link.{}.toml", std::env::consts::ARCH));
     let module = format!("transform={}", module.display());
@@ -1633,7 +1634,7 @@ fn rewrite_backend_failure_does_not_touch_the_requested_journal() {
         .args(["rewrite", "--slot", "slot.test", "--suite", suite.to_str().unwrap(), "--journal", journal.to_str().unwrap(), "--backend", "codex", "--mukoz", "/usr/bin/false"])
         .env("KERVEX_CODEX_BIN", tmp.path().join("missing-agent"))
         .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test")
-        .output().unwrap();
+        .output_guarded().unwrap();
     assert_eq!(child.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&child.stderr).contains("missing-agent"));
     assert!(!journal.exists() && !ready.exists());
@@ -1684,7 +1685,7 @@ fn invalid_audit_option_combinations_never_signal_or_promote() {
             .args(&args)
             .env("KERVEX_TWIN_READY_FILE", &ready)
             .env("KERVEX_TWIN_TOKEN", "test-token")
-            .output()
+            .output_guarded()
             .unwrap();
         let direct_code = direct.status.code();
         let signalled = ready.exists();
@@ -1736,7 +1737,7 @@ fn inadmissible_evolution_inputs_never_signal_or_create_scratch() {
     let invoke = |args: &[&str]| {
         let out = Command::new(core).current_dir(tmp.path()).args(args)
             .env("KERVEX_TWIN_READY_FILE", &token).env("KERVEX_TWIN_TOKEN", "test-token")
-            .env("KERVEX_CODEX_BIN", "/usr/bin/false").output().unwrap();
+            .env("KERVEX_CODEX_BIN", "/usr/bin/false").output_guarded().unwrap();
         if token.exists() { std::fs::remove_file(&token).unwrap(); (out, true) }
         else { (out, false) }
     };
@@ -1815,7 +1816,7 @@ fn unused_verification_options_and_unknown_modules_are_not_admitted() {
             .env("KERVEX_HOME", tmp.path().join("home"))
             .env("KERVEX_CODEX_BIN", "/usr/bin/false")
             .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test")
-            .output().unwrap()
+            .output_guarded().unwrap()
     };
     let cases: &[(&[&str], &[&str], &str)] = &[
         (&audit, &["--replay-store", store, "--artifact", artifact.to_str().unwrap()], "require --counterexample"),
@@ -1918,7 +1919,7 @@ fn upgrade_consumes_explicit_source_metadata_in_apply_and_preview() {
         if preview { cmd.arg("--dry-run"); }
         else { cmd.arg("--twin-state").arg(&state).arg("--new-bin").arg(&core); }
         if let Some(explicit) = explicit { cmd.arg("--new-source").arg(explicit); }
-        cmd.output().unwrap()
+        cmd.output_guarded().unwrap()
     };
     let mut failures = Vec::new();
     for (explicit, contents, expected_error) in [
@@ -2033,7 +2034,7 @@ fn every_cli_path_option_rejects_explicit_empty_before_ready() {
                     cmd.arg("--no-supervisor");
                 }
                 // Keeps the pre-fix run nonmutating; must not mask the earlier empty path.
-                let out = cmd.arg("--round7-invalid-tail").output().unwrap();
+                let out = cmd.arg("--round7-invalid-tail").output_guarded().unwrap();
                 let diagnostic = String::from_utf8_lossy(&out.stderr);
                 if out.status.code() != Some(2) || ready.exists() || !diagnostic.contains(&format!("{option} path must not be empty")) {
                     failures.push((*command, *option, diagnostic.into_owned()));
@@ -2048,7 +2049,7 @@ fn every_cli_path_option_rejects_explicit_empty_before_ready() {
             .args(["run-linked", "--module", value, "--round7-invalid-tail"])
             .env("KERVEX_TWIN_READY_FILE", &ready)
             .env("KERVEX_TWIN_TOKEN", "test")
-            .output().unwrap();
+            .output_guarded().unwrap();
         assert_eq!(out.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&out.stderr).contains("--module expects <name>=<file>"));
         assert!(!ready.exists());
@@ -2072,7 +2073,7 @@ fn gate_check_sends_fail_fast_only_in_diagnostic_mode() {
         cmd.arg("gate-check").arg("--suite").arg(&suite).arg("--policy").arg(&policy)
             .arg("--mukoz").arg(&fixture).arg("--store").arg(tmp.path().join("store"));
         if fast { cmd.arg("--fail-fast"); }
-        let out = cmd.output().unwrap();
+        let out = cmd.output_guarded().unwrap();
         let recorded = std::fs::read_to_string(&argv).unwrap();
         assert_eq!(recorded.lines().filter(|&arg| arg == "--fail-fast").count(), usize::from(fast), "{recorded}");
         assert!(recorded.contains(&format!("--policy\n{}\n", policy.display())));
@@ -2104,7 +2105,7 @@ fn upgrade_rejects_options_unused_by_the_resolved_mode() {
             .args(options)
             .env("KERVEX_TWIN_READY_FILE", &ready)
             .env("KERVEX_TWIN_TOKEN", "test")
-            .output().unwrap();
+            .output_guarded().unwrap();
         let signalled = ready.exists();
         if signalled { std::fs::remove_file(&ready).unwrap(); }
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -2142,7 +2143,7 @@ fn supervisor_rejects_budget_and_stage_options_without_their_modes() {
             "start" => { cmd.arg("--core-bin").arg(&core); }
             _ => {}
         }
-        let out = cmd.output().unwrap();
+        let out = cmd.output_guarded().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         if out.status.code() != Some(2) || !stderr.contains(diagnostic) || performed.exists()
             || std::fs::read(&manifest).unwrap() != before
@@ -2260,7 +2261,7 @@ fn invalid_arguments_in_other_cli_families_do_not_signal() {
             .env("KERVEX_HOME", tmp.path().join("home"))
             .env("KERVEX_TWIN_READY_FILE", &ready)
             .env("KERVEX_TWIN_TOKEN", "test-token")
-            .output()
+            .output_guarded()
             .unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(

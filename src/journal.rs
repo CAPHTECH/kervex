@@ -1395,7 +1395,6 @@ mod tests {
         }
         unsafe extern "C" {
             fn fcntl(fd: i32, operation: i32, ...) -> i32;
-            fn fork() -> i32;
             fn read(fd: i32, buf: *mut std::ffi::c_void, len: usize) -> isize;
             fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
             fn _exit(status: i32) -> !;
@@ -1407,7 +1406,7 @@ mod tests {
         assert!(fd_flags >= 0 && fd_flags & 1 != 0, "lease must be CLOEXEC");
         let (mut parent, child) = UnixStream::pair().unwrap();
         let child_fd = child.as_raw_fd();
-        let pid = unsafe { fork() };
+        let pid = unsafe { crate::pal::fork_test_child() };
         if pid == 0 {
             // Hold the inherited file description until the parent tries reacquisition.
             // The child uses only async-signal-safe calls and does not run Rust drops.
@@ -1435,14 +1434,13 @@ mod tests {
             return;
         }
         unsafe extern "C" {
-            fn fork() -> i32;
             fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
             fn _exit(status: i32) -> !;
         }
         let dir = temp_dir("fork-lock-owner");
         let path = dir.join("supervisor.lock");
         let owner = FileLock::acquire(&path, false).unwrap();
-        let pid = unsafe { fork() };
+        let pid = unsafe { crate::pal::fork_test_child() };
         if pid == 0 {
             // Exercise the actual Rust destructor, then exit without unwinding other state.
             drop(owner);

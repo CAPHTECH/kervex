@@ -1,3 +1,4 @@
+use kervex::pal::TestCommandExt;
 use std::process::{Command, Output};
 
 fn cli(args: &[&str]) -> Output {
@@ -5,7 +6,7 @@ fn cli(args: &[&str]) -> Output {
         .args(args)
         .env_remove("KERVEX_TWIN_STATE")
         .env_remove("KERVEX_TWIN_READY_FILE")
-        .output()
+        .output_guarded()
         .unwrap()
 }
 

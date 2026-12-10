@@ -175,7 +175,6 @@ extern "C" {
     fn open(path: *const c_char, oflag: i32, ...) -> i32;
     fn close(fd: i32) -> i32;
     fn pipe2(fds: *mut i32, flags: i32) -> i32;
-    fn fork() -> i32;
     fn syscall(number: isize, ...) -> isize;
     fn setrlimit(resource: i32, rlp: *const RLimit) -> i32;
     fn clearenv() -> i32;
@@ -846,7 +845,7 @@ pub fn isolated_call(
     let effective_out_cap = out_cap.min(cfg.max_output_bytes);
     let (pipe_rd, pipe_wr) = isolated_pipe()?;
 
-    let pid = unsafe { fork() };
+    let pid = unsafe { super::posix_common::fork_at_boundary() };
     if pid < 0 {
         let errno = last_errno();
         unsafe {
@@ -1081,7 +1080,7 @@ mod isolation_tests {
         }
         let high = unsafe { fcntl(fds[1], 1030, minimum) }; // F_DUPFD_CLOEXEC
         assert!(high >= minimum);
-        let pid = unsafe { fork() };
+        let pid = unsafe { super::super::fork_test_child() };
         assert!(pid >= 0);
         if pid == 0 {
             unsafe {

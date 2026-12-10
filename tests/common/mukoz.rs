@@ -1,3 +1,4 @@
+use kervex::pal::TestCommandExt;
 use kervex::gate::CliMukozDriver;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -24,6 +25,6 @@ fn probe(path: &std::path::Path) -> bool {
         .arg("--help")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
+        .status_guarded()
         .is_ok_and(|status| status.success())
 }

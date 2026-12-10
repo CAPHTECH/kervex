@@ -8,6 +8,7 @@
 //!   with Immutable Boundary Guard enforcement, and CLI subcommands (`upgrade`,
 //!   `evolutions`, `slots`).
 
+use kervex::pal::TestCommandExt;
 use kervex::agent::{
     AgentBackend, AgentError, BackendCapabilities, BackendHealth, BackendKind, SynthesisRequest,
     SynthesisResponse,
@@ -193,7 +194,7 @@ fn build_synthetic_project(dir: &Path, version: &str, main_rs: &str) -> PathBuf 
     if Path::new("/Library/Developer/CommandLineTools").is_dir() {
         cmd.env("DEVELOPER_DIR", "/Library/Developer/CommandLineTools");
     }
-    let st = cmd.status().expect("cargo build synthetic");
+    let st = cmd.status_guarded().expect("cargo build synthetic");
     assert!(st.success(), "cargo build failed for {}", dir.display());
     dir.join("target/debug/kervex")
 }
@@ -880,7 +881,7 @@ fn test_cli_evolutions_slots_and_upgrade_subcommands() {
 
     let ev = Command::new(&kervex_bin)
         .args(["evolutions", "list", "--home", tmp.path().to_str().unwrap()])
-        .output()
+        .output_guarded()
         .expect("run kervex evolutions list");
     assert!(ev.status.success());
     let ev_out = String::from_utf8_lossy(&ev.stdout);
@@ -888,7 +889,7 @@ fn test_cli_evolutions_slots_and_upgrade_subcommands() {
 
     let sl = Command::new(&kervex_bin)
         .args(["slots", "status", "--home", tmp.path().to_str().unwrap()])
-        .output()
+        .output_guarded()
         .expect("run kervex slots status");
     assert!(sl.status.success());
     let sl_out = String::from_utf8_lossy(&sl.stdout);
@@ -904,7 +905,7 @@ fn test_cli_evolutions_slots_and_upgrade_subcommands() {
             "--home",
             tmp.path().to_str().unwrap(),
         ])
-        .output()
+        .output_guarded()
         .expect("run kervex upgrade --dry-run");
     assert!(
         up.status.success(),
@@ -1172,7 +1173,7 @@ fn upgrade_requires_explicit_target_source() {
         .args(["upgrade", "--dry-run", "--home"])
         .arg(tmp.path())
         .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .output()
+        .output_guarded()
         .unwrap();
     assert!(
         !output.status.success(),
@@ -1258,7 +1259,7 @@ fn explicit_seed_cli_keeps_default_user_overlay_and_import_destination() {
         .arg(&home)
         .arg("--slots-dir")
         .arg(&seed)
-        .output()
+        .output_guarded()
         .unwrap();
     assert!(
         output.status.success(),
@@ -1275,7 +1276,7 @@ fn explicit_seed_cli_keeps_default_user_overlay_and_import_destination() {
         .arg("--slots-dir")
         .arg(&seed)
         .args(["--once", "/slots"])
-        .output()
+        .output_guarded()
         .unwrap();
     assert!(
         output.status.success(),
@@ -1911,7 +1912,7 @@ fn implicit_checkout_seed_cannot_be_selected_as_the_user_layer() {
             }
             _ => {}
         }
-        let output = cmd.output().unwrap();
+        let output = cmd.output_guarded().unwrap();
         assert!(
             !output.status.success(),
             "{command} admitted the checkout as writable"
@@ -2038,7 +2039,7 @@ fn explicit_import_rejections_leave_ready_and_destination_untouched() {
             .into_iter().chain(extra.iter().copied()).map(str::to_owned).collect();
         let direct = Command::new(core).args(&args)
             .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test")
-            .output().unwrap();
+            .output_guarded().unwrap();
         assert!(!direct.status.success());
         let diagnostic = String::from_utf8_lossy(&direct.stderr);
         assert!(diagnostic.contains(expected), "{diagnostic}");
@@ -2051,7 +2052,7 @@ fn explicit_import_rejections_leave_ready_and_destination_untouched() {
     let args = vec!["verify-bundle".to_owned(), "--bundle".to_owned(), missing_manifest.to_str().unwrap().to_owned()];
     let direct = Command::new(core).args(&args)
         .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test")
-        .output().unwrap();
+        .output_guarded().unwrap();
     assert_eq!(direct.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&direct.stderr).contains("bundle_manifest.json must be a regular file"));
     assert!(!ready.exists());
@@ -2063,7 +2064,7 @@ fn explicit_import_rejections_leave_ready_and_destination_untouched() {
         .args(["import-bundle", "--verify", "--bundle", bundle.to_str().unwrap(), "--home", home.to_str().unwrap(), "--user-slots-dir", user.to_str().unwrap(), "--name", "new"])
         .env("MUKOZ_BIN", missing_mukoz)
         .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test")
-        .output().unwrap();
+        .output_guarded().unwrap();
     assert_eq!(direct.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&direct.stderr).contains("MUKOZ_BIN binary not found or not executable"));
     assert!(!ready.exists());
@@ -2104,7 +2105,7 @@ fn relocated_distribution_cannot_be_used_as_home_even_with_an_explicit_seed() {
             if let Some(path) = explicit {
                 child.arg("--slots-dir").arg(path);
             }
-            let out = child.output().unwrap();
+            let out = child.output_guarded().unwrap();
             assert_eq!(
                 tree_bytes(&seed),
                 before,
@@ -2261,7 +2262,7 @@ fn review_supervised_discovery_with_populated_user_and_seedless_origin() {
         .arg(&home)
         .args(["--backend", "codex", "--once", "/slots"])
         .current_dir(&cwd)
-        .output()
+        .output_guarded()
         .unwrap();
     assert!(
         output.status.success(),
@@ -2282,7 +2283,7 @@ fn review_supervised_discovery_with_populated_user_and_seedless_origin() {
         .arg(&custom)
         .args(["--backend", "codex", "--once", "/slots"])
         .current_dir(&cwd)
-        .output()
+        .output_guarded()
         .unwrap();
     assert!(output.status.success());
     let text = String::from_utf8_lossy(&output.stdout);
@@ -2343,7 +2344,7 @@ fn review_cli_and_repl_import_reject_nested_and_parent_layers_without_seed_mutat
             .arg(&user)
             .arg("--overwrite")
             .args(["--name", "seed"])
-            .output()
+            .output_guarded()
             .unwrap();
         assert!(!output.status.success());
         assert_eq!(tree_bytes(&seed), before);
@@ -2525,7 +2526,7 @@ fn review_explicit_binary_storage_is_invalid_for_every_command() {
         if command == "import-bundle" {
             cmd.arg("--bundle").arg(tmp.path().join("missing"));
         }
-        let output = cmd.output().unwrap();
+        let output = cmd.output_guarded().unwrap();
         assert!(!output.status.success(), "{command} accepted Twin storage");
         assert!(String::from_utf8_lossy(&output.stderr).contains("invalid explicit seed"));
         assert_eq!(tree_bytes(&twin), before);
@@ -3190,7 +3191,7 @@ fn pending_child_can_preview_but_cannot_apply_an_upgrade_to_its_home() {
         .env("KERVEX_TWIN_STATE", &alias)
         .env("KERVEX_TWIN_GENERATION", pending.generation.to_string())
         .env("KERVEX_TWIN_READY_FILE", &token).env("KERVEX_TWIN_TOKEN", "test")
-        .output().unwrap();
+        .output_guarded().unwrap();
     let diagnostic = String::from_utf8_lossy(&applying.stderr);
     assert!(!applying.status.success() && diagnostic.contains("boot awaiting readiness"), "{diagnostic}");
     assert!(!token.exists());
@@ -3277,7 +3278,7 @@ fn cli_selection_writes_only_the_exact_committed_entry_id() {
         .arg("--ledger").arg(&ledger).arg("--twin-state").arg(&twin)
         .env("KERVEX_TWIN_STATE", &twin).env("KERVEX_TWIN_GENERATION", record.generation.to_string())
         .env("KERVEX_TWIN_READY_FILE", &boot_ready).env("KERVEX_TWIN_TOKEN", "test")
-        .output().unwrap();
+        .output_guarded().unwrap();
     let diagnostic = String::from_utf8_lossy(&same_home.stderr);
     assert!(!same_home.status.success() && diagnostic.contains("boot awaiting readiness"), "{diagnostic}");
     assert!(!boot_ready.exists());
@@ -3309,7 +3310,7 @@ fn cli_selection_writes_only_the_exact_committed_entry_id() {
         .arg("--source-dir").arg(&source).arg("--work-dir").arg(&scratch)
         .env("KERVEX_CODEX_BIN", "/usr/bin/false")
         .env("KERVEX_TWIN_READY_FILE", &foreign_ready).env("KERVEX_TWIN_TOKEN", "test")
-        .output().unwrap();
+        .output_guarded().unwrap();
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("ledger belongs to a different Twin state directory"));
     assert!(!foreign_ready.exists() && !scratch.exists());
@@ -3329,7 +3330,7 @@ fn cli_selection_writes_only_the_exact_committed_entry_id() {
             .arg(&ledger)
             .env("KERVEX_TWIN_READY_FILE", &ready)
             .env("KERVEX_TWIN_TOKEN", "test")
-            .output().unwrap()
+            .output_guarded().unwrap()
     };
     for (action, status) in [("disable", EvolutionStatus::Disabled), ("enable", EvolutionStatus::Active)] {
         let output = invoke(action);

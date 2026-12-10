@@ -195,7 +195,6 @@ extern "C" {
     fn open(path: *const c_char, oflag: i32, ...) -> i32;
     fn close(fd: i32) -> i32;
     fn pipe(fds: *mut i32) -> i32;
-    fn fork() -> i32;
     fn _exit(status: i32) -> !;
     fn getpid() -> i32;
     fn setrlimit(resource: i32, rlp: *const RLimit) -> i32;
@@ -983,19 +982,19 @@ pub fn isolated_call(
         return Err(PalError::OsError { op: "fcntl(CLOEXEC isolated pipe)", errno });
     }
 
-    let pid = unsafe { fork() };
+    let pid = unsafe { super::posix_common::fork_at_boundary() };
+    let fork_errno = if pid < 0 { last_errno() } else { 0 };
     if pid != 0 {
+        unsafe { close(pipe_wr); }
         drop(creation);
     }
     if pid < 0 {
-        let errno = last_errno();
         unsafe {
             let _ = close(pipe_rd);
-            let _ = close(pipe_wr);
         }
         return Err(PalError::OsError {
             op: "fork(isolated_call)",
-            errno,
+            errno: fork_errno,
         });
     }
 
@@ -1152,10 +1151,7 @@ pub fn isolated_call(
         }
     }
 
-    // Parent: close write end and wait on pipe with watchdog timeout.
-    unsafe {
-        let _ = close(pipe_wr);
-    }
+    // Parent: monitor only after closing its writer and releasing the guard.
     isolated_parent_wait(
         pid,
         pipe_rd,

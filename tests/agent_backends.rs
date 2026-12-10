@@ -1,3 +1,4 @@
+use kervex::pal::TestCommandExt;
 use kervex::agent::codex::{CodexTransport, CodexTransportFactory};
 use kervex::agent::{
     AgentBackend, AgentError, AgyBackend, AgyConfig, ApprovalPolicy, BackendCapabilities,
@@ -91,7 +92,7 @@ fn auto_selection_retains_the_backend_that_was_probed() {
         .env("KERVEX_TEST_AUTO_BACKEND", tmp.path()).env("PATH", path)
         .env_remove("KERVEX_BACKEND").env_remove("KERVEX_CODEX_BIN")
         .env_remove("KERVEX_CLAUDE_BIN").env_remove("KERVEX_AGY_BIN")
-        .output().unwrap();
+        .output_guarded().unwrap();
     let stdout = String::from_utf8_lossy(&result.stdout);
     assert!(result.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&result.stderr));
     assert!(stdout.contains("1 passed; 0 failed"));
@@ -127,7 +128,7 @@ fn a_relative_backend_launches_the_executable_admitted_in_the_caller() {
         .env("KERVEX_CODEX_BIN", "./fixture")
         .env("KERVEX_CLAUDE_BIN", "./fixture")
         .env("KERVEX_AGY_BIN", "./fixture")
-        .output().unwrap();
+        .output_guarded().unwrap();
     assert!(result.status.success(), "{}\n{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
 }
 
@@ -1235,7 +1236,7 @@ impl HostFixture {
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
-            .spawn()
+            .spawn_guarded()
             .unwrap();
         Self { child, groups }
     }

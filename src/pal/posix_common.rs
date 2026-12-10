@@ -13,7 +13,7 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -62,7 +62,7 @@ fn probe_child_impl(name: &str, configure: impl FnOnce(&mut Command) -> Option<F
     let mut command = Command::new(std::env::current_exe().unwrap());
     command.args(["--exact", name, "--nocapture"]).env("KERVEX_PAL_PROBE", name);
     let _keep_alive = configure(&mut command);
-    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut child = spawn_command(command.stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while child.try_wait().unwrap().is_none() {
         if Instant::now() >= deadline {
@@ -450,7 +450,102 @@ pub(crate) fn process_creation_is_locked() -> bool {
 pub(crate) fn spawn_command(cmd: &mut Command) -> io::Result<Child> {
     #[cfg(target_os = "macos")]
     let _creation = lock_process_creation();
+    spawn_at_boundary(cmd)
+}
+
+// The caller already owns the Darwin creation boundary (including Agent's
+// signal-masked publication path). Other Command users call spawn_command.
+pub(crate) fn spawn_at_boundary(cmd: &mut Command) -> io::Result<Child> {
+    #[cfg(all(test, target_os = "macos"))]
+    observe_creation();
     cmd.spawn()
+}
+
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    static CREATION_OBSERVATION: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn observe_creation() {
+    CREATION_OBSERVATION.with(|observed| {
+        if let Some((count, held)) = observed.get() {
+            observed.set(Some((count + 1, held && process_creation_is_locked())));
+        }
+    });
+}
+
+// Use in an exact-test subprocess, with no other creation thread.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn assert_one_guarded_creation(run: impl FnOnce()) {
+    CREATION_OBSERVATION.with(|observed| {
+        observed.set(Some((0, true)));
+        run();
+        assert_eq!(observed.take(), Some((1, true)), "creation must hold the shared boundary");
+    });
+}
+
+#[doc(hidden)]
+pub trait TestCommandExt {
+    fn spawn_guarded(&mut self) -> io::Result<Child>;
+    fn status_guarded(&mut self) -> io::Result<ExitStatus>;
+    fn output_guarded(&mut self) -> io::Result<std::process::Output>;
+    fn output_guarded_with_stdin(&mut self) -> io::Result<std::process::Output>;
+}
+
+impl TestCommandExt for Command {
+    fn spawn_guarded(&mut self) -> io::Result<Child> { spawn_command(self) }
+    fn status_guarded(&mut self) -> io::Result<ExitStatus> { self.spawn_guarded()?.wait() }
+    fn output_guarded(&mut self) -> io::Result<std::process::Output> {
+        self.stdin(Stdio::null()).output_guarded_with_stdin()
+    }
+    fn output_guarded_with_stdin(&mut self) -> io::Result<std::process::Output> {
+        self.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn_guarded()?.wait_with_output()
+    }
+}
+
+/// On Darwin the caller must hold the boundary through fork and the parent
+/// must close any launch-only writer before releasing it. The child exits
+/// without unlocking. Linux prepares its isolation pipes with pipe2(CLOEXEC).
+pub(super) unsafe fn fork_at_boundary() -> i32 {
+    unsafe extern "C" { fn fork() -> i32; }
+    #[cfg(all(test, target_os = "macos"))]
+    observe_creation();
+    unsafe { fork() }
+}
+
+#[cfg(test)]
+pub(crate) unsafe fn fork_test_child() -> i32 {
+    #[cfg(target_os = "macos")]
+    let creation = lock_process_creation();
+    let pid = unsafe { fork_at_boundary() };
+    #[cfg(target_os = "macos")]
+    if pid == 0 { std::mem::forget(creation); }
+    pid
+}
+
+#[doc(hidden)]
+pub fn open_test_pty() -> io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::fd::FromRawFd;
+    #[cfg_attr(target_os = "linux", link(name = "util"))]
+    unsafe extern "C" {
+        fn openpty(master: *mut i32, slave: *mut i32, name: *mut u8, term: *const c_void, size: *const c_void) -> i32;
+    }
+    #[cfg(target_os = "macos")]
+    let _creation = lock_process_creation();
+    let (mut master, mut slave) = (-1, -1);
+    if unsafe { openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let pair = unsafe { (std::fs::File::from_raw_fd(master), std::fs::File::from_raw_fd(slave)) };
+    const F_SETFD: i32 = 2;
+    const FD_CLOEXEC: i32 = 1;
+    for fd in [master, slave] {
+        if unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(pair)
 }
 
 pub fn proc_run(spec: &ProcSpec) -> Result<ProcResult, PalError> {
@@ -460,7 +555,7 @@ pub fn proc_run(spec: &ProcSpec) -> Result<ProcResult, PalError> {
 
     let has_stdin = spec.stdin_data.is_some();
     let mut cmd = build_command(spec, has_stdin)?;
-    let mut child = cmd.spawn().map_err(map_spawn_error)?;
+    let mut child = spawn_command(&mut cmd).map_err(map_spawn_error)?;
 
     let mut stdin_handle = child.stdin.take();
     let mut stdout_handle = child.stdout.take();
@@ -675,7 +770,7 @@ impl PalChild {
             return Err(PalError::InvalidArgument("empty program name"));
         }
         let mut cmd = build_command(spec, true)?;
-        let mut child = cmd.spawn().map_err(map_spawn_error)?;
+        let mut child = spawn_command(&mut cmd).map_err(map_spawn_error)?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -1326,7 +1421,7 @@ fn decode_isolated_result(
 mod isolation_tests {
     use super::*;
     use std::os::fd::IntoRawFd;
-    extern "C" { fn fork() -> i32; fn pause() -> i32; fn close(fd: i32) -> i32; }
+    extern "C" { fn pause() -> i32; fn close(fd: i32) -> i32; }
 
     #[test]
     fn isolated_parent_read_error_cleans_up_child_and_pipe() {
@@ -1336,7 +1431,7 @@ mod isolation_tests {
             return;
         }
         let fd = File::open(std::env::temp_dir()).unwrap().into_raw_fd();
-        let pid = unsafe { fork() };
+        let pid = unsafe { fork_test_child() };
         assert!(pid >= 0);
         if pid == 0 { loop { unsafe { pause(); } } }
         let result = isolated_parent_wait(pid, fd, 0, &IsolatedCallConfig::default(), "test");

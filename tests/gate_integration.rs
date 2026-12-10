@@ -20,6 +20,7 @@
 //!    - `slot_surgery/good_slot.bin` -> `ACCEPT_WITHIN_SCOPE` -> live `TrustedCore` dispatch
 //!    - `slot_surgery/bad_outside_slot.bin` -> `SLOT_MISMATCH` -> blocked
 
+use kervex::pal::TestCommandExt;
 use kervex::core::{CoreError, TrustedCore};
 use kervex::gate::{
     Admission, AttestationRequirement, CliMukozDriver, DriverCheckOutput, DriverCheckRequest,
@@ -592,7 +593,7 @@ fn offline_real_ssh_keygen_attestation_passes_and_detects_tamper() {
             "-f",
             key_path.to_str().unwrap(),
         ])
-        .status()
+        .status_guarded()
         .expect("invoke ssh-keygen to create ephemeral key");
     assert!(keygen.success(), "ssh-keygen key generation failed");
 
@@ -635,7 +636,7 @@ fn offline_real_ssh_keygen_attestation_passes_and_detects_tamper() {
             "mukoz-attestation",
             check_json_path.to_str().unwrap(),
         ])
-        .status()
+        .status_guarded()
         .expect("invoke ssh-keygen -Y sign");
     assert!(sign.success(), "ssh-keygen -Y sign failed");
     assert!(

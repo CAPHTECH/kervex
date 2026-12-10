@@ -2,6 +2,7 @@
 //! `kervex doctor`, `kervex --no-supervisor`, `kervex-supervisor start`, and
 //! `kervex::paths` / `TwinSupervisor::open_or_init`).
 
+use kervex::pal::TestCommandExt;
 use kervex::paths::{detect_source_dir, resolve_home, resolve_seed_slots_dir, KervexPaths};
 use kervex::twin::TwinSupervisor;
 use std::fs;
@@ -97,7 +98,7 @@ fn test_zero_config_kervex_delegates_to_supervisor_and_persists() {
             "--once",
             "/slots",
         ])
-        .output()
+        .output_guarded()
         .expect("run zero-config kervex first time");
     assert!(
         out1.status.success(),
@@ -127,7 +128,7 @@ fn test_zero_config_kervex_delegates_to_supervisor_and_persists() {
             "--once",
             "/slots",
         ])
-        .output()
+        .output_guarded()
         .expect("run zero-config kervex second time");
     assert!(
         out2.status.success(),
@@ -151,7 +152,7 @@ fn test_no_supervisor_mode_skips_twin_state() {
             "--once",
             "/slots",
         ])
-        .output()
+        .output_guarded()
         .expect("run kervex --no-supervisor");
     assert!(
         out.status.success(),
@@ -181,7 +182,7 @@ fn test_supervisor_start_defaults_core_and_state() {
             "--once",
             "/slots",
         ])
-        .output()
+        .output_guarded()
         .expect("run kervex-supervisor start");
     assert!(
         out.status.success(),
@@ -201,7 +202,7 @@ fn test_kervex_doctor_and_version() {
 
     let ver = Command::new(&kervex_bin)
         .arg("--version")
-        .output()
+        .output_guarded()
         .expect("run kervex --version");
     assert!(ver.status.success());
     let ver_stdout = String::from_utf8_lossy(&ver.stdout);
@@ -212,7 +213,7 @@ fn test_kervex_doctor_and_version() {
 
     let doc = Command::new(&kervex_bin)
         .args(["doctor", "--home", tmp.path().to_str().unwrap()])
-        .output()
+        .output_guarded()
         .expect("run kervex doctor");
     // In sandboxed CI/dev without mukoz installed on PATH, exit code may be 1,
     // while diagnostics must still be printed cleanly.
@@ -267,8 +268,8 @@ printf '%s\n' '{{"api_version":"mukoz/1","ok":true,"data":{{"passed":true}}}}'
             }
             cmd
         };
-        let doctor = command("doctor").args(["--home", "home"]).output().unwrap();
-        let qualify = command("qualify").output().unwrap();
+        let doctor = command("doctor").args(["--home", "home"]).output_guarded().unwrap();
+        let qualify = command("qualify").output_guarded().unwrap();
         for output in [&doctor, &qualify] {
             assert!(
                 output.status.success(),

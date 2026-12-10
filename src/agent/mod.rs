@@ -772,7 +772,7 @@ pub(crate) mod proc_util {
                     Ok(())
                 });
             }
-            let child = cmd.spawn().map_err(|err| {
+            let child = crate::pal::spawn_at_boundary(cmd).map_err(|err| {
                 REGISTRY.groups[slot].store(0, Ordering::SeqCst);
                 if err.kind() == io::ErrorKind::NotFound {
                     AgentError::BinaryNotFound {
@@ -1127,6 +1127,7 @@ pub(crate) mod proc_util {
 
     #[cfg(test)]
     mod tests {
+        use crate::pal::TestCommandExt;
         use super::*;
         use std::os::unix::net::{UnixListener, UnixStream};
         use std::os::unix::process::ExitStatusExt;
@@ -1233,7 +1234,7 @@ pub(crate) mod proc_util {
                 .args(["--exact", test, "--nocapture"])
                 .env(name, value)
                 .stdin(Stdio::null())
-                .spawn()
+                .spawn_guarded()
                 .unwrap()
         }
 
@@ -1246,7 +1247,6 @@ pub(crate) mod proc_util {
             unsafe extern "C" {
                 fn sigismember(mask: *const SignalSet, sig: i32) -> i32;
                 fn raise(sig: i32) -> i32;
-                fn fork() -> i32;
                 fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
                 fn _exit(status: i32) -> !;
             }
@@ -1284,7 +1284,7 @@ pub(crate) mod proc_util {
                 // Model the count the PAL child could inherit from a different
                 // spawning host thread. The live group itself is real.
                 REGISTRY.publishers.store(outstanding, Ordering::SeqCst);
-                let pid = unsafe { fork() };
+                let pid = unsafe { crate::pal::fork_test_child() };
                 if pid == 0 {
                     unsafe {
                         raise(15);
@@ -1434,7 +1434,11 @@ pub(crate) mod proc_util {
             );
             let mut fixture = Fixture { host, root };
             assert!(wait_for(|| fixture.root.join("listening").exists()));
-            let mut release = UnixStream::connect(fixture.root.join("socket")).unwrap();
+            let mut release = {
+                #[cfg(target_os = "macos")]
+                let _creation = crate::pal::lock_process_creation();
+                UnixStream::connect(fixture.root.join("socket")).unwrap()
+            };
             assert!(wait_for(|| std::fs::metadata(
                 fixture.root.join("child-pid")
             )

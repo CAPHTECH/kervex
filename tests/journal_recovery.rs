@@ -1,3 +1,4 @@
+use kervex::pal::TestCommandExt;
 use kervex::journal::{AuditJournal, JournalEvent};
 use std::io::Write;
 use std::path::PathBuf;
@@ -121,11 +122,11 @@ fn audit_separate_process_appenders_are_serialized() {
     let gate = tmp.0.join("go");
     let mut first = worker(&tmp.0)
         .env("JOURNAL_TEST_GATE", &gate)
-        .spawn()
+        .spawn_guarded()
         .unwrap();
     let mut second = worker(&tmp.0)
         .env("JOURNAL_TEST_GATE", &gate)
-        .spawn()
+        .spawn_guarded()
         .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !tmp.0.join(format!("ready-{}", first.id())).exists()
@@ -155,7 +156,7 @@ fn audit_separate_process_appenders_are_serialized() {
 fn audit_tail_recovery_reports_discarded_bytes() {
     let tmp = Temp::new();
     std::fs::write(tmp.0.join("audit_journal.jsonl"), b"torn").unwrap();
-    let output = worker(&tmp.0).output().unwrap();
+    let output = worker(&tmp.0).output_guarded().unwrap();
     assert!(output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -239,7 +240,7 @@ fn journal_non_regular_input_is_rejected_without_blocking() {
         if fifo {
             assert!(std::process::Command::new("mkfifo")
                 .arg(&path)
-                .status()
+                .status_guarded()
                 .unwrap()
                 .success());
         } else {
@@ -250,7 +251,7 @@ fn journal_non_regular_input_is_rejected_without_blocking() {
                 .env("JOURNAL_TEST_REJECT", mode)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .spawn()
+                .spawn_guarded()
                 .unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
             loop {

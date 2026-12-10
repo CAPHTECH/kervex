@@ -16,6 +16,7 @@
 //! 3. `/evolve-core` slash command in `AgentLoopHost` bypasses natural-language routing
 //!    and refuses forbidden immutable-file patches cleanly.
 
+use kervex::pal::TestCommandExt;
 use kervex::agent::{
     AgentBackend, AgentError, BackendCapabilities, BackendHealth, BackendKind, SynthesisRequest,
     SynthesisResponse,
@@ -269,7 +270,7 @@ fn test_2_multiturn_core_evolve_and_twin_handoff_promotion() {
     if Path::new("/Library/Developer/CommandLineTools").is_dir() {
         build_v1.env("DEVELOPER_DIR", "/Library/Developer/CommandLineTools");
     }
-    assert!(build_v1.status().expect("build v1").success());
+    assert!(build_v1.status_guarded().expect("build v1").success());
     let v1_bin = src_dir.join("target/debug/kervex");
 
     let sup = TwinSupervisor::init(&twin_dir, &v1_bin, "synthetic v1").expect("init twin A");

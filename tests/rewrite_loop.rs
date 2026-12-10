@@ -22,6 +22,7 @@
 //!    - Runtime trap (`SIGILL`) via `dispatch_with_regression_capture` -> atomic rollback ->
 //!      appends hex input to temp `suite.toml` -> re-verified by real `mukoz check --gate`!
 
+use kervex::pal::TestCommandExt;
 use kervex::agent::{
     AgentBackend, AgentError, BackendCapabilities, BackendHealth, BackendKind, SynthesisRequest,
     SynthesisResponse,
@@ -631,7 +632,7 @@ fn watchdog_child(test: &str) -> bool {
 fn make_fifo(path: &Path) {
     assert!(std::process::Command::new("/usr/bin/mkfifo")
         .arg(path)
-        .status()
+        .status_guarded()
         .unwrap()
         .success());
 }

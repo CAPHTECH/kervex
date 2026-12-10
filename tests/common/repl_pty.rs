@@ -1,10 +1,11 @@
 //! Drive the actual CLI through a controlling terminal, not a reader double or
 //! a directly delivered SIGINT. `stty` provides a portable termios snapshot.
 
+use kervex::pal::TestCommandExt;
 use super::TempDirGuard;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -28,15 +29,12 @@ type PollCount = std::ffi::c_uint;
 #[cfg(target_os = "linux")]
 type PollCount = std::ffi::c_ulong;
 
-#[cfg_attr(target_os = "linux", link(name = "util"))]
 unsafe extern "C" {
-    fn openpty(m: *mut i32, s: *mut i32, name: *mut u8, termios: *const (), size: *const ()) -> i32;
     fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
     fn setsid() -> i32;
     fn poll(fds: *mut PollFd, count: PollCount, timeout: i32) -> i32;
     fn getpgid(pid: i32) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
-    fn fcntl(fd: i32, command: i32, ...) -> i32;
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
 }
 
@@ -45,7 +43,7 @@ fn stty(slave: &File, args: &[&str]) -> String {
         .args(args)
         .env("LC_ALL", "C")
         .stdin(slave.try_clone().unwrap())
-        .output()
+        .output_guarded_with_stdin()
         .unwrap();
     assert!(out.status.success(), "{:?}", out);
     String::from_utf8(out.stdout).unwrap()
@@ -104,13 +102,7 @@ impl Repl {
         let pids = dir.join("pids");
         let slots = dir.join("empty-slots");
         std::fs::create_dir(&slots).unwrap();
-        let (mut m, mut s) = (-1, -1);
-        let null = std::ptr::null();
-        assert_eq!(unsafe { openpty(&mut m, &mut s, std::ptr::null_mut(), null, null) }, 0);
-        let (master, slave) = unsafe { (File::from_raw_fd(m), File::from_raw_fd(s)) };
-        for fd in [m, s] {
-            assert_eq!(unsafe { fcntl(fd, 2, 1) }, 0); // F_SETFD, FD_CLOEXEC
-        }
+        let (master, slave) = kervex::pal::open_test_pty().unwrap();
         stty(&slave, &["sane", "isig", "intr", "^C"]);
         let original = tty_settings(&master);
         let mut cmd = Command::new(std::env::current_exe().unwrap());
@@ -135,7 +127,7 @@ impl Repl {
                 Ok(())
             });
         }
-        let owner = cmd.spawn().unwrap();
+        let owner = cmd.spawn_guarded().unwrap();
         let mut repl = Self { owner, pids, master: Some(master), original, output: String::new() };
         repl.wait_output("kervex> ");
         wait_for(|| {
@@ -196,7 +188,7 @@ fn pty_session_owner() {
         .arg(dir.join("empty-slots"))
         .arg("--home").arg(dir.join("home"))
         .args(["--mukoz", "/usr/bin/false"])
-        .status().unwrap();
+        .status_guarded().unwrap();
     std::fs::write(dir.join("exit"), format!("{}\n", status.into_raw())).unwrap();
     wait_for(|| dir.join("release").exists().then_some(()), "test to release PTY");
 }
@@ -217,7 +209,7 @@ fn real_pty_ctrl_c_discards_unsubmitted_line_and_restores_termios() {
 fn backend_process_stopped(pid: i32) -> bool {
     let result = Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
+        .output_guarded()
         .unwrap();
     assert!(result.stderr.is_empty(), "ps failed for PID {pid}: {result:?}");
     let state = std::str::from_utf8(&result.stdout).unwrap().trim();
