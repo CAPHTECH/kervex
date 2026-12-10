@@ -2925,6 +2925,67 @@ fn review_duplicate_trap_requires_no_materialization() {
 }
 
 #[test]
+fn trap_records_seed_duplicate_under_published_override_input_name() {
+    trap_records_under_published_override_input_name("dup");
+}
+
+#[test]
+fn trap_records_new_value_under_published_override_input_name() {
+    trap_records_under_published_override_input_name("new");
+}
+
+fn trap_records_under_published_override_input_name(input: &str) {
+    let tmp = TempDirGuard::new("published-cow");
+    let seed = tmp.path().join("seed");
+    let seed_slot = seed.join("copy_bounded");
+    let suite_name = suite_filename_for_host();
+    let seed_suite = seed_slot.join(suite_name);
+    copy_dir_all(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("slots/copy_bounded"),
+        &seed_slot,
+    );
+    let original_suite = std::fs::read(&seed_suite).unwrap();
+    append_suite_regression_raw(&seed_suite, "src", "647570").unwrap(); // "dup"
+    let before = tree_bytes(&seed);
+    let user = tmp.path().join("user");
+    let id = "slot.copy_bounded";
+    let core = TrustedCore::new(tmp.path().join("journal")).unwrap();
+    core.register_slot(id).unwrap();
+    core.stage_and_activate(id, &host_ok_code(), "good").unwrap();
+    core.stage_and_activate(id, &host_sigill_code(), "bad").unwrap();
+    let cfg = LoopHostConfig::new(&seed, tmp.path().join("store"), tmp.path().join("work"))
+        .user_slots_dir(&user)
+        .auto_heal(false);
+    let mut host =
+        AgentLoopHost::new(core, VerificationGate::from_driver(ReviewAcceptDriver), cfg).unwrap();
+    let entry = host.catalog().get(id).unwrap();
+    assert_eq!(entry.origin, SlotOrigin::Seed);
+    assert_eq!(entry.regression_var, "src");
+
+    // Publish a same-ID CoW override after the host cached its Seed entry.
+    let dest = materialize_slot_cow(&seed_slot, &user, suite_name, Some(&seed_slot.join("contract.toml"))).unwrap();
+    let contract = dest.join("contract.toml");
+    let text = std::fs::read_to_string(&contract).unwrap();
+    std::fs::write(&contract, text.replace("src", "payload")).unwrap();
+    let binding = dest.join("bindings").join(kervex::pal::target_info().pal_id).join("binding.toml");
+    let text = std::fs::read_to_string(&binding).unwrap();
+    std::fs::write(&binding, text.replace("src", "payload")).unwrap();
+    let user_suite = dest.join(suite_name);
+    std::fs::write(&user_suite, original_suite).unwrap();
+    append_suite_regression_raw(&user_suite, "payload", "dead").unwrap();
+
+    let report = host.handle_line(&format!("/call {id} {input}"));
+    assert_eq!(report.action_taken, "call_trapped");
+    let values = extract_suite_var_values(&std::fs::read_to_string(&user_suite).unwrap()).unwrap();
+    assert_eq!(values, vec![("payload".into(), vec!["dead".into(), kervex::journal::hex_encode(input.as_bytes())])], "{}", report.output);
+    assert_eq!(tree_bytes(&seed), before);
+    let entry = host.catalog().get(id).unwrap();
+    assert_eq!(entry.origin, SlotOrigin::UserOverride);
+    assert_eq!(entry.regression_var, "payload");
+    assert_eq!(entry.stats.faults, 1);
+}
+
+#[test]
 fn review_evolve_binding_and_upgrade_layer_errors_precede_stage() {
     let tmp = TempDirGuard::new("early-admission");
     let source = tmp.path().join("source");

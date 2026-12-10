@@ -171,6 +171,19 @@ pub fn materialize_slot_cow(
     suite_filename: &str,
     contract_path: Option<&Path>,
 ) -> Result<PathBuf, String> {
+    Ok(materialize_slot_cow_if(seed_slot_dir, user_slots_dir, suite_filename, contract_path, || Ok(true))?
+        .expect("unconditional materialization always returns a destination"))
+}
+
+/// Resolve and validate an existing destination without consulting Seed's
+/// write decision. Only a missing destination needs a materialization decision.
+pub(crate) fn materialize_slot_cow_if(
+    seed_slot_dir: &Path,
+    user_slots_dir: &Path,
+    suite_filename: &str,
+    contract_path: Option<&Path>,
+    should_materialize: impl FnOnce() -> Result<bool, String>,
+) -> Result<Option<PathBuf>, String> {
     if !seed_slot_dir.is_dir() {
         return Err(format!(
             "seed slot directory does not exist: {}",
@@ -186,14 +199,13 @@ pub fn materialize_slot_cow(
     let dest = user_slots_dir.join(dir_name);
     crate::paths::validate_distribution_write_root(user_slots_dir)?;
     crate::paths::validate_slot_write(seed_slot_dir.parent(), user_slots_dir, &dest)?;
-    std::fs::create_dir_all(user_slots_dir).map_err(|e| {
-        format!(
-            "failed to create user slots dir '{}': {e}",
-            user_slots_dir.display()
-        )
-    })?;
-
-    if !dest.exists() {
+    if !dest.try_exists().map_err(|e| format!("failed to inspect CoW destination '{}': {e}", dest.display()))? {
+        if !should_materialize()? {
+            return Ok(None);
+        }
+        std::fs::create_dir_all(user_slots_dir).map_err(|e| {
+            format!("failed to create user slots dir '{}': {e}", user_slots_dir.display())
+        })?;
         let mut nonce = [0u8; 16];
         std::fs::File::open("/dev/urandom")
             .and_then(|mut source| source.read_exact(&mut nonce))
@@ -234,11 +246,11 @@ pub fn materialize_slot_cow(
                 ));
             }
         } else {
-            return Ok(dest);
+            return Ok(Some(dest));
         }
     }
     validate_cow_destination(seed_slot_dir, &dest)?;
-    Ok(dest)
+    Ok(Some(dest))
 }
 
 fn validate_cow_destination(seed: &Path, dest: &Path) -> Result<(), String> {

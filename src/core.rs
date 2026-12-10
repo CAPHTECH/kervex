@@ -21,7 +21,7 @@ use crate::pal::{
     self, HostCtx, IsolatedCallConfig, IsolatedCallOutcome, IsolationStatus, PalTargetInfo,
     SlotEntryFn,
 };
-use crate::regression::{capture_trap_regression, RegressionError};
+use crate::regression::{capture_trap_regression, RegressionError, TrapRegressionTarget};
 use crate::slot::{
     DispatchError, GenerationId, SlotError, SlotGeneration, SlotRegistry, SlotStatus,
 };
@@ -672,7 +672,9 @@ impl TrustedCore {
         match self.dispatch_with_hostcalls(slot_id, input, out_buf, timeout_ms) {
             Ok(ok) => Ok(ok),
             Err(CoreError::Dispatch(err)) if err.is_runtime_fault() => {
-                capture_trap_regression(suite_path, var_name, input, |_| Ok(Some(suite_path.into())))?;
+                capture_trap_regression(input, |_| {
+                    Ok(TrapRegressionTarget::Writable(suite_path.into(), var_name.into()))
+                })?;
                 Err(CoreError::Dispatch(err))
             }
             Err(other) => Err(other),

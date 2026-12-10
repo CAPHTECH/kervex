@@ -115,21 +115,24 @@ pub fn append_suite_regression(
     append_suite_regression_raw(suite, name, &value.to_mukoz_value_string())
 }
 
-/// Capture the triggering bytes without selecting a writable suite until the
-/// caller has had a chance to inspect the formatted value. The resolver may
-/// return `None` only when the input is already present in the original suite.
+/// The suite and variable always come from the same resolved entry.
+pub(crate) enum TrapRegressionTarget {
+    Writable(PathBuf, String),
+    AlreadyPresent(PathBuf, String),
+}
+
+/// Capture the triggering bytes, allowing the resolver to avoid materializing
+/// a writable suite if the formatted value is already present in Seed.
 pub(crate) fn capture_trap_regression(
-    suite: &Path,
-    var: &str,
     input: &[u8],
-    writable_suite: impl FnOnce(&str) -> Result<Option<PathBuf>, RegressionError>,
+    resolve: impl FnOnce(&str) -> Result<TrapRegressionTarget, RegressionError>,
 ) -> Result<RegressionAppendOutcome, RegressionError> {
     let value = hex_encode(input);
-    match writable_suite(&value)? {
-        Some(path) => append_suite_regression_raw(&path, var, &value),
-        None => Ok(RegressionAppendOutcome {
-            suite_path: suite.into(),
-            var_name: var.into(),
+    match resolve(&value)? {
+        TrapRegressionTarget::Writable(suite, var) => append_suite_regression_raw(&suite, &var, &value),
+        TrapRegressionTarget::AlreadyPresent(suite, var) => Ok(RegressionAppendOutcome {
+            suite_path: suite,
+            var_name: var,
             formatted_value: value,
             appended: false,
             section_created: false,

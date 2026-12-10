@@ -24,8 +24,8 @@ use crate::evolve::{
 use crate::gate::{parse_suite_metadata, GateRequest, SuiteMetadata, VerificationGate};
 use crate::journal::{hex_encode, sha256_hex, JournalEvent};
 use crate::linked::{default_import_table_addr, parse_link_manifest, LinkedAssembly, LinkedError};
-use crate::overlay::{materialize_slot_cow, SlotOrigin};
-use crate::regression::{capture_trap_regression, edit_suite_regression, RegressionError};
+use crate::overlay::{materialize_slot_cow_if, SlotOrigin};
+use crate::regression::{capture_trap_regression, edit_suite_regression, RegressionError, TrapRegressionTarget};
 use crate::rewrite::{
     sanitize_untrusted_text, RewriteConfig, RewriteOutcome, SelfRewritingLoop,
 };
@@ -1348,18 +1348,14 @@ impl AgentLoopHost {
         slot.stats.last_error = Some(err.to_string());
         let suite = slot.suite_path.clone();
         let var = slot.regression_var.clone();
-        let seed = slot.origin == SlotOrigin::Seed;
-        capture_trap_regression(&suite, &var, input, |value| {
-            if seed {
-                let mut preview = crate::gate::read_regular_text(&suite)?;
-                if !edit_suite_regression(&mut preview, &suite, &var, value)?.0 {
-                    return Ok(None);
-                }
-            }
-            let writable = self.ensure_writable_slot(slot_id).map_err(|err| {
+        capture_trap_regression(input, |value| {
+            let writable = self.ensure_writable_slot(slot_id, value).map_err(|err| {
                 RegressionError::Io(format!("failed to materialize writable slot: {err}"))
             })?;
-            Ok(Some(writable.suite_path))
+            Ok(match writable {
+                Some(writable) => TrapRegressionTarget::Writable(writable.suite_path, writable.regression_var),
+                None => TrapRegressionTarget::AlreadyPresent(suite, var),
+            })
         })
     }
 
@@ -1380,7 +1376,8 @@ impl AgentLoopHost {
         Ok(newly_discovered)
     }
 
-    fn ensure_writable_slot(&mut self, slot_id: &str) -> Result<CatalogSlot, String> {
+    /// `None` means there was no existing CoW destination and no Seed edit was needed.
+    fn ensure_writable_slot(&mut self, slot_id: &str, value: &str) -> Result<Option<CatalogSlot>, String> {
         let slot = self
             .catalog
             .get(slot_id)
@@ -1401,12 +1398,21 @@ impl AgentLoopHost {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "suite.toml".to_string());
-                    let destination = materialize_slot_cow(
+                    let Some(destination) = materialize_slot_cow_if(
                         seed_slot_dir,
                         &user_dir,
                         &suite_filename,
                         slot.contract_path.as_deref(),
-                    )?;
+                        || {
+                            let mut preview = crate::gate::read_regular_text(&slot.suite_path)
+                                .map_err(|e| format!("failed to read '{}': {e}", slot.suite_path.display()))?;
+                            edit_suite_regression(&mut preview, &slot.suite_path, &slot.regression_var, value)
+                                .map(|(appended, _)| appended)
+                                .map_err(|e| e.to_string())
+                        },
+                    )? else {
+                        return Ok(None);
+                    };
                     self.reload_slots().map_err(|e| e.to_string())?;
                     let writable = self
                         .catalog
@@ -1421,7 +1427,7 @@ impl AgentLoopHost {
                         ));
                     }
                     crate::paths::validate_slot_write(self.config.seed_dir(), &user_dir, &writable.suite_path)?;
-                    return Ok(writable);
+                    return Ok(Some(writable));
                 }
             }
         }
@@ -1429,7 +1435,7 @@ impl AgentLoopHost {
         let user = self.config.writable_dir().ok_or_else(|| "no writable user slot layer configured".to_string())?;
         crate::paths::validate_distribution_write_root(user)?;
         crate::paths::validate_slot_write(self.config.seed_dir(), user, &slot.suite_path)?;
-        Ok(slot)
+        Ok(Some(slot))
     }
 
     fn execute_import_bundle(&mut self, rest: &str) -> LoopTurnReport {
