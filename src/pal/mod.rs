@@ -712,7 +712,8 @@ pub mod trap {
 #[derive(Debug, Clone)]
 pub struct ProcSpec {
     /// Native OS string. A bare name requires PATH in the final child environment;
-    /// a slash-bearing selection is resolved in the caller's working directory.
+    /// relative or empty PATH entries use the child's effective working directory.
+    /// A slash-bearing selection is resolved in the caller's working directory.
     pub program: std::ffi::OsString,
     pub args: Vec<String>,
     pub working_dir: Option<std::path::PathBuf>,

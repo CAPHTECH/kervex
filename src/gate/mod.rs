@@ -2858,6 +2858,7 @@ mod launch_copy_tests {
             let parent_path = std::env::join_paths([dir.join("earlier"), dir.join("parent")]).unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "gate::launch_copy_tests::pal_uses_only_the_effective_child_path_and_attestation_keeps_its_pin"])
+                .current_dir(&dir)
                 .env("KERVEX_TEST_EFFECTIVE_PATH", &dir).env("PATH", parent_path)
                 .output().unwrap();
             std::fs::remove_dir_all(dir).unwrap();
@@ -2888,6 +2889,29 @@ mod launch_copy_tests {
         let no_path = ProcSpec::new("shared-tool").env_allowlist(std::iter::empty::<&str>());
         assert!(proc_run(&no_path).is_err());
         assert!(PalChild::spawn(&no_path).is_err());
+
+        // The test process is in `dir`, whereas both spawned processes chdir to `child`.
+        for bin in [dir.join("bin"), child.join("bin")] {
+            std::fs::create_dir(bin).unwrap();
+        }
+        script(&dir.join("bin/shared-tool"), "caller-bin", 0);
+        script(&child.join("bin/shared-tool"), "child-bin", 0);
+        script(&child.join("bin/only-in-child-bin"), "child-only-bin", 0);
+        script(&dir.join("from-cwd"), "caller-cwd", 0);
+        script(&child.join("from-cwd"), "child-cwd", 0);
+        for (tool, path, marker) in [
+            ("shared-tool", "bin", "child-bin"),
+            ("only-in-child-bin", "bin", "child-only-bin"),
+            ("from-cwd", "", "child-cwd"),
+            ("./from-cwd", "", "caller-cwd"),
+        ] {
+            let spec = ProcSpec::new(tool).working_dir("child").env("PATH", path);
+            let output = proc_run(&spec).unwrap();
+            assert_eq!(output.exit_code, Some(0));
+            assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), marker);
+            let mut live = PalChild::spawn(&spec).unwrap();
+            assert_eq!(live.read_line_timeout(2_000, 128).unwrap().as_deref(), Some(marker));
+        }
 
         let fixture = dir.join("payload");
         std::fs::write(&fixture, "").unwrap();

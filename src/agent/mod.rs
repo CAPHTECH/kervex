@@ -935,7 +935,7 @@ pub(crate) mod proc_util {
         pub(crate) fn new(requested: &Path, overrides: &[(String, String)]) -> Self {
             let path = overrides.iter().rev().find(|(key, _)| key == "PATH")
                 .map(|(_, value)| std::ffi::OsString::from(value)).or_else(|| std::env::var_os("PATH"));
-            let resolved = crate::paths::resolve_executable_with_path(requested, path.as_deref());
+            let resolved = crate::paths::resolve_executable_with_path(requested, path.as_deref(), None);
             Self { requested: requested.to_path_buf(), resolved }
         }
 

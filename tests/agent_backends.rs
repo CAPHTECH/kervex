@@ -64,6 +64,40 @@ fn sample_request() -> SynthesisRequest {
 }
 
 #[test]
+fn auto_selection_retains_the_backend_that_was_probed() {
+    if let Some(root) = std::env::var_os("KERVEX_TEST_AUTO_BACKEND") {
+        let root = PathBuf::from(root);
+        let selected = kervex::paths::auto_detect_backend(None).unwrap();
+        let admitted = root.join("admitted/agy");
+        assert!(selected.available);
+        assert_eq!(selected.name, "agy");
+        assert_eq!(selected.backend.probe().binary_path.as_deref(), Some(admitted.as_path()));
+
+        let early = root.join("earlier/agy");
+        fs::write(&early, "#!/bin/sh\nprintf '%s\\n' '{\"result\":\"late candidate\"}'\n").unwrap();
+        fs::set_permissions(&early, fs::Permissions::from_mode(0o755)).unwrap();
+        let core = kervex::core::TrustedCore::with_backend(root.join("journal"), selected.backend).unwrap();
+        let response = core.agent().synthesize(&sample_request()).unwrap();
+        assert_eq!(response.proposed_summary, "admitted candidate");
+        return;
+    }
+
+    let tmp = TempDir::new("selected-backend");
+    for dir in ["earlier", "admitted"] { fs::create_dir(tmp.path().join(dir)).unwrap(); }
+    tmp.write_script("admitted/agy", "#!/bin/sh\nprintf '%s\\n' '{\"result\":\"admitted candidate\"}'\n");
+    let path = std::env::join_paths([tmp.path().join("earlier"), tmp.path().join("admitted")]).unwrap();
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "auto_selection_retains_the_backend_that_was_probed"])
+        .env("KERVEX_TEST_AUTO_BACKEND", tmp.path()).env("PATH", path)
+        .env_remove("KERVEX_BACKEND").env_remove("KERVEX_CODEX_BIN")
+        .env_remove("KERVEX_CLAUDE_BIN").env_remove("KERVEX_AGY_BIN")
+        .output().unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(result.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&result.stderr));
+    assert!(stdout.contains("1 passed; 0 failed"));
+}
+
+#[test]
 fn a_relative_backend_launches_the_executable_admitted_in_the_caller() {
     if std::env::var_os("KERVEX_TEST_RELATIVE_BACKEND").is_some() {
         let caller = std::env::current_dir().unwrap();

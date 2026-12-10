@@ -1318,7 +1318,7 @@ fn doctor_with_hooks(args: &[String], ready: impl FnOnce(), start_report: impl F
     let mukoz_ok = mukoz_res.is_ok();
 
     let registry = BackendRegistry::new();
-    let (selected_backend, selected_avail) = auto_detect_backend(None);
+    let selected_backend = auto_detect_backend(None);
     let cargo_bin = find_sibling_or_path_binary("cargo");
 
     println!("Kervex Environment Doctor (v{})", env!("CARGO_PKG_VERSION"));
@@ -1394,12 +1394,12 @@ fn doctor_with_hooks(args: &[String], ready: impl FnOnce(), start_report: impl F
         let tag = if b.health.available { "OK" } else { "MISSING" };
         println!("  [{tag}] {:<18} — {}", b.kind.as_str(), b.health.detail);
     }
-    if selected_avail {
-        println!("  Auto-selected default: {selected_backend}");
-    } else {
-        println!(
-            "  [INFO] No synthesis backend on PATH (selected `{selected_backend}` placeholder; `/slots` & `/call` work offline)"
-        );
+    match selected_backend {
+        Ok(selected) if selected.available => println!("  Auto-selected default: {}", selected.name),
+        Ok(selected) => println!(
+            "  [INFO] No synthesis backend on PATH (selected `{}` placeholder; `/slots` & `/call` work offline)", selected.name
+        ),
+        Err(err) => println!("  [WARN] Could not select a synthesis backend: {err}"),
     }
 
     println!("Core Self-Evolution:");
@@ -1604,7 +1604,8 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     }
     let source_dir = detect_source_dir(source_dir_opt.as_deref());
-    let (backend, backend_available) = auto_detect_backend(backend_opt.as_deref());
+    let Ok(selected) = admit_backend(backend_opt.as_deref()) else { return ExitCode::from(2); };
+    let backend_available = selected.available;
     let driver = make_cli_driver(mukoz_bin.as_deref());
     let explicit_verifier = driver.has_explicit_binary();
     let (driver, mukoz_available) = match driver.clone().admit() {
@@ -1651,7 +1652,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let core = match TrustedCore::with_backend_name(&state_dir, &backend) {
+    let core = match TrustedCore::with_backend(&state_dir, selected.backend) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("[FAIL] TrustedCore init failed: {err}");
@@ -2841,18 +2842,8 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
     }
 
     let backend_box = if !no_ai && !dry_run {
-        let (name, avail) = auto_detect_backend(backend_opt.as_deref());
-        if avail || backend_opt.is_some() {
-            match BackendRegistry::new().create_by_name(&name) {
-                Ok(b) => Some(b),
-                Err(err) => {
-                    eprintln!("[FAIL] invalid backend '{name}': {err}");
-                    return ExitCode::from(2);
-                }
-            }
-        } else {
-            None
-        }
+        let Ok(selected) = admit_backend(backend_opt.as_deref()) else { return ExitCode::from(2); };
+        (selected.available || backend_opt.is_some()).then_some(selected.backend)
     } else {
         None
     };
@@ -2912,6 +2903,10 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn admit_backend(explicit: Option<&str>) -> Result<kervex::paths::SelectedBackend, ()> {
+    auto_detect_backend(explicit).map_err(|err| eprintln!("[FAIL] invalid backend: {err}"))
 }
 
 fn cmd_evolutions(args: &[String]) -> ExitCode {

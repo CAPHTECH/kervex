@@ -345,6 +345,7 @@ fn build_command(spec: &ProcSpec, pipe_stdin: bool) -> Result<Command, PalError>
         .collect();
     let program = crate::paths::resolve_executable_with_path(
         Path::new(&spec.program), env.get(OsStr::new("PATH")).map(OsString::as_os_str),
+        spec.working_dir.as_deref(),
     ).ok_or_else(|| {
         PalError::Io(format!("executable not found or not executable: {:?}", spec.program))
     })?;

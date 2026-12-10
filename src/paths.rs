@@ -4,7 +4,7 @@
 //! keeping every path deterministic and overrideable via CLI flags or environment
 //! variables (`KERVEX_HOME`, `KERVEX_BACKEND`, `KERVEX_SOURCE_DIR`).
 
-use crate::agent::{BackendKind, BackendRegistry};
+use crate::agent::{AgentBackend, AgentError, BackendKind, BackendRegistry};
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -255,7 +255,7 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
 }
 
 pub fn executable_on_path(name: &std::ffi::OsStr) -> Option<PathBuf> {
-    lookup_on_path(name, env::var_os("PATH").as_deref())
+    lookup_on_path(name, env::var_os("PATH").as_deref(), None)
 }
 
 pub(crate) fn require_tool(name: &str) -> Result<PathBuf, String> {
@@ -263,21 +263,22 @@ pub(crate) fn require_tool(name: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("requires an executable {name} on PATH"))
 }
 
-fn lookup_on_path(name: &std::ffi::OsStr, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
-    env::split_paths(path?).find_map(|dir| executable_path(&dir.join(name)))
+fn lookup_on_path(name: &std::ffi::OsStr, path: Option<&std::ffi::OsStr>, child_dir: Option<&Path>) -> Option<PathBuf> {
+    let base = child_dir.unwrap_or_else(|| Path::new(""));
+    env::split_paths(path?).find_map(|dir| executable_path(&base.join(dir).join(name)))
 }
 
 /// Resolve a bare name on PATH, or a slash-bearing selection in the caller's
 /// directory. Return the accepted absolute spelling, not the symlink referent.
 pub(crate) fn resolve_executable(binary: &Path) -> Option<PathBuf> {
-    resolve_executable_with_path(binary, env::var_os("PATH").as_deref())
+    resolve_executable_with_path(binary, env::var_os("PATH").as_deref(), None)
 }
 
-pub(crate) fn resolve_executable_with_path(binary: &Path, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+pub(crate) fn resolve_executable_with_path(binary: &Path, path: Option<&std::ffi::OsStr>, child_dir: Option<&Path>) -> Option<PathBuf> {
     if binary.as_os_str().as_encoded_bytes().contains(&b'/') {
         executable_path(binary)
     } else {
-        lookup_on_path(binary.as_os_str(), path)
+        lookup_on_path(binary.as_os_str(), path, child_dir)
     }
 }
 
@@ -563,53 +564,48 @@ pub fn find_sibling_or_path_binary(name: &str) -> Option<PathBuf> {
     executable_on_path(std::ffi::OsStr::new(name))
 }
 
-/// Auto-detects which AI synthesis backend to use and whether its CLI is locally available.
+/// The backend instance and availability observed at selection, not a name to re-resolve.
+pub struct SelectedBackend {
+    pub name: String,
+    pub backend: Box<dyn AgentBackend>,
+    pub available: bool,
+}
+
+/// Selects and retains the probed AI synthesis backend.
 ///
 /// Order:
 /// 1. Explicit `--backend <name>` (unless empty or `"auto"`)
 /// 2. `$KERVEX_BACKEND` (unless empty or `"auto"`)
 /// 3. First available built-in backend in order: `codex` -> `claude` -> `agy`
-/// 4. Fallback `("codex", false)` so offline `/slots` and `/call` still launch cleanly.
-pub fn auto_detect_backend(explicit: Option<&str>) -> (String, bool) {
+/// 4. The probed Codex instance as a placeholder so offline `/slots` and `/call` still work.
+pub fn auto_detect_backend(explicit: Option<&str>) -> Result<SelectedBackend, AgentError> {
     let registry = BackendRegistry::new();
-
-    if let Some(raw) = explicit {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
-            let available = registry
-                .create_by_name(trimmed)
-                .ok()
-                .map(|b| b.probe().available)
-                .unwrap_or(true);
-            return (trimmed.to_string(), available);
-        }
+    let probe = |name: &str, backend: Box<dyn AgentBackend>| SelectedBackend {
+        available: backend.probe().available,
+        name: name.to_owned(),
+        backend,
+    };
+    let configured = env::var(ENV_KERVEX_BACKEND).ok();
+    if let Some(name) = explicit.into_iter().chain(configured.as_deref())
+        .map(str::trim).find(|name| !name.is_empty() && !name.eq_ignore_ascii_case("auto"))
+    {
+        return Ok(probe(name, registry.create_by_name(name)?));
     }
 
-    if let Ok(env_backend) = env::var(ENV_KERVEX_BACKEND) {
-        let trimmed = env_backend.trim();
-        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
-            let available = registry
-                .create_by_name(trimmed)
-                .ok()
-                .map(|b| b.probe().available)
-                .unwrap_or(true);
-            return (trimmed.to_string(), available);
-        }
+    let codex = probe("codex", registry.create(&BackendKind::CodexAppServer)?);
+    if codex.available {
+        return Ok(codex);
     }
-
     for (alias, kind) in [
-        ("codex", BackendKind::CodexAppServer),
         ("claude", BackendKind::ClaudeCode),
         ("agy", BackendKind::Agy),
     ] {
-        if let Ok(backend) = registry.create(&kind) {
-            if backend.probe().available {
-                return (alias.to_string(), true);
-            }
+        let selected = probe(alias, registry.create(&kind)?);
+        if selected.available {
+            return Ok(selected);
         }
     }
-
-    ("codex".to_string(), false)
+    Ok(codex)
 }
 
 #[cfg(test)]
