@@ -25,7 +25,7 @@ use crate::gate::{parse_suite_metadata, GateRequest, SuiteMetadata, Verification
 use crate::journal::{hex_encode, sha256_hex, JournalEvent};
 use crate::linked::{default_import_table_addr, parse_link_manifest, LinkedAssembly, LinkedError};
 use crate::overlay::{materialize_slot_cow, SlotOrigin};
-use crate::regression::{append_suite_regression, RegressionValue};
+use crate::regression::{capture_trap_regression, RegressionError};
 use crate::rewrite::{
     sanitize_untrusted_text, RewriteConfig, RewriteOutcome, SelfRewritingLoop,
 };
@@ -1260,93 +1260,59 @@ impl AgentLoopHost {
                 report
             }
             Err(CoreError::Dispatch(trap_err)) if trap_err.is_runtime_fault() => {
-                let trap_label = if matches!(trap_err, DispatchError::TrappedAndRolledBack { .. }) {
-                    "TRAPPED & ROLLED BACK"
-                } else {
-                    "TRAPPED"
-                };
-                if let Some(s) = self.catalog.get_mut(slot_id) {
-                    s.stats.dispatches += 1;
-                    s.stats.faults += 1;
-                    s.stats.last_error = Some(trap_err.to_string());
-                }
+                let (mut fault, captured) = self.record_runtime_fault(slot_id, input_bytes, &trap_err);
 
-                let recorded_suite_path;
-                {
-                    match self.ensure_writable_slot(slot_id) {
-                        Ok(writable) => {
-                            if let Err(reg_err) = append_suite_regression(
-                                &writable.suite_path,
-                                &writable.regression_var,
-                                &RegressionValue::Bytes(input_bytes.to_vec()),
-                            ) {
-                                return LoopTurnReport::err(
-                                    "call_trapped",
-                                    format!(
-                                        "{heal_note}[{trap_label}] {trap_err} (failed to capture regression: {reg_err})"
-                                    ),
-                                );
-                            }
-                            recorded_suite_path = writable.suite_path;
-                        }
-                        Err(cow_err) => {
-                            return LoopTurnReport::err(
-                                "call_trapped",
-                                format!(
-                                    "{heal_note}[{trap_label}] {trap_err} (failed to materialize writable slot: {cow_err})"
-                                ),
-                            );
-                        }
-                    }
-                }
-
-                if allow_auto_heal && promoted_gen.is_none()
+                if captured && allow_auto_heal && promoted_gen.is_none()
                     && matches!(trap_err, DispatchError::TrappedAndRolledBack { .. })
                 {
                     let objective = format!(
                         "Slot '{slot_id}' trapped at runtime ({trap_err}). \
-                         The triggering input was appended to suite.toml. \
-                         Synthesize fixed raw machine code satisfying the updated suite."
+                         The triggering input is recorded in the slot suite. \
+                         Synthesize fixed raw machine code satisfying that suite."
                     );
                     if let Ok((gen_id, iters)) = self.run_rewrite_for_slot(slot_id, &objective) {
                         let mut retry_out = vec![0u8; self.config.dispatch_out_cap];
-                        if let Ok((ret, hc)) = unsafe { self.core.dispatch_with_hostcalls(
+                        let retry = unsafe { self.core.dispatch_with_hostcalls(
                             slot_id,
                             input_bytes,
                             &mut retry_out,
                             self.config.dispatch_timeout_ms,
-                        ) } {
-                            if let Some(s) = self.catalog.get_mut(slot_id) {
-                                s.stats.dispatches += 1;
-                                s.stats.last_error = None;
+                        ) };
+                        match retry {
+                            Ok((ret, hc)) => {
+                                if let Some(s) = self.catalog.get_mut(slot_id) {
+                                    s.stats.dispatches += 1;
+                                    s.stats.last_error = None;
+                                }
+                                let out_slice = if ret > 0 {
+                                    retry_out[..(ret as usize).min(retry_out.len())].to_vec()
+                                } else {
+                                    Vec::new()
+                                };
+                                let prefix = format!(
+                                    "[auto-heal] Caught runtime fault ({trap_err}), promoted gen-{gen_id} after {iters} iteration(s), and retried.\n"
+                                );
+                                let mut rep = LoopTurnReport::ok(
+                                    "auto_heal_dispatch",
+                                    format_dispatch_result(slot_id, ret, &out_slice, &hc, &prefix),
+                                );
+                                rep.dispatch_status = Some(ret);
+                                rep.dispatch_output = Some(out_slice);
+                                rep.promoted_generation = Some(gen_id);
+                                return rep;
                             }
-                            let out_slice = if ret > 0 {
-                                retry_out[..(ret as usize).min(retry_out.len())].to_vec()
-                            } else {
-                                Vec::new()
-                            };
-                            let prefix = format!(
-                                "[auto-heal] Caught runtime fault ({trap_err}), promoted gen-{gen_id} after {iters} iteration(s), and retried.\n"
-                            );
-                            let mut rep = LoopTurnReport::ok(
-                                "auto_heal_dispatch",
-                                format_dispatch_result(slot_id, ret, &out_slice, &hc, &prefix),
-                            );
-                            rep.dispatch_status = Some(ret);
-                            rep.dispatch_output = Some(out_slice);
-                            rep.promoted_generation = Some(gen_id);
-                            return rep;
+                            Err(CoreError::Dispatch(err)) if err.is_runtime_fault() => {
+                                let (retry_fault, _) = self.record_runtime_fault(slot_id, input_bytes, &err);
+                                fault.push_str(&format!("\n[auto-heal] Retry: {retry_fault}"));
+                            }
+                            Err(err) => {
+                                fault.push_str(&format!("\n[auto-heal] Retry dispatch failed: {err}"));
+                            }
                         }
                     }
                 }
 
-                LoopTurnReport::err(
-                    "call_trapped",
-                    format!(
-                        "{heal_note}[{trap_label}] {trap_err} (regression input recorded in {})",
-                        recorded_suite_path.display()
-                    ),
-                )
+                LoopTurnReport::err("call_trapped", format!("{heal_note}{fault}"))
             }
             Err(err) => {
                 if let Some(s) = self.catalog.get_mut(slot_id) {
@@ -1355,6 +1321,28 @@ impl AgentLoopHost {
                 LoopTurnReport::err("call", format!("{heal_note}Dispatch failed: {err}"))
             }
         }
+    }
+
+    fn record_runtime_fault(&mut self, slot_id: &str, input: &[u8], err: &DispatchError) -> (String, bool) {
+        let trap_label = if matches!(err, DispatchError::TrappedAndRolledBack { .. }) {
+            "TRAPPED & ROLLED BACK"
+        } else {
+            "TRAPPED"
+        };
+        if let Some(slot) = self.catalog.get_mut(slot_id) {
+            slot.stats.dispatches += 1;
+            slot.stats.faults += 1;
+            slot.stats.last_error = Some(err.to_string());
+        }
+        let capture = capture_trap_regression(input, |_| {
+            let writable = self.ensure_writable_slot(slot_id).map_err(RegressionError::Io)?;
+            Ok((writable.suite_path, writable.regression_var))
+        });
+        let note = match &capture {
+            Ok(result) => format!("regression input recorded in {}", result.suite_path.display()),
+            Err(err) => format!("failed to capture regression: {err}"),
+        };
+        (format!("[{trap_label}] {err} ({note})"), capture.is_ok())
     }
 
     /// Re-scan `config.slots_dir` (and optional `config.user_slots_dir`) and

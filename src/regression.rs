@@ -120,6 +120,17 @@ pub fn append_suite_regression(
     append_suite_regression_raw(suite, name, &value.to_mukoz_value_string())
 }
 
+/// Capture the triggering bytes without selecting a writable suite until the
+/// caller has had a chance to inspect the formatted value.
+pub(crate) fn capture_trap_regression(
+    input: &[u8],
+    writable_suite: impl FnOnce(&str) -> Result<(PathBuf, String), RegressionError>,
+) -> Result<RegressionAppendOutcome, RegressionError> {
+    let value = hex_encode(input);
+    let (suite, var) = writable_suite(&value)?;
+    append_suite_regression_raw(&suite, &var, &value)
+}
+
 pub fn append_suite_regression_raw(
     suite: &Path,
     name: &str,

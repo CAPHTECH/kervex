@@ -489,6 +489,39 @@ fn host_with_faulting_baseline() -> (AgentLoopHost, TempDirGuard, Arc<Mutex<Vec<
 }
 
 #[test]
+fn offline_auto_heal_retry_fault_is_counted_and_reported() {
+    let dir = TempDirGuard::new("retry-fault");
+    let slots = dir.path().join("slots");
+    copy_dir_recursive(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("slots/copy_bounded"),
+        &slots.join("copy_bounded"),
+    );
+    #[cfg(target_arch = "aarch64")]
+    let fault_code = [0, 0, 0, 0]; // UDF
+    #[cfg(target_arch = "x86_64")]
+    let fault_code = [0x0f, 0x0b]; // UD2
+
+    let agent = ScriptedAgent::new(vec![
+        mock_resp(None, r#"KERVEX_ACTION: {"action":"dispatch","slot_id":"slot.copy_bounded","input":"retry","auto_heal":true}"#, None),
+        mock_resp(None, "deliberate fault probe", Some(fault_code.to_vec())),
+    ]);
+    let core = TrustedCore::with_backend(dir.path().join("state"), Box::new(agent)).unwrap();
+    core.register_slot("slot.copy_bounded").unwrap();
+    core.stage_and_activate("slot.copy_bounded", &fault_code, "initial fault probe").unwrap();
+    let gate = VerificationGate::from_driver(MockShaDriver::accepting(vec![sha256_hex(&fault_code)]));
+    let cfg = LoopHostConfig::new(slots, dir.path().join("store"), dir.path().join("work"));
+    let mut host = AgentLoopHost::new(core, gate, cfg).unwrap();
+
+    let report = host.handle_line("Copy bytes");
+    assert!(!report.ok);
+    assert_eq!(report.action_taken, "call_trapped", "{}", report.output);
+    let stats = &host.catalog().get("slot.copy_bounded").unwrap().stats;
+    assert_eq!(stats.faults, 2, "{}", report.output);
+    assert_eq!(stats.dispatches, 2);
+    assert!(report.output.contains("gen-1 trapped") && report.output.contains("gen-2 trapped"), "{}", report.output);
+}
+
+#[test]
 fn offline_natural_language_rewrite_and_verify_dispatch() {
     let dir = TempDirGuard::new("nl-rewrite-verify");
     let slots_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");

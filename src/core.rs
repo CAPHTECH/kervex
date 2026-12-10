@@ -21,7 +21,7 @@ use crate::pal::{
     self, HostCtx, IsolatedCallConfig, IsolatedCallOutcome, IsolationStatus, PalTargetInfo,
     SlotEntryFn,
 };
-use crate::regression::{append_suite_regression, RegressionError, RegressionValue};
+use crate::regression::{capture_trap_regression, RegressionError};
 use crate::slot::{
     DispatchError, GenerationId, SlotError, SlotGeneration, SlotRegistry, SlotStatus,
 };
@@ -647,7 +647,7 @@ impl TrustedCore {
     /// Execute the active generation of `slot_id` with a bounded [`HostcallContext`],
     /// and on every actual runtime fault (rollback, superseded or no-fallback),
     /// monotonically append `input` into `[generate.vars.<var_name>] values` in `suite_path`
-    /// via `pal::fs::atomic_write` before returning the structured rollback error.
+    /// via `pal::fs::atomic_write` before returning the structured fault error.
     ///
     /// # Safety
     /// Same image requirements as [`Self::dispatch_with_hostcalls`].
@@ -663,11 +663,7 @@ impl TrustedCore {
         match self.dispatch_with_hostcalls(slot_id, input, out_buf, timeout_ms) {
             Ok(ok) => Ok(ok),
             Err(CoreError::Dispatch(err)) if err.is_runtime_fault() => {
-                append_suite_regression(
-                    suite_path,
-                    var_name,
-                    &RegressionValue::Bytes(input.to_vec()),
-                )?;
+                capture_trap_regression(input, |_| Ok((suite_path.into(), var_name.into())))?;
                 Err(CoreError::Dispatch(err))
             }
             Err(other) => Err(other),
