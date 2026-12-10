@@ -688,10 +688,18 @@ pub fn proc_run(spec: &ProcSpec) -> Result<ProcResult, PalError> {
         return Err(PalError::InvalidArgument("empty program name"));
     }
 
-    let has_stdin = spec.stdin_data.is_some();
-    let mut cmd = build_command(spec, has_stdin)?;
+    let mut cmd = build_command(spec, spec.stdin_data.is_some())?;
     let mut child = spawn_command(&mut cmd).map_err(map_spawn_error)?;
+    let result = collect_child(&mut child, spec);
+    if result.is_err() {
+        // No error path may leave a running, unreaped child behind.
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
 
+fn collect_child(child: &mut Child, spec: &ProcSpec) -> Result<ProcResult, PalError> {
     let mut stdin_handle = child.stdin.take();
     let mut stdout_handle = child.stdout.take();
     let mut stderr_handle = child.stderr.take();
@@ -780,8 +788,6 @@ pub fn proc_run(spec: &ProcSpec) -> Result<ProcResult, PalError> {
             if err == sys::EINTR {
                 continue;
             }
-            let _ = child.kill();
-            let _ = child.wait();
             return Err(PalError::OsError {
                 op: "poll",
                 errno: err,
@@ -906,25 +912,22 @@ impl PalChild {
         }
         let mut cmd = build_command(spec, true)?;
         let mut child = spawn_command(&mut cmd).map_err(map_spawn_error)?;
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-
-        if let Some(ref f) = stdout {
-            set_nonblocking(f.as_raw_fd())?;
-        }
-        if let Some(ref f) = stderr {
-            set_nonblocking(f.as_raw_fd())?;
-        }
-
-        Ok(Self {
+        // Own the child first: an error below drops it, which kills and reaps.
+        let pal_child = Self {
+            stdin: child.stdin.take(),
+            stdout: child.stdout.take(),
+            stderr: child.stderr.take(),
             child,
-            stdin,
-            stdout,
-            stderr,
             stdout_buf: Vec::new(),
             stdout_eof: false,
-        })
+        };
+        if let Some(f) = &pal_child.stdout {
+            set_nonblocking(f.as_raw_fd())?;
+        }
+        if let Some(f) = &pal_child.stderr {
+            set_nonblocking(f.as_raw_fd())?;
+        }
+        Ok(pal_child)
     }
 
     pub fn pid(&self) -> u32 {
