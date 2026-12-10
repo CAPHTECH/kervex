@@ -709,6 +709,13 @@ mod tests {
         store.load_entry("evo-0002").unwrap().status,
         EvolutionStatus::AbsorbedByUpstream
     );
+
+    // With the only replayable entry disabled, the absorbed entry must not force
+    // a source replay: the fast path applies and the absorption stays final.
+    store.set_status("evo-0001", EvolutionStatus::Disabled).unwrap();
+    let preview = CoreUpgrader::upgrade(None, &up_cfg.clone().dry_run(true)).expect("preview");
+    assert_eq!(preview.scratch_dir, None, "an absorbed revision was selected for replay");
+    assert!(preview.entries.iter().all(|e| e.id != "evo-0002"), "{:?}", preview.entries);
 }
 
 // ---------------------------------------------------------------------------
@@ -2044,10 +2051,11 @@ fn explicit_import_rejections_leave_ready_and_destination_untouched() {
         let diagnostic = String::from_utf8_lossy(&direct.stderr);
         assert!(diagnostic.contains(expected), "{diagnostic}");
         assert!(!ready.exists());
+        // The unready pending candidate is rejected; the active Core refuses the same request.
         let result = sup.supervise_launch(&args, 5_000).unwrap();
-        assert!(matches!(result, kervex::twin::SuperviseOutcome::ActiveRan { exit_code: actual, .. } if actual == exit_code), "{result:?}");
-        assert_eq!(std::fs::read(state.join("twin_state.json")).unwrap(), pending);
+        assert!(matches!(result, kervex::twin::SuperviseOutcome::RolledBackToActive { fallback_exit_code: actual, .. } if actual == exit_code), "{result:?}");
         assert_eq!(tree_bytes(&user), before);
+        std::fs::write(state.join("twin_state.json"), &pending).unwrap();
     }
     let args = vec!["verify-bundle".to_owned(), "--bundle".to_owned(), missing_manifest.to_str().unwrap().to_owned()];
     let direct = Command::new(core).args(&args)
@@ -2057,8 +2065,8 @@ fn explicit_import_rejections_leave_ready_and_destination_untouched() {
     assert!(String::from_utf8_lossy(&direct.stderr).contains("bundle_manifest.json must be a regular file"));
     assert!(!ready.exists());
     let result = sup.supervise_launch(&args, 5_000).unwrap();
-    assert!(matches!(result, kervex::twin::SuperviseOutcome::ActiveRan { exit_code: 2, .. }), "{result:?}");
-    assert_eq!(std::fs::read(state.join("twin_state.json")).unwrap(), pending);
+    assert!(matches!(result, kervex::twin::SuperviseOutcome::RolledBackToActive { fallback_exit_code: 2, .. }), "{result:?}");
+    std::fs::write(state.join("twin_state.json"), &pending).unwrap();
     assert!(std::fs::read_dir(missing_manifest).unwrap().next().is_none());
     let direct = Command::new(core)
         .args(["import-bundle", "--verify", "--bundle", bundle.to_str().unwrap(), "--home", home.to_str().unwrap(), "--user-slots-dir", user.to_str().unwrap(), "--name", "new"])
