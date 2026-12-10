@@ -3,22 +3,27 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 pub fn resolve_live_mukoz_bin(fixtures: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
-    let path = match CliMukozDriver::from_env_or_default().resolve_binary() {
-        Ok(path) => path,
-        Err(_) if std::env::var_os("MUKOZ_BIN").is_none_or(|value| value.is_empty()) => {
-            // Existing sibling builds are test fixtures, not a production search path.
-            fixtures
-                .into_iter()
-                .find_map(|fixture| CliMukozDriver::with_binary(fixture).resolve_binary().ok())?
-        }
-        Err(_) => return None,
-    };
-    Command::new(&path)
+    if std::env::var_os("MUKOZ_BIN").is_some_and(|value| !value.is_empty()) {
+        let path = CliMukozDriver::from_env_or_default().resolve_binary()
+            .expect("configured MUKOZ_BIN must resolve for live verifier tests");
+        assert!(probe(&path), "configured MUKOZ_BIN failed --help: {}", path.display());
+        return Some(path);
+    }
+    // Local test builds precede PATH; probe each candidate before selecting it.
+    let path = std::env::var_os("PATH");
+    fixtures.into_iter()
+        .chain(path.iter().flat_map(|p| std::env::split_paths(p)).map(|dir| {
+            if dir.as_os_str().is_empty() { PathBuf::from("./mukoz") } else { dir.join("mukoz") }
+        }))
+        .filter_map(|candidate| CliMukozDriver::with_binary(candidate).resolve_binary().ok())
+        .find(|candidate| probe(candidate))
+}
+
+fn probe(path: &std::path::Path) -> bool {
+    Command::new(path)
         .arg("--help")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .ok()?
-        .success()
-        .then_some(path)
+        .is_ok_and(|status| status.success())
 }
