@@ -824,11 +824,10 @@ impl CodexAppServerBackend {
                                     .map(PathBuf::from);
                             }
                             if artifact_bytes.is_none() {
-                                artifact_bytes = item
-                                    .get("artifactHex")
-                                    .or_else(|| item.get("artifact_hex"))
-                                    .and_then(JsonValue::as_str)
-                                    .and_then(proc_util::decode_artifact_hex);
+                                artifact_bytes = proc_util::artifact_hex_field(
+                                    BACKEND_ID,
+                                    item.get("artifactHex").or_else(|| item.get("artifact_hex")),
+                                )?;
                             }
                         }
                     }
@@ -848,16 +847,17 @@ impl CodexAppServerBackend {
                                 .map(ToString::to_string);
                         }
 
+                        // Only an explicit `completed` status is success.
                         let status = params
                             .and_then(|p| {
                                 p.get_path(&["turn", "status"]).or_else(|| p.get("status"))
                             })
                             .and_then(JsonValue::as_str)
-                            .unwrap_or("completed");
+                            .unwrap_or("missing");
 
                         metadata.insert("turn_status".to_string(), status.to_string());
 
-                        if matches!(status, "failed" | "error" | "interrupted" | "cancelled") {
+                        if status != "completed" {
                             let err_msg = params
                                 .and_then(|p| {
                                     p.get_path(&["turn", "error", "message"])
@@ -893,6 +893,10 @@ impl CodexAppServerBackend {
 
                         turn_completed = true;
                     }
+                    // A retryable error is followed by the retried turn's own events.
+                    "error"
+                        if params.and_then(|p| p.get("willRetry")).and_then(JsonValue::as_bool)
+                            == Some(true) => {}
                     "turn/failed" | "error" => {
                         let detail = params
                             .and_then(|p| {

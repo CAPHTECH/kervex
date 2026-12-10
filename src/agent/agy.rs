@@ -316,10 +316,7 @@ impl AgentBackend for AgyBackend {
             .get("artifact_path")
             .and_then(JsonValue::as_str)
             .map(PathBuf::from);
-        let artifact_bytes = parsed
-            .get("artifact_hex")
-            .and_then(JsonValue::as_str)
-            .and_then(proc_util::decode_artifact_hex);
+        let artifact_bytes = proc_util::artifact_hex_field(BACKEND_ID, parsed.get("artifact_hex"))?;
 
         if let Some(status) = parsed.get("status").and_then(JsonValue::as_str) {
             metadata.insert("status".to_string(), status.to_string());

@@ -255,10 +255,7 @@ impl AgentBackend for ClaudeCodeBackend {
             .get("artifact_path")
             .and_then(JsonValue::as_str)
             .map(PathBuf::from);
-        let artifact_bytes = parsed
-            .get("artifact_hex")
-            .and_then(JsonValue::as_str)
-            .and_then(proc_util::decode_artifact_hex);
+        let artifact_bytes = proc_util::artifact_hex_field(BACKEND_ID, parsed.get("artifact_hex"))?;
 
         let mut metadata = BTreeMap::new();
         metadata.insert("protocol".to_string(), "cli-headless-json".to_string());
