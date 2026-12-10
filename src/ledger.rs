@@ -298,7 +298,8 @@ impl LedgerStore {
         let supervisor = match requested.map(TwinSupervisor::open).transpose() {
             Ok(sup) => sup,
             // An unused ledger can be inspected for a preview before Twin is initialized.
-            Err(crate::twin::TwinError::NotInitialized(_)) if state.twin_dir.is_none() => None,
+            Err(crate::twin::TwinError::NotInitialized(dir))
+                if state.twin_dir.is_none() && dir.to_str().is_some() => None,
             Err(err) => return Err(twin_error(err)),
         };
         let twin_dir = supervisor.as_ref().map(|sup| sup.state_dir().to_path_buf());
