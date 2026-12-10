@@ -60,6 +60,49 @@ pub(crate) fn toml_assignments(text: &str) -> Scan<Vec<TomlAssignment<'_>>> {
     }
 }
 
+/// [`toml_assignments`] with inline tables (`k = { a = 1, b = { c = 2 } }`) expanded
+/// into the dotted assignments they define, so every TOML spelling reads alike.
+pub(crate) fn toml_leaf_assignments(text: &str) -> Scan<Vec<TomlAssignment<'_>>> {
+    let mut out = Vec::new();
+    let mut pending = toml_assignments(text)?;
+    pending.reverse();
+    while let Some(entry) = pending.pop() {
+        if !entry.value.starts_with('{') {
+            out.push(entry);
+            continue;
+        }
+        let mut scan = Scanner { text: entry.value, pos: 1 };
+        let mut members = Vec::new();
+        loop {
+            scan.horizontal();
+            if members.is_empty() && scan.eat(b'}') {
+                break;
+            }
+            let mut path = entry.path.clone();
+            path.extend(scan.key()?);
+            scan.require(b'=')?;
+            scan.horizontal();
+            let start = scan.pos;
+            scan.skip_value()?;
+            members.push(TomlAssignment {
+                path,
+                array_element: entry.array_element,
+                value: entry.value[start..scan.pos].trim_end(),
+            });
+            scan.horizontal();
+            if !scan.eat(b',') {
+                scan.require(b'}')?;
+                break;
+            }
+        }
+        if scan.pos != entry.value.len() {
+            return Err("unexpected text after TOML inline table");
+        }
+        pending.extend(members.into_iter().rev());
+    }
+    Ok(out)
+}
+
 pub(crate) fn decode_toml_string(text: &str) -> Scan<String> {
     let mut scan = Scanner { text, pos: 0 };
     let value = scan.string()?;

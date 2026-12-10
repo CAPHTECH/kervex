@@ -1133,7 +1133,7 @@ fn backend_cleanup_terminates_descendants_even_after_parent_exit() {
             let finish = if !parent_exits {
                 "sleep 3"
             } else if codex {
-                "printf '%s\\n' '{\"id\":3,\"result\":{}}' '{\"method\":\"turn/completed\",\"params\":{}}'"
+                "printf '%s\\n' '{\"id\":3,\"result\":{}}' '{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"status\":\"completed\"}}}'"
             } else {
                 "printf '%s\\n' '{\"result\":\"ok\"}'"
             };
@@ -1236,7 +1236,7 @@ fn codex_start_and_resume_share_custom_thread_params() {
     for session in [None, Some("existing".into())] {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let mut frames = setup_frames();
-        frames.push(r#"{"method":"turn/completed","params":{}}"#.into());
+        frames.push(r#"{"method":"turn/completed","params":{"turn":{"status":"completed"}}}"#.into());
         let factory = Arc::new(InMemoryFactory {
             sent: Arc::clone(&sent),
             scripted_replies: frames,
@@ -1534,5 +1534,62 @@ fn spawned_backends_do_not_inherit_the_spawn_signal_block() {
                 .is_err(),
             "{kind} must receive its own SIGTERM normally"
         );
+    }
+}
+
+#[test]
+fn codex_turn_outcome_requires_explicit_completed_status_and_survives_retries() {
+    let completed = r#"{"method":"turn/completed","params":{"turn":{"status":"completed"}}}"#;
+    let mut retried = setup_frames();
+    retried.push(r#"{"method":"error","params":{"willRetry":true,"error":{"message":"stream reset"}}}"#.into());
+    retried.push(r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","text":"done"}}}"#.into());
+    retried.push(completed.into());
+    let resp = scripted_codex(retried)
+        .synthesize(&sample_request())
+        .expect("retryable error continues the turn");
+    assert_eq!(resp.proposed_summary, "done");
+
+    let mut fatal = setup_frames();
+    fatal.push(r#"{"method":"error","params":{"willRetry":false,"error":{"message":"quota"}}}"#.into());
+    fatal.push(completed.into());
+    assert!(scripted_codex(fatal).synthesize(&sample_request()).is_err());
+
+    let mut missing = setup_frames();
+    missing.push(r#"{"method":"turn/completed","params":{}}"#.into());
+    let err = scripted_codex(missing)
+        .synthesize(&sample_request())
+        .expect_err("missing status is not success");
+    assert!(
+        matches!(err, AgentError::Protocol { ref detail, .. } if detail.contains("missing")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn invalid_inline_artifact_hex_fails_closed_for_every_backend() {
+    for hex in [r#""zz""#, r#""""#, "42"] {
+        let mut frames = setup_frames();
+        frames.push(format!(
+            r#"{{"method":"item/completed","params":{{"item":{{"type":"agentMessage","text":"x","artifactHex":{hex}}}}}}}"#
+        ));
+        frames.push(r#"{"method":"turn/completed","params":{"turn":{"status":"completed"}}}"#.into());
+        let err = scripted_codex(frames)
+            .synthesize(&sample_request())
+            .expect_err("codex must reject");
+        assert!(matches!(err, AgentError::InvalidResponse { .. }), "codex {hex}: {err:?}");
+
+        let tmp = TempDir::new("bad-hex");
+        let script = tmp.write_script(
+            "mock",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' '{{\"type\":\"result\",\"is_error\":false,\"result\":\"x\",\"artifact_hex\":{hex}}}'\n"
+            ),
+        );
+        for kind in ["claude", "agy"] {
+            let err = mock_backend(kind, &script)
+                .synthesize(&sample_request())
+                .expect_err("must reject");
+            assert!(matches!(err, AgentError::InvalidResponse { .. }), "{kind} {hex}: {err:?}");
+        }
     }
 }

@@ -18,10 +18,11 @@
 
 use crate::agent::AgentBackend;
 use crate::gate::{
-    parse_suite_metadata, read_regular_file, read_regular_text, SuiteMetadata, VerificationGate,
+    parse_suite_metadata, read_regular_file, read_regular_text, GateReport, SuiteMetadata,
+    VerificationGate,
 };
 use crate::json::{extract_objects, parse_json, JsonValue};
-use crate::linked::parse_link_manifest;
+use crate::linked::{module_monitor_suite, parse_link_manifest};
 use crate::loop_host::{parse_toml_top_level_string, CatalogSlot};
 use crate::overlay::{
     copy_slot_dir_exclusive, install_staged_dir, materialize_slot_cow, preferred_suite, SlotOrigin,
@@ -109,6 +110,8 @@ pub struct ExtendOutcome {
     pub iterations_used: usize,
     pub user_slot_dir: PathBuf,
     pub artifact_bytes: Vec<u8>,
+    /// Accepted report for the host ISA build (`artifact_bytes`).
+    pub gate_report: GateReport,
 }
 
 /// Request parameters for executing an isolated-stage, fail-closed slot extension.
@@ -608,12 +611,7 @@ fn plan_isa_build(
                     link_path.display()
                 ))
             })?;
-            let prefix = format!("{module}.");
-            let monitor = manifest
-                .monitors
-                .iter()
-                .find(|(sym, _)| sym.starts_with(&prefix))
-                .map(|(_, path)| path.clone());
+            let monitor = module_monitor_suite(&manifest, module);
             if has_module_edits && monitor.is_none() {
                 return Err(ExtendError::InvalidProposal(format!(
                     "module '{module}' has no [monitors] suite for module-level extension"
@@ -847,7 +845,7 @@ pub fn execute_slot_extension(
 
     // Synthesize and verify every ISA; the host build goes first and goes live.
     let mut iterations_used = 0usize;
-    let mut host_artifact: Option<(Vec<u8>, String)> = None;
+    let mut host_artifact = None;
     for (idx, build) in builds.iter().enumerate() {
         let mut rw_cfg = RewriteConfig::new(
             &req.slot.slot_id,
@@ -886,10 +884,9 @@ pub fn execute_slot_extension(
             .map_err(|e| ExtendError::Io(format!("failed to stage verified binary: {e}")))?;
         modified_rel_paths.push(rel_inside(&stage_slot, &build.artifact_dest)?);
         iterations_used += outcome.iterations_used;
-        host_artifact.get_or_insert((outcome.artifact_bytes, outcome.artifact_sha256));
+        host_artifact.get_or_insert(outcome);
     }
-    let (artifact_bytes, artifact_sha256) =
-        host_artifact.ok_or_else(|| ExtendError::Io("slot has no ISA suites".into()))?;
+    let host = host_artifact.ok_or_else(|| ExtendError::Io("slot has no ISA suites".into()))?;
 
     let dest_slot_dir =
         commit_staged_slot(req, src_slot_dir, dir_name, &stage_slot, modified_rel_paths)?;
@@ -899,9 +896,10 @@ pub fn execute_slot_extension(
         module_name: module,
         added_ensures,
         added_suite_values: added_values,
-        artifact_sha256,
+        artifact_sha256: host.artifact_sha256,
         iterations_used,
         user_slot_dir: dest_slot_dir,
-        artifact_bytes,
+        artifact_bytes: host.artifact_bytes,
+        gate_report: host.gate_report,
     })
 }

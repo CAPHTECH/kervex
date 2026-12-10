@@ -1141,8 +1141,24 @@ pub(crate) mod proc_util {
         Some(out)
     }
 
-    pub(crate) fn decode_artifact_hex(input: &str) -> Option<Vec<u8>> {
-        decode_hex(input).filter(|bytes| !bytes.is_empty())
+    /// An optional inline artifact hex field: absent or `null` is `None`; anything but
+    /// a non-empty hex string fails closed rather than falling back to text scanning.
+    pub(crate) fn artifact_hex_field(
+        backend: &str,
+        value: Option<&crate::json::JsonValue>,
+    ) -> Result<Option<Vec<u8>>, AgentError> {
+        match value {
+            None | Some(crate::json::JsonValue::Null) => Ok(None),
+            Some(value) => value
+                .as_str()
+                .and_then(decode_hex)
+                .filter(|bytes| !bytes.is_empty())
+                .map(Some)
+                .ok_or_else(|| AgentError::InvalidResponse {
+                    backend: backend.to_string(),
+                    detail: "inline artifact hex is not a non-empty hex string".to_string(),
+                }),
+        }
     }
 
     #[cfg(test)]
@@ -1546,10 +1562,18 @@ mod tests {
         for invalid in ["", "[]", "42", "not-json"] {
             assert!(parse_json_payload(invalid).is_err());
         }
+        let hex_field = |value: json::JsonValue| proc_util::artifact_hex_field("test", Some(&value));
         for empty in ["", " \t", "0x", "0X  "] {
             assert_eq!(proc_util::decode_hex(empty), Some(Vec::new()));
-            assert_eq!(proc_util::decode_artifact_hex(empty), None);
+            assert!(hex_field(json::JsonValue::String(empty.into())).is_err());
         }
+        for invalid in ["a", "gg", "é", "d65f03c"] {
+            assert!(hex_field(json::JsonValue::String(invalid.into())).is_err(), "{invalid}");
+        }
+        assert!(hex_field(json::JsonValue::Number("12".into())).is_err());
+        assert_eq!(hex_field(json::JsonValue::Null).unwrap(), None);
+        assert_eq!(proc_util::artifact_hex_field("test", None).unwrap(), None);
+        assert_eq!(hex_field(json::JsonValue::String("0xd65f".into())).unwrap(), Some(vec![0xd6, 0x5f]));
         assert_eq!(proc_util::decode_hex(" 0X aB 01 \n"), Some(vec![0xab, 1]));
         for invalid in ["a", "gg", "é"] {
             assert_eq!(proc_util::decode_hex(invalid), None);

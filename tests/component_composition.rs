@@ -25,7 +25,7 @@ use kervex::gate::{
     MukozDriver, VerificationGate,
 };
 use kervex::journal::sha256_hex;
-use kervex::linked::{parse_link_manifest, LinkedAssembly};
+use kervex::linked::{composite_digest, parse_link_manifest, LinkedAssembly, LinkedError};
 use kervex::loop_host::{AgentLoopHost, LoopHostConfig, SlotCatalog};
 use kervex::pal;
 use std::collections::BTreeMap;
@@ -432,9 +432,19 @@ fn test_4_linked_assembly_native_execution_and_live_module_hot_swap() {
         .expect("call baseline main.run(21)");
     assert_eq!(r1, 43);
 
+    // Hot-swap needs the digest an accepted check reports for the resulting set.
+    let triple_sha = sha256_hex(&triple_transform_bytes());
+    let verified = |transform: &str| {
+        composite_digest([("main", main_sha_before.as_str()), ("transform", transform)], manifest.import_table_addr)
+    };
+    assert!(matches!(
+        assembly.hot_swap_module("transform", &triple_transform_bytes(), &verified(&transform_sha_before)),
+        Err(LinkedError::Unverified { .. })
+    ));
+
     // Hot-swap ONLY `transform` to `3 * x`; `main` stays untouched!
     let new_transform_sha = assembly
-        .hot_swap_module("transform", &triple_transform_bytes())
+        .hot_swap_module("transform", &triple_transform_bytes(), &verified(&triple_sha))
         .expect("hot_swap_module(transform)");
     assert_ne!(new_transform_sha, transform_sha_before);
     assert_eq!(
@@ -458,12 +468,7 @@ fn test_5_live_mukoz_verified_linked_pipeline_executes_natively() {
     let _fixed_layout_guard = LINKED_FIXED_LAYOUT_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let Some(mukoz_bin) = find_live_mukoz_bin() else {
-        eprintln!(
-            "[skip] live mukoz binary not accessible in this environment; skipping live linked_pipeline E2E test"
-        );
-        return;
-    };
+    let mukoz_bin = find_live_mukoz_bin().expect("live mukoz binary required; set MUKOZ_BIN");
 
     let tmp = TempDirGuard::new("t5-live-linked");
     let store_dir = tmp.path().join("mukoz_store");
@@ -489,8 +494,13 @@ fn test_5_live_mukoz_verified_linked_pipeline_executes_natively() {
 
     // Load the EXACT SAME verified link manifest & modules into LinkedAssembly and execute natively!
     let manifest = parse_link_manifest(&link_path).expect("parse verified link manifest");
-    let assembly = LinkedAssembly::load_from_manifest(&manifest, &BTreeMap::new())
-        .expect("load verified linked_pipeline natively");
+    let assembly = LinkedAssembly::load_verified(
+        &manifest,
+        &BTreeMap::new(),
+        &report.scope.artifact_digest,
+        pal::target_info().default_code_base,
+    )
+    .expect("load verified linked_pipeline natively");
 
     // Verify per-module SHA-256 provenance matches mukoz's `scope.modules[]` digests!
     let main_scope = report

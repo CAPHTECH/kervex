@@ -102,6 +102,56 @@ fn host_sigill_code() -> Vec<u8> {
     vec![0x0F, 0x0B]
 }
 
+/// Stand-in that holds the contract's input bound: returns `src_len` when it is at most
+/// 64 (the verified `max_len`) and -1 otherwise, leaving `dst` untouched.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn host_bounded_len_code() -> Vec<u8> {
+    [0xF101_005Fu32, 0x5400_0068, 0xAA02_03E0, 0xD65F_03C0, 0x9280_0000, 0xD65F_03C0]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn host_bounded_len_code() -> Vec<u8> {
+    vec![
+        0x48, 0x83, 0xFA, 0x40, 0x77, 0x04, 0x48, 0x89, 0xD0, 0xC3, 0x48, 0xC7, 0xC0, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xC3,
+    ]
+}
+
+#[test]
+fn sanitize_slot_never_receives_inputs_beyond_its_verified_max_len() {
+    let _guard = DOGFOOD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDirGuard::new("sanitize-bounds");
+    let core = TrustedCore::new(tmp.path().join("journal")).expect("core");
+    let gate = VerificationGate::with_cli(CliMukozDriver::from_env_or_default());
+    let cfg = LoopHostConfig::new(
+        repo_root().join("slots"),
+        tmp.path().join("store"),
+        tmp.path().join("work"),
+    );
+    let mut host = AgentLoopHost::new(core, gate, cfg).expect("host");
+    let stats = |host: &AgentLoopHost| {
+        let s = &host.catalog().get("core.sanitize_bytes").unwrap().stats;
+        (s.dispatches, s.faults)
+    };
+    let long = "a\x07".repeat(75);
+
+    host.core()
+        .stage_and_activate("core.sanitize_bytes", &host_bounded_len_code(), "bound probe")
+        .expect("activate bound probe");
+    host.sanitize_untrusted_via_slot(&long, 4096);
+    assert_eq!(stats(&host), (1, 0), "every dispatch must stay within max_len = 64");
+
+    let bin_bytes = std::fs::read(host_sanitize_bin_path()).expect("read sanitize_bytes.bin");
+    host.core()
+        .stage_and_activate("core.sanitize_bytes", &bin_bytes, "verified sanitize_bytes")
+        .expect("activate sanitize_bytes");
+    assert_eq!(host.sanitize_untrusted_via_slot(&long, 4096), "a?".repeat(75));
+    assert_eq!(stats(&host), (2, 0));
+}
+
 #[test]
 fn test_1_tty_char_width_native_matches_rust_across_all_unicode_boundaries() {
     let _guard = DOGFOOD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -178,9 +228,21 @@ fn test_2_tty_char_width_and_linked_pipeline_coexist_and_hotswap_live_repl() {
         "expected 2-column CJK erase sequence, got: {echoed1:?}"
     );
 
-    // Now live hot-swap ONLY module `wide` in `tty.char_width` so ASCII 'A' (0x41) returns width 2.
-    host.hot_swap_linked_module("tty.char_width", "wide", &wide_override_only_ascii_a())
-        .expect("live hot-swap wide module");
+    // A `wide` module claiming ASCII 'A' (0x41) is 2 columns wide violates the contract, so
+    // no accepted report covers it: a live hot-swap against the report for the verified set
+    // is refused and unloads the slot instead of mapping unverified code.
+    let suite = host.catalog().get("tty.char_width").unwrap().suite_path.clone();
+    let report = host
+        .gate()
+        .verify_candidate(&GateRequest::new(&suite, tmp.path().join("store")))
+        .expect("verify tty.char_width");
+    let err = host
+        .hot_swap_linked_module("tty.char_width", "wide", &wide_override_only_ascii_a(), &report)
+        .expect_err("unverified module must not be hot-swapped");
+    assert!(err.contains("does not match verified digest"), "{err}");
+    let slots = host.handle_line("/slots").output;
+    let line = slots.lines().find(|l| l.contains("- tty.char_width ")).expect("listed");
+    assert!(line.contains("type=linked(") && !line.contains("linked(loaded)"), "{line}");
 
     let mut out2 = Vec::new();
     let line2 = read_tty_line_from_bytes_with_width(
@@ -192,10 +254,11 @@ fn test_2_tty_char_width_and_linked_pipeline_coexist_and_hotswap_live_repl() {
     .expect("some line2");
     assert_eq!(line2, "");
     let echoed2 = String::from_utf8(out2).unwrap();
-    assert_eq!(
-        echoed2, "A\x08\x08  \x08\x08\n",
-        "hot-swapped `wide` module must take effect immediately in REPL editing"
-    );
+    assert_eq!(echoed2, "A\x08 \x08\n", "ASCII keeps its verified 1-column width");
+
+    // The next use re-verifies the on-disk set and loads it again.
+    let cw = host.handle_line("/call tty.char_width 0x41");
+    assert!(cw.ok && cw.output.contains("-> 1"), "{}", cw.output);
 }
 
 #[test]
@@ -268,10 +331,7 @@ fn test_3_sanitize_bytes_native_dispatch_and_safe_fallback() {
 #[test]
 fn live_mukoz_dogfood_slots_verify_both_isas_and_auto_load() {
     let _guard = DOGFOOD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mukoz_bin) = common::find_live_mukoz_bin() else {
-        eprintln!("[skip] live mukoz binary unavailable in environment");
-        return;
-    };
+    let mukoz_bin = common::find_live_mukoz_bin().expect("live mukoz binary required; set MUKOZ_BIN");
     let driver = CliMukozDriver::with_binary(mukoz_bin);
     let gate = VerificationGate::with_cli(driver);
 
