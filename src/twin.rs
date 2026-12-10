@@ -1455,12 +1455,13 @@ impl TwinSupervisor {
         }
 
         #[cfg(test)]
-        let spawn = TEST_SPAWN_ERRNO.with(|errno| match errno.take() {
+        let injected_errno = TEST_SPAWN_ERRNO.with(|errno| errno.take());
+        #[cfg(not(test))]
+        let injected_errno = None;
+        let spawn = match injected_errno {
             Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
             None => crate::pal::spawn_command(&mut cmd),
-        });
-        #[cfg(not(test))]
-        let spawn = crate::pal::spawn_command(&mut cmd);
+        };
         let mut child = spawn.map_err(|e| {
             let message = format!("failed to spawn {}: {e}", record.binary_path.display());
             if rejected_executable(&e, &bytes) {
