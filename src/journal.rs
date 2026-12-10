@@ -22,6 +22,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const JOURNAL_FILENAME: &str = "audit_journal.jsonl";
 const MANIFEST_FILENAME: &str = "slot_manifest.json";
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_APPEND_SYNC: pal::TestHook = pal::TestHook::default();
+    pub(crate) static FAIL_APPEND_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) const NOFOLLOW: i32 = 0x100;
 #[cfg(target_os = "linux")]
@@ -69,6 +75,12 @@ fn open_regular_options(
 /// Sync an admitted O_APPEND descriptor without reopening the validated pathname.
 pub(crate) fn append_sync_file(file: &mut File, path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
+    #[cfg(test)]
+    BEFORE_APPEND_SYNC.with(|hook| hook.run());
+    #[cfg(test)]
+    if FAIL_APPEND_SYNC.with(|flag| flag.replace(false)) {
+        return Err(io::Error::other("injected append sync failure after write"));
+    }
     file.sync_all()?;
     if let Some(parent) = path.parent() {
         File::open(parent)?.sync_all()?;

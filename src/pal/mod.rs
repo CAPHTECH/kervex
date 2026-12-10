@@ -38,10 +38,6 @@ pub(crate) use posix_common::TestHook;
 #[cfg(test)]
 pub(crate) use posix_common::probe_child;
 #[cfg(test)]
-pub(crate) use posix_common::FAIL_APPEND_SYNC;
-#[cfg(test)]
-pub(crate) use posix_common::BEFORE_APPEND_SYNC;
-#[cfg(test)]
 pub(crate) use posix_common::{probe_child_exit, HOST_FAULT_EXIT};
 
 #[allow(dead_code)]

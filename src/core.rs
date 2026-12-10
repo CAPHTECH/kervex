@@ -775,7 +775,7 @@ mod tests {
         let writer = core.clone();
         let staging = std::thread::spawn(move || {
             // Pause inside the actual append, after its write and before sync.
-            pal::BEFORE_APPEND_SYNC.with(|hook| hook.set(move || {
+            crate::journal::BEFORE_APPEND_SYNC.with(|hook| hook.set(move || {
                 entered_tx.send(()).unwrap();
                 resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             }));
@@ -817,17 +817,32 @@ mod tests {
         let observed = Arc::new(AtomicU64::new(u64::MAX));
         let observer = core.clone();
         let seen = observed.clone();
-        pal::BEFORE_APPEND_SYNC.with(|hook| hook.set(move || {
+        crate::journal::BEFORE_APPEND_SYNC.with(|hook| hook.set(move || {
             seen.store(observer.slot_status("test").unwrap().active_generation.0, Ordering::SeqCst);
         }));
-        pal::FAIL_APPEND_SYNC.with(|flag| flag.set(true));
+        crate::journal::FAIL_APPEND_SYNC.with(|flag| flag.set(true));
         let error = core.activate_generation("test", generation.id).unwrap_err();
         let written = std::fs::read_to_string(core.journal().journal_path()).unwrap();
         assert!(written.contains("SlotActivated"), "a complete intent escaped before sync failed");
         assert!(error.to_string().contains("may have been written"));
         assert_eq!(observed.load(Ordering::SeqCst), 0, "no transient publication while sync is pending");
         assert_eq!(core.slot_status("test").unwrap().active_generation.0, 0);
-        // Disk-sequence/tail recovery belongs to the journal owner (F6 pending merge).
+        // F6: a complete line consumes its sequence even if sync failed and
+        // publication did not occur. Retry on the same live journal handle.
+        let before_retry = AuditJournal::reload(&dir).unwrap().records();
+        let escaped = before_retry.last().unwrap();
+        assert!(matches!(escaped.event, JournalEvent::SlotActivated { generation: 1, .. }));
+        assert_eq!(core.journal().len() + 1, before_retry.len());
+        let status = core.activate_generation("test", generation.id).unwrap();
+        assert_eq!(status.active_generation, generation.id);
+        let after_retry = AuditJournal::reload(&dir).unwrap().records();
+        let (last, prefix) = after_retry.split_last().unwrap();
+        assert_eq!(prefix.len(), before_retry.len());
+        for (record, previous) in prefix.iter().zip(&before_retry) {
+            assert_eq!(record.to_json_line(), previous.to_json_line());
+        }
+        assert_eq!(last.seq, escaped.seq + 1);
+        assert!(matches!(last.event, JournalEvent::SlotActivated { generation: 1, .. }));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

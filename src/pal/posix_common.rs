@@ -25,10 +25,6 @@ use super::{
 };
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-#[cfg(test)]
-thread_local! { pub(crate) static FAIL_APPEND_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-#[cfg(test)]
-thread_local! { pub(crate) static BEFORE_APPEND_SYNC: TestHook = TestHook::default(); }
 
 #[cfg(test)]
 #[derive(Default)]
@@ -965,12 +961,6 @@ pub fn append_sync(journal_path: &Path, data: &[u8]) -> Result<(), PalError> {
 
     file.write_all(data)
         .map_err(|e| PalError::Io(e.to_string()))?;
-    #[cfg(test)]
-    BEFORE_APPEND_SYNC.with(|hook| hook.run());
-    #[cfg(test)]
-    if FAIL_APPEND_SYNC.with(|flag| flag.replace(false)) {
-        return Err(PalError::OsError { op: "fsync(injected after write)", errno: 5 });
-    }
     sys::sync_fd(file.as_raw_fd())?;
     drop(file);
 
