@@ -460,14 +460,144 @@ impl BackendRegistry {
 pub(crate) mod proc_util {
     use super::{AgentError, BackendHealth};
     use std::env;
-    use std::io::Read;
+    use std::io::{self, Read, Write};
+    use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::sync::mpsc::{self, SyncSender};
     use std::thread;
     use std::time::{Duration, Instant};
 
     /// Maximum bytes captured from stdout or stderr per CLI invocation (8 MiB).
-    const MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
+    pub(crate) const MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
+
+    /// Owns the entire backend process group, even if its leader exits first.
+    pub(crate) struct ProcessGroup {
+        pub child: Child,
+        stopped: bool,
+    }
+
+    impl ProcessGroup {
+        pub(crate) fn spawn(cmd: &mut Command, backend: &str) -> Result<Self, AgentError> {
+            cmd.process_group(0);
+            let child = cmd.spawn().map_err(|err| {
+                if err.kind() == io::ErrorKind::NotFound {
+                    AgentError::BinaryNotFound {
+                        backend: backend.into(),
+                        binary: cmd.get_program().to_string_lossy().into_owned(),
+                    }
+                } else {
+                    AgentError::SpawnFailed {
+                        backend: backend.into(),
+                        detail: err.to_string(),
+                    }
+                }
+            })?;
+            Ok(Self {
+                child,
+                stopped: false,
+            })
+        }
+
+        pub(crate) fn stop(&mut self) {
+            if !self.stopped {
+                self.stopped = true;
+                unsafe extern "C" {
+                    fn kill(pid: i32, signal: i32) -> i32;
+                }
+                // SIGKILL, on both supported Unix PALs. The negative pid targets
+                // ordinary tool descendants as well as the group leader.
+                unsafe {
+                    kill(-(self.child.id() as i32), 9);
+                }
+                let _ = self.child.wait();
+            }
+        }
+    }
+
+    impl Drop for ProcessGroup {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    type WriteJob = (Vec<u8>, mpsc::Sender<io::Result<()>>);
+
+    /// One owned writer per child. Kill the process group before joining it.
+    pub(crate) struct DeadlineWriter {
+        tx: Option<SyncSender<WriteJob>>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl DeadlineWriter {
+        pub(crate) fn new(mut stdin: ChildStdin) -> Self {
+            let (tx, rx) = mpsc::sync_channel::<WriteJob>(1);
+            let thread = thread::spawn(move || {
+                while let Ok((bytes, reply)) = rx.recv() {
+                    let result = stdin.write_all(&bytes).and_then(|_| stdin.flush());
+                    let failed = result.is_err();
+                    let _ = reply.send(result);
+                    if failed {
+                        break;
+                    }
+                }
+            });
+            Self {
+                tx: Some(tx),
+                thread: Some(thread),
+            }
+        }
+
+        pub(crate) fn write_until(
+            &self,
+            bytes: Vec<u8>,
+            backend: &str,
+            deadline: Instant,
+            timeout_ms: u64,
+        ) -> Result<(), AgentError> {
+            let timeout = || AgentError::Timeout {
+                backend: backend.into(),
+                timeout_ms,
+            };
+            if Instant::now() >= deadline {
+                return Err(timeout());
+            }
+            let (tx, rx) = mpsc::channel();
+            self.tx
+                .as_ref()
+                .ok_or_else(|| AgentError::Io {
+                    backend: backend.into(),
+                    detail: "stdin closed".into(),
+                })?
+                .try_send((bytes, tx))
+                .map_err(|err| AgentError::Io {
+                    backend: backend.into(),
+                    detail: err.to_string(),
+                })?;
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(result) => result.map_err(|err| AgentError::Io {
+                    backend: backend.into(),
+                    detail: format!("stdin write: {err}"),
+                }),
+                Err(mpsc::RecvTimeoutError::Timeout) => Err(timeout()),
+                Err(err) => Err(AgentError::Io {
+                    backend: backend.into(),
+                    detail: err.to_string(),
+                }),
+            }
+        }
+
+        pub(crate) fn close(&mut self) {
+            self.tx.take();
+        }
+
+        pub(crate) fn join(&mut self) {
+            self.close();
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
 
     /// Captured output from a completed subprocess.
     pub(crate) struct CommandOutput {
@@ -516,7 +646,10 @@ pub(crate) mod proc_util {
         match find_in_path(binary) {
             Some(resolved) => BackendHealth {
                 available: true,
-                detail: format!("found executable at {} ({protocol_hint})", resolved.display()),
+                detail: format!(
+                    "found executable at {} ({protocol_hint})",
+                    resolved.display()
+                ),
                 binary_path: Some(resolved),
             },
             None => BackendHealth {
@@ -530,26 +663,27 @@ pub(crate) mod proc_util {
         }
     }
 
-    fn read_capped<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
+    pub(crate) fn read_capped<R: Read>(mut reader: R, limit: usize) -> io::Result<Vec<u8>> {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {
             match reader.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let remaining = limit.saturating_sub(buf.len());
-                    if remaining > 0 {
-                        buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                    if n > limit.saturating_sub(buf.len()) {
+                        return Err(io::Error::other("capture size limit exceeded"));
                     }
+                    buf.extend_from_slice(&chunk[..n]);
                 }
-                Err(_) => break,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
             }
         }
-        buf
+        Ok(buf)
     }
 
     /// Runs a non-interactive CLI subprocess with bounded stdout/stderr capture and
-    /// a hard wall-clock timeout.
+    /// a shared I/O deadline; OS spawn/reap and scheduling can add overhead.
     pub(crate) fn run_command_with_timeout(
         backend: &str,
         binary: &Path,
@@ -557,10 +691,16 @@ pub(crate) mod proc_util {
         cwd: Option<&Path>,
         env_overrides: &[(String, String)],
         timeout_ms: u64,
+        input: Option<Vec<u8>>,
     ) -> Result<CommandOutput, AgentError> {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let mut cmd = Command::new(binary);
         cmd.args(args)
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -571,68 +711,64 @@ pub(crate) mod proc_util {
             cmd.env(k, v);
         }
 
-        let mut child = cmd.spawn().map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                AgentError::BinaryNotFound {
-                    backend: backend.to_string(),
-                    binary: binary.display().to_string(),
-                }
-            } else {
-                AgentError::SpawnFailed {
-                    backend: backend.to_string(),
-                    detail: err.to_string(),
-                }
-            }
-        })?;
-
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-
-        let stdout_handle = thread::spawn(move || {
-            stdout_pipe
-                .map(|pipe| read_capped(pipe, MAX_CAPTURE_BYTES))
-                .unwrap_or_default()
-        });
-        let stderr_handle = thread::spawn(move || {
-            stderr_pipe
-                .map(|pipe| read_capped(pipe, MAX_CAPTURE_BYTES))
-                .unwrap_or_default()
-        });
-
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        // Detach reader threads on forced timeout so any grandchild
-                        // still holding inherited pipe FDs cannot stall timeout return.
-                        drop(stdout_handle);
-                        drop(stderr_handle);
-                        return Err(AgentError::Timeout {
+        let mut process = ProcessGroup::spawn(&mut cmd, backend)?;
+        let stdout = process.child.stdout.take().expect("piped stdout");
+        let stderr = process.child.stderr.take().expect("piped stderr");
+        let stdout_handle = thread::spawn(move || read_capped(stdout, MAX_CAPTURE_BYTES));
+        let stderr_handle = thread::spawn(move || read_capped(stderr, MAX_CAPTURE_BYTES));
+        let mut writer = process.child.stdin.take().map(DeadlineWriter::new);
+        let write_result = match (&writer, input) {
+            (Some(writer), Some(input)) => writer.write_until(input, backend, deadline, timeout_ms),
+            _ => Ok(()),
+        };
+        if let Some(writer) = &mut writer {
+            writer.close();
+        }
+        let status = if matches!(write_result, Err(AgentError::Timeout { .. })) {
+            Err(write_result.clone().unwrap_err())
+        } else {
+            loop {
+                match process.child.try_wait() {
+                    Ok(Some(status)) => break Ok(status),
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            break Err(AgentError::Timeout {
+                                backend: backend.to_string(),
+                                timeout_ms,
+                            });
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => {
+                        break Err(AgentError::Io {
                             backend: backend.to_string(),
-                            timeout_ms,
+                            detail: err.to_string(),
                         });
                     }
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
-                    return Err(AgentError::Io {
-                        backend: backend.to_string(),
-                        detail: err.to_string(),
-                    });
                 }
             }
         };
-
-        let stdout_bytes = stdout_handle.join().unwrap_or_default();
-        let stderr_bytes = stderr_handle.join().unwrap_or_default();
+        process.stop();
+        if let Some(writer) = &mut writer {
+            writer.join();
+        }
+        let collect = |handle: thread::JoinHandle<io::Result<Vec<u8>>>| {
+            handle
+                .join()
+                .map_err(|_| io::Error::other("capture worker panicked"))?
+        };
+        let stdout_bytes = collect(stdout_handle);
+        let stderr_bytes = collect(stderr_handle);
+        let status = status?;
+        let io_error = |err: io::Error| AgentError::Io {
+            backend: backend.into(),
+            detail: err.to_string(),
+        };
+        let stdout_bytes = stdout_bytes.map_err(io_error)?;
+        let stderr_bytes = stderr_bytes.map_err(io_error)?;
+        if status.success() {
+            write_result?;
+        }
 
         Ok(CommandOutput {
             exit_code: status.code(),
@@ -652,7 +788,7 @@ pub(crate) mod proc_util {
             .chars()
             .filter(|c| !c.is_ascii_whitespace())
             .collect();
-        if hex.is_empty() || !hex.len().is_multiple_of(2) {
+        if !hex.len().is_multiple_of(2) {
             return None;
         }
         let mut out = Vec::with_capacity(hex.len() / 2);
@@ -663,6 +799,57 @@ pub(crate) mod proc_util {
             out.push(((hi << 4) | lo) as u8);
         }
         Some(out)
+    }
+
+    pub(crate) fn decode_artifact_hex(input: &str) -> Option<Vec<u8>> {
+        decode_hex(input).filter(|bytes| !bytes.is_empty())
+    }
+}
+
+/// Shared CLI status/empty-output validation (also used by AGY text mode).
+fn validate_cli_output<'a>(
+    backend: &str,
+    output: &'a proc_util::CommandOutput,
+) -> Result<&'a str, AgentError> {
+    if output.exit_code != Some(0) {
+        let detail = if output.stderr.trim().is_empty() {
+            &output.stdout
+        } else {
+            &output.stderr
+        };
+        return Err(AgentError::ProcessFailed {
+            backend: backend.into(),
+            exit_code: output.exit_code,
+            stderr: detail.trim().into(),
+        });
+    }
+    let trimmed = output.stdout.trim();
+    if trimmed.is_empty() {
+        return Err(AgentError::InvalidResponse {
+            backend: backend.into(),
+            detail: "backend returned empty stdout".into(),
+        });
+    }
+    Ok(trimmed)
+}
+
+/// Preserve the existing CLI envelope contract, including leading diagnostic lines.
+fn parse_json_payload(trimmed: &str) -> Result<json::JsonValue, String> {
+    let value = match json::parse(trimmed) {
+        Ok(value) => value,
+        Err(_) => json::parse(
+            trimmed
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .ok_or("no JSON object found in stdout")?
+                .trim(),
+        )?,
+    };
+    if value.as_object().is_some() {
+        Ok(value)
+    } else {
+        Err("expected top-level JSON object".into())
     }
 }
 
@@ -817,21 +1004,20 @@ pub(crate) mod json {
 
     pub(crate) fn parse(input: &str) -> Result<JsonValue, String> {
         let mut parser = Parser {
+            input,
             bytes: input.as_bytes(),
             pos: 0,
         };
         let val = parser.parse_value(0)?;
         parser.skip_ws();
         if parser.pos != parser.bytes.len() {
-            return Err(format!(
-                "unexpected trailing byte at offset {}",
-                parser.pos
-            ));
+            return Err(format!("unexpected trailing byte at offset {}", parser.pos));
         }
         Ok(val)
     }
 
     struct Parser<'a> {
+        input: &'a str,
         bytes: &'a [u8],
         pos: usize,
     }
@@ -941,10 +1127,8 @@ pub(crate) mod json {
                         self.pos
                     ));
                 } else {
-                    // Decode valid UTF-8 scalar from slice
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                        .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
-                    let ch = rest
+                    // Input is already UTF-8; positions here are scalar boundaries.
+                    let ch = self.input[self.pos..]
                         .chars()
                         .next()
                         .ok_or_else(|| "unterminated JSON string".to_string())?;
@@ -961,8 +1145,8 @@ pub(crate) mod json {
             }
             let slice = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
                 .map_err(|_| "invalid UTF-8 in \\uXXXX escape".to_string())?;
-            let val = u16::from_str_radix(slice, 16)
-                .map_err(|_| format!("invalid hex in \\u{slice}"))?;
+            let val =
+                u16::from_str_radix(slice, 16).map_err(|_| format!("invalid hex in \\u{slice}"))?;
             self.pos += 4;
             Ok(val)
         }
@@ -1074,6 +1258,63 @@ pub(crate) mod json {
                     _ => return Err(format!("expected ',' or '}}' at offset {}", self.pos)),
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_cli_envelope_and_hex_contracts() {
+        for prefix in ["", "diagnostic\n"] {
+            let parsed = parse_json_payload(&format!("{prefix}{{\"result\":\"ok\"}}\n")).unwrap();
+            assert_eq!(
+                parsed.get("result").and_then(json::JsonValue::as_str),
+                Some("ok")
+            );
+        }
+        for invalid in ["", "[]", "42", "not-json"] {
+            assert!(parse_json_payload(invalid).is_err());
+        }
+        for empty in ["", " \t", "0x", "0X  "] {
+            assert_eq!(proc_util::decode_hex(empty), Some(Vec::new()));
+            assert_eq!(proc_util::decode_artifact_hex(empty), None);
+        }
+        assert_eq!(proc_util::decode_hex(" 0X aB 01 \n"), Some(vec![0xab, 1]));
+        for invalid in ["a", "gg", "é"] {
+            assert_eq!(proc_util::decode_hex(invalid), None);
+        }
+        for backend in ["claude-code", "agy"] {
+            let output = proc_util::CommandOutput {
+                exit_code: Some(0),
+                stdout: "\n".into(),
+                stderr: String::new(),
+            };
+            assert!(matches!(
+                validate_cli_output(backend, &output),
+                Err(AgentError::InvalidResponse { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn agent_json_long_strings_preserve_scalars_and_escapes() {
+        for content in ["ascii", "日本語🙂", "escaped\n\t\"\\"] {
+            let text = content.repeat(32_000);
+            let value = json::JsonValue::String(text.clone());
+            assert_eq!(
+                json::parse(&value.to_json_string()).unwrap().as_str(),
+                Some(text.as_str())
+            );
+        }
+        assert_eq!(
+            json::parse(r#""\uD83D\uDE00""#).unwrap().as_str(),
+            Some("😀")
+        );
+        for invalid in [r#""\uD83D""#, r#""\uDE00""#, "\"unescaped\n\""] {
+            assert!(json::parse(invalid).is_err());
         }
     }
 }

@@ -24,9 +24,9 @@ use crate::agent::{
     SynthesisResponse,
 };
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -34,6 +34,8 @@ use std::time::{Duration, Instant};
 
 const BACKEND_ID: &str = "codex-app-server";
 const MAX_STDERR_BYTES: usize = 256 * 1024;
+const MAX_FRAME_BYTES: usize = 1024 * 1024;
+const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Policy applied if `codex app-server` sends a server-initiated approval request
 /// (e.g. `item/commandExecution/requestApproval` or `item/fileChange/requestApproval`).
@@ -66,15 +68,15 @@ pub struct CodexConfig {
     pub client_name: String,
     /// Client version sent in `initialize.params.clientInfo.version`.
     pub client_version: String,
-    /// Optional model override sent in `thread/start.params.model`.
+    /// Optional model override sent on both thread/start and thread/resume.
     pub model: Option<String>,
     /// Policy for handling server-initiated approval requests.
     pub approval_policy: ApprovalPolicy,
-    /// Optional `thread/start.params.approvalPolicy` sent to `codex app-server`
+    /// Optional start/resume `approvalPolicy` sent to `codex app-server`
     /// (`"never"`, `"on-request"`, or `"untrusted"`). Defaults to `Some("never")`
     /// so non-interactive synthesis never stalls in approval loops.
     pub rpc_approval_policy: Option<String>,
-    /// Optional `thread/start.params.sandbox` sent to `codex app-server`
+    /// Optional start/resume `sandbox` sent to `codex app-server`
     /// (`"read-only"`, `"workspace-write"`, or `"danger-full-access"`).
     /// Defaults to `Some("read-only")` for safe read-only workspace inspection.
     pub sandbox_mode: Option<String>,
@@ -119,7 +121,7 @@ impl CodexConfig {
         self
     }
 
-    /// Sets an optional model identifier forwarded in `thread/start`.
+    /// Sets an optional model identifier forwarded in thread/start and thread/resume.
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
         self
@@ -131,13 +133,13 @@ impl CodexConfig {
         self
     }
 
-    /// Sets `thread/start.params.approvalPolicy` (e.g. `"never"`, `"on-request"`, `"untrusted"`).
+    /// Sets start/resume approvalPolicy (e.g. `"never"`, `"on-request"`, `"untrusted"`).
     pub fn with_rpc_approval_policy(mut self, policy: Option<String>) -> Self {
         self.rpc_approval_policy = policy;
         self
     }
 
-    /// Sets `thread/start.params.sandbox` (e.g. `"read-only"`, `"workspace-write"`).
+    /// Sets start/resume sandbox (e.g. `"read-only"`, `"workspace-write"`).
     pub fn with_sandbox_mode(mut self, mode: Option<String>) -> Self {
         self.sandbox_mode = mode;
         self
@@ -153,7 +155,12 @@ impl CodexConfig {
 /// Line-oriented bidirectional transport abstraction for Codex App Server JSONL messages.
 pub trait CodexTransport: Send {
     /// Writes a single JSONL frame (without trailing newline; transport appends `\n` and flushes).
-    fn write_line(&mut self, line: &str) -> Result<(), AgentError>;
+    fn write_line(
+        &mut self,
+        line: &str,
+        deadline: Instant,
+        timeout_ms: u64,
+    ) -> Result<(), AgentError>;
 
     /// Reads the next JSONL frame before `deadline`.
     ///
@@ -170,8 +177,8 @@ pub trait CodexTransport: Send {
         String::new()
     }
 
-    /// Shuts down the transport cleanly (closing stdin and reaping any child process).
-    fn close(&mut self);
+    /// Closes I/O, terminates the process group, reaps and joins owned workers.
+    fn close(&mut self) -> Result<(), AgentError>;
 }
 
 /// Factory opening a fresh [`CodexTransport`] session for a synthesis request.
@@ -199,19 +206,8 @@ impl CodexTransportFactory for StdioProcessTransportFactory {
             cmd.env(k, v);
         }
 
-        let mut child = cmd.spawn().map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                AgentError::BinaryNotFound {
-                    backend: BACKEND_ID.to_string(),
-                    binary: self.config.binary.display().to_string(),
-                }
-            } else {
-                AgentError::SpawnFailed {
-                    backend: BACKEND_ID.to_string(),
-                    detail: err.to_string(),
-                }
-            }
-        })?;
+        let mut process = proc_util::ProcessGroup::spawn(&mut cmd, BACKEND_ID)?;
+        let child = &mut process.child;
 
         let stdin = child.stdin.take().ok_or_else(|| AgentError::SpawnFailed {
             backend: BACKEND_ID.to_string(),
@@ -223,12 +219,25 @@ impl CodexTransportFactory for StdioProcessTransportFactory {
         })?;
         let stderr = child.stderr.take();
 
-        let (tx, rx) = mpsc::channel::<Result<Option<String>, String>>();
+        let (tx, rx) = mpsc::sync_channel::<Result<Option<String>, String>>(1);
         let stdout_thread = thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             loop {
                 let mut line = String::new();
-                match reader.read_line(&mut line) {
+                let mut bytes = Vec::new();
+                let result = reader
+                    .by_ref()
+                    .take((MAX_FRAME_BYTES + 1) as u64)
+                    .read_until(b'\n', &mut bytes)
+                    .and_then(|n| {
+                        if bytes.len() > MAX_FRAME_BYTES {
+                            return Err(io::Error::other("frame size limit exceeded"));
+                        }
+                        line = String::from_utf8(bytes)
+                            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                        Ok(n)
+                    });
+                match result {
                     Ok(0) => {
                         let _ = tx.send(Ok(None));
                         break;
@@ -248,29 +257,16 @@ impl CodexTransportFactory for StdioProcessTransportFactory {
         });
 
         let stderr_thread = thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut err_pipe) = stderr {
-                let mut chunk = [0u8; 4096];
-                loop {
-                    match err_pipe.read(&mut chunk) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            let rem = MAX_STDERR_BYTES.saturating_sub(buf.len());
-                            if rem > 0 {
-                                buf.extend_from_slice(&chunk[..n.min(rem)]);
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-            }
-            String::from_utf8_lossy(&buf).into_owned()
+            stderr
+                .map(|pipe| proc_util::read_capped(pipe, MAX_STDERR_BYTES))
+                .transpose()
+                .map(|bytes| String::from_utf8_lossy(&bytes.unwrap_or_default()).into_owned())
         });
 
         Ok(Box::new(StdioProcessTransport {
-            child,
-            stdin: Some(stdin),
-            rx,
+            process,
+            writer: proc_util::DeadlineWriter::new(stdin),
+            rx: Some(rx),
             stdout_thread: Some(stdout_thread),
             stderr_thread: Some(stderr_thread),
             stderr_cache: None,
@@ -280,29 +276,26 @@ impl CodexTransportFactory for StdioProcessTransportFactory {
 }
 
 struct StdioProcessTransport {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    rx: Receiver<Result<Option<String>, String>>,
+    process: proc_util::ProcessGroup,
+    writer: proc_util::DeadlineWriter,
+    rx: Option<Receiver<Result<Option<String>, String>>>,
     stdout_thread: Option<JoinHandle<()>>,
-    stderr_thread: Option<JoinHandle<String>>,
+    stderr_thread: Option<JoinHandle<io::Result<String>>>,
     stderr_cache: Option<String>,
     closed: bool,
 }
 
 impl CodexTransport for StdioProcessTransport {
-    fn write_line(&mut self, line: &str) -> Result<(), AgentError> {
-        let stdin = self.stdin.as_mut().ok_or_else(|| AgentError::Io {
-            backend: BACKEND_ID.to_string(),
-            detail: "stdin already closed".to_string(),
-        })?;
-        stdin
-            .write_all(line.as_bytes())
-            .and_then(|_| stdin.write_all(b"\n"))
-            .and_then(|_| stdin.flush())
-            .map_err(|err| AgentError::Io {
-                backend: BACKEND_ID.to_string(),
-                detail: format!("failed to write JSON-RPC frame: {err}"),
-            })
+    fn write_line(
+        &mut self,
+        line: &str,
+        deadline: Instant,
+        timeout_ms: u64,
+    ) -> Result<(), AgentError> {
+        let mut bytes = line.as_bytes().to_vec();
+        bytes.push(b'\n');
+        self.writer
+            .write_until(bytes, BACKEND_ID, deadline, timeout_ms)
     }
 
     fn read_line_until(
@@ -318,7 +311,12 @@ impl CodexTransport for StdioProcessTransport {
             });
         }
         let remaining = deadline.saturating_duration_since(now);
-        match self.rx.recv_timeout(remaining) {
+        match self
+            .rx
+            .as_ref()
+            .expect("open transport")
+            .recv_timeout(remaining)
+        {
             Ok(Ok(opt_line)) => Ok(opt_line),
             Ok(Err(err)) => Err(AgentError::Io {
                 backend: BACKEND_ID.to_string(),
@@ -336,62 +334,45 @@ impl CodexTransport for StdioProcessTransport {
         if let Some(ref cached) = self.stderr_cache {
             return cached.clone();
         }
-        self.close();
+        if let Err(err) = self.close() {
+            return err.to_string();
+        }
         self.stderr_cache.clone().unwrap_or_default()
     }
 
-    fn close(&mut self) {
+    fn close(&mut self) -> Result<(), AgentError> {
         if self.closed {
-            return;
+            return Ok(());
         }
         self.closed = true;
-        // Close stdin first to signal graceful shutdown.
-        self.stdin.take();
-
-        // Give the child a brief window to exit cleanly, then terminate it.
-        let grace_deadline = Instant::now() + Duration::from_millis(150);
-        let mut force_killed = false;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => {
-                    if Instant::now() >= grace_deadline {
-                        let _ = self.child.kill();
-                        let _ = self.child.wait();
-                        force_killed = true;
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
-                    force_killed = true;
-                    break;
-                }
-            }
+        self.writer.close();
+        // Disconnect before joining: the bounded producer may be in send().
+        self.rx.take();
+        self.process.stop();
+        self.writer.join();
+        if let Some(handle) = self.stdout_thread.take() {
+            let _ = handle.join();
         }
-
-        // Only block joining pipe reader threads if the child exited cleanly on its own.
-        // If we had to force-kill (e.g. on timeout), a grandchild may still hold the pipe
-        // FD open; detaching the reader threads avoids stalling teardown.
-        if !force_killed {
-            if let Some(handle) = self.stdout_thread.take() {
-                let _ = handle.join();
-            }
-            if let Some(handle) = self.stderr_thread.take() {
-                self.stderr_cache = handle.join().ok();
-            }
-        } else {
-            self.stdout_thread.take();
-            self.stderr_thread.take();
+        if let Some(handle) = self.stderr_thread.take() {
+            let stderr = handle
+                .join()
+                .map_err(|_| AgentError::Io {
+                    backend: BACKEND_ID.into(),
+                    detail: "stderr worker panicked".into(),
+                })?
+                .map_err(|err| AgentError::Io {
+                    backend: BACKEND_ID.into(),
+                    detail: err.to_string(),
+                })?;
+            self.stderr_cache = Some(stderr);
         }
+        Ok(())
     }
 }
 
 impl Drop for StdioProcessTransport {
     fn drop(&mut self) {
-        self.close();
+        let _ = self.close();
     }
 }
 
@@ -408,6 +389,26 @@ impl Default for CodexAppServerBackend {
 }
 
 impl CodexAppServerBackend {
+    fn thread_params(&self, req: &SynthesisRequest) -> BTreeMap<String, JsonValue> {
+        let mut params = BTreeMap::new();
+        for (key, value) in [
+            ("model", self.config.model.clone()),
+            (
+                "cwd",
+                req.working_dir
+                    .as_ref()
+                    .map(|dir| dir.display().to_string()),
+            ),
+            ("approvalPolicy", self.config.rpc_approval_policy.clone()),
+            ("sandbox", self.config.sandbox_mode.clone()),
+        ] {
+            if let Some(value) = value {
+                params.insert(key.into(), JsonValue::String(value));
+            }
+        }
+        params
+    }
+
     /// Creates a Codex App Server backend with default configuration (`codex app-server`).
     pub fn new() -> Self {
         Self::default()
@@ -446,6 +447,7 @@ impl CodexAppServerBackend {
         id: i64,
         method: &str,
         params: JsonValue,
+        session: &SessionState,
     ) -> Result<(), AgentError> {
         let msg = json::obj([
             ("jsonrpc", JsonValue::String("2.0".to_string())),
@@ -453,26 +455,28 @@ impl CodexAppServerBackend {
             ("method", JsonValue::String(method.to_string())),
             ("params", params),
         ]);
-        transport.write_line(&msg.to_json_string())
+        transport.write_line(&msg.to_json_string(), session.deadline, session.timeout_ms)
     }
 
     fn send_notification(
         transport: &mut dyn CodexTransport,
         method: &str,
         params: JsonValue,
+        session: &SessionState,
     ) -> Result<(), AgentError> {
         let msg = json::obj([
             ("jsonrpc", JsonValue::String("2.0".to_string())),
             ("method", JsonValue::String(method.to_string())),
             ("params", params),
         ]);
-        transport.write_line(&msg.to_json_string())
+        transport.write_line(&msg.to_json_string(), session.deadline, session.timeout_ms)
     }
 
     fn send_server_request_reply(
         transport: &mut dyn CodexTransport,
         id: &JsonValue,
         policy: ApprovalPolicy,
+        session: &SessionState,
     ) -> Result<(), AgentError> {
         let msg = json::obj([
             ("jsonrpc", JsonValue::String("2.0".to_string())),
@@ -485,18 +489,30 @@ impl CodexAppServerBackend {
                 )]),
             ),
         ]);
-        transport.write_line(&msg.to_json_string())
+        transport.write_line(&msg.to_json_string(), session.deadline, session.timeout_ms)
+    }
+
+    fn handle_server_request(
+        &self,
+        transport: &mut dyn CodexTransport,
+        msg: &JsonValue,
+        session: &mut SessionState,
+    ) -> Result<bool, AgentError> {
+        if let (Some(id), Some(_)) = (msg.get("id"), msg.get("method")) {
+            Self::send_server_request_reply(transport, id, self.config.approval_policy, session)?;
+            session.approval_count += 1;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn read_next_json(
         transport: &mut dyn CodexTransport,
-        deadline: Instant,
-        timeout_ms: u64,
-        raw_lines: &mut Vec<String>,
+        session: &mut SessionState,
         phase: &str,
     ) -> Result<JsonValue, AgentError> {
         loop {
-            let line = match transport.read_line_until(deadline, timeout_ms)? {
+            let line = match transport.read_line_until(session.deadline, session.timeout_ms)? {
                 Some(line) => line,
                 None => {
                     let stderr = transport.stderr_summary();
@@ -515,11 +531,18 @@ impl CodexAppServerBackend {
                 }
             };
 
+            check_size(line.len(), MAX_FRAME_BYTES, "frame size")?;
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            raw_lines.push(trimmed.to_string());
+            session.raw_bytes += trimmed.len() + 1;
+            check_size(
+                session.raw_bytes,
+                proc_util::MAX_CAPTURE_BYTES,
+                "transcript size",
+            )?;
+            session.raw_lines.push(trimmed.to_string());
             let parsed = json::parse(trimmed).map_err(|err| AgentError::Protocol {
                 backend: BACKEND_ID.to_string(),
                 detail: format!("malformed JSON-RPC frame during {phase}: {err}"),
@@ -563,23 +586,8 @@ impl CodexAppServerBackend {
         phase: &str,
     ) -> Result<JsonValue, AgentError> {
         loop {
-            let msg = Self::read_next_json(
-                transport,
-                session.deadline,
-                session.timeout_ms,
-                &mut session.raw_lines,
-                phase,
-            )?;
-            if msg.get("id").is_some() && msg.get("method").is_some() {
-                // Server-initiated bidirectional request (e.g. approval).
-                if let Some(req_id) = msg.get("id") {
-                    Self::send_server_request_reply(
-                        transport,
-                        req_id,
-                        self.config.approval_policy,
-                    )?;
-                    session.approval_count += 1;
-                }
+            let msg = Self::read_next_json(transport, session, phase)?;
+            if self.handle_server_request(transport, &msg, session)? {
                 continue;
             }
             if msg.get("id").and_then(JsonValue::as_i64) == Some(expected_id) {
@@ -603,6 +611,7 @@ struct SessionState {
     deadline: Instant,
     timeout_ms: u64,
     raw_lines: Vec<String>,
+    raw_bytes: usize,
     approval_count: usize,
 }
 
@@ -632,8 +641,8 @@ impl AgentBackend for CodexAppServerBackend {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let mut transport = self.transport_factory.open(req)?;
         let result = self.run_session(transport.as_mut(), req, deadline, timeout_ms);
-        transport.close();
-        result
+        let closed = transport.close();
+        result.and_then(|response| closed.map(|()| response))
     }
 }
 
@@ -649,6 +658,7 @@ impl CodexAppServerBackend {
             deadline,
             timeout_ms,
             raw_lines: Vec::new(),
+            raw_bytes: 0,
             approval_count: 0,
         };
         let mut metadata = BTreeMap::new();
@@ -665,7 +675,7 @@ impl CodexAppServerBackend {
                 ),
             ]),
         )]);
-        Self::send_request(transport, 1, "initialize", init_params)?;
+        Self::send_request(transport, 1, "initialize", init_params, &session)?;
         let init_result = self.await_response(transport, 1, &mut session, "initialize")?;
         if let Some(ua) = init_result.get("userAgent").and_then(JsonValue::as_str) {
             metadata.insert("server_user_agent".to_string(), ua.to_string());
@@ -678,36 +688,29 @@ impl CodexAppServerBackend {
         }
 
         // 2. initialized notification
-        Self::send_notification(transport, "initialized", json::obj([]))?;
+        Self::send_notification(transport, "initialized", json::obj([]), &session)?;
 
         // 3. thread/start or thread/resume (id = 2)
         let thread_id = if let Some(ref existing_tid) = req.session_id {
-            let resume_params =
-                json::obj([("threadId", JsonValue::String(existing_tid.clone()))]);
-            Self::send_request(transport, 2, "thread/resume", resume_params)?;
+            let mut params = self.thread_params(req);
+            params.insert("threadId".into(), JsonValue::String(existing_tid.clone()));
+            Self::send_request(
+                transport,
+                2,
+                "thread/resume",
+                JsonValue::Object(params),
+                &session,
+            )?;
             let res = self.await_response(transport, 2, &mut session, "thread/resume")?;
             extract_thread_id(&res).unwrap_or_else(|| existing_tid.clone())
         } else {
-            let mut params_map = BTreeMap::new();
-            if let Some(ref model) = self.config.model {
-                params_map.insert("model".to_string(), JsonValue::String(model.clone()));
-            }
-            if let Some(ref dir) = req.working_dir {
-                params_map.insert(
-                    "cwd".to_string(),
-                    JsonValue::String(dir.display().to_string()),
-                );
-            }
-            if let Some(ref policy) = self.config.rpc_approval_policy {
-                params_map.insert(
-                    "approvalPolicy".to_string(),
-                    JsonValue::String(policy.clone()),
-                );
-            }
-            if let Some(ref sandbox) = self.config.sandbox_mode {
-                params_map.insert("sandbox".to_string(), JsonValue::String(sandbox.clone()));
-            }
-            Self::send_request(transport, 2, "thread/start", JsonValue::Object(params_map))?;
+            Self::send_request(
+                transport,
+                2,
+                "thread/start",
+                JsonValue::Object(self.thread_params(req)),
+                &session,
+            )?;
             let res = self.await_response(transport, 2, &mut session, "thread/start")?;
             extract_thread_id(&res).ok_or_else(|| AgentError::InvalidResponse {
                 backend: BACKEND_ID.to_string(),
@@ -728,7 +731,7 @@ impl CodexAppServerBackend {
                 ])]),
             ),
         ]);
-        Self::send_request(transport, 3, "turn/start", turn_params)?;
+        Self::send_request(transport, 3, "turn/start", turn_params, &session)?;
 
         // 5. Event loop: await turn/start ack (id = 3) + streaming notifications until turn/completed.
         let mut turn_start_acked = false;
@@ -744,22 +747,12 @@ impl CodexAppServerBackend {
         while !(turn_start_acked && turn_completed) {
             let msg = Self::read_next_json(
                 transport,
-                session.deadline,
-                session.timeout_ms,
-                &mut session.raw_lines,
+                &mut session,
                 "turn/start + streaming turn completion",
             )?;
 
             // Server-initiated request (has both id and method)
-            if msg.get("id").is_some() && msg.get("method").is_some() {
-                if let Some(req_id) = msg.get("id") {
-                    Self::send_server_request_reply(
-                        transport,
-                        req_id,
-                        self.config.approval_policy,
-                    )?;
-                    session.approval_count += 1;
-                }
+            if self.handle_server_request(transport, &msg, &mut session)? {
                 continue;
             }
 
@@ -793,15 +786,18 @@ impl CodexAppServerBackend {
                             .and_then(|p| p.get("delta"))
                             .and_then(JsonValue::as_str)
                         {
+                            check_size(
+                                delta_buf.len().saturating_add(delta.len()),
+                                MAX_MESSAGE_BYTES,
+                                "message size",
+                            )?;
                             delta_buf.push_str(delta);
                         }
                     }
                     "item/completed" => {
                         if let Some(item) = params.and_then(|p| p.get("item")) {
-                            let item_type = item
-                                .get("type")
-                                .and_then(JsonValue::as_str)
-                                .unwrap_or("");
+                            let item_type =
+                                item.get("type").and_then(JsonValue::as_str).unwrap_or("");
                             if matches!(item_type, "agentMessage" | "agent_message") {
                                 if let Some(text) = extract_item_text(item) {
                                     if item.get("phase").and_then(JsonValue::as_str)
@@ -824,15 +820,13 @@ impl CodexAppServerBackend {
                                     .get("artifactHex")
                                     .or_else(|| item.get("artifact_hex"))
                                     .and_then(JsonValue::as_str)
-                                    .and_then(proc_util::decode_hex);
+                                    .and_then(proc_util::decode_artifact_hex);
                             }
                         }
                     }
                     "turn/started" if turn_id.is_none() => {
                         turn_id = params
-                            .and_then(|p| {
-                                p.get_path(&["turn", "id"]).or_else(|| p.get("turnId"))
-                            })
+                            .and_then(|p| p.get_path(&["turn", "id"]).or_else(|| p.get("turnId")))
                             .and_then(JsonValue::as_str)
                             .map(ToString::to_string);
                     }
@@ -877,10 +871,8 @@ impl CodexAppServerBackend {
                                 .and_then(JsonValue::as_array)
                             {
                                 for item in items.iter().rev() {
-                                    let ty = item
-                                        .get("type")
-                                        .and_then(JsonValue::as_str)
-                                        .unwrap_or("");
+                                    let ty =
+                                        item.get("type").and_then(JsonValue::as_str).unwrap_or("");
                                     if matches!(ty, "agentMessage" | "agent_message") {
                                         if let Some(text) = extract_item_text(item) {
                                             finalized_text = Some(text);
@@ -951,6 +943,17 @@ fn extract_thread_id(result: &JsonValue) -> Option<String> {
         .and_then(JsonValue::as_str)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
+}
+
+fn check_size(size: usize, limit: usize, label: &str) -> Result<(), AgentError> {
+    if size > limit {
+        Err(AgentError::Protocol {
+            backend: BACKEND_ID.into(),
+            detail: format!("{label} limit exceeded ({limit} bytes)"),
+        })
+    } else {
+        Ok(())
+    }
 }
 
 fn extract_item_text(item: &JsonValue) -> Option<String> {

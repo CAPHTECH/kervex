@@ -2,11 +2,11 @@
 //!
 //! Invokes the `claude` CLI in non-interactive headless JSON mode:
 //! ```text
-//! claude -p <prompt> --output-format json [--model <m>] [--permission-mode <p>] [--allowedTools <t>] [--resume <id>] [--bare]
+//! claude -p --output-format json --restricted --strict-mcp-config --tools Read,Grep,Glob
 //! ```
 //! and parses the structured JSON envelope returned on stdout.
 
-use crate::agent::json::{self, JsonValue};
+use crate::agent::json::JsonValue;
 use crate::agent::proc_util;
 use crate::agent::{
     AgentBackend, AgentError, BackendCapabilities, BackendHealth, BackendKind, SynthesisRequest,
@@ -28,7 +28,7 @@ pub struct ClaudeConfig {
     pub permission_mode: Option<String>,
     /// Optional tool allowlist (`--allowedTools <csv>`).
     pub allowed_tools: Vec<String>,
-    /// Whether to pass `--bare` for clean, local-config-free execution.
+    /// Whether to pass `--bare` for minimal execution (not a security boundary).
     pub bare: bool,
     /// Additional raw CLI flags appended to the command line.
     pub extra_args: Vec<String>,
@@ -45,7 +45,7 @@ impl Default for ClaudeConfig {
         Self {
             binary,
             model: None,
-            permission_mode: None,
+            permission_mode: Some("plan".into()),
             allowed_tools: Vec::new(),
             bare: false,
             extra_args: Vec::new(),
@@ -126,9 +126,12 @@ impl ClaudeCodeBackend {
     pub fn build_args(&self, req: &SynthesisRequest) -> Vec<String> {
         let mut args = vec![
             "-p".to_string(),
-            req.render_prompt(),
             "--output-format".to_string(),
             "json".to_string(),
+            "--restricted".to_string(),
+            "--strict-mcp-config".to_string(),
+            "--tools".to_string(),
+            "Read,Grep,Glob".to_string(),
         ];
 
         if let Some(ref model) = self.config.model {
@@ -185,33 +188,14 @@ impl AgentBackend for ClaudeCodeBackend {
             req.working_dir.as_deref(),
             &self.config.env,
             req.effective_timeout_ms(),
+            Some(req.render_prompt().into_bytes()),
         )?;
-
-        if output.exit_code != Some(0) {
-            let detail = if output.stderr.trim().is_empty() {
-                output.stdout.trim().to_string()
-            } else {
-                output.stderr.trim().to_string()
-            };
-            return Err(AgentError::ProcessFailed {
+        let trimmed = super::validate_cli_output(BACKEND_ID, &output)?;
+        let parsed =
+            super::parse_json_payload(trimmed).map_err(|err| AgentError::InvalidResponse {
                 backend: BACKEND_ID.to_string(),
-                exit_code: output.exit_code,
-                stderr: detail,
-            });
-        }
-
-        let trimmed = output.stdout.trim();
-        if trimmed.is_empty() {
-            return Err(AgentError::InvalidResponse {
-                backend: BACKEND_ID.to_string(),
-                detail: "claude returned empty stdout".to_string(),
-            });
-        }
-
-        let parsed = parse_json_payload(trimmed).map_err(|err| AgentError::InvalidResponse {
-            backend: BACKEND_ID.to_string(),
-            detail: format!("failed to parse claude JSON output: {err}"),
-        })?;
+                detail: format!("failed to parse claude JSON output: {err}"),
+            })?;
 
         if parsed
             .get("is_error")
@@ -233,7 +217,11 @@ impl AgentBackend for ClaudeCodeBackend {
             .get("result")
             .and_then(JsonValue::as_str)
             .map(ToString::to_string)
-            .or_else(|| parsed.get("structured_output").map(JsonValue::to_json_string))
+            .or_else(|| {
+                parsed
+                    .get("structured_output")
+                    .map(JsonValue::to_json_string)
+            })
             .ok_or_else(|| AgentError::InvalidResponse {
                 backend: BACKEND_ID.to_string(),
                 detail: "claude JSON response missing 'result' field".to_string(),
@@ -252,7 +240,7 @@ impl AgentBackend for ClaudeCodeBackend {
         let artifact_bytes = parsed
             .get("artifact_hex")
             .and_then(JsonValue::as_str)
-            .and_then(proc_util::decode_hex);
+            .and_then(proc_util::decode_artifact_hex);
 
         let mut metadata = BTreeMap::new();
         metadata.insert("protocol".to_string(), "cli-headless-json".to_string());
@@ -283,23 +271,4 @@ impl AgentBackend for ClaudeCodeBackend {
             metadata,
         })
     }
-}
-
-/// Parses a single JSON object from stdout, tolerating leading non-JSON lines if
-/// the final non-empty line is a valid JSON object.
-fn parse_json_payload(trimmed: &str) -> Result<JsonValue, String> {
-    if let Ok(val) = json::parse(trimmed) {
-        if val.as_object().is_some() {
-            return Ok(val);
-        }
-        return Err("expected top-level JSON object".to_string());
-    }
-    if let Some(last_line) = trimmed.lines().rev().find(|l| !l.trim().is_empty()) {
-        let val = json::parse(last_line.trim())?;
-        if val.as_object().is_some() {
-            return Ok(val);
-        }
-        return Err("expected top-level JSON object".to_string());
-    }
-    Err("no JSON object found in stdout".to_string())
 }
