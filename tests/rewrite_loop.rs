@@ -371,10 +371,10 @@ impl MukozDriver for MockRewriteDriver {
             (
                 String::new(),
                 sha256_hex(b"composite"),
-                format!(r#", "modules":[{{"name":"{name}","digest":"{sha}"}}]"#),
+                format!(r#", "modules":[{{"name":"{name}","base":"0x8000200000","bytes":{},"digest":"{sha}"}}]"#, bytes.len()),
             )
         } else {
-            (art.display().to_string(), sha, String::new())
+            (art.display().to_string(), sha, r#", "modules":[]"#.to_string())
         };
 
         let data_json = format!(
@@ -401,6 +401,7 @@ impl MukozDriver for MockRewriteDriver {
                   \"cases_skipped\":0\
                 }}\
               }},\
+              \"claims\":[],\
               \"findings\":{findings}\
             }}",
             bytes.len()

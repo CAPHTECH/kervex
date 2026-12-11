@@ -124,7 +124,7 @@ impl MukozDriver for AcceptingDriver {
         let sha = kervex::journal::sha256_hex(&bytes);
         let mock = kervex::journal::sha256_hex(b"mock");
         let data_json = format!(
-            r#"{{"run_id":"accepting","assessment":{{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"reasons":[],"limitations":[],"scope":{{"contract":"core.sanitize_bytes","binding":"mock","contract_digest":"{mock}","binding_digest":"{mock}","suite_digest":"{mock}","evaluator":"emulated","target":"{}","artifact":{{"path":"{}","digest":"{sha}","bytes":{}}},"input_summary":{{"input.src":{{"type":"bytes","len_max":64}},"before.dst":{{"type":"bytes","len_max":64}}}},"cases_planned":1,"cases_completed":1,"cases_failed":0,"cases_skipped":0}}}},"findings":[]}}"#,
+            r#"{{"run_id":"accepting","assessment":{{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"reasons":[],"limitations":[],"scope":{{"contract":"core.sanitize_bytes","binding":"mock","contract_digest":"{mock}","binding_digest":"{mock}","suite_digest":"{mock}","evaluator":"emulated","target":"{}","artifact":{{"path":"{}","digest":"{sha}","bytes":{}}},"modules":[],"input_summary":{{"input.src":{{"type":"bytes","len_max":64}},"before.dst":{{"type":"bytes","len_max":64}}}},"cases_planned":1,"cases_completed":1,"cases_failed":0,"cases_skipped":0}}}},"claims":[],"findings":[]}}"#,
             pal::target_info().mukoz_routine_target,
             art.display(),
             bytes.len()

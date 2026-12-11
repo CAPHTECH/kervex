@@ -233,6 +233,7 @@ fn mock_check_data_json(
                 \"digest\":\"{artifact_digest}\",\
                 \"bytes\":44\
               }},\
+              \"modules\":[],\
               \"input_summary\":{{\
                 \"input.src\":{{\"type\":\"bytes\",\"len_min\":0,\"len_max\":64}},\
                 \"before.dst\":{{\"type\":\"bytes\",\"len_min\":0,\"len_max\":64}}\
@@ -243,6 +244,7 @@ fn mock_check_data_json(
               \"cases_skipped\":0\
             }}\
           }},\
+          \"claims\":[],\
           \"findings\":[{}]\
         }}",
         reasons_json.join(","),
@@ -797,11 +799,12 @@ fn offline_real_ssh_keygen_attestation_passes_and_detects_tamper() {
             "accepted different {field} scope"
         );
     }
+    // A report without a target is malformed: refused before attestation is consulted.
     let missing_target = data_json.replace(&format!("\"target\":\"{target}\""), "\"target\":null");
     let missing_gate = VerificationGate::from_driver(MockDriver::from_data_json(0, missing_target));
     assert!(matches!(
         missing_gate.verify_candidate(&req),
-        Err(GateError::AttestationFailed(_))
+        Err(GateError::Protocol(_))
     ));
 
     // Tamper 1 byte in check.json (flip '0' -> '1' in run_id) -> must fail closed!

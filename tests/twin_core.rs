@@ -2111,7 +2111,7 @@ fn gate_check_sends_fail_fast_only_in_diagnostic_mode() {
     let suite = tmp.path().join("suite.toml");
     let policy = tmp.path().join("policy.toml");
     let fixture = write_exec_script(tmp.path(), "verifier.sh", &format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s\\n' '{{\"api_version\":\"mukoz/1\",\"command\":\"check\",\"ok\":true,\"data\":{{\"run_id\":\"test-run\",\"assessment\":{{\"admission\":\"REJECT\",\"scope\":{{}}}}}}}}'\nexit 11\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s\\n' '{{\"api_version\":\"mukoz/1\",\"command\":\"check\",\"ok\":true,\"data\":{{\"run_id\":\"test-run\",\"assessment\":{{\"admission\":\"REJECT\",\"release_authorized\":false,\"reasons\":[],\"limitations\":[],\"scope\":{{\"contract\":\"c\",\"binding\":\"b\",\"contract_digest\":\"\",\"binding_digest\":\"\",\"suite_digest\":\"\",\"evaluator\":\"e\",\"target\":\"t\",\"artifact\":{{\"path\":\"a.bin\",\"digest\":\"\",\"bytes\":0}},\"modules\":[],\"input_summary\":{{}},\"cases_planned\":1,\"cases_completed\":1,\"cases_failed\":1,\"cases_skipped\":0}}}},\"claims\":[],\"findings\":[]}}}}'\nexit 11\n",
         argv.display()
     ));
     std::fs::write(&suite, "schema = \"mukoz.suite/1\"\n").unwrap();
@@ -2567,7 +2567,7 @@ if [ "$cmd" = "check" ]; then
   cd="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   bd="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
   sd="cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
-  printf '{"api_version":"mukoz/1","ok":true,"data":{"run_id":"mock-sup-extend","assessment":{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"reasons":[],"limitations":[],"scope":{"contract":"slot.copy_bounded","binding":"slot.copy_bounded@host","contract_digest":"%s","binding_digest":"%s","suite_digest":"%s","evaluator":"emulated","target":"%s","artifact":{"path":"%s","digest":"%s","bytes":%s},"cases_planned":64,"cases_completed":64,"cases_failed":0,"cases_skipped":0}},"findings":[]}}\n' \
+  printf '{"api_version":"mukoz/1","ok":true,"data":{"run_id":"mock-sup-extend","assessment":{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"reasons":[],"limitations":[],"scope":{"contract":"slot.copy_bounded","binding":"slot.copy_bounded@host","contract_digest":"%s","binding_digest":"%s","suite_digest":"%s","evaluator":"emulated","target":"%s","artifact":{"path":"%s","digest":"%s","bytes":%s},"modules":[],"input_summary":{"input.src":{"type":"bytes","len_max":64}},"cases_planned":64,"cases_completed":64,"cases_failed":0,"cases_skipped":0}},"claims":[],"findings":[]}}\n' \
     "$cd" "$bd" "$sd" "$target" "$art" "$digest" "$bytes"
   exit 0
 fi

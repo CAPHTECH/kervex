@@ -183,6 +183,7 @@ impl MukozDriver for MockShaDriver {
                   \"cases_skipped\":0\
                 }}\
               }},\
+              \"claims\":[],\
               \"findings\":[]\
             }}"
         );

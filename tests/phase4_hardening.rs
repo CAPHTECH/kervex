@@ -493,14 +493,16 @@ impl MukozDriver for MockBlameDriver {
                   \"suite_digest\":\"{sd}\",\
                   \"evaluator\":\"emulated\",\
                   \"target\":\"{target}\",\
-                  \"artifact\":{{\"digest\":\"{composite}\",\"bytes\":{}}},\
-                  \"modules\":[{{\"name\":\"transform\",\"digest\":\"{sha}\",\"bytes\":{}}}],\
+                  \"artifact\":{{\"path\":\"\",\"digest\":\"{composite}\",\"bytes\":{}}},\
+                  \"modules\":[{{\"name\":\"transform\",\"base\":\"0x8000200000\",\"digest\":\"{sha}\",\"bytes\":{}}}],\
+                  \"input_summary\":{{\"input.n\":{{\"type\":\"bv64\",\"min\":\"0x0\",\"max\":\"0xffff\"}}}},\
                   \"cases_planned\":64,\
                   \"cases_completed\":64,\
                   \"cases_failed\":{failed},\
                   \"cases_skipped\":0\
                 }}\
               }},\
+              \"claims\":[],\
               \"findings\":{findings}\
             }}",
             bytes.len(), bytes.len(), composite = sha256_hex(b"linked-composite")

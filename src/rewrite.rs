@@ -2814,8 +2814,8 @@ mod tests {
                         "admission": "{admission}",
                         "release_authorized": {auth},
                         "scope": {{
-                          "contract_id": "pipeline.double_inc",
-                          "binding_id": "pipeline.double_inc@macos-aarch64",
+                          "contract": "pipeline.double_inc",
+                          "binding": "pipeline.double_inc@macos-aarch64",
                           "contract_digest": "{cd}",
                           "binding_digest": "{bd}",
                           "suite_digest": "{sd}",
@@ -2830,6 +2830,7 @@ mod tests {
                             {{"name": "main", "base": "0x8000100000", "bytes": 32, "digest": "{main_sha}"}},
                             {{"name": "transform", "base": "0x8000200000", "bytes": {len}, "digest": "{mod_sha}"}}
                           ],
+                          "input_summary": {{ "input.n": {{ "type": "bv64", "min": "0x0", "max": "0xffff" }} }},
                           "cases_planned": 8,
                           "cases_completed": 8,
                           "cases_failed": {cases_failed},
@@ -2838,6 +2839,7 @@ mod tests {
                         "limitations": [],
                         "reasons": {reasons}
                       }},
+                      "claims": [],
                       "findings": {findings}
                     }}"#,
                     auth = is_good,
@@ -3028,7 +3030,7 @@ mod tests {
                     format!(r#"[{{"name":"cursor","base":"0x8000200000","bytes":4,"digest":"{sha}"}}]"#)
                 };
                 let data_json = format!(
-                    r#"{{"run_id":"r-ok","assessment":{{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"reasons":[],"limitations":[],"scope":{{"contract":"c","binding":"b","contract_digest":"{cd}","binding_digest":"{bd}","suite_digest":"{sd}","evaluator":"emulated","target":"aarch64/raw/apple-arm64/none","artifact":{{"path":"{}","digest":"{sha}","bytes":4}},"modules":{mods_json},"cases_planned":1,"cases_completed":1,"cases_failed":0,"cases_skipped":0}}}},"findings":[]}}"#,
+                    r#"{{"run_id":"r-ok","assessment":{{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"reasons":[],"limitations":[],"scope":{{"contract":"c","binding":"b","contract_digest":"{cd}","binding_digest":"{bd}","suite_digest":"{sd}","evaluator":"emulated","target":"aarch64/raw/apple-arm64/none","artifact":{{"path":"{}","digest":"{sha}","bytes":4}},"modules":{mods_json},"input_summary":{{}},"cases_planned":1,"cases_completed":1,"cases_failed":0,"cases_skipped":0}}}},"claims":[],"findings":[]}}"#,
                     path.display()
                 );
                 Ok(DriverCheckOutput {
