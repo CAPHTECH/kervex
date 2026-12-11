@@ -311,6 +311,10 @@ impl ProcessGroup {
         })
     }
 
+    pub(crate) fn id(&self) -> u32 {
+        self.child.id()
+    }
+
     pub(crate) fn take_pipes(&mut self) -> (Option<ChildStdin>, ChildStdout, ChildStderr) {
         (
             self.child.stdin.take(),

@@ -19,6 +19,7 @@ use std::sync::{Arc, Condvar, Mutex, Once};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use super::process_group::ProcessGroup;
 use super::{
     sys, IsolatedCallConfig, IsolatedCallOutcome, IsolationStatus, PalError, ProcResult, ProcSpec,
     TrapInfo, TrapKind,
@@ -695,20 +696,17 @@ pub fn proc_run(spec: &ProcSpec) -> Result<ProcResult, PalError> {
     }
 
     let mut cmd = build_command(spec, spec.stdin_data.is_some())?;
-    let mut child = spawn_command(&mut cmd).map_err(map_spawn_error)?;
-    let result = collect_child(&mut child, spec);
-    if result.is_err() {
-        // No error path may leave a running, unreaped child behind.
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    result
+    // Dropping the group on any error path kills and reaps it.
+    let mut group = ProcessGroup::spawn(&mut cmd).map_err(map_spawn_error)?;
+    collect_child(&mut group, spec)
 }
 
-fn collect_child(child: &mut Child, spec: &ProcSpec) -> Result<ProcResult, PalError> {
-    let mut stdin_handle = child.stdin.take();
-    let mut stdout_handle = child.stdout.take();
-    let mut stderr_handle = child.stderr.take();
+/// Longest wait between checks for the leader's exit while its pipes stay open.
+const EXIT_POLL_MS: i32 = 10;
+
+fn collect_child(group: &mut ProcessGroup, spec: &ProcSpec) -> Result<ProcResult, PalError> {
+    let (mut stdin_handle, stdout, stderr) = group.take_pipes();
+    let (mut stdout_handle, mut stderr_handle) = (Some(stdout), Some(stderr));
 
     if let Some(ref f) = stdin_handle {
         set_nonblocking(f.as_raw_fd())?;
@@ -737,15 +735,18 @@ fn collect_child(child: &mut Child, spec: &ProcSpec) -> Result<ProcResult, PalEr
     let mut stdout_truncated = false;
     let mut stderr_truncated = false;
     let mut timed_out = false;
+    let io_error = |e: io::Error| PalError::Io(e.to_string());
 
-    while stdin_handle.is_some() || stdout_handle.is_some() || stderr_handle.is_some() {
-        let timeout = match remaining_ms(deadline) {
-            Some(ms) => ms,
-            None => {
-                timed_out = true;
-                break;
-            }
+    // Until the leader exits: a descendant may hold a pipe open after that.
+    let status = loop {
+        if let Some(status) = group.try_finish().map_err(io_error)? {
+            break status;
+        }
+        let Some(remaining) = remaining_ms(deadline) else {
+            timed_out = true;
+            break group.reap().map_err(io_error)?;
         };
+        let timeout = if remaining < 0 { EXIT_POLL_MS } else { remaining.min(EXIT_POLL_MS) };
 
         let mut fds = [
             PollFd {
@@ -799,11 +800,6 @@ fn collect_child(child: &mut Child, spec: &ProcSpec) -> Result<ProcResult, PalEr
                 errno: err,
             });
         }
-        if rc == 0 {
-            timed_out = true;
-            break;
-        }
-
         if let Some(idx) = stdin_idx {
             let rev = fds[idx].revents;
             if (rev & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
@@ -859,32 +855,15 @@ fn collect_child(child: &mut Child, spec: &ProcSpec) -> Result<ProcResult, PalEr
                 }
             }
         }
-    }
-
-    drop(stdin_handle);
-    drop(stdout_handle);
-    drop(stderr_handle);
-
-    let status = if timed_out {
-        let _ = child.kill();
-        child.wait().map_err(|e| PalError::Io(e.to_string()))?
-    } else {
-        loop {
-            match child.try_wait().map_err(|e| PalError::Io(e.to_string()))? {
-                Some(st) => break st,
-                None => {
-                    if let Some(dl) = deadline {
-                        if Instant::now() >= dl {
-                            timed_out = true;
-                            let _ = child.kill();
-                            break child.wait().map_err(|e| PalError::Io(e.to_string()))?;
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            }
-        }
     };
+
+    // The group is dead: take what it wrote without waiting for an escaped descendant.
+    if let Some(f) = &stdout_handle {
+        drain_fd_bounded(f.as_raw_fd(), &mut stdout_buf, spec.max_stdout_bytes, &mut stdout_truncated)?;
+    }
+    if let Some(f) = &stderr_handle {
+        drain_fd_bounded(f.as_raw_fd(), &mut stderr_buf, spec.max_stderr_bytes, &mut stderr_truncated)?;
+    }
 
     Ok(ProcResult {
         exit_code: status.code(),
@@ -901,7 +880,7 @@ fn collect_child(child: &mut Child, spec: &ProcSpec) -> Result<ProcResult, PalEr
 /// and `poll(2)`-enforced line read timeouts (designed for protocols such as
 /// `codex app-server` newline-delimited JSON-RPC over stdio).
 pub struct PalChild {
-    child: Child,
+    child: ProcessGroup,
     stdin: Option<ChildStdin>,
     stdout: Option<ChildStdout>,
     stderr: Option<ChildStderr>,
@@ -917,12 +896,13 @@ impl PalChild {
             return Err(PalError::InvalidArgument("empty program name"));
         }
         let mut cmd = build_command(spec, true)?;
-        let mut child = spawn_command(&mut cmd).map_err(map_spawn_error)?;
-        // Own the child first: an error below drops it, which kills and reaps.
+        let mut child = ProcessGroup::spawn(&mut cmd).map_err(map_spawn_error)?;
+        // Own the group first: an error below drops it, which kills and reaps.
+        let (stdin, stdout, stderr) = child.take_pipes();
         let pal_child = Self {
-            stdin: child.stdin.take(),
-            stdout: child.stdout.take(),
-            stderr: child.stderr.take(),
+            stdin,
+            stdout: Some(stdout),
+            stderr: Some(stderr),
             child,
             stdout_buf: Vec::new(),
             stdout_eof: false,
@@ -1100,7 +1080,7 @@ impl PalChild {
     pub fn try_wait(&mut self) -> Result<Option<i32>, PalError> {
         match self
             .child
-            .try_wait()
+            .try_finish()
             .map_err(|e| PalError::Io(e.to_string()))?
         {
             Some(status) => Ok(Some(
@@ -1132,18 +1112,8 @@ impl PalChild {
     }
 
     pub fn kill(&mut self) -> Result<(), PalError> {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.stop();
         Ok(())
-    }
-}
-
-impl Drop for PalChild {
-    fn drop(&mut self) {
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
     }
 }
 

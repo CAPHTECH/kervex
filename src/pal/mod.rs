@@ -1230,6 +1230,46 @@ mod tests {
     }
 
     #[test]
+    fn proc_descendants_do_not_outlive_their_owner() {
+        extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
+        let gone = |pid: i32| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while unsafe { kill(pid, 0) } == 0 {
+                if std::time::Instant::now() >= deadline {
+                    unsafe { kill(pid, 9) };
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            true
+        };
+        let pid_of = |out: &[u8]| String::from_utf8_lossy(out).trim().parse::<i32>().unwrap();
+        let grandchild = ["-c", "sleep 30 & echo $!; wait"];
+
+        let timed_out = proc::proc_run(&ProcSpec::new("/bin/sh").args(grandchild).timeout_ms(300)).unwrap();
+        assert!(timed_out.timed_out);
+        assert!(gone(pid_of(&timed_out.stdout)), "a deadline must kill the whole group");
+
+        // Without a deadline, a descendant holding stdout must not block forever.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(proc::proc_run(&ProcSpec::new("/bin/sh").args(["-c", "sleep 30 & echo $!"])));
+        });
+        let exited = rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("proc_run must return once the leader exits").unwrap();
+        assert_eq!(exited.exit_code, Some(0));
+        assert!(gone(pid_of(&exited.stdout)), "reaping the leader must kill its group");
+
+        for drop_only in [false, true] {
+            let mut child = PalChild::spawn(&ProcSpec::new("/bin/sh").args(grandchild)).unwrap();
+            let pid = pid_of(child.read_line_timeout(2_000, 64).unwrap().unwrap().as_bytes());
+            if !drop_only { child.kill().unwrap(); }
+            drop(child);
+            assert!(gone(pid), "PalChild kill/drop must kill the whole group");
+        }
+    }
+
+    #[test]
     fn test_pal_child_interactive_stdio() {
         let spec = ProcSpec::new("/bin/sh")
             .args([
