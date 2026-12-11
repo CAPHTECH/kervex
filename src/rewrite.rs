@@ -826,7 +826,8 @@ pub fn sanitize_untrusted_text(input: &str, max_chars: usize) -> String {
                 count += 1;
             }
             '\r' => {}
-            c if (c as u32) < 0x20 || c == '\x7f' => {
+            // C0, DEL and C1 (U+0080..=U+009F, e.g. the single-character CSI U+009B).
+            c if (c as u32) < 0x20 || ('\x7f'..='\u{9f}').contains(&c) => {
                 let esc = format!("\\u{{{:04x}}}", c as u32);
                 out.push_str(&esc);
                 count += esc.len();
@@ -2563,6 +2564,13 @@ mod tests {
 
         let short = sanitize_untrusted_text("abcdefghij", 4);
         assert_eq!(short, "abcd...[truncated]");
+    }
+
+    #[test]
+    fn sanitize_escapes_c1_controls_like_c0() {
+        // U+009B is the single-character CSI; U+0080..=U+009F are all C1 controls.
+        let clean = sanitize_untrusted_text("a\u{9b}31mb\u{80}\u{85}\u{9f}\u{a0}c", 100);
+        assert_eq!(clean, "a\\u{009b}31mb\\u{0080}\\u{0085}\\u{009f}\u{a0}c");
     }
 
 
