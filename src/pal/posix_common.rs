@@ -150,12 +150,24 @@ unsafe fn set_trap_frame(frame: *mut TrapFrame) {
 
 struct AltStackGuard(*mut [u8]);
 
+#[cfg(test)]
+thread_local! { static ALT_STACK_TOO_SMALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
 impl AltStackGuard {
-    fn install() -> Self {
+    /// Fails closed: without an alternate stack a guest fault with a corrupt SP
+    /// would kill the process instead of being contained.
+    fn install() -> Result<Self, PalError> {
         let stack = Box::into_raw(vec![0u8; ALT_STACK_SIZE].into_boxed_slice());
-        let installed = unsafe { sys::set_alt_stack(Some((stack.cast(), ALT_STACK_SIZE))) };
-        debug_assert!(installed, "sigaltstack install failed");
-        Self(stack)
+        #[cfg(test)]
+        let size = if ALT_STACK_TOO_SMALL.get() { 1 } else { ALT_STACK_SIZE };
+        #[cfg(not(test))]
+        let size = ALT_STACK_SIZE;
+        if unsafe { sys::set_alt_stack(Some((stack.cast(), size))) } {
+            return Ok(Self(stack));
+        }
+        let errno = sys::last_errno();
+        drop(unsafe { Box::from_raw(stack) });
+        Err(PalError::OsError { op: "sigaltstack", errno })
     }
 }
 
@@ -169,7 +181,7 @@ impl Drop for AltStackGuard {
 }
 
 thread_local! {
-    static THREAD_ALT_STACK: AltStackGuard = AltStackGuard::install();
+    static THREAD_ALT_STACK: Result<AltStackGuard, PalError> = AltStackGuard::install();
 }
 
 unsafe extern "C" fn trap_signal_handler(sig: i32, info: *const c_void, ucontext: *const c_void) {
@@ -214,7 +226,7 @@ unsafe fn chain_previous_handler(sig: i32, info: *const c_void, ucontext: *const
     }
 }
 
-fn ensure_trap_runtime_initialized() {
+fn ensure_trap_runtime_initialized() -> Result<(), PalError> {
     TRAP_INIT.call_once(|| {
         let mut key: sys::PthreadKey = 0;
         let rc = unsafe { sys::pthread_key_create(&mut key, None) };
@@ -232,8 +244,8 @@ fn ensure_trap_runtime_initialized() {
         assert!(usr2.is_some(), "sigaction install failed for SIGUSR2");
     });
 
-    // Ensure current thread has its 128 KiB sigaltstack installed.
-    THREAD_ALT_STACK.with(|_| {});
+    // The current thread must have its 128 KiB sigaltstack installed.
+    THREAD_ALT_STACK.with(|stack| stack.as_ref().map(|_| ()).map_err(Clone::clone))
 }
 
 struct TrapGuard {
@@ -341,7 +353,7 @@ pub unsafe fn trap_run<F: FnOnce() -> T, T>(timeout_ms: u64, f: F) -> Result<T, 
     }
     let mut guest_mask = mask.0;
     sys::sigdelset(&mut guest_mask, sys::SIGUSR2);
-    ensure_trap_runtime_initialized();
+    ensure_trap_runtime_initialized()?;
     drain_timeout();
     let mut invocation = Box::new(Invocation {
         frame: TrapFrame {
@@ -1731,6 +1743,17 @@ mod isolation_tests {
             unsafe { raw_write_all(fd, &encode_isolated_setup_err_header(STEP_HOSTCALL, 0)) };
         });
         assert!(matches!(hostcall, Err(PalError::InvalidArgument(_))), "{hostcall:?}");
+    }
+
+    #[test]
+    fn guest_never_runs_without_an_alternate_signal_stack() {
+        let ran = AtomicBool::new(false);
+        let result = thread::scope(|scope| scope.spawn(|| {
+            ALT_STACK_TOO_SMALL.set(true); // a real sigaltstack failure (ENOMEM)
+            unsafe { trap_run(0, || ran.store(true, Ordering::SeqCst)) }
+        }).join());
+        assert!(matches!(result, Ok(Err(PalError::OsError { op: "sigaltstack", .. }))), "{result:?}");
+        assert!(!ran.load(Ordering::SeqCst), "a corrupt guest SP could not be contained");
     }
 
     #[test]
