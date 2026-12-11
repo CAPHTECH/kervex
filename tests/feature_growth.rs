@@ -1116,8 +1116,9 @@ fn live_mukoz_extend_retries_ill_typed_proposal_before_synthesis() {
 
 /// Only a load error naming what the proposal added goes back to the proposer: an
 /// environment failure ends the turn after one proposal, with no retry feedback, and
-/// says it is not the proposal's fault; a `[monitors]` contract error naming a proposed
-/// clause is retried.
+/// says it is not attributable to the proposal; a `[monitors]` contract error naming a
+/// proposed clause is retried. The check's scratch store carries the real store's
+/// regressions, which the gate would plan.
 #[test]
 fn offline_extend_retries_only_load_errors_the_proposal_caused() {
     let run = |fail_with: (&'static str, &'static str), proposal: &str| {
@@ -1125,6 +1126,10 @@ fn offline_extend_retries_only_load_errors_the_proposal_caused() {
         let work = dir.path().join("work");
         let user = dir.path().join("user");
         std::fs::create_dir_all(&user).unwrap();
+        let regression = Path::new("regressions/tty.line_editor/d/t/reg.json");
+        let stored = dir.path().join("store").join(regression);
+        std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+        std::fs::write(&stored, "{}").unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let backend = RecordingExtendBackend {
             responses: Arc::new(Mutex::new(vec![(None, proposal.to_string()); 3])),
@@ -1144,6 +1149,15 @@ fn offline_extend_retries_only_load_errors_the_proposal_caused() {
         assert!(!rep.ok);
         assert_eq!(std::fs::read_dir(&user).unwrap().count(), 0, "nothing committed");
         let seen = seen.lock().unwrap().clone();
+        let turn = std::fs::read_dir(&work)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("extend_turn_"))
+            .expect("staged turn");
+        assert!(
+            turn.join("extend_wellformed_store").join(regression).is_file(),
+            "the check store must carry the real store's regressions"
+        );
         (rep.output, seen)
     };
     let proposal = r#"KERVEX_EXTEND: {"module":"cursor","module_ensures":[{"id":"op_kill","expr":"true"}],"module_suite_values":{"op":["9"]}}"#;
@@ -1152,7 +1166,23 @@ fn offline_extend_retries_only_load_errors_the_proposal_caused() {
     assert_eq!(seen.len(), 1, "an environment failure is final: {output}");
     assert!(seen[0].prior_feedback.is_none());
     assert!(output.contains("EMULATOR_UNAVAILABLE"), "{output}");
-    assert!(output.contains("not caused by the proposal"), "{output}");
+    assert!(output.contains("not attributable to the proposal; not retried"), "{output}");
+
+    // A type error in a clause the slot already had is not the proposal's.
+    let (output, seen) =
+        run(("CONTRACT_TYPE_ERROR", "CONTRACT_TYPE_ERROR: ensures `op_insert`: x"), proposal);
+    assert_eq!(seen.len(), 1, "an existing clause's type error is final: {output}");
+    assert!(seen[0].prior_feedback.is_none());
+
+    // A bad value for a suite variable the proposal appended to is the proposal's.
+    let (output, seen) =
+        run(("INPUT_ERROR", "generate.vars.op.values: value 0x1z does not fit in bv64"), proposal);
+    assert_eq!(seen.len(), 3, "a proposed variable's value error is retried: {output}");
+    assert!(
+        seen[1].prior_feedback.as_deref().unwrap_or_default().contains("generate.vars.op.values"),
+        "{:?}",
+        seen[1].prior_feedback
+    );
 
     let (output, seen) = run(
         ("INPUT_ERROR", "monitor `cursor.plan`: CONTRACT_TYPE_ERROR: ensures `op_kill`: expected variable after forall"),
