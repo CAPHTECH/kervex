@@ -7,12 +7,11 @@ mod common;
 
 use kervex::core::TrustedCore;
 use kervex::gate::{CliMukozDriver, GateRequest, VerificationGate};
-use kervex::linked::{parse_link_manifest, LinkedAssembly};
+use kervex::linked::parse_link_manifest;
 use kervex::loop_host::{
     char_display_width, read_tty_line_from_bytes_with_width, AgentLoopHost, LoopHostConfig,
 };
 use kervex::pal;
-use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

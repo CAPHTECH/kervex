@@ -12,7 +12,7 @@ use kervex::gate::{
     GateRequest, MukozDriver, VerificationGate,
 };
 use kervex::journal::{sha256_hex, JournalEvent};
-use kervex::linked::{parse_link_manifest, LinkedAssembly};
+use kervex::linked::parse_link_manifest;
 use kervex::loop_host::{
     decode_line_editor_output, encode_line_editor_input, parse_loop_action,
     read_tty_line_with_editor, rust_line_editor_step, AgentLoopHost, LoopAction, LoopHostConfig, TtyLayout,
