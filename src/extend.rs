@@ -77,6 +77,9 @@ pub enum ExtendError {
     /// `mukoz` refused to load a staged contract or suite (e.g. `CONTRACT_TYPE_ERROR`);
     /// raised before synthesis so the proposer can fix it.
     IllFormedProposal(String),
+    /// A pre-synthesis check failed for a reason the proposal did not cause: the
+    /// environment (e.g. `EMULATOR_UNAVAILABLE`) or the committed slot.
+    NotFromProposal(String),
     DuplicateEnsureId(String),
     InvalidEnsure(String),
     MonotonicityViolation(String),
@@ -101,6 +104,10 @@ impl fmt::Display for ExtendError {
             ExtendError::IllFormedProposal(msg) => {
                 write!(f, "mukoz rejects the extended contract or suite: {msg}")
             }
+            ExtendError::NotFromProposal(msg) => write!(
+                f,
+                "environment or committed-slot failure, not caused by the proposal: {msg}"
+            ),
             ExtendError::DuplicateEnsureId(id) => {
                 write!(f, "duplicate [[ensures]] id '{id}' violates monotonicity")
             }
@@ -770,8 +777,9 @@ pub struct StagedExtension {
 /// Stage `spec` in `work_dir`: copy the slot, plan every ISA build, apply the append-only
 /// edits, then have `mukoz check` load every staged suite (each ISA's suite, which also
 /// loads its `[monitors]` contracts, and each `[monitors]` suite) against the committed
-/// binaries. A load or plan error (e.g. `CONTRACT_TYPE_ERROR`) is
-/// [`ExtendError::IllFormedProposal`], raised before any synthesis; the verdict is ignored.
+/// binaries. A load error naming a clause or variable the proposal added is
+/// [`ExtendError::IllFormedProposal`]; any other failure is final
+/// ([`ExtendError::NotFromProposal`]). The verdict is ignored.
 pub fn stage_slot_extension(
     req: &ExtendRequest<'_>,
     spec: &FeatureExtensionSpec,
@@ -905,7 +913,7 @@ pub fn stage_slot_extension(
         }
         match req.gate.diagnose_fast(&check) {
             Ok(_) => {}
-            Err(GateError::DriverError { message, .. }) => {
+            Err(GateError::DriverError { message, .. }) if names_proposed_item(spec, &message) => {
                 return Err(ExtendError::IllFormedProposal(format!(
                     "{}: {}",
                     rel_inside(&stage_slot, suite)?.display(),
@@ -913,7 +921,7 @@ pub fn stage_slot_extension(
                 )))
             }
             Err(e) => {
-                return Err(ExtendError::Io(format!(
+                return Err(ExtendError::NotFromProposal(format!(
                     "mukoz could not check staged suite '{}': {e}",
                     suite.display()
                 )))
@@ -931,6 +939,31 @@ pub fn stage_slot_extension(
         added_ensures,
         added_values,
     })
+}
+
+/// Whether a mukoz load diagnostic names an `[[ensures]]` id or suite variable `spec`
+/// added: the only load errors a proposal can cause. mukoz reports these as
+/// `CONTRACT_TYPE_ERROR: ensures `<id>`...` (spec.rs:194-198),
+/// `CONTRACT_GAP: duplicate ensures id `<id>`` (spec.rs:201) and
+/// `generate.vars.<var>...` (plan.rs:84-343), the last under the fallback code
+/// `INPUT_ERROR` (cli.rs:64-71) that also covers unreadable files; a `[monitors]` load
+/// error carries the prefix ``monitor `<sym>`: `` (image.rs:692-694).
+fn names_proposed_item(spec: &FeatureExtensionSpec, message: &str) -> bool {
+    let msg = message
+        .strip_prefix("monitor `")
+        .and_then(|rest| rest.split_once("`: "))
+        .map_or(message, |(_, inner)| inner);
+    spec.root_ensures.iter().chain(&spec.module_ensures).any(|e| {
+        msg.starts_with(&format!("CONTRACT_TYPE_ERROR: ensures `{}`", e.id))
+            || msg == format!("CONTRACT_GAP: duplicate ensures id `{}`", e.id)
+    }) || spec
+        .root_suite_values
+        .keys()
+        .chain(spec.module_suite_values.keys())
+        .any(|v| {
+            msg.starts_with(&format!("generate.vars.{v}:"))
+                || msg.starts_with(&format!("generate.vars.{v}."))
+        })
 }
 
 /// Synthesize raw machine code for every ISA suite of a [`StagedExtension`] (contracts

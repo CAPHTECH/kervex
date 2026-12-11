@@ -102,10 +102,12 @@ fn cursor_v2_hexes_host_first() -> [&'static str; 2] {
     }
 }
 
-/// Accepts every check, except that it fails checks of suites under `fail_under`.
+/// Accepts every check, except that it fails checks of suites under `fail_under`: with
+/// mukoz's `(code, message)` from `fail_with`, else with an outage.
 #[derive(Default)]
 struct MockShaDriver {
     fail_under: Option<PathBuf>,
+    fail_with: Option<(&'static str, &'static str)>,
 }
 
 impl MukozDriver for MockShaDriver {
@@ -123,7 +125,15 @@ impl MukozDriver for MockShaDriver {
 
     fn check(&self, req: &DriverCheckRequest) -> Result<DriverCheckOutput, GateError> {
         if self.fail_under.as_ref().is_some_and(|dir| req.suite.starts_with(dir)) {
-            return Err(GateError::Protocol(format!("mock outage for {}", req.suite.display())));
+            return Err(match self.fail_with {
+                Some((code, message)) => GateError::DriverError {
+                    op: "check",
+                    code: code.to_string(),
+                    message: message.to_string(),
+                    exit_code: Some(2),
+                },
+                None => GateError::Protocol(format!("mock outage for {}", req.suite.display())),
+            });
         }
         let meta = parse_suite_metadata(&req.suite).ok();
         let link_art = meta
@@ -1104,6 +1114,56 @@ fn live_mukoz_extend_retries_ill_typed_proposal_before_synthesis() {
     assert!(committed.contains("typed_ok") && !committed.contains("bad_forall"), "{committed}");
 }
 
+/// Only a load error naming what the proposal added goes back to the proposer: an
+/// environment failure ends the turn after one proposal, with no retry feedback, and
+/// says it is not the proposal's fault; a `[monitors]` contract error naming a proposed
+/// clause is retried.
+#[test]
+fn offline_extend_retries_only_load_errors_the_proposal_caused() {
+    let run = |fail_with: (&'static str, &'static str), proposal: &str| {
+        let dir = TempDirGuard::new("extend-load-error");
+        let work = dir.path().join("work");
+        let user = dir.path().join("user");
+        std::fs::create_dir_all(&user).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let backend = RecordingExtendBackend {
+            responses: Arc::new(Mutex::new(vec![(None, proposal.to_string()); 3])),
+            seen_requests: Arc::clone(&seen),
+        };
+        let core = TrustedCore::with_backend(dir.path().join("state"), Box::new(backend)).unwrap();
+        let driver = MockShaDriver { fail_under: Some(work.clone()), fail_with: Some(fail_with) };
+        let mut host = AgentLoopHost::new(
+            core,
+            VerificationGate::from_driver(driver),
+            LoopHostConfig::new(&user, dir.path().join("store"), &work)
+                .with_seed_slots(Some(repo_root().join("slots")))
+                .user_slots_dir(&user),
+        )
+        .expect("init host");
+        let rep = host.handle_line("/extend tty.line_editor --module cursor add Ctrl-K");
+        assert!(!rep.ok);
+        assert_eq!(std::fs::read_dir(&user).unwrap().count(), 0, "nothing committed");
+        let seen = seen.lock().unwrap().clone();
+        (rep.output, seen)
+    };
+    let proposal = r#"KERVEX_EXTEND: {"module":"cursor","module_ensures":[{"id":"op_kill","expr":"true"}],"module_suite_values":{"op":["9"]}}"#;
+
+    let (output, seen) = run(("EMULATOR_UNAVAILABLE", "EMULATOR_UNAVAILABLE: mukoz-emu-icicle not found"), proposal);
+    assert_eq!(seen.len(), 1, "an environment failure is final: {output}");
+    assert!(seen[0].prior_feedback.is_none());
+    assert!(output.contains("EMULATOR_UNAVAILABLE"), "{output}");
+    assert!(output.contains("not caused by the proposal"), "{output}");
+
+    let (output, seen) = run(
+        ("INPUT_ERROR", "monitor `cursor.plan`: CONTRACT_TYPE_ERROR: ensures `op_kill`: expected variable after forall"),
+        proposal,
+    );
+    assert_eq!(seen.len(), 3, "a proposed clause's type error is retried: {output}");
+    let feedback = seen[1].prior_feedback.as_deref().unwrap_or_default();
+    assert!(feedback.contains("CONTRACT_TYPE_ERROR: ensures `op_kill`"), "{feedback}");
+    assert!(output.contains("mukoz rejects the extended contract or suite"), "{output}");
+}
+
 /// A slot change committed to disk keeps the journal record of the accepted run that
 /// admitted it even when live activation fails, and nothing claims it went live.
 #[test]
@@ -1120,7 +1180,7 @@ fn offline_extend_committed_but_not_live_still_journals_the_accepted_run() {
     ]);
     let core = TrustedCore::with_backend(dir.path().join("state"), Box::new(backend)).unwrap();
     // The staged checks pass; promotion of the committed User Layer slot cannot be verified.
-    let driver = MockShaDriver { fail_under: Some(user_slots_dir.clone()) };
+    let driver = MockShaDriver { fail_under: Some(user_slots_dir.clone()), ..Default::default() };
     let mut host = AgentLoopHost::new(
         core,
         VerificationGate::from_driver(driver),
