@@ -168,10 +168,10 @@ impl TwinCoreState {
         self.active_slot.other()
     }
 
-    fn set_slot_record(&mut self, record: CoreSlotRecord) {
+    fn set_slot_record(&mut self, record: CoreSlotRecord) -> Option<CoreSlotRecord> {
         match record.slot {
-            CoreSlot::A => self.slot_a = Some(record),
-            CoreSlot::B => self.slot_b = Some(record),
+            CoreSlot::A => self.slot_a.replace(record),
+            CoreSlot::B => self.slot_b.replace(record),
         }
     }
 
@@ -949,12 +949,11 @@ impl TwinSupervisor {
         };
         let standby = self.state.standby_slot();
         let generation = self.state.next_generation();
-        let dest = slots_dir.join(standby.binary_filename());
 
         let desc = description.into();
         let record = CoreSlotRecord {
             slot: standby,
-            binary_path: dest,
+            binary_path: staged_binary_path(&slots_dir, standby, generation),
             sha256: sha256.clone(),
             generation,
             staged_at_unix_ms: now_unix_ms(),
@@ -962,15 +961,24 @@ impl TwinSupervisor {
             description: desc.clone(),
         };
 
-        // Publish the pending record before replacing the standby bytes. A crash
-        // between the two leaves a pending digest that launch rejects as tampered,
-        // never a record that claims bytes no longer on disk.
-        self.state.set_slot_record(record.clone());
+        // A published record's file is never written. The bytes move to a path no
+        // record names (a generation not yet issued) and become durable before the
+        // record that names them is published; the replaced record's file is removed
+        // only after that. A reader without the lock, a crash or a failure at any step
+        // therefore sees a record whose bytes are on disk, and a failure before the
+        // publish keeps the previous standby record.
+        std::fs::rename(&temp_staged, &record.binary_path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&temp_staged);
+        })?;
+        std::fs::File::open(&slots_dir)?.sync_all()?;
+        let replaced = self.state.set_slot_record(record.clone());
         self.state.pending_slot = Some(standby);
         self.state.last_event = format!("CandidateStaged Slot {standby} (gen-{generation})");
         self.save_state()?;
-        std::fs::rename(&temp_staged, &record.binary_path)?;
-        std::fs::File::open(&slots_dir)?.sync_all()?;
+        if let Some(replaced) = replaced {
+            // Unreferenced now; a file left by a failed removal is never read.
+            let _ = std::fs::remove_file(replaced.binary_path);
+        }
 
         self.append_journal(&TwinJournalEvent::PreflightPassed {
             slot: standby,
@@ -2052,6 +2060,11 @@ fn write_opt_slot_record(rec: Option<&CoreSlotRecord>, out: &mut String) {
     out.push('}');
 }
 
+/// Where `stage` installs generation `generation` of `slot`: a path no earlier record names.
+fn staged_binary_path(slots: &Path, slot: CoreSlot, generation: u64) -> PathBuf {
+    slots.join(format!("{}-{generation}", slot.binary_filename()))
+}
+
 fn slot_directory(state_dir: &Path) -> Result<PathBuf, TwinError> {
     let slots = state_dir.join("slots");
     if !std::fs::symlink_metadata(&slots)?.file_type().is_dir() {
@@ -2085,16 +2098,18 @@ fn load_twin_state(state_dir: &Path) -> Result<TwinCoreState, TwinError> {
     let slots = slot_directory(state_dir)?;
     for slot in [CoreSlot::A, CoreSlot::B] {
         if let Some(mut record) = state.slot_record(slot).cloned() {
-            let expected = slots.join(slot.binary_filename());
-            if record.binary_path != expected
-                || std::fs::symlink_metadata(&expected).is_ok_and(|m| m.file_type().is_symlink())
-            {
+            // `init` installs the fixed slot path; `stage` a path named by its generation.
+            let allowed = [slots.join(slot.binary_filename()), staged_binary_path(&slots, slot, record.generation)];
+            let Some(path) = allowed.iter().find(|path| **path == record.binary_path).filter(|path| {
+                !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+            }) else {
                 return Err(TwinError::StateCorrupt(format!(
-                    "slot {slot} binary_path must be {} without symlink redirection",
-                    expected.display()
+                    "slot {slot} binary_path must be {} or {} without symlink redirection",
+                    allowed[0].display(),
+                    allowed[1].display()
                 )));
-            }
-            record.binary_path = expected;
+            };
+            record.binary_path = path.clone();
             state.set_slot_record(record);
         }
     }
@@ -2529,11 +2544,11 @@ mod tests {
             "#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\necho \"EVOLVED_SLOT=$KERVEX_TWIN_SLOT\"\nexit 0\n",
         );
 
-        // Pre-compute a valid staged `twin_state.json` + `core-b` by staging in a helper copy,
+        // Pre-compute a valid staged `twin_state.json` + `core-b-2` by staging in a helper copy,
         // so Core A's script can simulate `/evolve-core` staging Slot B on disk and exiting 75!
         let core_a_stub = dir.join("core_a.sh");
         let core_a_script = format!(
-            "#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\ncp '{snap}/slots/core-b' \"$KERVEX_TWIN_STATE/slots/core-b\"\nchmod +x \"$KERVEX_TWIN_STATE/slots/core-b\"\ncp '{snap}/twin_state.json' \"$KERVEX_TWIN_STATE/twin_state.json\"\nexit 75\n",
+            "#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\ncp '{snap}/slots/core-b-2' \"$KERVEX_TWIN_STATE/slots/core-b-2\"\nchmod +x \"$KERVEX_TWIN_STATE/slots/core-b-2\"\ncp '{snap}/twin_state.json' \"$KERVEX_TWIN_STATE/twin_state.json\"\nexit 75\n",
             snap = staged_snapshot_dir.display()
         );
         write_exec(&core_a_stub, &core_a_script);

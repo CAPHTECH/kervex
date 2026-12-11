@@ -324,7 +324,8 @@ fn test_5_toctou_tampered_candidate_refused_before_exec() {
     let evil_script = format!("#!/bin/sh\ntouch {}\nexit 0\n", marker_file.display());
     // Slots are read-only; an owner-level attacker can still replace their directory entry.
     std::fs::remove_file(&staged.binary_path).unwrap();
-    write_exec_script(staged.binary_path.parent().unwrap(), "core-b", &evil_script);
+    let name = staged.binary_path.file_name().unwrap().to_str().unwrap();
+    write_exec_script(staged.binary_path.parent().unwrap(), name, &evil_script);
 
     let outcome = sup
         .supervise_launch(&["safe".to_string()], 3_000)
@@ -1224,7 +1225,7 @@ fn manifest_rejects_slot_symlinks_and_relative_cli_state_works() {
         std::fs::remove_file(&record.binary_path).unwrap();
         write_exec_script(
             record.binary_path.parent().unwrap(),
-            slot.binary_filename(),
+            record.binary_path.file_name().unwrap().to_str().unwrap(),
             std::str::from_utf8(&saved).unwrap(),
         );
     }
@@ -1525,11 +1526,11 @@ fn crash_recovery_never_dispatches_an_uncommitted_pending_generation() {
         let pending = write_exec_script(tmp.path(), "pending.sh", &format!("#!/bin/sh\ntouch '{}'\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\nexit 0\n", marker.display()));
         let supervisor = env!("CARGO_BIN_EXE_kervex-supervisor");
         let tamper_command = if tamper {
-            "printf '\\n# changed' >> \"$KERVEX_TWIN_STATE/slots/core-b\""
+            "printf '\\n# changed' >> \"$KERVEX_TWIN_STATE/slots/core-b-2\""
         } else {
             ":"
         };
-        let candidate = write_exec_script(tmp.path(), "candidate.sh", &format!("#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\n[ \"$1\" = boot ] && exit 0\nif [ ! -f '{first}' ]; then\ntouch '{first}'\n'{supervisor}' stage --state-dir \"$KERVEX_TWIN_STATE\" --candidate '{}' --skip-self-test || exit 9\nchmod u+w \"$KERVEX_TWIN_STATE/slots/core-b\"\n{tamper_command}\nkill -SEGV $$\nfi\necho RESTARTED_B\nexit 0\n", pending.display(), first = first_run.display()));
+        let candidate = write_exec_script(tmp.path(), "candidate.sh", &format!("#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\n[ \"$1\" = boot ] && exit 0\nif [ ! -f '{first}' ]; then\ntouch '{first}'\n'{supervisor}' stage --state-dir \"$KERVEX_TWIN_STATE\" --candidate '{}' --skip-self-test || exit 9\nchmod u+w \"$KERVEX_TWIN_STATE/slots/core-b-2\"\n{tamper_command}\nkill -SEGV $$\nfi\necho RESTARTED_B\nexit 0\n", pending.display(), first = first_run.display()));
         let mut sup = TwinSupervisor::init(&state, &good, "initial").unwrap();
         sup.stage_candidate(
             &candidate,
@@ -2819,4 +2820,37 @@ fn commit_lineage_needs_every_event_it_depends_on() {
         expected.insert(rec(6), Some(rec(5)));
         assert_eq!(sup.commit_parents().unwrap(), expected, "after {:?}", String::from_utf8_lossy(&unreadable));
     }
+}
+
+#[test]
+fn a_stage_that_cannot_install_keeps_the_committed_standby() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDirGuard::new("stage-install-fails");
+    let good = make_healthy_core_script(tmp.path(), "good.sh", "good");
+    let state = tmp.path().join("state");
+    let mut sup = TwinSupervisor::init(&state, &good, "initial").unwrap();
+    sup.stage_candidate(&good, "second", &PreflightPolicy::default()).unwrap();
+    sup.supervise_launch(&[], 3000).unwrap();
+    let before = std::fs::read_to_string(state.join("twin_state.json")).unwrap();
+    let standby = sup.status().slot_record(CoreSlot::A).unwrap().clone();
+    assert!(standby.committed_at_unix_ms.is_some() && sup.status().active_slot == CoreSlot::B);
+    // Its self-test makes the slots directory read-only, so the verified bytes cannot be
+    // moved into place after preflight.
+    let sabotage = write_exec_script(
+        tmp.path(),
+        "sabotage.sh",
+        "#!/bin/sh\n[ \"$1\" = self-test ] && chmod a-w \"$(dirname \"$0\")\"\nexit 0\n",
+    );
+    let staged = sup.stage_candidate(&sabotage, "uninstallable", &PreflightPolicy::default());
+    let slots = state.join("slots");
+    std::fs::set_permissions(&slots, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(staged.is_err(), "{staged:?}");
+    assert_eq!(std::fs::read_to_string(state.join("twin_state.json")).unwrap(), before, "the rollback target was overwritten");
+    // A stage that installs replaces the standby record and only then removes its file.
+    let mut sup = TwinSupervisor::open(&state).unwrap();
+    assert_eq!(sup.manual_rollback().unwrap(), standby);
+    let previous = sup.status().slot_record(CoreSlot::B).unwrap().clone();
+    let staged = sup.stage_candidate(&good, "third", &PreflightPolicy::default()).unwrap();
+    assert_eq!(staged.slot, CoreSlot::B);
+    assert!(!previous.binary_path.exists() && staged.binary_path.is_file() && standby.binary_path.is_file());
 }
