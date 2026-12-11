@@ -188,17 +188,7 @@ fn build_synthetic_project(dir: &Path, version: &str, main_rs: &str) -> PathBuf 
     )
     .unwrap();
     std::fs::write(dir.join("src/main.rs"), main_rs).unwrap();
-
-    let mut cmd = Command::new("cargo");
-    cmd.args(["build", "--offline", "--bin", "kervex"])
-        .current_dir(dir);
-    #[cfg(target_os = "macos")]
-    if Path::new("/Library/Developer/CommandLineTools").is_dir() {
-        cmd.env("DEVELOPER_DIR", "/Library/Developer/CommandLineTools");
-    }
-    let st = cmd.status_guarded().expect("cargo build synthetic");
-    assert!(st.success(), "cargo build failed for {}", dir.display());
-    dir.join("target/debug/kervex")
+    common::build_synthetic_kervex(dir)
 }
 
 fn write_synthetic_v1(dir: &Path, version: &str) -> PathBuf {
