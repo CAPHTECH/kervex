@@ -129,7 +129,7 @@ impl Repl {
         }
         let owner = cmd.spawn_guarded().unwrap();
         let mut repl = Self { owner, pids, master: Some(master), original, output: String::new() };
-        repl.wait_output("kervex> ");
+        repl.wait_output("kervex(claude)> ");
         wait_for(|| {
             stty(repl.master.as_ref().unwrap(), &["-a"]).split(|c: char| c.is_whitespace() || c == ';')
                 .any(|flag| flag == "-isig").then_some(())
@@ -191,6 +191,22 @@ fn pty_session_owner() {
         .status_guarded().unwrap();
     std::fs::write(dir.join("exit"), format!("{}\n", status.into_raw())).unwrap();
     wait_for(|| dir.join("release").exists().then_some(()), "test to release PTY");
+}
+
+#[test]
+fn real_pty_prompt_switches_backend_at_terminal_margin() {
+    let dir = TempDirGuard::new("pty-prompt");
+    let mut repl = Repl::start(dir.path());
+    let cols = "kervex(codex)> ".len().to_string();
+    stty(repl.master.as_ref().unwrap(), &["cols", &cols]);
+
+    let master = repl.master.as_mut().unwrap();
+    master.write_all(b"/use codex\n").unwrap();
+    repl.wait_output("kervex(codex)> \r");
+
+    repl.master.as_mut().unwrap().write_all(b"/quit\n").unwrap();
+    repl.wait_output("Goodbye.");
+    assert!(repl.wait_exit().success());
 }
 
 #[test]

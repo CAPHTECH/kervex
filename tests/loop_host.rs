@@ -4,7 +4,7 @@
 //! Covers:
 //! 1. Offline deterministic tests (strict sandbox safe):
 //!    - `SlotCatalog::discover` against `slots/` (`slot.copy_bounded`, `slot.xor_transform`).
-//!    - Piped REPL slash commands (`/help`, `/slots`, `/use claude`, `/use codex`, `/journal`, `/quit`).
+//!    - Piped REPL slash commands and active-backend prompts after successful and failed `/use`.
 //!    - Natural-language auto-heal E2E: user asks to transform `"kervex"` while `slot.xor_transform`
 //!      is at unpromoted `gen-0` -> planner routes `Dispatch { auto_heal: true }` -> host
 //!      automatically invokes `SelfRewritingLoop` (turn 1 buggy -> `REJECT` -> turn 2 repaired)
@@ -359,12 +359,17 @@ fn offline_catalog_discovers_reference_slots() {
 fn offline_repl_slash_commands_work_over_piped_stdio() {
     let dir = TempDirGuard::new("repl-slash");
     let slots_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");
-    let core = TrustedCore::new(dir.path().join("state")).expect("init core");
+    let mut core = TrustedCore::new(dir.path().join("state")).expect("init core");
+    core.backend_registry_mut()
+        .register_custom("loop-mock", || Box::new(ScriptedAgent::new(vec![])));
     let gate = VerificationGate::from_driver(MockShaDriver::accepting(vec![]));
     let cfg = LoopHostConfig::new(&slots_dir, dir.path().join("store"), dir.path().join("work"));
     let mut host = AgentLoopHost::new(core, gate, cfg).expect("init loop host");
 
-    let script = "/help\n/slots\n/use claude\n/use codex\n/journal\n/quit\n";
+    let script = concat!(
+        "/help\n/slots\n/use claude\n/use antigravity\n",
+        "/use missing-backend\n/use loop-mock\n/use codex\n/journal\n/quit\n",
+    );
     let mut out = Vec::new();
     host.run_repl(Cursor::new(script.as_bytes()), &mut out)
         .expect("run_repl");
@@ -376,7 +381,20 @@ fn offline_repl_slash_commands_work_over_piped_stdio() {
     assert!(text.contains("slot.xor_transform"));
     assert!(text.contains("claude-code"));
     assert!(text.contains("codex-app-server"));
+    assert!(text.contains("Failed to switch backend"));
     assert!(text.contains("Goodbye."));
+
+    let backends: Vec<_> = text
+        .lines()
+        .filter_map(|line| {
+            let (name, _) = line.strip_prefix("kervex(")?.split_once(")> ")?;
+            Some(name)
+        })
+        .collect();
+    assert_eq!(
+        backends,
+        ["codex", "codex", "codex", "claude", "agy", "agy", "loop-mock", "codex", "codex"]
+    );
 }
 
 #[test]

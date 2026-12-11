@@ -16,9 +16,9 @@ use kervex::linked::parse_link_manifest;
 use kervex::loop_host::{
     decode_line_editor_output, encode_line_editor_input, parse_loop_action,
     read_tty_line_with_editor, rust_line_editor_step, AgentLoopHost, LoopAction, LoopHostConfig, TtyLayout,
-    EDITOR_OP_BACKSPACE, EDITOR_OP_CLEAR_LINE, EDITOR_OP_DELETE_FORWARD, EDITOR_OP_END,
-    EDITOR_OP_HOME, EDITOR_OP_INSERT, EDITOR_OP_KILL_TO_END, EDITOR_OP_MOVE_LEFT,
-    EDITOR_OP_MOVE_RIGHT,
+    EDITOR_OP_BACKSPACE, EDITOR_OP_CLEAR_LINE, EDITOR_OP_DELETE_FORWARD,
+    EDITOR_OP_DELETE_WORD_BACKWARD, EDITOR_OP_END, EDITOR_OP_HOME, EDITOR_OP_INSERT,
+    EDITOR_OP_KILL_TO_END, EDITOR_OP_MOVE_LEFT, EDITOR_OP_MOVE_RIGHT,
 };
 use kervex::overlay::SlotOrigin;
 use kervex::pal;
@@ -349,6 +349,24 @@ fn offline_tty_line_editor_native_step_matches_rust_across_all_ops() {
 }
 
 #[test]
+fn offline_rust_line_editor_deletes_word_backward() {
+    for (input, cursor, expected, expected_cursor) in [
+        ("", 0, "", 0),
+        ("words", 0, "words", 0),
+        ("   ", 3, "", 0),
+        ("alpha beta", 8, "alpha ta", 6),
+        ("one 箱\u{3000}字  rest", 9, "one rest", 4),
+        ("one two", usize::MAX, "one ", 4),
+    ] {
+        let chars: Vec<char> = input.chars().collect();
+        let (line, next_cursor) =
+            rust_line_editor_step(&chars, cursor, EDITOR_OP_DELETE_WORD_BACKWARD, 0);
+        assert_eq!(line.into_iter().collect::<String>(), expected, "{input:?}");
+        assert_eq!(next_cursor, expected_cursor, "{input:?}");
+    }
+}
+
+#[test]
 fn offline_thin_io_shell_supports_arrows_midline_cjk_home_end_delete_and_fallback() {
     let dir = TempDirGuard::new("thin-shell-arrows");
     let slots_dir = repo_root().join("slots");
@@ -419,6 +437,34 @@ fn offline_thin_io_shell_supports_arrows_midline_cjk_home_end_delete_and_fallbac
             .dispatches,
         0
     );
+
+    // The seed slot successfully returns the input line and cursor for Ctrl-W.
+    let chars: Vec<char> = "one two  rest".chars().collect();
+    let cursor = 9;
+    let slot_id = "tty.line_editor";
+    let dispatches = host.catalog().get(slot_id).unwrap().stats.dispatches;
+    assert_eq!(
+        host.resolve_line_editor_step(&chars, cursor, EDITOR_OP_DELETE_WORD_BACKWARD, 0),
+        (chars, cursor)
+    );
+    assert_eq!(
+        host.catalog().get(slot_id).unwrap().stats.dispatches,
+        dispatches + 1
+    );
+
+    // With no loaded slot, Ctrl-W deletes the word and spaces before the cursor.
+    let input = b"one two  rest\x1b[D\x1b[D\x1b[D\x1b[D\x17!\r";
+    let mut out = Vec::new();
+    let line = read_tty_line_with_editor(
+        &mut Cursor::new(input),
+        &mut out,
+        &mut fallback_host,
+        TtyLayout::UNWRAPPED,
+    )
+    .expect("ctrl-w");
+    assert_eq!(line.as_deref(), Some("one !rest"));
+    let redraw = b"one rest\x1b[J";
+    assert!(out.windows(redraw.len()).any(|bytes| bytes == redraw));
 }
 
 #[test]
