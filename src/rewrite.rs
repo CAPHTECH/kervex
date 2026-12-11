@@ -1762,7 +1762,11 @@ fn handle_full_denial(
 ) -> Result<bool, RewriteError> {
     match res {
         Ok(_) => Ok(true),
-        Err(GateError::AdmissionDenied { report, .. }) => handle_gate_verdict(
+        // Only a REJECT/HOLD verdict whose report agrees is retried; anything else fails closed.
+        Err(GateError::AdmissionDenied {
+            admission: admission @ (Admission::Reject | Admission::Hold),
+            report,
+        }) if report.admission == admission => handle_gate_verdict(
             Ok(*report),
             gate,
             cfg,
@@ -2661,6 +2665,26 @@ mod tests {
         let caller_fb = format_report_feedback(&caller_report, None);
         assert!(caller_fb.contains("blame=caller"));
         assert!(caller_fb.contains("Boundary Blame Hint (caller)"));
+
+        // A denial whose report disagrees with its admission is not retried as a verdict.
+        let mut accept_report = report.clone();
+        accept_report.admission = Admission::AcceptWithinScope;
+        let gate = VerificationGate::from_driver(crate::gate::cli::CliMukozDriver::with_binary("/nonexistent"));
+        let (mut history, mut prior) = (Vec::new(), None);
+        let denied = handle_full_denial(
+            Err(GateError::AdmissionDenied { admission: Admission::Reject, report: Box::new(accept_report) }),
+            &gate,
+            &RewriteConfig::new("slot.copy_bounded", "suite.toml", "store", "work", "fix"),
+            1,
+            &None,
+            Path::new("iter_1.bin"),
+            4,
+            "ee",
+            &mut history,
+            &mut prior,
+        );
+        assert!(matches!(denied, Err(RewriteError::Gate(GateError::AdmissionDenied { .. }))), "{denied:?}");
+        assert!(history.is_empty() && prior.is_none());
 
         let mod_cfg =
             RewriteConfig::new("pipeline.double_inc", "suite.toml", "store", "work", "fix")
