@@ -2579,7 +2579,7 @@ if [ "$cmd" = "check" ]; then
   exit 0
 fi
 if [ "$cmd" = "consistency" ]; then
-  printf '{"api_version":"mukoz/1","ok":true,"data":{"verdict":"NO_CONTRADICTION_FOUND"}}\n'
+  printf '{"api_version":"mukoz/1","ok":true,"data":{"schema":"mukoz.consistency/1","verdict":"NO_CONTRADICTION_FOUND"}}\n'
   exit 0
 fi
 exit 2

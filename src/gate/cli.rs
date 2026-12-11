@@ -622,15 +622,18 @@ printf '%s\n' '{"api_version":"mukoz/1","ok":true,"data":{}}'
     #[test]
     fn consistency_parses_verdicts_and_refuses_a_disagreeing_exit_code() {
         let dir = super::super::tests::temp_dir("consistency");
-        let verifier = dir.join("mock-verifier");
+        let calls = std::cell::Cell::new(0);
+        // A new file per call: rewriting an executable that just ran can fail with ETXTBSY.
         let run = |exit: i32, data: &str| {
+            calls.set(calls.get() + 1);
+            let verifier = dir.join(format!("mock-verifier-{}", calls.get()));
             std::fs::write(&verifier, format!(
                 "#!/bin/sh\n[ \"$1 $3 $5\" = \"consistency --store --gate\" ] || exit 2\nprintf '%s\\n' '{{\"api_version\":\"mukoz/1\",\"ok\":true,\"data\":{data}}}'\nexit {exit}\n"
             )).unwrap();
             std::fs::set_permissions(&verifier, std::fs::Permissions::from_mode(0o700)).unwrap();
             CliMukozDriver::with_binary(&verifier).consistency(Path::new("suite.toml"), &dir)
         };
-        let contradiction = r#"{"verdict":"CONTRADICTION","conflict":{"case_id":"bnd-1","values":{"input.cp":"0x1f1e6"},"core":[{"property":"c/a","residual":"(result.w == bv64(0x1))","abstracted":false},{"property":"c/b","residual":"(result.w == bv64(0x2))","abstracted":false}],"certificate":{"checker":{"program":"/bin/xiryu-kernel","result":"VERIFIED (UNSAT)"}}}}"#;
+        let contradiction = r#"{"schema":"mukoz.consistency/1","verdict":"CONTRADICTION","conflict":{"case_id":"bnd-1","values":{"input.cp":"0x1f1e6"},"core":[{"property":"c/a","residual":"(result.w == bv64(0x1))","abstracted":false},{"property":"c/b","residual":"(result.w == bv64(0x2))","abstracted":false}],"certificate":{"checker":{"program":"/bin/xiryu-kernel","result":"VERIFIED (UNSAT)"}}}}"#;
         assert_eq!(
             run(11, contradiction),
             Ok(Consistency::Contradiction(super::super::Contradiction {
@@ -639,17 +642,22 @@ printf '%s\n' '{"api_version":"mukoz/1","ok":true,"data":{}}'
                 core: [("c/a", "(result.w == bv64(0x1))"), ("c/b", "(result.w == bv64(0x2))")]
                     .map(|(p, r)| super::super::CoreClaim { property: p.into(), residual: r.into() })
                     .into(),
-                checker: "/bin/xiryu-kernel: VERIFIED (UNSAT)".into(),
+                checker: "xiryu-kernel: VERIFIED (UNSAT)".into(),
             }))
         );
         assert!(matches!(run(0, contradiction), Err(GateError::Protocol(_))));
-        let undecided = r#"{"verdict":"UNDECIDED","conflict":null,"undecided":[{"reason":"CHECKER_UNAVAILABLE","message":"m1"},{"case_id":"c2","reason":"TIME_LIMIT","message":"m2"}]}"#;
+        let rejected = contradiction.replace("VERIFIED (UNSAT)", "REJECTED");
+        assert!(matches!(run(11, &rejected), Err(GateError::Protocol(_))), "an unaccepted proof is no contradiction");
+        let other_schema = contradiction.replace("mukoz.consistency/1", "mukoz.consistency/2");
+        assert!(matches!(run(11, &other_schema), Err(GateError::Protocol(_))));
+        let undecided = r#"{"schema":"mukoz.consistency/1","verdict":"UNDECIDED","conflict":null,"undecided":[{"reason":"CHECKER_UNAVAILABLE","message":"m1"},{"case_id":"c2","reason":"TIME_LIMIT","message":"m2"}]}"#;
         assert_eq!(
             run(10, undecided),
             Ok(Consistency::Undecided("CHECKER_UNAVAILABLE: m1; TIME_LIMIT: m2".into()))
         );
-        assert_eq!(run(0, r#"{"verdict":"NO_CONTRADICTION_FOUND"}"#), Ok(Consistency::NoContradictionFound));
-        assert!(matches!(run(10, r#"{"verdict":"NO_CONTRADICTION_FOUND"}"#), Err(GateError::Protocol(_))));
+        let none = r#"{"schema":"mukoz.consistency/1","verdict":"NO_CONTRADICTION_FOUND"}"#;
+        assert_eq!(run(0, none), Ok(Consistency::NoContradictionFound));
+        assert!(matches!(run(10, none), Err(GateError::Protocol(_))));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

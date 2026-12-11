@@ -879,7 +879,7 @@ pub struct Contradiction {
     /// `(input, value)` pairs; a value is mukoz's JSON for it, a string without quotes.
     pub values: Vec<(String, String)>,
     pub core: Vec<CoreClaim>,
-    /// The proof checker's program and result, e.g. `…/xiryu-kernel: VERIFIED (UNSAT)`.
+    /// The proof checker's file name and result: `xiryu-kernel: VERIFIED (UNSAT)`.
     pub checker: String,
 }
 
@@ -892,8 +892,15 @@ pub struct CoreClaim {
     pub residual: String,
 }
 
-/// Parse a `mukoz consistency` `data` object (schema `mukoz.consistency/1`).
+/// Parse a `mukoz consistency` `data` object of schema `mukoz.consistency/1`. A
+/// `CONTRADICTION` is refused unless its proof checker's result is `VERIFIED (UNSAT)`.
 fn parse_consistency(data: &json::JsonValue) -> Result<Consistency, GateError> {
+    let schema = str_field(data, "schema")?;
+    if schema != "mukoz.consistency/1" {
+        return Err(GateError::Protocol(format!(
+            "unsupported consistency schema `{schema}` (expected `mukoz.consistency/1`)"
+        )));
+    }
     match str_field(data, "verdict")?.as_str() {
         "NO_CONTRADICTION_FOUND" => Ok(Consistency::NoContradictionFound),
         "UNDECIDED" => {
@@ -914,11 +921,19 @@ fn parse_consistency(data: &json::JsonValue) -> Result<Consistency, GateError> {
                 .iter()
                 .map(|c| Ok(CoreClaim { property: str_field(c, "property")?, residual: str_field(c, "residual")? }))
                 .collect::<Result<Vec<_>, GateError>>()?;
+            let result = str_field(checker, "result")?;
+            if result != "VERIFIED (UNSAT)" {
+                return Err(GateError::Protocol(format!(
+                    "consistency CONTRADICTION whose proof checker result is `{result}`, not `VERIFIED (UNSAT)`"
+                )));
+            }
+            let program = str_field(checker, "program")?;
+            let name = Path::new(&program).file_name().map_or(program.clone(), |n| n.to_string_lossy().into_owned());
             Ok(Consistency::Contradiction(Contradiction {
                 case_id: str_field(conflict, "case_id")?,
                 values,
                 core,
-                checker: format!("{}: {}", str_field(checker, "program")?, str_field(checker, "result")?),
+                checker: format!("{name}: {result}"),
             }))
         }
         other => Err(GateError::Protocol(format!("unrecognized consistency verdict `{other}`"))),

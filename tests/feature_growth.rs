@@ -1204,6 +1204,8 @@ fn live_mukoz_extend_stops_certified_contradiction_before_synthesis() {
             "(result.width == bv64(0x0000000000000001))",
             "(result.width == bv64(0x0000000000000002))",
             "KERVEX_EXTEND_CONFLICT:",
+            // The checker's file name only: no host path goes to the agent.
+            "proof checked by xiryu-kernel: VERIFIED (UNSAT)",
         ] {
             assert!(feedback.contains(want), "missing {want:?} in feedback {feedback:?}");
         }
@@ -1294,7 +1296,7 @@ fn copy_bounded_contradiction(core: &[(&str, &str)]) -> Consistency {
             .iter()
             .map(|(property, residual)| CoreClaim { property: property.to_string(), residual: residual.to_string() })
             .collect(),
-        checker: "/opt/xiryu-kernel: VERIFIED (UNSAT)".into(),
+        checker: "xiryu-kernel: VERIFIED (UNSAT)".into(),
     })
 }
 
@@ -1313,7 +1315,7 @@ fn offline_extend_retries_contradiction_with_a_proposed_clause() {
     assert_eq!(seen.len(), 3, "three proposal turns and no synthesis turn: {}", rep.output);
     let feedback = seen[1].prior_feedback.as_deref().unwrap_or_default();
     for want in [
-        "contradiction certified by mukoz consistency, proof checked by /opt/xiryu-kernel: VERIFIED (UNSAT)",
+        "contradiction certified by mukoz consistency, proof checked by xiryu-kernel: VERIFIED (UNSAT)",
         "at case bnd-00003 (input.src=0x4142)",
         "existing slot.copy_bounded/written_or_error reduces to (result.written == bv64(0x2))",
         "proposed slot.copy_bounded/cons_prop reduces to (result.written == bv64(0x7))",
