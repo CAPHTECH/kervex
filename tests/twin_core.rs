@@ -2809,11 +2809,14 @@ fn commit_lineage_needs_every_event_it_depends_on() {
 
     // A line that is not a readable event (a torn line left mid-file, an unknown kind)
     // drops what was replayed before it, and the replay goes on after it.
-    for unreadable in ["{\"timestamp_ms\":1,\"kind\":\"BootComm\n", "{\"kind\":\"Unknown\"}\n"] {
-        let after = [unreadable.to_string(), staged("A", 5), committed("A", 5, "B"), staged("B", 6), committed("B", 6, "A")].concat();
-        std::fs::write(&journal, format!("{history}{after}")).unwrap();
+    // An older append that tore inside a multibyte character leaves invalid UTF-8 mid-file.
+    let split = "{\"timestamp_ms\":1,\"kind\":\"CandidateStaged\",\"description\":\"日".as_bytes();
+    let unreadables = [b"{\"timestamp_ms\":1,\"kind\":\"BootComm\n".to_vec(), b"{\"kind\":\"Unknown\"}\n".to_vec(), [&split[..split.len() - 1], b"\n"].concat()];
+    for unreadable in unreadables {
+        let after = [staged("A", 5), committed("A", 5, "B"), staged("B", 6), committed("B", 6, "A")].concat();
+        std::fs::write(&journal, [history.as_bytes(), &unreadable, after.as_bytes()].concat()).unwrap();
         let mut expected = proven.clone();
         expected.insert(rec(6), Some(rec(5)));
-        assert_eq!(sup.commit_parents().unwrap(), expected, "after {unreadable:?}");
+        assert_eq!(sup.commit_parents().unwrap(), expected, "after {:?}", String::from_utf8_lossy(&unreadable));
     }
 }

@@ -761,22 +761,20 @@ impl TwinSupervisor {
         Ok(&self.state)
     }
 
-    /// Return all persisted JSONL event lines from `twin_journal.jsonl`.
+    /// Return all persisted JSONL event lines from `twin_journal.jsonl`. A torn final
+    /// append is cut on bytes (it may end inside a multibyte character), and each line
+    /// is decoded on its own, so one undecodable line, which an older append could leave
+    /// mid-file, does not hide the others.
     pub fn journal_events(&self) -> Result<Vec<String>, TwinError> {
         let path = self.state_dir.join(JOURNAL_FILENAME);
         if !path.exists() {
             return Ok(Vec::new());
         }
-        // Cut a torn final append on bytes: it may end inside a multibyte character.
-        let mut bytes = crate::gate::read_regular_file(&path)?;
-        bytes.truncate(crate::journal::complete_lines_end(&bytes));
-        let content = String::from_utf8(bytes)
-            .map_err(|e| TwinError::Io(format!("{}: {e}", path.display())))?;
-        Ok(content
-            .lines()
-            .map(str::trim)
+        let bytes = crate::gate::read_regular_file(&path)?;
+        Ok(bytes[..crate::journal::complete_lines_end(&bytes)]
+            .split(|&b| b == b'\n')
+            .map(|line| String::from_utf8_lossy(line).trim().to_string())
             .filter(|l| !l.is_empty())
-            .map(str::to_string)
             .collect())
     }
 

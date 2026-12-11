@@ -1519,15 +1519,18 @@ mod review_tests {
         assert_eq!(adopted_view(&f), vec![(entry.id.clone(), EvolutionStatus::Active)]);
         assert_eq!(f.store.load_ledger().unwrap().base_kervex_version, "0.1.0");
         // Nor does a journal that cannot be read at all block it.
-        use std::io::Write;
-        std::fs::OpenOptions::new().append(true).open(&journal).unwrap().write_all(b"\xff\n").unwrap();
+        let saved = f.root.join("journal.saved");
+        std::fs::rename(&journal, &saved).unwrap();
+        std::fs::create_dir(&journal).unwrap();
         assert!(TwinSupervisor::open(&f.twin).unwrap().commit_parents().is_err());
         f.store.set_status(&entry.id, EvolutionStatus::Disabled).unwrap();
         assert_eq!(f.store.list_entries().unwrap()[0].status, EvolutionStatus::Disabled);
+        std::fs::remove_dir(&journal).unwrap();
+        std::fs::rename(&saved, &journal).unwrap();
         // Rolled forward again, the unproven generation is active: admission fails closed.
         TwinSupervisor::open(&f.twin).unwrap().manual_rollback().unwrap();
         let refused = f.store.list_entries().err().expect("an unproven active generation is never adopted");
-        assert!(refused.to_string().contains("journal"), "{refused}");
+        assert!(refused.to_string().contains("Twin journal"), "{refused}");
     }
 
     #[test]
