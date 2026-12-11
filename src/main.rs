@@ -1215,16 +1215,7 @@ fn doctor_with_hooks(args: &[String], ready: impl FnOnce(), start_report: impl F
     }
     start_report();
     let source_dir = detect_source_dir(source_opt.as_deref());
-    let user_slot_count = SlotCatalog::discover(&paths.user_slots_dir, target.pal_id)
-        .map(|c| c.len())
-        .unwrap_or(0);
-    let slot_count = SlotCatalog::discover_layered(
-        slots_dir.as_deref(),
-        Some(&paths.user_slots_dir),
-        target.pal_id,
-    )
-    .map(|c| c.len())
-    .unwrap_or(0);
+    let slot_count = |dir: &Path| SlotCatalog::discover(dir, target.pal_id).map(|c| c.len()).unwrap_or(0);
     let evo_counts = LedgerStore::open_or_create(&paths.evolutions_dir)
         .and_then(|s| s.list_entries())
         .map(|entries| {
@@ -1237,7 +1228,8 @@ fn doctor_with_hooks(args: &[String], ready: impl FnOnce(), start_report: impl F
         .unwrap_or((0, 0));
 
     let sup_bin = find_sibling_or_path_binary("kervex-supervisor");
-    let mukoz_ok = mukoz_res.is_ok();
+    let emulator = mukoz_res.as_ref().ok().map(|mukoz| mukoz_emulator(mukoz));
+    let mukoz_ok = matches!(emulator, Some(Some(_)));
 
     let registry = BackendRegistry::new();
     let selected_backend = auto_detect_backend(None);
@@ -1255,9 +1247,9 @@ fn doctor_with_hooks(args: &[String], ready: impl FnOnce(), start_report: impl F
     println!("  [OK] Home:       {}", paths.home.display());
     if let Some(ref slots_dir) = slots_dir {
         println!(
-            "  [OK] Slots:      {} ({} compatible slot(s))",
+            "  [OK] Seed Slots: {} ({} compatible seed slot(s))",
             slots_dir.display(),
-            slot_count
+            slot_count(slots_dir)
         );
     } else {
         println!(
@@ -1267,7 +1259,7 @@ fn doctor_with_hooks(args: &[String], ready: impl FnOnce(), start_report: impl F
     println!(
         "  [OK] User Slots: {} ({} user/CoW slot(s))",
         paths.user_slots_dir.display(),
-        user_slot_count
+        slot_count(&paths.user_slots_dir)
     );
     println!(
         "  [OK] Evolutions: {} ({} active / {} total)",
@@ -1305,10 +1297,17 @@ fn doctor_with_hooks(args: &[String], ready: impl FnOnce(), start_report: impl F
     println!("Verification Gate (mukoz):");
     match mukoz_res {
         Ok(ref path) => println!("  [OK] mukoz: {}", path.display()),
-        Err(ref err) => {
-            println!("  [FAIL] mukoz not found: {err}");
-            println!("         Install CAPHTECH/mukoz (`cargo install --git https://github.com/CAPHTECH/mukoz`) or set `MUKOZ_BIN=/path/to/mukoz`.");
-        }
+        Err(ref err) => println!("  [FAIL] mukoz not found: {err}"),
+    }
+    match emulator {
+        Some(Some(ref path)) => println!("  [OK] {MUKOZ_EMULATOR}: {}", path.display()),
+        Some(None) => println!(
+            "  [FAIL] {MUKOZ_EMULATOR} not found ($MUKOZ_EMU, beside mukoz, or on PATH); every check fails with EMULATOR_UNAVAILABLE"
+        ),
+        None => {}
+    }
+    if !mukoz_ok {
+        println!("         Build CAPHTECH/mukoz as in the Kervex README (Prerequisites): `cargo build --release` in a mukoz checkout builds `mukoz` and `{MUKOZ_EMULATOR}` side by side; then set `MUKOZ_BIN=/path/to/mukoz` or put it on PATH.");
     }
 
     println!("AI Growth Drivers:");
@@ -1357,12 +1356,32 @@ fn doctor_with_hooks(args: &[String], ready: impl FnOnce(), start_report: impl F
     }
 }
 
+const MUKOZ_EMULATOR: &str = "mukoz-emu-icicle";
+
+/// The emulator `mukoz` would start: `$MUKOZ_EMU`, else `mukoz-emu-icicle` beside the
+/// (symlink-resolved) `mukoz`, else on PATH.
+fn mukoz_emulator(mukoz: &Path) -> Option<PathBuf> {
+    if let Some(emu) = env::var_os("MUKOZ_EMU") {
+        return kervex::paths::resolve_executable(Path::new(&emu));
+    }
+    std::fs::canonicalize(mukoz).ok()
+        .and_then(|mukoz| kervex::paths::resolve_executable(&mukoz.with_file_name(MUKOZ_EMULATOR)))
+        .or_else(|| kervex::paths::resolve_executable(Path::new(MUKOZ_EMULATOR)))
+}
+
 #[cfg(test)]
 #[test]
 fn doctor_emits_readiness_before_report_scans() {
+    let install = env::temp_dir().join(format!("kervex-doctor-ready-{}", std::process::id()));
+    std::fs::create_dir_all(&install).unwrap();
+    for name in ["mukoz", MUKOZ_EMULATOR] {
+        std::fs::copy("/usr/bin/false", install.join(name)).unwrap();
+    }
+    let mukoz = install.join("mukoz").display().to_string();
     let ready = std::cell::Cell::new(false);
-    let code = doctor_with_hooks(&["--mukoz".into(), "/usr/bin/false".into()],
+    let code = doctor_with_hooks(&["--mukoz".into(), mukoz],
         || ready.set(true), || assert!(ready.get(), "doctor scans began before readiness"));
+    std::fs::remove_dir_all(&install).unwrap();
     assert_eq!(code, ExitCode::SUCCESS);
 }
 

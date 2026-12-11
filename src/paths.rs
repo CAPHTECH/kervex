@@ -270,7 +270,7 @@ fn lookup_on_path(name: &std::ffi::OsStr, path: Option<&std::ffi::OsStr>, child_
 
 /// Resolve a bare name on PATH, or a slash-bearing selection in the caller's
 /// directory. Return the accepted absolute spelling, not the symlink referent.
-pub(crate) fn resolve_executable(binary: &Path) -> Option<PathBuf> {
+pub fn resolve_executable(binary: &Path) -> Option<PathBuf> {
     resolve_executable_with_path(binary, env::var_os("PATH").as_deref(), None)
 }
 

@@ -237,6 +237,9 @@ fn assert_mukoz_selection(selection: &str, directory: &str, marker: &str) {
     let cwd = tmp.path().canonicalize().unwrap();
     fs::create_dir(cwd.join("path-bin")).unwrap();
     for (directory, marker) in [(".", "local"), ("path-bin", "path")] {
+        let emulator = cwd.join(directory).join("mukoz-emu-icicle");
+        fs::write(&emulator, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(emulator, fs::Permissions::from_mode(0o700)).unwrap();
         let script = cwd.join(directory).join("fixture-mukoz");
         fs::write(
             &script,
@@ -260,7 +263,8 @@ printf '%s\n' '{{"api_version":"mukoz/1","ok":true,"data":{{"passed":true}}}}'
                 .current_dir(&cwd)
                 .env("HOME", &cwd)
                 .env("PATH", "path-bin")
-                .env_remove("MUKOZ_BIN");
+                .env_remove("MUKOZ_BIN")
+                .env_remove("MUKOZ_EMU");
             if from_env {
                 cmd.env("MUKOZ_BIN", selection);
             } else {
@@ -386,4 +390,43 @@ fn start_forwards_option_values_without_interpreting_them() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(!stderr.contains("--sync-core requires") && !stderr.contains("missing value"), "{stderr}");
+}
+
+#[test]
+fn doctor_fails_without_the_emulator_mukoz_would_start() {
+    let tmp = TempDir::new("kervex-ux-emulator");
+    let root = tmp.path().canonicalize().unwrap();
+    let install = root.join("install");
+    fs::create_dir(&install).unwrap();
+    for name in ["mukoz", "mukoz-emu-icicle"] {
+        fs::write(install.join(name), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(install.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let doctor = |mukoz_emu: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kervex"));
+        cmd.args(["doctor", "--home", root.join("home").to_str().unwrap(), "--mukoz"])
+            .arg(install.join("mukoz"))
+            .current_dir(&root)
+            .env("PATH", "/usr/bin:/bin")
+            .env_remove("MUKOZ_EMU");
+        if let Some(emu) = mukoz_emu {
+            cmd.env("MUKOZ_EMU", emu);
+        }
+        let out = cmd.output_guarded().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let (code, stdout) = doctor(None);
+    let found = format!("[OK] mukoz-emu-icicle: {}", install.join("mukoz-emu-icicle").display());
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(stdout.contains(&found), "{stdout}");
+
+    // `$MUKOZ_EMU` takes precedence, as in mukoz.
+    let (code, stdout) = doctor(Some("missing-emulator"));
+    assert_eq!(code, Some(1), "{stdout}");
+    assert!(stdout.contains("[FAIL] mukoz-emu-icicle not found") && stdout.contains("README"), "{stdout}");
+
+    fs::remove_file(install.join("mukoz-emu-icicle")).unwrap();
+    let (code, stdout) = doctor(None);
+    assert_eq!(code, Some(1), "{stdout}");
+    assert!(stdout.contains("[FAIL] mukoz-emu-icicle not found"), "{stdout}");
 }
