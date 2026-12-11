@@ -604,6 +604,8 @@ fn test_9_interactive_mode_promotes_and_forwards_stdin() {
             "--follow-handoff",
             "--",
             "run",
+            "--home",
+            tmp.path().join("home").to_str().unwrap(),
             "--slots-dir",
             "slots",
         ])
