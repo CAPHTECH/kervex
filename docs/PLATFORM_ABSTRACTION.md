@@ -207,9 +207,9 @@ int pal_proc_run(const pal_proc_spec_t* spec, pal_proc_result_t* out_result);
 
 #### Target Implementation Notes
 
-- Clears inherited environment variables except an explicit allowlist (`PATH`, `MUKOZ_EMU` if configured by the Core). Never leak host credentials, SSH agent sockets, or `HOME` secrets.
+- Clears inherited environment variables except an explicit allowlist (`PATH`, and `MUKOZ_EMU` when the Core process inherited it). Never leak host credentials, SSH agent sockets, or `HOME` secrets.
 - **Both targets:** The Rust implementation uses `std::process::Command` with explicit stdio, an allowlisted environment, bounded capture, and parent `poll` deadline enforcement. At the deadline only the direct child is killed, not its process group: descendants it spawned can keep running. The standard library selects its spawning mechanism; this runner does not explicitly set `POSIX_SPAWN_CLOEXEC_DEFAULT` or child rlimits. Do not confuse these verifier subprocesses with the separately hardened fork-worker path.
-- **Rust Library Fast Path (`mukoz::api::check`):** When the Core is built in Rust and links `mukoz`, `mukoz::api::check(suite, artifact, store)` reuses a persistent `mukoz-emu-icicle` child process (~0.34–0.55 ms p50 warm vs ~100 ms cold SLEIGH compile), while still keeping the emulator isolated in its own OS process.
+- **Rust Library Fast Path (`mukoz::api`):** The excluded companion crate `crates/kervex-mukoz-api` calls `mukoz::api::check_with_options(suite, artifact, store, options)`, which reuses a persistent `mukoz-emu-icicle` child process (~0.34–0.55 ms p50 warm vs ~100 ms cold SLEIGH compile), while still keeping the emulator isolated in its own OS process.
 
 ---
 
