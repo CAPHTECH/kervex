@@ -1031,6 +1031,79 @@ fn offline_extend_denies_declined_proposal_without_retry_or_synthesis() {
     assert!(trace.contains(claim), "{trace}");
 }
 
+/// A proposal whose clause real `mukoz` cannot type-check goes back to the proposer with
+/// mukoz's diagnostic before any synthesis turn, instead of aborting the rewrite loop at
+/// its first gate run; the corrected proposal then extends the entry module `main`.
+#[test]
+fn live_mukoz_extend_retries_ill_typed_proposal_before_synthesis() {
+    let _guard = LIVE_LOCK.lock().unwrap();
+    let mukoz = find_live_mukoz_bin().expect("configured MUKOZ_BIN must resolve");
+    let dir = TempDirGuard::new("live-extend-ill-typed");
+    let store = dir.path().join("store");
+    let work = dir.path().join("work");
+    let user = dir.path().join("user");
+    std::fs::create_dir_all(&user).unwrap();
+    let gate = VerificationGate::with_cli(CliMukozDriver::with_binary(&mukoz));
+    gate.ensure_qualified("aarch64", &store).expect("qualify aarch64");
+    gate.ensure_qualified("x86_64", &store).expect("qualify x86_64");
+
+    let main_hex = |isa_dir: &str| -> String {
+        std::fs::read(repo_root().join(format!("slots/tty_line_editor/bindings/{isa_dir}/main.bin")))
+            .unwrap()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let [host_dir, other_dir] = if cfg!(target_arch = "aarch64") {
+        ["macos-aarch64", "linux-x86_64"]
+    } else {
+        ["linux-x86_64", "macos-aarch64"]
+    };
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let backend = RecordingExtendBackend {
+        responses: Arc::new(Mutex::new(vec![
+            (
+                None,
+                r#"KERVEX_EXTEND: {"module":"main","root_ensures":[{"id":"bad_forall","expr":"forall (i) in bv64(0)..bv64(1): true"}]}"#.into(),
+            ),
+            (
+                None,
+                r#"KERVEX_EXTEND: {"module":"main","root_ensures":[{"id":"typed_ok","expr":"true"}]}"#.into(),
+            ),
+            (None, format!("KERVEX_ARTIFACT_HEX: {}", main_hex(host_dir))),
+            (None, format!("KERVEX_ARTIFACT_HEX: {}", main_hex(other_dir))),
+        ])),
+        seen_requests: Arc::clone(&seen),
+    };
+    let core = TrustedCore::with_backend(dir.path().join("state"), Box::new(backend)).unwrap();
+    let mut host = AgentLoopHost::new(
+        core,
+        gate,
+        LoopHostConfig::new(&user, &store, &work)
+            .with_seed_slots(Some(repo_root().join("slots")))
+            .user_slots_dir(&user)
+            .max_iterations(1),
+    )
+    .expect("init host");
+
+    let rep = host.handle_line("/extend tty.line_editor --module main add a typed clause");
+    assert!(rep.ok, "the corrected proposal must extend the slot: {rep:?}");
+    assert!(rep.output.contains("[EXTENDED]"), "{}", rep.output);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 4, "two proposal turns, then one synthesis turn per ISA");
+    let feedback = seen[1].prior_feedback.as_deref().unwrap_or_default();
+    assert!(
+        feedback.contains("CONTRACT_TYPE_ERROR") && feedback.contains("expected variable after forall"),
+        "the proposer must get mukoz's diagnostic: {feedback:?}"
+    );
+    for synth in &seen[2..] {
+        assert!(synth.prompt.contains("typed_ok"), "synthesis sees the staged contract");
+        assert!(!synth.prompt.contains("bad_forall"), "synthesis never sees the ill-typed clause");
+    }
+    let committed = std::fs::read_to_string(user.join("tty_line_editor/contract.toml")).unwrap();
+    assert!(committed.contains("typed_ok") && !committed.contains("bad_forall"), "{committed}");
+}
+
 /// A slot change committed to disk keeps the journal record of the accepted run that
 /// admitted it even when live activation fails, and nothing claims it went live.
 #[test]

@@ -2145,48 +2145,14 @@ impl AgentLoopHost {
         report
     }
 
-    /// Extend an existing peripheral slot using a monotonic append-only
-    /// [`crate::extend::FeatureExtensionSpec`], verifying via fail-closed
-    /// `mukoz check --gate`, committing Copy-on-Write into the writable User Layer,
-    /// and hot-swapping or promoting the new native artifact without restarting.
-    pub fn extend_slot_with_spec(
+    /// Journal and hot-swap or promote a committed `/extend` outcome without restarting,
+    /// or record its failure (`extend.execute` trace).
+    fn finish_extension(
         &mut self,
         slot_id: &str,
-        spec: crate::extend::FeatureExtensionSpec,
-        objective: &str,
+        result: Result<crate::extend::ExtendOutcome, crate::extend::ExtendError>,
     ) -> Result<crate::extend::ExtendOutcome, String> {
-        let slot_info = self
-            .catalog
-            .get(slot_id)
-            .ok_or_else(|| format!("Unknown slot '{slot_id}'. Run /slots to list available slots."))?
-            .clone();
-        let writable_slots_dir = self
-            .config
-            .writable_dir()
-            .ok_or_else(|| "no writable slot layer configured".to_string())?
-            .to_path_buf();
-        let turn_work = self.config.work_dir.join(format!(
-            "extend_turn_{}_{}",
-            self.turn_counter,
-            sanitize_filename(slot_id)
-        ));
-        let host_pal_id = self.core.target().pal_id;
-        let seed_dir = self.config.seed_dir().map(Path::to_path_buf);
-
-        let req = crate::extend::ExtendRequest {
-            slot: &slot_info,
-            host_pal_id,
-            backend: self.core.agent(),
-            gate: &self.gate,
-            store_dir: &self.config.store_dir,
-            work_dir: &turn_work,
-            seed_dir: seed_dir.as_deref(),
-            writable_slots_dir: &writable_slots_dir,
-            objective,
-            max_iterations: self.config.max_iterations,
-        };
-
-        let outcome = crate::extend::execute_slot_extension(&req, &spec).map_err(|err| {
+        let outcome = result.map_err(|err| {
             if let Some(s) = self.catalog.get_mut(slot_id) {
                 s.stats.last_error = Some(err.to_string());
             }
@@ -2313,9 +2279,32 @@ impl AgentLoopHost {
             Err(err) => return LoopTurnReport::err("extend", err),
         }
 
+        let Some(writable_slots_dir) = self.config.writable_dir().map(Path::to_path_buf) else {
+            return LoopTurnReport::err("extend", "no writable slot layer configured".to_string());
+        };
+        let turn_work = self.config.work_dir.join(format!(
+            "extend_turn_{}_{}",
+            self.turn_counter,
+            sanitize_filename(slot_id)
+        ));
+        let seed_dir = self.config.seed_dir().map(Path::to_path_buf);
+        let ext_req = crate::extend::ExtendRequest {
+            slot: &slot_info,
+            host_pal_id: self.core.target().pal_id,
+            backend: self.core.agent(),
+            gate: &self.gate,
+            store_dir: &self.config.store_dir,
+            work_dir: &turn_work,
+            seed_dir: seed_dir.as_deref(),
+            writable_slots_dir: &writable_slots_dir,
+            objective: goal,
+            max_iterations: self.config.max_iterations,
+        };
+
         let mut last_resp_summary = String::new();
         let mut last_resp_raw = String::new();
-        let mut parsed_spec = None;
+        // `Some(Ok)`: staged and loaded by mukoz; `Some(Err)`: a final staging error.
+        let mut staged = None;
         let mut last_err = None;
         let backend_name = self.core.agent().name().to_string();
 
@@ -2351,32 +2340,53 @@ impl AgentLoopHost {
             last_resp_summary = resp.proposed_summary.clone();
             last_resp_raw = resp.raw_output.clone();
 
-            match parse_extend_spec_from_response(&resp) {
-                Ok(spec) => {
-                    parsed_spec = Some(spec);
-                    break;
-                }
+            // A proposal reaches synthesis only once staged and loaded by mukoz: parse
+            // and mukoz load errors go back to the proposer, other errors end the turn.
+            let (err, retryable) = match parse_extend_spec_from_response(&resp) {
                 Err(err) => {
                     let retryable = matches!(
                         err,
                         crate::extend::ExtendError::InvalidProposal(_)
                             | crate::extend::ExtendError::EmptyProposal
                     );
-                    if retryable && attempt < MAX_EXTEND_PROPOSAL_ATTEMPTS {
-                        req.prior_feedback = Some(format!(
-                            "Your previous response failed KERVEX_EXTEND parsing ({err}). Do NOT write prose or placeholder braces; output ONLY a single line starting with `KERVEX_EXTEND: ` followed by one valid RFC 8259 JSON object, or the single `KERVEX_EXTEND_CONFLICT:` line if the goal contradicts an existing [[ensures]]."
-                        ));
+                    (err, retryable)
+                }
+                Ok(mut spec) => {
+                    match (requested_module, spec.module_name.as_deref()) {
+                        (Some(requested), Some(proposed)) if requested != proposed => {
+                            return LoopTurnReport::err(
+                                "extend",
+                                format!(
+                                    "[DENIED] proposal targets module '{proposed}' but the operator requested '{requested}'"
+                                ),
+                            );
+                        }
+                        (_, None) => spec.module_name = resolved_module.clone(),
+                        _ => {}
                     }
-                    last_err = Some(err);
-                    if !retryable {
-                        break;
+                    match crate::extend::stage_slot_extension(&ext_req, &spec) {
+                        Err(err @ crate::extend::ExtendError::IllFormedProposal(_)) => (err, true),
+                        result => {
+                            staged = Some(result);
+                            break;
+                        }
                     }
                 }
+            };
+            if retryable && attempt < MAX_EXTEND_PROPOSAL_ATTEMPTS {
+                req.prior_feedback = Some(format!(
+                    "Your previous response was not a usable KERVEX_EXTEND proposal ({err}). Do NOT write prose or placeholder braces; output ONLY a single line starting with `KERVEX_EXTEND: ` followed by one valid RFC 8259 JSON object, or the single `KERVEX_EXTEND_CONFLICT:` line if the goal contradicts an existing [[ensures]]."
+                ));
+            }
+            last_err = Some(err);
+            if !retryable {
+                break;
             }
         }
 
-        let mut spec = match parsed_spec {
-            Some(s) => s,
+        let result = match staged {
+            Some(Ok(staged)) => crate::extend::complete_slot_extension(&ext_req, staged),
+            Some(Err(err)) => Err(err),
             None => {
                 let err_msg = match last_err {
                     Some(err) => format!("[DENIED] {err}"),
@@ -2403,20 +2413,7 @@ impl AgentLoopHost {
                 );
             }
         };
-        match (requested_module, spec.module_name.as_deref()) {
-            (Some(requested), Some(proposed)) if requested != proposed => {
-                return LoopTurnReport::err(
-                    "extend",
-                    format!(
-                        "[DENIED] proposal targets module '{proposed}' but the operator requested '{requested}'"
-                    ),
-                );
-            }
-            (_, None) => spec.module_name = resolved_module,
-            _ => {}
-        }
-
-        let outcome = match self.extend_slot_with_spec(slot_id, spec, goal) {
+        let outcome = match self.finish_extension(slot_id, result) {
             Ok(out) => out,
             Err(err) => return LoopTurnReport::err("extend", err),
         };
