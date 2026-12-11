@@ -54,7 +54,7 @@ pub(crate) use posix_common::TestHook;
 #[cfg(test)]
 pub(crate) use posix_common::probe_child;
 #[cfg(test)]
-pub(crate) use posix_common::{probe_child_exit, HOST_FAULT_EXIT};
+pub(crate) use posix_common::{probe_child_exit, probe_child_signal, HOST_FAULT_EXIT};
 
 #[allow(dead_code)]
 pub(crate) const REGION_FLAG_GUARDED: i32 = 1 << 0;
@@ -1531,6 +1531,67 @@ mod tests {
         // Kervex's own watchdog signal stays a guest timeout.
         let spin = trapped(unsafe { trap::trap_run::<_, ()>(50, || loop { core::hint::spin_loop() }) });
         assert_eq!(spin.kind, TrapKind::Timeout);
+    }
+
+    /// What Rust's stack-overflow handler does for a fault outside a guard page.
+    extern "C" fn reset_to_default(sig: i32) {
+        extern "C" { fn signal(sig: i32, handler: usize) -> usize; }
+        unsafe { signal(sig, 0) };
+    }
+
+    fn guest_brk() -> Result<(), PalError> {
+        unsafe { trap::trap_run::<_, ()>(0, || {
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!("brk #0", options(noreturn));
+            #[cfg(target_arch = "x86_64")]
+            core::arch::asm!("int3", options(noreturn));
+        }) }
+    }
+
+    #[test]
+    fn a_chained_handler_that_resets_its_disposition_cannot_disarm_recovery() {
+        // Installs process-wide dispositions before the trap runtime: run alone.
+        if !probe_child("pal::tests::a_chained_handler_that_resets_its_disposition_cannot_disarm_recovery", |_| None) {
+            return;
+        }
+        extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+            fn raise(sig: i32) -> i32;
+        }
+        const SIGTRAP: i32 = 5;
+        unsafe { signal(SIGTRAP, reset_to_default as *const () as usize) };
+        assert_eq!(unsafe { trap::trap_run(0, || 1) }, Ok(1), "installs Kervex over `reset_to_default`");
+        assert_eq!(unsafe { raise(SIGTRAP) }, 0, "a sent signal is chained and swallowed");
+        for _ in 0..2 {
+            assert_eq!(trapped(guest_brk()).kind, TrapKind::Trap, "guest faults must still be contained");
+        }
+        // The reported case: Linux tells a sent SIGSEGV apart and chains it to
+        // Rust's real stack-overflow handler.
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(unsafe { raise(11) }, 0);
+            let segv = trapped(unsafe { trap::trap_run::<_, ()>(0, || {
+                core::arch::asm!("xor eax, eax", "mov eax, [rax]", options(noreturn));
+            }) });
+            assert_eq!(segv.kind, TrapKind::Segv, "guest faults must still be contained");
+        }
+    }
+
+    #[test]
+    fn a_host_fault_its_chained_handler_gives_up_on_terminates() {
+        // Kervex's handler must not be reinstalled under a real fault: the
+        // fault would recur forever (or, after int3, the host would run on).
+        if !probe_child_signal("pal::tests::a_host_fault_its_chained_handler_gives_up_on_terminates", 5) {
+            return;
+        }
+        extern "C" { fn signal(sig: i32, handler: usize) -> usize; }
+        unsafe { signal(5, reset_to_default as *const () as usize) };
+        assert_eq!(unsafe { trap::trap_run(0, || 1) }, Ok(1), "installs Kervex over `reset_to_default`");
+        #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("brk #0") };
+        #[cfg(target_arch = "x86_64")]
+        unsafe { core::arch::asm!("int3") };
+        panic!("a host SIGTRAP must terminate");
     }
 
     /// Kernel `siginfo` values of faults (which still terminate under a previous

@@ -70,11 +70,19 @@ pub(crate) fn probe_child(
 
 #[cfg(test)]
 pub(crate) fn probe_child_exit(name: &str, exit: i32) -> bool {
-    probe_child_impl(name, |_| None, Some(exit))
+    probe_child_impl(name, |_| None, Some((Some(exit), None)))
 }
 
 #[cfg(test)]
-fn probe_child_impl(name: &str, configure: impl FnOnce(&mut Command) -> Option<File>, expected_exit: Option<i32>) -> bool {
+pub(crate) fn probe_child_signal(name: &str, signal: i32) -> bool {
+    probe_child_impl(name, |_| None, Some((None, Some(signal))))
+}
+
+/// `expected_end`: the probe's `(exit code, terminating signal)`; `None` for a passing test.
+#[cfg(test)]
+fn probe_child_impl(
+    name: &str, configure: impl FnOnce(&mut Command) -> Option<File>, expected_end: Option<(Option<i32>, Option<i32>)>,
+) -> bool {
     if std::env::var("KERVEX_PAL_PROBE").as_deref() == Ok(name) {
         return true;
     }
@@ -91,8 +99,9 @@ fn probe_child_impl(name: &str, configure: impl FnOnce(&mut Command) -> Option<F
         thread::sleep(Duration::from_millis(2));
     }
     let output = child.wait_with_output().unwrap();
-    if let Some(exit) = expected_exit {
-        assert_eq!(output.status.code(), Some(exit), "probe must hit its explicit termination witness");
+    if let Some(end) = expected_end {
+        assert_eq!((output.status.code(), output.status.signal()), end,
+            "probe must hit its explicit termination witness: {}", String::from_utf8_lossy(&output.stderr));
         return false;
     }
     assert!(output.status.success(), "{}{}",
@@ -196,8 +205,9 @@ unsafe extern "C" fn trap_signal_handler(sig: i32, info: *const c_void, ucontext
     // A guest outcome is only what the guest caused or Kervex's own watchdog
     // sent. A fault signal another process or thread sent gets its pre-Kervex
     // disposition, even while a guest runs.
-    let guest_caused = sig == sys::SIGUSR2 || !sys::sent_by_process(sig, info);
-    if guest_caused
+    let sent = sys::sent_by_process(sig, info);
+    let ours = sig == sys::SIGUSR2 || !sent;
+    if ours
         && !frame.is_null()
         && (*frame).active.compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst).is_ok()
     {
@@ -212,29 +222,42 @@ unsafe extern "C" fn trap_signal_handler(sig: i32, info: *const c_void, ucontext
     }
     #[cfg(test)]
     exit_on_host_fault_probe();
-    chain_previous_handler(sig, info, ucontext);
+    chain_previous_handler(sig, sent, info, ucontext);
 }
 
-/// A fault outside an armed guest frame belongs to the host: hand it to the
-/// disposition replaced at install (e.g. Rust's stack-overflow reporter) while
-/// Kervex's handler stays installed for later guest calls. An ignored signal
-/// that a process or thread sent stays ignored. A fault under a default or
-/// ignored disposition is re-raised under `SIG_DFL`, which terminates for every
-/// fault signal (an ignored hardware fault cannot be resumed).
-unsafe fn chain_previous_handler(sig: i32, info: *const c_void, ucontext: *const c_void) {
+/// A fault signal that is no guest outcome belongs to the host: hand it to the
+/// disposition replaced at install (e.g. Rust's stack-overflow reporter). An
+/// ignored signal that was sent stays ignored. A fault under a default or
+/// ignored disposition, and a sent signal under a default one, is re-raised
+/// under `SIG_DFL`, which terminates for every fault signal (an ignored
+/// hardware fault cannot be resumed). Kervex's handler stays installed whatever a chained
+/// handler does. Rust's resets its own disposition to `SIG_DFL` for a fault
+/// outside a guard page: after a sent signal Kervex's handler is reinstalled,
+/// and a fault ends here under `SIG_DFL`, as it asked, rather than recurring
+/// into Kervex's handler forever.
+unsafe fn chain_previous_handler(sig: i32, sent: bool, info: *const c_void, ucontext: *const c_void) {
     extern "C" { fn raise(sig: i32) -> i32; }
     let Some(index) = sys::FAULT_SIGNALS.iter().position(|&s| s == sig) else { return };
+    let terminate = || {
+        sys::set_handler(sig, SIG_DFL);
+        raise(sig);
+    };
     match PREVIOUS_HANDLER[index].load(Ordering::Acquire) {
-        SIG_IGN if sys::sent_by_process(sig, info) => {}
-        SIG_DFL | SIG_IGN => {
-            sys::set_handler(sig, SIG_DFL);
-            raise(sig);
+        SIG_IGN if sent => {}
+        SIG_DFL | SIG_IGN => terminate(),
+        handler => {
+            if PREVIOUS_SIGINFO[index].load(Ordering::Acquire) {
+                std::mem::transmute::<usize, unsafe extern "C" fn(i32, *const c_void, *const c_void)>(handler)(
+                    sig, info, ucontext,
+                );
+            } else {
+                std::mem::transmute::<usize, unsafe extern "C" fn(i32)>(handler)(sig);
+            }
+            let ours = trap_signal_handler as *const () as usize;
+            if sys::set_handler(sig, ours).map(|(left, _)| left) != Some(ours) && !sent {
+                terminate();
+            }
         }
-        handler if PREVIOUS_SIGINFO[index].load(Ordering::Acquire) => std::mem::transmute::<
-            usize,
-            unsafe extern "C" fn(i32, *const c_void, *const c_void),
-        >(handler)(sig, info, ucontext),
-        handler => std::mem::transmute::<usize, unsafe extern "C" fn(i32)>(handler)(sig),
     }
 }
 
