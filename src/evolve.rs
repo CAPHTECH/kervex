@@ -43,8 +43,13 @@ static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Forbidden exact paths: the trust root the AI must not edit (verification gate,
 /// W^X loader/slot registry/hostcalls, Twin supervisor/state/journal, ledger,
-/// upgrade, overlay/import, this guard) and every module that code calls to make
-/// its checks, plus build/licensing roots.
+/// upgrade, overlay/import, this guard), the shared helpers it is built on, and
+/// build/licensing roots. Not everything the trust root depends on is protected:
+/// the agent interface (`src/agent/**`, used by core, rewrite, upgrade, evolve and
+/// paths) and the Agent Loop Host, which holds the linked-slot admission policy,
+/// stay editable because Evolution Ledger entries edit them. Changes there are
+/// checked only by the candidate's own build and tests and Twin preflight, handoff
+/// and rollback, not by this list.
 const FORBIDDEN_EXACT_PATHS: &[&str] = &[
     "src/bin/kervex-supervisor.rs",
     "src/twin.rs",
