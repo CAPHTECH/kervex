@@ -811,26 +811,23 @@ mod isolation_tests {
         for fd in fds { assert_eq!(unsafe { fcntl(fd, 1) } & 1, 1, "pipe2 must set CLOEXEC atomically"); }
         let mut limit = RLimit { rlim_cur: 0, rlim_max: 0 };
         assert_eq!(unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) }, 0);
-        let minimum = limit.rlim_cur.saturating_sub(1).min(8192) as i32;
-        if minimum < 4096 {
-            unsafe { close(read); close(write); }
-            assert!(!unsafe { close_fd_range(10, 9) });
-            eprintln!("high-FD runtime probe unavailable at RLIMIT_NOFILE={}", limit.rlim_cur);
-            return;
-        }
-        let high = unsafe { fcntl(fds[1], 1030, minimum) }; // F_DUPFD_CLOEXEC
-        assert!(high >= minimum);
+        // The soft limit is often 1024: the child raises its own, within the hard limit,
+        // so the closed descriptor always lies far above the pipe.
+        let high = limit.rlim_max.saturating_sub(1).min(8192) as i32;
+        assert!(high >= 4096, "RLIMIT_NOFILE hard limit {} leaves no high descriptor", limit.rlim_max);
         let pid = unsafe { super::super::fork_test_child() };
         assert!(pid >= 0);
         if pid == 0 {
             unsafe {
+                let placed = set_rlimit(RLIMIT_NOFILE, limit.rlim_cur.max(high as u64 + 1), limit.rlim_max)
+                    && fcntl(fds[1], 1030, high) == high; // F_DUPFD_CLOEXEC
                 let closed = child_close_fds_except(fds[1]);
                 let inaccessible = fcntl(high, 1) == -1 && last_errno() == 9;
-                raw_write_all(fds[1], &[u8::from(closed && inaccessible)]);
+                raw_write_all(fds[1], &[u8::from(placed && closed && inaccessible)]);
                 raw_sys_exit(0);
             }
         }
-        unsafe { close(high); close(fds[1]); }
+        unsafe { close(fds[1]); }
         let mut report = Vec::new();
         unsafe { std::fs::File::from_raw_fd(fds[0]) }.read_to_end(&mut report).unwrap();
         let mut status = 0;
