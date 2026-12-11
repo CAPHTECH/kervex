@@ -1433,7 +1433,8 @@ fn exhausted_iterations_summarize_every_attempt_not_only_the_last() {
     std::fs::write(&suite_path, "schema = \"mukoz.suite/1\"\n").unwrap();
     let asm = || make_response(Some("s"), "asm", "```asm\nret\n```\n", None);
     let raw = || make_response(Some("s"), "raw", "", Some(vec![0xc0, 0x03, 0x5f, 0xd6]));
-    let agent = ScriptedAgent::new(vec![raw(), asm(), raw()]);
+    let odd = make_response(Some("s"), "KERVEX_ARTIFACT_HEX: abc", "", None);
+    let agent = ScriptedAgent::new(vec![raw(), asm(), raw(), odd]);
     let gate = VerificationGate::from_driver(MockRewriteDriver::new(MockGateMode::AlwaysReject));
     let core = TrustedCore::new(dir.path().join("state")).unwrap();
     core.register_slot("slot.sum").unwrap();
@@ -1444,11 +1445,18 @@ fn exhausted_iterations_summarize_every_attempt_not_only_the_last() {
         dir.path().join("work"),
         "emit raw",
     )
-    .max_iterations(3);
+    .max_iterations(4);
     let err = SelfRewritingLoop::run(&core, &agent, &gate, &cfg).expect_err("all attempts fail");
     let shown = err.to_string();
+    // Distinct no-artifact reasons form distinct groups.
     assert!(
-        shown.contains("3 attempts: 2 REJECT (ensures mismatch), 1 no artifact"),
+        shown.contains(
+            "4 attempts: 2 REJECT (ensures mismatch), 1 no artifact (agent response contained neither"
+        ),
+        "{shown}"
+    );
+    assert!(
+        shown.ends_with(", 1 no artifact (odd number of hex digits (3) in KERVEX_ARTIFACT_HEX))"),
         "{shown}"
     );
 }

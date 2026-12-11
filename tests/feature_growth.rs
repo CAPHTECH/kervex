@@ -935,6 +935,45 @@ fn offline_extend_retries_malformed_proposal_and_records_failure_trace() {
     assert!(trace_body.contains("KERVEX_EXTEND: {bad3}"), "{trace_body}");
 }
 
+/// A failed `/extend` rewrite records every iteration in `last_failure.log`, including
+/// what the agent returned when no artifact was extracted.
+#[test]
+fn offline_extend_rewrite_failure_trace_records_every_iteration() {
+    let dir = TempDirGuard::new("extend-rewrite-trace");
+    let work = dir.path().join("work");
+    let user = dir.path().join("user");
+    std::fs::create_dir_all(&user).unwrap();
+    let backend = ScriptedExtendBackend::new(vec![
+        r#"KERVEX_EXTEND: {"ensures":[{"id":"trace_prop","expr":"true"}],"suite_values":{"src":["4142"]}}"#
+            .to_string(),
+        "Here is the plan; hex follows next turn.".to_string(),
+        "Still thinking about the ABI.".to_string(),
+    ]);
+    let core = TrustedCore::with_backend(dir.path().join("state"), Box::new(backend)).unwrap();
+    let mut host = AgentLoopHost::new(
+        core,
+        VerificationGate::from_driver(MockShaDriver::default()),
+        LoopHostConfig::new(&user, dir.path().join("store"), &work)
+            .with_seed_slots(Some(repo_root().join("slots")))
+            .user_slots_dir(&user)
+            .max_iterations(2),
+    )
+    .expect("init host");
+    let rep = host.handle_line("/extend slot.copy_bounded add trace_prop");
+    assert!(!rep.ok);
+    assert!(rep.output.contains("2 no artifact (agent response contained neither"), "{}", rep.output);
+    let trace = std::fs::read_to_string(work.join("last_failure.log")).expect("trace written");
+    for want in [
+        "phase: extend.execute",
+        "iter 1: no artifact",
+        "Here is the plan; hex follows next turn.",
+        "iter 2: no artifact",
+        "Still thinking about the ABI.",
+    ] {
+        assert!(trace.contains(want), "missing {want:?} in\n{trace}");
+    }
+}
+
 /// A slot change committed to disk keeps the journal record of the accepted run that
 /// admitted it even when live activation fails, and nothing claims it went live.
 #[test]

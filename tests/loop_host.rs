@@ -528,6 +528,74 @@ fn offline_failed_auto_heal_reports_current_slot_status() {
     assert!(report.output.contains(&format!("current active generation: {}", status.active_generation)), "{}", report.output);
 }
 
+/// Reads `last_failure.log` from the trace path named in a denied report.
+fn failure_trace(output: &str, work_dir: &Path) -> String {
+    let path = work_dir.join("last_failure.log");
+    assert!(output.contains(&format!("(details saved to {})", path.display())), "{output}");
+    std::fs::read_to_string(path).expect("last_failure.log")
+}
+
+/// Every iteration of a failed rewrite is in the trace: its outcome, its full reason,
+/// and what the agent returned when no artifact was extracted.
+#[test]
+fn offline_failed_rewrite_trace_records_every_iteration() {
+    for line in [
+        "/rewrite slot.copy_bounded fix it",
+        "/rewrite pipeline.double_inc --module transform fix it",
+    ] {
+        let dir = TempDirGuard::new("rewrite-trace");
+        let slots_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");
+        let work_dir = dir.path().join("work");
+        let agent = ScriptedAgent::new(vec![
+            mock_resp(None, "candidate", Some(vec![0xc0, 0x03, 0x5f, 0xd6])),
+            mock_resp(None, "I cannot emit hex: need the ABI first.", None),
+        ]);
+        let core = TrustedCore::with_backend(dir.path().join("state"), Box::new(agent)).unwrap();
+        let gate = VerificationGate::from_driver(MockShaDriver::accepting(vec![]));
+        let cfg = LoopHostConfig::new(&slots_dir, dir.path().join("store"), &work_dir).max_iterations(2);
+        let mut host = AgentLoopHost::new(core, gate, cfg).unwrap();
+
+        let report = host.handle_line(line);
+        assert!(!report.ok, "{line}");
+        assert!(report.output.contains("2 attempts: 1 REJECT (ensures mismatch), 1 no artifact ("), "{}", report.output);
+        let trace = failure_trace(&report.output, &work_dir);
+        for want in [
+            "phase: rewrite",
+            "iter 1: REJECT",
+            "  reason: ensures mismatch",
+            "  counterexample: cex-loop-1",
+            "iter 2: no artifact",
+            "  reason: agent response contained neither artifact_bytes, a .bin artifact_path, KERVEX_ARTIFACT_HEX:, nor a ```hex / ```binhex block (assembly/source text is rejected under Option B)",
+            "I cannot emit hex: need the ABI first.",
+        ] {
+            assert!(trace.contains(want), "{line}: missing {want:?} in\n{trace}");
+        }
+    }
+}
+
+#[test]
+fn offline_failed_auto_heal_writes_rewrite_trace() {
+    let dir = TempDirGuard::new("auto-heal-trace");
+    let slots = Path::new(env!("CARGO_MANIFEST_DIR")).join("slots");
+    let work_dir = dir.path().join("work");
+    let agent = ScriptedAgent::new(vec![
+        mock_resp(None,
+            r#"KERVEX_ACTION: {"action":"dispatch","slot_id":"slot.copy_bounded","input":"bytes","auto_heal":true}"#,
+            None,
+        ),
+        mock_resp(None, "Which register holds the length?", None),
+    ]);
+    let core = TrustedCore::with_backend(dir.path().join("state"), Box::new(agent)).unwrap();
+    let gate = VerificationGate::from_driver(MockShaDriver::accepting(vec![]));
+    let cfg = LoopHostConfig::new(slots, dir.path().join("store"), &work_dir).max_iterations(1);
+    let mut host = AgentLoopHost::new(core, gate, cfg).unwrap();
+    let report = host.handle_line("Copy bytes");
+    assert_eq!(report.action_taken, "auto_heal_failed");
+    let trace = failure_trace(&report.output, &work_dir);
+    assert!(trace.contains("iter 1: no artifact"), "{trace}");
+    assert!(trace.contains("Which register holds the length?"), "{trace}");
+}
+
 #[test]
 fn offline_auto_heal_retry_fault_is_counted_and_reported() {
     let dir = TempDirGuard::new("retry-fault");

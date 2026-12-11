@@ -268,6 +268,8 @@ pub enum RewriteIterationOutcome {
     },
     InvalidArtifact {
         reason: String,
+        /// Sanitized, bounded excerpt of the agent's answer (`proposed_summary`).
+        response_excerpt: String,
     },
     Promoted {
         generation_id: u64,
@@ -391,7 +393,9 @@ fn summarize_history(history: &[RewriteIterationRecord]) -> String {
             RewriteIterationOutcome::Rejected { reasons, .. } => with_reason("REJECT", reasons),
             RewriteIterationOutcome::HoldRecoverable { reasons } => with_reason("HOLD", reasons),
             RewriteIterationOutcome::LoadRejected { code, .. } => format!("load error ({code})"),
-            RewriteIterationOutcome::InvalidArtifact { .. } => "no artifact".to_string(),
+            RewriteIterationOutcome::InvalidArtifact { reason, .. } => {
+                with_reason("no artifact", std::slice::from_ref(reason))
+            }
             RewriteIterationOutcome::Promoted { .. } => "accepted".to_string(),
         };
         match groups.iter_mut().find(|(l, _)| *l == label) {
@@ -401,6 +405,62 @@ fn summarize_history(history: &[RewriteIterationRecord]) -> String {
     }
     let parts: Vec<String> = groups.into_iter().map(|(label, n)| format!("{n} {label}")).collect();
     parts.join(", ")
+}
+
+impl RewriteError {
+    /// The iterations attempted before this error, for the errors that carry them.
+    pub fn history(&self) -> &[RewriteIterationRecord] {
+        match self {
+            RewriteError::Timeout { history, .. }
+            | RewriteError::NonRecoverableHold { history, .. }
+            | RewriteError::MaxIterationsExceeded { history, .. } => history,
+            _ => &[],
+        }
+    }
+}
+
+/// Every iteration's outcome with its full reason, for a failure trace such as `last_failure.log`.
+pub fn format_iteration_trace(history: &[RewriteIterationRecord]) -> String {
+    let mut out = String::new();
+    for record in history {
+        let (kind, fields): (&str, Vec<(&str, &str)>) = match &record.outcome {
+            RewriteIterationOutcome::Rejected {
+                reasons,
+                counterexample_id,
+            } => (
+                "REJECT",
+                reasons
+                    .iter()
+                    .map(|r| ("reason", r.as_str()))
+                    .chain(counterexample_id.as_deref().map(|id| ("counterexample", id)))
+                    .collect(),
+            ),
+            RewriteIterationOutcome::HoldRecoverable { reasons } => {
+                ("HOLD", reasons.iter().map(|r| ("reason", r.as_str())).collect())
+            }
+            RewriteIterationOutcome::LoadRejected { code, message } => {
+                ("load error", vec![("code", code), ("message", message)])
+            }
+            RewriteIterationOutcome::InvalidArtifact {
+                reason,
+                response_excerpt,
+            } => (
+                "no artifact",
+                vec![("reason", reason), ("response", response_excerpt)],
+            ),
+            RewriteIterationOutcome::Promoted { .. } => ("accepted", Vec::new()),
+        };
+        out.push_str(&format!("iter {}: {kind}", record.iteration));
+        if let (Some(len), Some(sha)) = (record.artifact_bytes_len, &record.artifact_sha256) {
+            out.push_str(&format!(" ({len} bytes, sha256={sha})"));
+        }
+        out.push('\n');
+        for (name, value) in fields {
+            let value = sanitize_untrusted_text(value, MAX_FEEDBACK_SNIPPET_CHARS);
+            out.push_str(&format!("  {name}: {}\n", value.replace('\n', "\n    ")));
+        }
+    }
+    out
 }
 
 impl From<AgentError> for RewriteError {
@@ -1612,6 +1672,10 @@ fn extract_raw_or_retry_feedback(
                 artifact_sha256: None,
                 outcome: RewriteIterationOutcome::InvalidArtifact {
                     reason: reason.clone(),
+                    response_excerpt: sanitize_untrusted_text(
+                        resp.proposed_summary.trim(),
+                        MAX_FEEDBACK_SNIPPET_CHARS,
+                    ),
                 },
                 feedback_sent: Some(feedback.clone()),
             });
