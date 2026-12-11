@@ -153,12 +153,13 @@ pub fn module_monitor_suite(manifest: &LinkManifest, module: &str) -> Option<Pat
 
 /// Refuse to map `set` (module names, SHA-256 digests and base addresses in link order)
 /// unless `report` is an ACCEPT_WITHIN_SCOPE of exactly that set for this host's mukoz
-/// target, with every module verified at the base it is mapped at.
-fn check_verified<'a>(
-    report: &GateReport,
+/// target, with every module verified at the base it is mapped at, entered through a
+/// named entry symbol, which is returned.
+fn check_verified<'a, 'r>(
+    report: &'r GateReport,
     set: impl Iterator<Item = (&'a str, &'a str, usize)> + Clone,
     import_table_addr: Option<u64>,
-) -> Result<(), LinkedError> {
+) -> Result<&'r str, LinkedError> {
     let host = pal::target_info().mukoz_routine_target;
     if report.admission != Admission::AcceptWithinScope || report.scope.target != host {
         return Err(LinkedError::Unadmitted(format!(
@@ -178,7 +179,9 @@ fn check_verified<'a>(
     let expected = &report.scope.artifact_digest;
     let actual = composite_digest(set.map(|(name, sha, _)| (name, sha)), import_table_addr);
     if crate::gate::sha256_matches(expected, &actual) {
-        Ok(())
+        report.scope.entry_symbol.as_deref().ok_or_else(|| {
+            LinkedError::Unadmitted("report names no entry symbol the check entered through".into())
+        })
     } else {
         Err(LinkedError::Unverified { expected: expected.clone(), actual })
     }
@@ -393,6 +396,9 @@ pub struct LinkedAssembly {
     io_bound: usize,
     /// `scope.scalar_range` of the report that admitted the live set (see [`Self::call_u64_1`]).
     scalar_range: Option<RangeInclusive<u64>>,
+    /// `scope.entry_symbol` of the report that admitted the live set: the only symbol
+    /// [`Self::entry_addr`] resolves, so every call enters where the check entered.
+    entry: String,
 }
 
 /// Map `bytes` at the fixed `base` as sealed `W^X` code.
@@ -556,7 +562,7 @@ impl LinkedAssembly {
 
         let digests: Vec<String> = staged_inputs.iter().map(|(_, _, bytes)| sha256_hex(bytes)).collect();
         let set = staged_inputs.iter().zip(&digests).map(|((spec, base, _), sha)| (spec.name.as_str(), sha.as_str(), *base));
-        check_verified(report, set, manifest.import_table_addr)?;
+        let entry = check_verified(report, set, manifest.import_table_addr)?.to_owned();
 
         // Map & seal every module into fixed W^X CodeRegions.
         let mut loaded_modules = Vec::with_capacity(staged_inputs.len());
@@ -581,6 +587,7 @@ impl LinkedAssembly {
             spec_digests: (report.scope.contract_digest.clone(), report.scope.binding_digest.clone()),
             io_bound: report.scope.io_bound,
             scalar_range: report.scope.scalar_range.clone(),
+            entry,
         })
     }
 
@@ -668,7 +675,7 @@ impl LinkedAssembly {
         let live = self.modules.iter().enumerate().map(|(idx, m)| {
             (m.name.as_str(), if idx == mod_idx { sha.as_str() } else { m.sha256.as_str() }, m.base_addr)
         });
-        check_verified(report, live, self.import_table_addr)?;
+        let entry = check_verified(report, live, self.import_table_addr)?.to_owned();
 
         let base_addr = self.modules[mod_idx].base_addr;
 
@@ -679,6 +686,7 @@ impl LinkedAssembly {
         self.modules[mod_idx].bytes = new_bytes.to_vec();
         self.io_bound = report.scope.io_bound;
         self.scalar_range = report.scope.scalar_range.clone();
+        self.entry = entry;
         Ok(sha)
     }
 
@@ -776,9 +784,16 @@ impl LinkedAssembly {
         self.import_table_base
     }
 
-    /// Resolve a `"module.symbol"` qualified name to its sealed executable address.
+    /// Resolve a `"module.symbol"` qualified name to its sealed executable address, only
+    /// for the entry the admitting check entered the set through.
     pub fn entry_addr(&self, symbol: &str) -> Result<usize, LinkedError> {
         self.ensure_executable()?;
+        if symbol != self.entry {
+            return Err(LinkedError::Unadmitted(format!(
+                "entry `{symbol}` was not exercised; the check entered the set through `{}`",
+                self.entry
+            )));
+        }
         let (mod_name, sym_name) = split_qualified_symbol(symbol)?;
         let module = self
             .modules
@@ -881,6 +896,7 @@ mod tests {
                 }).collect(),
                 io_bound: 64,
                 scalar_range: Some(0..=0xffff),
+                entry_symbol: Some("main.run".into()),
                 ..Default::default()
             },
             limitations: Vec::new(),
@@ -1199,10 +1215,21 @@ mod tests {
             monitors: BTreeMap::new(),
         };
         let overrides = BTreeMap::from([("main".to_string(), native_probe())]);
-        let assembly = load_accepted(&manifest, &overrides).expect("load");
+        let mut report = report_for(&manifest, &overrides);
+        report.scope.entry_symbol = Some("main.ctx".into());
+        let mut assembly = LinkedAssembly::load_verified(&manifest, &overrides, &report).expect("load");
         let mut out = vec![0u8; 4096];
         // The fixture report exercised byte operands of at most 64 bytes, with x0 = bv64(0).
         assert_eq!(unsafe { assembly.call_slot_entry("main.ctx", &[], &mut out, 500) }.unwrap(), 0);
+        // Only the entry a check entered through is callable; a report for another entry
+        // moves the binding with it.
+        let unexercised = |assembly: &LinkedAssembly, entry: &str| {
+            matches!(unsafe { assembly.call_slot_entry(entry, &[], &mut [0u8; 8], 500) }, Err(LinkedError::Unadmitted(_)))
+        };
+        assert!(unexercised(&assembly, "main.cap"));
+        report.scope.entry_symbol = Some("main.cap".into());
+        assembly.hot_swap_module("main", &native_probe(), &report).expect("same set, other entry");
+        assert!(unexercised(&assembly, "main.ctx"));
         assert_eq!(unsafe { assembly.call_slot_entry("main.cap", &[0; 64], &mut out, 500) }.unwrap(), 64);
         assert!(matches!(
             unsafe { assembly.call_slot_entry("main.cap", &[0; 65], &mut out, 500) },
@@ -1282,6 +1309,13 @@ mod tests {
         let r2 = unsafe { assembly.call_u64_1("main.run", 20, 500) }
             .expect("call main.run v2");
         assert_eq!(r2, 61);
+
+        // Only the entry the admitting check entered the set through is callable.
+        assert!(matches!(
+            unsafe { assembly.call_u64_1("transform.apply", 20, 500) },
+            Err(LinkedError::Unadmitted(msg)) if msg.contains("main.run")
+        ));
+        assert!(assembly.entry_addr("transform.apply").is_err());
 
         // A scalar outside the range the admitting check exercised is refused unrun, and a
         // hot-swap adopts its own report's range (here: none exercised, so nothing runs).

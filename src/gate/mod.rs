@@ -175,6 +175,12 @@ pub struct ScopeInfo {
     /// report does not say which register an operand is bound to, so only a value
     /// inside every operand's range was exercised whichever operand it stands for.
     pub scalar_range: Option<RangeInclusive<u64>>,
+    /// The one symbol the check entered a linked set through: the `[entry] symbol` of
+    /// the suite's binding, which [`VerificationGate::verify_candidate`] reads from the
+    /// suite it checked (`mukoz` does not report it; `binding_digest` covers the binding
+    /// that declares it). Linked dispatch is bound to it; with `None` (a single-artifact
+    /// report, or a binding without a symbol entry) no linked set is mapped.
+    pub entry_symbol: Option<String>,
     pub cases_planned: u64,
     pub cases_completed: u64,
     pub cases_failed: u64,
@@ -967,6 +973,9 @@ impl VerificationGate {
             // The composite `scope.artifact.digest` binds the whole module set; the linked
             // loader checks it against the bytes it maps (`LinkedAssembly::load_verified`).
             // Every explicitly overridden module must match its reported `scope.modules[]` digest.
+            // Linked dispatch is bound to the binding's entry (`LinkedAssembly::load_verified`
+            // refuses a report without one).
+            report.scope.entry_symbol = parse_suite_metadata(&req.suite)?.entry_symbol;
             let mut identities = BTreeMap::new();
             let mut names = BTreeSet::new();
             for (mod_name, mod_path) in &req.modules {
@@ -1001,8 +1010,8 @@ impl VerificationGate {
                 let expected = if let Some(name) = named.filter(|_| req.artifact.is_none()) {
                     module_digest(&report.scope, name)?.to_owned()
                 } else {
-                    let metadata = parse_suite_metadata(&req.suite)?;
-                    let entry = metadata
+                    let entry = report
+                        .scope
                         .entry_symbol
                         .as_deref()
                         .and_then(|symbol| symbol.split_once('.'))
@@ -1442,6 +1451,7 @@ fn parse_gate_report(output: &DriverCheckOutput) -> Result<GateReport, GateError
         modules,
         io_bound,
         scalar_range,
+        entry_symbol: None,
         cases_planned: u64_field(scope_val, "cases_planned")?,
         cases_completed: u64_field(scope_val, "cases_completed")?,
         cases_failed: u64_field(scope_val, "cases_failed")?,

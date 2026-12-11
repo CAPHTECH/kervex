@@ -23,6 +23,7 @@ pub struct LinkedScope {
 pub fn accepted_linked_report(
     manifest: &kervex::linked::LinkManifest,
     overrides: &std::collections::BTreeMap<String, Vec<u8>>,
+    entry: &str,
 ) -> kervex::gate::GateReport {
     let shas: Vec<String> = manifest.modules.iter()
         .map(|m| kervex::journal::sha256_hex(&overrides.get(&m.name).cloned().unwrap_or_else(|| std::fs::read(&m.path).unwrap())))
@@ -47,6 +48,7 @@ pub fn accepted_linked_report(
             // tty.char_width (input.cp 0x0..=0x10ffff, which covers linked_pipeline's 0x0..=0xffff).
             io_bound: 4104,
             scalar_range: Some(0..=0x10ffff),
+            entry_symbol: Some(entry.to_string()),
             ..Default::default()
         },
         limitations: Vec::new(),
@@ -60,11 +62,12 @@ pub fn accepted_linked_report(
     }
 }
 
-/// Load `manifest`'s on-disk modules under the report an accepted check of them gives.
+/// Load `manifest`'s on-disk modules under the report an accepted check of them,
+/// entered through the binding's `entry`, gives.
 #[allow(dead_code)]
-pub fn load_accepted_linked(manifest: &kervex::linked::LinkManifest) -> kervex::linked::LinkedAssembly {
+pub fn load_accepted_linked(manifest: &kervex::linked::LinkManifest, entry: &str) -> kervex::linked::LinkedAssembly {
     kervex::linked::LinkedAssembly::load_verified(
-        manifest, &Default::default(), &accepted_linked_report(manifest, &Default::default()),
+        manifest, &Default::default(), &accepted_linked_report(manifest, &Default::default(), entry),
     ).expect("load accepted linked assembly")
 }
 

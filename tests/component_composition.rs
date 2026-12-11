@@ -418,7 +418,7 @@ fn test_4_linked_assembly_native_execution_and_live_module_hot_swap() {
         .join(host_link_filename());
     let manifest = parse_link_manifest(&link_path).expect("parse linked_pipeline manifest");
 
-    let mut assembly = common::load_accepted_linked(&manifest);
+    let mut assembly = common::load_accepted_linked(&manifest, "main.run");
 
     let main_sha_before = assembly
         .module_sha256("main")
@@ -436,7 +436,7 @@ fn test_4_linked_assembly_native_execution_and_live_module_hot_swap() {
 
     // Hot-swap needs the report an accepted check gives for the resulting set.
     let verified = |transform: Vec<u8>| {
-        common::accepted_linked_report(&manifest, &BTreeMap::from([("transform".to_string(), transform)]))
+        common::accepted_linked_report(&manifest, &BTreeMap::from([("transform".to_string(), transform)]), "main.run")
     };
     let transform_before = std::fs::read(&manifest.modules[1].path).unwrap();
     assert!(matches!(
@@ -564,6 +564,17 @@ fn run_linked_executes_only_a_module_set_mukoz_accepted() {
     assert_eq!(out_of_range.status.code(), Some(1), "{}", String::from_utf8_lossy(&out_of_range.stdout));
     assert!(!String::from_utf8_lossy(&out_of_range.stdout).contains("Result"));
     assert!(String::from_utf8_lossy(&out_of_range.stderr).contains("0x10000"), "{}", String::from_utf8_lossy(&out_of_range.stderr));
+
+    // The check entered the set only through the binding's `main.run`: another export,
+    // here the monitored callee `transform.apply`, is never called directly.
+    let other_entry = std::process::Command::new(env!("CARGO_BIN_EXE_kervex"))
+        .args(["run-linked", "--suite", suite.to_str().unwrap(), "--entry", "transform.apply", "--arg-u64", "20"])
+        .args(["--store", tmp.path().join("store").to_str().unwrap(), "--mukoz", mukoz.to_str().unwrap()])
+        .output_guarded()
+        .unwrap();
+    assert_eq!(other_entry.status.code(), Some(1), "{}", String::from_utf8_lossy(&other_entry.stdout));
+    assert!(!String::from_utf8_lossy(&other_entry.stdout).contains("Result"));
+    assert!(String::from_utf8_lossy(&other_entry.stderr).contains("main.run"), "{}", String::from_utf8_lossy(&other_entry.stderr));
 
     // A set mukoz rejects is never mapped or executed.
     let tampered = run(&["--module".into(), format!("transform={}", main_bin.display())]);
