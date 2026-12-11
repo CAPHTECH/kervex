@@ -1172,6 +1172,23 @@ fn ready_pending_commits_and_second_supervisor_fails() {
 }
 
 #[test]
+fn supervisor_exits_128_plus_signal_when_a_signal_ends_the_core() {
+    let tmp = TempDirGuard::new("signal-exit");
+    let core = write_exec_script(
+        tmp.path(),
+        "terminated.sh",
+        "#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\nkill -TERM $$\n",
+    );
+    let dir = tmp.path().join("state");
+    TwinSupervisor::init(&dir, &core, "initial").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_kervex-supervisor"))
+        .args(["launch", "--state-dir", dir.to_str().unwrap()])
+        .output_guarded()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(128 + 15), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
 fn manifest_rejects_slot_symlinks_and_relative_cli_state_works() {
     let tmp = TempDirGuard::new("relative-symlink");
     let binary = make_healthy_core_script(tmp.path(), "good.sh", "good");

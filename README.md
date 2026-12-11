@@ -265,7 +265,7 @@ Supported flags: `--home <dir>`, `--slots-dir <dir>`, `--user-slots-dir <dir>`, 
 | `10` / `11` | `mukoz` `HOLD` / `REJECT`, passed through by `qualify`, `gate-check`, `promote`, `rewrite`, and `run-linked`; other nonzero `mukoz` exit codes (`3` internal error, `4` evidence-store failure) are passed through the same way |
 | `75` | A supervised Core staged a Twin Core candidate and requests handoff |
 
-`kervex-supervisor` returns the Core's exit code, or `2` for its own errors.
+`kervex-supervisor` returns the Core's exit code, `128 + N` when signal `N` ended the Core (the shell convention), or `2` for its own errors.
 
 ### Live Real-Agent Verification
 
