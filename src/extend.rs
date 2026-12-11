@@ -77,8 +77,8 @@ pub enum ExtendError {
     /// `mukoz` refused to load a staged contract or suite (e.g. `CONTRACT_TYPE_ERROR`);
     /// raised before synthesis so the proposer can fix it.
     IllFormedProposal(String),
-    /// A pre-synthesis check failed for a reason the proposal did not cause: the
-    /// environment (e.g. `EMULATOR_UNAVAILABLE`) or the committed slot.
+    /// A pre-synthesis check failed with an error that names nothing the proposal
+    /// added (e.g. `EMULATOR_UNAVAILABLE`, a committed binary that fails to load); final.
     NotFromProposal(String),
     DuplicateEnsureId(String),
     InvalidEnsure(String),
@@ -106,7 +106,7 @@ impl fmt::Display for ExtendError {
             }
             ExtendError::NotFromProposal(msg) => write!(
                 f,
-                "environment or committed-slot failure, not caused by the proposal: {msg}"
+                "environment or committed-slot failure, not attributable to the proposal; not retried: {msg}"
             ),
             ExtendError::DuplicateEnsureId(id) => {
                 write!(f, "duplicate [[ensures]] id '{id}' violates monotonicity")
@@ -894,8 +894,20 @@ pub fn stage_slot_extension(
         }
     }
 
-    // mukoz must load every staged suite before synthesis spends a turn on it.
+    // mukoz must load every staged suite before synthesis spends a turn on it. A scratch
+    // store keeps this check's runs out of the real one, seeded with its regressions,
+    // which the gate plans first (mukoz store.rs:97-100, run.rs:442).
     let store = req.work_dir.join("extend_wellformed_store");
+    if store.exists() {
+        std::fs::remove_dir_all(&store)
+            .map_err(|e| ExtendError::Io(format!("failed to clean check store: {e}")))?;
+    }
+    std::fs::create_dir_all(&store)
+        .map_err(|e| ExtendError::Io(format!("failed to create check store: {e}")))?;
+    let regressions = req.store_dir.join("regressions");
+    if regressions.is_dir() {
+        copy_slot_dir_exclusive(&regressions, &store.join("regressions")).map_err(ExtendError::Io)?;
+    }
     // A standalone suite names its committed binary (its own `[artifact]` path); linked
     // and `[monitors]` suites load theirs from the link manifest or their `[artifact]`.
     let suites: BTreeMap<&Path, Option<&Path>> = builds
@@ -922,8 +934,9 @@ pub fn stage_slot_extension(
             }
             Err(e) => {
                 return Err(ExtendError::NotFromProposal(format!(
-                    "mukoz could not check staged suite '{}': {e}",
-                    suite.display()
+                    "mukoz could not check staged suite '{}': {}",
+                    rel_inside(&stage_slot, suite)?.display(),
+                    sanitize_untrusted_text(&e.to_string(), 400)
                 )))
             }
         }
