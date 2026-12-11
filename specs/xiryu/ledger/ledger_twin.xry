@@ -3,11 +3,11 @@
 #
 # Abstraction: one tracked evolution entry `e`. For each Twin slot the ledger either has a
 # snapshot bound to that slot's current record (generation, sha256) or not
-# (LedgerSnapshot, ledger.rs:283-289; snapshot_for, ledger.rs:760-764), with a baseline
+# (LedgerSnapshot, ledger.rs:283-289; snapshot_for, ledger.rs:771-775), with a baseline
 # kind and e's persisted status in it. Snapshots of overwritten records (orphans) are not
 # tracked by content; for each slot's committed record the model tracks its lineage view
 # instead: the e status of its nearest ancestor with a snapshot in the committed lineage that
-# `adopt` replays from the Twin journal (ledger.rs:705-758, twin.rs:779-830), and whether
+# `adopt` replays from the Twin journal (ledger.rs:705-769, twin.rs:780-833), and whether
 # that snapshot is the other slot's record, an orphan, or was pruned by write_state
 # (ledger.rs:579-584).
 mode induction
@@ -25,7 +25,7 @@ enum snap_b = none | empty | known | unknown   #  empty = ("",""), known = packa
 enum st_a = absent | active | absorbed | nr | disabled   # e.status in that snapshot (EvolutionStatus, ledger.rs:29-39)
 enum st_b = absent | active | absorbed | nr | disabled
 enum sel = unset | on | off                    # LedgerState.selection[e] (ledger.rs:182)
-# ---- lineage of each slot's committed record (Twin journal replay, twin.rs:779-830) ----
+# ---- lineage of each slot's committed record (Twin journal replay, twin.rs:780-833) ----
 enum inh_a = absent | active | absorbed | nr | disabled  # e in the nearest ancestor snapshot
 enum inh_b = absent | active | absorbed | nr | disabled
 var dep_a                                      # that snapshot is the other slot's current record
@@ -39,7 +39,7 @@ var adm                                        # an admission is current (checke
 var has_view                                   # the admission produced a snapshot for the committed active record
 enum vbl = empty | known | unknown             # its baseline
 enum vst = absent | active | absorbed | nr | disabled  # e's status in it
-var adopted                                    # the view was synthesized by adopt (ledger.rs:705-758)
+var adopted                                    # the view was synthesized by adopt (ledger.rs:705-769)
 enum vs = a | b                                # ghost: slot whose record the view belongs to
 # ---- ghosts for the properties -----------------------------------------------------
 var replayed_absorbed                          # an absorbed entry was replayed
@@ -59,12 +59,12 @@ init inh_a==absent and inh_b==absent and not dep_a and not dep_b and not orph_a 
 # (evolve.rs:953 / upgrade.rs:397,578 before ledger.rs:549). New record => no snapshot.
 action tw_stage_a: act==b => next.rec_a==staged and next.pending==a and next.snap_a==none and next.st_a==absent and not next.adm and next.inh_a==absent and not next.dep_a and not next.orph_a and not next.lost_a and (next.orph_b <-> (orph_b or dep_b)) and not next.dep_b
 action tw_stage_b: act==a => next.rec_b==staged and next.pending==b and next.snap_b==none and next.st_b==absent and not next.adm and next.inh_b==absent and not next.dep_b and not next.orph_b and not next.lost_b and (next.orph_a <-> (orph_a or dep_a)) and not next.dep_a
-# commit_ready (twin.rs:1034-1065); BootCommitted records the active slot as the parent (twin.rs:1045, 1058-1063)
+# commit_ready (twin.rs:1045-1076); BootCommitted records the active slot as the parent (twin.rs:1056, 1069-1074)
 action tw_commit_a: pending==a => next.act==a and next.rec_a==committed and next.pending==none and not next.adm and (snap_b!=none -> next.inh_a==st_b and next.dep_a and not next.orph_a and not next.lost_a) and (snap_b==none -> next.inh_a==inh_b and not next.dep_a and (next.orph_a <-> (orph_b or dep_b)) and (next.lost_a <-> lost_b))
 action tw_commit_b: pending==b => next.act==b and next.rec_b==committed and next.pending==none and not next.adm and (snap_a!=none -> next.inh_b==st_a and next.dep_b and not next.orph_b and not next.lost_b) and (snap_a==none -> next.inh_b==inh_a and not next.dep_b and (next.orph_b <-> (orph_a or dep_a)) and (next.lost_b <-> lost_a))
-# boot failure rollback / manual discard (twin.rs:1437, 1375-1376)
+# boot failure rollback / manual discard (twin.rs:1448, 1386-1387)
 action tw_discard: pending!=none => next.pending==none and not next.adm
-# crash recovery / manual rollback flip to the committed standby (twin.rs:1297-1300, 1404-1405)
+# crash recovery / manual rollback flip to the committed standby (twin.rs:1308-1311, 1415-1416)
 action tw_flip_a: act==b and rec_a==committed => next.act==a and next.pending==none and not next.adm
 action tw_flip_b: act==a and rec_b==committed => next.act==b and next.pending==none and not next.adm
 
@@ -72,25 +72,25 @@ action tw_flip_b: act==a and rec_b==committed => next.act==b and next.pending==n
 # Admission (LedgerStore::admit, ledger.rs:311-344)
 # =================================================================================
 # Unbound ledger (or bound only by this admission, upgrade admit(Some), ledger.rs:314):
-# no adopt (ledger.rs:721), no snapshot -> no entries.
+# no adopt (ledger.rs:723), no snapshot -> no entries.
 action admit_unbound: not bound => next.adm and not next.has_view and not next.adopted and next.vst==absent and next.vbl==empty
 # ---- active == A --------------------------------------------------------------
-# snapshot for the committed active record exists (snapshot_for, ledger.rs:760-764)
+# snapshot for the committed active record exists (snapshot_for, ledger.rs:771-775)
 action admit_matched_a: bound and act==a and snap_a!=none => next.adm and next.has_view and not next.adopted and next.vs==a and next.vst==st_a and (snap_a==empty -> next.vbl==empty) and (snap_a==known -> next.vbl==known) and (snap_a==unknown -> next.vbl==unknown)
-# adopt (ledger.rs:705-758): unknown baseline; e comes from the nearest ancestor snapshot in
+# adopt (ledger.rs:705-769): unknown baseline; e comes from the nearest ancestor snapshot in
 # the committed lineage (absent if that snapshot was pruned), with Active -> NeedsRebase.
 action admit_adopt_a: bound and act==a and snap_a==none => next.adm and next.has_view and next.adopted and next.vs==a and next.vbl==unknown and (lost_a -> next.vst==absent) and (not lost_a and inh_a==active -> next.vst==nr) and (not lost_a and inh_a!=active -> next.vst==inh_a)
 # ---- active == B --------------------------------------------------------------
-# snapshot for the committed active record exists (snapshot_for, ledger.rs:760-764)
+# snapshot for the committed active record exists (snapshot_for, ledger.rs:771-775)
 action admit_matched_b: bound and act==b and snap_b!=none => next.adm and next.has_view and not next.adopted and next.vs==b and next.vst==st_b and (snap_b==empty -> next.vbl==empty) and (snap_b==known -> next.vbl==known) and (snap_b==unknown -> next.vbl==unknown)
-# adopt (ledger.rs:705-758): unknown baseline; e comes from the nearest ancestor snapshot in
+# adopt (ledger.rs:705-769): unknown baseline; e comes from the nearest ancestor snapshot in
 # the committed lineage (absent if that snapshot was pruned), with Active -> NeedsRebase.
 action admit_adopt_b: bound and act==b and snap_b==none => next.adm and next.has_view and next.adopted and next.vs==b and next.vbl==unknown and (lost_b -> next.vst==absent) and (not lost_b and inh_b==active -> next.vst==nr) and (not lost_b and inh_b!=active -> next.vst==inh_b)
 # =================================================================================
 # Ledger mutations. Each consumes the admission. prepare_stage binds an unbound ledger and
 # records an empty snapshot for the active record (ledger.rs:263-280); write_state persists
 # an adopted view (ledger.rs:575-652); stage_snapshot writes the standby snapshot with a
-# known baseline (ledger.rs:481-552) after stage_candidate (twin.rs:837-991).
+# known baseline (ledger.rs:481-552) after stage_candidate (twin.rs:840-1002).
 # =================================================================================
 # ---- active == A, staging into B -------------------------------------------------
 # /evolve-core --ledger (evolve.rs:700-757, 940-1008): validate_evolve_baseline (ledger.rs:212-223)
@@ -107,7 +107,7 @@ action upgrade_replay_a: adm and act==a and vst!=absent and vst!=absorbed and (s
 action upgrade_skip_a: adm and act==a and not (vst!=absent and vst!=absorbed and (sel==on or (sel==unset and vst!=disabled))) => not next.adm and next.bound and next.rec_b==staged and next.pending==b and next.snap_b==known and ((vst==absent and next.st_b==absent) or (vst==absorbed and next.st_b==absorbed) or (vst!=absent and vst!=absorbed and (next.st_b==absorbed or next.st_b==nr))) and (adopted -> next.snap_a==unknown and next.st_a==vst) and (not bound -> next.snap_a==empty and next.st_a==absent) and (bound and not adopted -> next.snap_a==snap_a and next.st_a==st_a) and next.inh_b==absent and not next.dep_b and not next.orph_b and not next.lost_b and (next.orph_a <-> (orph_a or dep_a)) and not next.dep_a and (next.lost_a <-> (lost_a or (next.orph_a and next.snap_a==none)))
 # operator selection (set_status_with_ready, ledger.rs:449-478): only Active/Disabled are
 # accepted (456-464); changes the selection map, never e.status. Requires a found entry.
-# The write persists the adopted views of both committed records (adopt, ledger.rs:705-758).
+# The write persists the adopted views of both committed records (adopt, ledger.rs:705-769).
 action select_on_a: adm and act==a and has_view and vst!=absent and bound => not next.adm and next.sel==on and (adopted -> next.snap_a==unknown and next.st_a==vst) and (not bound -> next.snap_a==empty and next.st_a==absent) and (bound and not adopted -> next.snap_a==snap_a and next.st_a==st_a) and (rec_b==committed and snap_b==none -> next.snap_b==unknown and (lost_b -> next.st_b==absent) and (not lost_b and inh_b==active -> next.st_b==nr) and (not lost_b and inh_b!=active -> next.st_b==inh_b)) and (not (rec_b==committed and snap_b==none) -> next.snap_b==snap_b and next.st_b==st_b) and (next.lost_a <-> (lost_a or (orph_a and next.snap_a==none))) and (next.lost_b <-> (lost_b or (orph_b and next.snap_b==none)))
 action select_off_a: adm and act==a and has_view and vst!=absent and bound => not next.adm and next.sel==off and (adopted -> next.snap_a==unknown and next.st_a==vst) and (not bound -> next.snap_a==empty and next.st_a==absent) and (bound and not adopted -> next.snap_a==snap_a and next.st_a==st_a) and (rec_b==committed and snap_b==none -> next.snap_b==unknown and (lost_b -> next.st_b==absent) and (not lost_b and inh_b==active -> next.st_b==nr) and (not lost_b and inh_b!=active -> next.st_b==inh_b)) and (not (rec_b==committed and snap_b==none) -> next.snap_b==snap_b and next.st_b==st_b) and (next.lost_a <-> (lost_a or (orph_a and next.snap_a==none))) and (next.lost_b <-> (lost_b or (orph_b and next.snap_b==none)))
 # ---- active == B, staging into A -------------------------------------------------
@@ -125,7 +125,7 @@ action upgrade_replay_b: adm and act==b and vst!=absent and vst!=absorbed and (s
 action upgrade_skip_b: adm and act==b and not (vst!=absent and vst!=absorbed and (sel==on or (sel==unset and vst!=disabled))) => not next.adm and next.bound and next.rec_a==staged and next.pending==a and next.snap_a==known and ((vst==absent and next.st_a==absent) or (vst==absorbed and next.st_a==absorbed) or (vst!=absent and vst!=absorbed and (next.st_a==absorbed or next.st_a==nr))) and (adopted -> next.snap_b==unknown and next.st_b==vst) and (not bound -> next.snap_b==empty and next.st_b==absent) and (bound and not adopted -> next.snap_b==snap_b and next.st_b==st_b) and next.inh_a==absent and not next.dep_a and not next.orph_a and not next.lost_a and (next.orph_b <-> (orph_b or dep_b)) and not next.dep_b and (next.lost_b <-> (lost_b or (next.orph_b and next.snap_b==none)))
 # operator selection (set_status_with_ready, ledger.rs:449-478): only Active/Disabled are
 # accepted (456-464); changes the selection map, never e.status. Requires a found entry.
-# The write persists the adopted views of both committed records (adopt, ledger.rs:705-758).
+# The write persists the adopted views of both committed records (adopt, ledger.rs:705-769).
 action select_on_b: adm and act==b and has_view and vst!=absent and bound => not next.adm and next.sel==on and (adopted -> next.snap_b==unknown and next.st_b==vst) and (not bound -> next.snap_b==empty and next.st_b==absent) and (bound and not adopted -> next.snap_b==snap_b and next.st_b==st_b) and (rec_a==committed and snap_a==none -> next.snap_a==unknown and (lost_a -> next.st_a==absent) and (not lost_a and inh_a==active -> next.st_a==nr) and (not lost_a and inh_a!=active -> next.st_a==inh_a)) and (not (rec_a==committed and snap_a==none) -> next.snap_a==snap_a and next.st_a==st_a) and (next.lost_b <-> (lost_b or (orph_b and next.snap_b==none))) and (next.lost_a <-> (lost_a or (orph_a and next.snap_a==none)))
 action select_off_b: adm and act==b and has_view and vst!=absent and bound => not next.adm and next.sel==off and (adopted -> next.snap_b==unknown and next.st_b==vst) and (not bound -> next.snap_b==empty and next.st_b==absent) and (bound and not adopted -> next.snap_b==snap_b and next.st_b==st_b) and (rec_a==committed and snap_a==none -> next.snap_a==unknown and (lost_a -> next.st_a==absent) and (not lost_a and inh_a==active -> next.st_a==nr) and (not lost_a and inh_a!=active -> next.st_a==inh_a)) and (not (rec_a==committed and snap_a==none) -> next.snap_a==snap_a and next.st_a==st_a) and (next.lost_b <-> (lost_b or (orph_b and next.snap_b==none))) and (next.lost_a <-> (lost_a or (orph_a and next.snap_a==none)))
 # ---- properties -------------------------------------------------------------------
@@ -133,7 +133,7 @@ action select_off_b: adm and act==b and has_view and vst!=absent and bound => no
 #     including generations staged outside the ledger (via adopt).
 forbid adm and bound and not has_view
 #     The view is of the committed active record: the persisted snapshot when one exists
-#     (snapshot_for), adopted only when none exists (ledger.rs:718).
+#     (snapshot_for), adopted only when none exists (ledger.rs:720).
 forbid adm and has_view and vs!=act
 forbid adm and has_view and not adopted and ((vs==a and snap_a==none) or (vs==b and snap_b==none))
 forbid adm and adopted and ((vs==a and snap_a!=none) or (vs==b and snap_b!=none))
