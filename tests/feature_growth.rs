@@ -304,6 +304,7 @@ fn offline_tty_line_editor_native_step_matches_rust_across_all_ops() {
         (vec!['あ', 'い', 'う'], 1, EDITOR_OP_END, 0),
         (vec!['あ', 'い', 'う'], 2, EDITOR_OP_CLEAR_LINE, 0),
         (vec!['あ', 'い'], 1, EDITOR_OP_KILL_TO_END, 0),
+        (vec!['a', ' ', 'b'], 3, EDITOR_OP_DELETE_WORD_BACKWARD, 0),
     ];
 
     for &(ref chars, cursor, op, arg) in cases {
@@ -346,24 +347,6 @@ fn offline_tty_line_editor_native_step_matches_rust_across_all_ops() {
     let mut dst = vec![0x7Eu8; 8192];
     assert!(unsafe { assembly.call_slot_entry("main.step", &long, &mut dst, 500) }.is_err());
     assert!(dst.iter().all(|&b| b == 0x7E));
-}
-
-#[test]
-fn offline_rust_line_editor_deletes_word_backward() {
-    for (input, cursor, expected, expected_cursor) in [
-        ("", 0, "", 0),
-        ("words", 0, "words", 0),
-        ("   ", 3, "", 0),
-        ("alpha beta", 8, "alpha ta", 6),
-        ("one 箱\u{3000}字  rest", 9, "one rest", 4),
-        ("one two", usize::MAX, "one ", 4),
-    ] {
-        let chars: Vec<char> = input.chars().collect();
-        let (line, next_cursor) =
-            rust_line_editor_step(&chars, cursor, EDITOR_OP_DELETE_WORD_BACKWARD, 0);
-        assert_eq!(line.into_iter().collect::<String>(), expected, "{input:?}");
-        assert_eq!(next_cursor, expected_cursor, "{input:?}");
-    }
 }
 
 #[test]
@@ -452,7 +435,7 @@ fn offline_thin_io_shell_supports_arrows_midline_cjk_home_end_delete_and_fallbac
         dispatches + 1
     );
 
-    // With no loaded slot, Ctrl-W deletes the word and spaces before the cursor.
+    // With no loaded slot, Ctrl-W is the seed's no-op too: only `/extend` adds op 10.
     let input = b"one two  rest\x1b[D\x1b[D\x1b[D\x1b[D\x17!\r";
     let mut out = Vec::new();
     let line = read_tty_line_with_editor(
@@ -462,9 +445,7 @@ fn offline_thin_io_shell_supports_arrows_midline_cjk_home_end_delete_and_fallbac
         TtyLayout::UNWRAPPED,
     )
     .expect("ctrl-w");
-    assert_eq!(line.as_deref(), Some("one !rest"));
-    let redraw = b"one rest\x1b[J";
-    assert!(out.windows(redraw.len()).any(|bytes| bytes == redraw));
+    assert_eq!(line.as_deref(), Some("one two  !rest"));
 }
 
 #[test]

@@ -3321,7 +3321,7 @@ pub const EDITOR_OP_END: u8 = 7;
 pub const EDITOR_OP_CLEAR_LINE: u8 = 8;
 /// Line-editor opcode reserved for open-world feature growth (`/extend`): kill from cursor to end.
 pub const EDITOR_OP_KILL_TO_END: u8 = 9;
-/// Line-editor opcode for [`tty.line_editor`]: delete spaces and the preceding word before the cursor.
+/// Line-editor opcode reserved for open-world feature growth (`/extend`): delete the word before the cursor.
 pub const EDITOR_OP_DELETE_WORD_BACKWARD: u8 = 10;
 /// Maximum line length (in Unicode scalar values) sent to `tty.line_editor`; its
 /// contract's `max_len` (src 4104 / dst 4108 bytes) covers frames up to this size.
@@ -3365,7 +3365,7 @@ pub fn decode_line_editor_output(bytes: &[u8]) -> Option<(Vec<char>, usize, u8)>
     Some((chars, new_cursor, action))
 }
 
-/// Safe Rust fallback for the seed `tty.line_editor` operations and backward word deletion.
+/// Safe Rust reference fallback matching the seed `tty.line_editor` contract (`op` 1..=8).
 pub fn rust_line_editor_step(chars: &[char], cursor: usize, op: u8, arg: u32) -> (Vec<char>, usize) {
     let len = chars.len();
     let cur = cursor.min(len);
@@ -3399,17 +3399,6 @@ pub fn rust_line_editor_step(chars: &[char], cursor: usize, op: u8, arg: u32) ->
         EDITOR_OP_HOME => (next, 0),
         EDITOR_OP_END => (next, len),
         EDITOR_OP_CLEAR_LINE => (Vec::new(), 0),
-        EDITOR_OP_DELETE_WORD_BACKWARD => {
-            let mut start = cur;
-            while start > 0 && chars[start - 1] == ' ' {
-                start -= 1;
-            }
-            while start > 0 && chars[start - 1] != ' ' {
-                start -= 1;
-            }
-            drop(next.drain(start..cur));
-            (next, start)
-        }
         _ => (next, cur),
     }
 }
