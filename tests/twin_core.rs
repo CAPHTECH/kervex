@@ -2776,3 +2776,44 @@ fn twin_journal_append_repairs_a_torn_final_line() {
         assert!(after.iter().all(|line| !line.contains("torn") && line.ends_with('}')), "{after:?}");
     }
 }
+
+#[test]
+fn commit_lineage_needs_every_event_it_depends_on() {
+    let tmp = TempDirGuard::new("lineage-replay");
+    let good = make_healthy_core_script(tmp.path(), "good.sh", "good");
+    let state = tmp.path().join("state");
+    let sup = TwinSupervisor::init(&state, &good, "initial").unwrap();
+    let rec = |generation: u64| (generation, format!("{generation:064x}"));
+    let line = |kind: &str, fields: String| format!("{{\"timestamp_ms\":1,\"kind\":\"{kind}\",{fields}}}\n");
+    let staged = |slot: &str, g: u64| line("CandidateStaged", format!("\"slot\":\"{slot}\",\"generation\":{g},\"sha256\":\"{}\",\"description\":\"\"", rec(g).1));
+    let committed = |slot: &str, g: u64, previous: &str| line("BootCommitted", format!("\"slot\":\"{slot}\",\"generation\":{g},\"previous_slot\":\"{previous}\",\"sha256\":\"{}\"", rec(g).1));
+    let crash_to = |slot: &str| line("RuntimeCrashRolledBack", format!("\"crashed_slot\":\"A\",\"rolled_back_to\":\"{slot}\",\"exit_code\":-11,\"restart_count\":1,\"timestamp_unix_ms\":1"));
+    let history = [
+        line("Initialized", format!("\"slot\":\"A\",\"generation\":1,\"sha256\":\"{}\",\"description\":\"\"", rec(1).1)),
+        staged("B", 2),
+        committed("B", 2, "A"),
+        // Generation 3 is committed into A, but its BootCommitted line is lost.
+        staged("A", 3),
+        crash_to("B"),
+        crash_to("A"),
+        // Generation 4's parent is generation 3, which the journal does not prove.
+        staged("B", 4),
+        committed("B", 4, "A"),
+    ]
+    .concat();
+    let journal = state.join("twin_journal.jsonl");
+    std::fs::write(&journal, &history).unwrap();
+    let proven: kervex::twin::CommitParents =
+        [(rec(1), None), (rec(2), Some(rec(1)))].into_iter().collect();
+    assert_eq!(sup.commit_parents().unwrap(), proven, "a lost commit must not be replaced by an older record of its slot");
+
+    // A line that is not a readable event (a torn line left mid-file, an unknown kind)
+    // drops what was replayed before it, and the replay goes on after it.
+    for unreadable in ["{\"timestamp_ms\":1,\"kind\":\"BootComm\n", "{\"kind\":\"Unknown\"}\n"] {
+        let after = [unreadable.to_string(), staged("A", 5), committed("A", 5, "B"), staged("B", 6), committed("B", 6, "A")].concat();
+        std::fs::write(&journal, format!("{history}{after}")).unwrap();
+        let mut expected = proven.clone();
+        expected.insert(rec(6), Some(rec(5)));
+        assert_eq!(sup.commit_parents().unwrap(), expected, "after {unreadable:?}");
+    }
+}
