@@ -122,6 +122,8 @@ pub(crate) struct TrapFrame {
     pub fault_pc: AtomicUsize,
     deadline: Option<Instant>,
     guest_mask: sys::SigSet,
+    /// The Core's FP control state at entry, for Core code during and after the guest.
+    core_fp: u64,
 }
 
 const ALT_STACK_SIZE: usize = 128 * 1024;
@@ -364,6 +366,7 @@ pub unsafe fn trap_run<F: FnOnce() -> T, T>(timeout_ms: u64, f: F) -> Result<T, 
             fault_pc: AtomicUsize::new(0),
             deadline: (timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(timeout_ms)),
             guest_mask,
+            core_fp: sys::fp_control(),
         },
         f: Some(f), out: MaybeUninit::uninit(),
     });
@@ -405,6 +408,8 @@ pub unsafe fn trap_run<F: FnOnce() -> T, T>(timeout_ms: u64, f: F) -> Result<T, 
         (*frame).jmp_buf.get(), invoke_trapped::<F, T>,
         invocation_ptr.cast(),
     );
+    // Every guest end (return, signal or hostcall-deadline recovery) lands here.
+    sys::set_fp_control((*frame).core_fp);
     // Do not let libc siglongjmp restore a setup-time mask: the exact caller
     // mask is restored explicitly with pthread_sigmask by TimeoutMask instead.
     let _recovered_mask = block_timeout().unwrap_or_else(|_| std::process::abort());
@@ -438,12 +443,16 @@ pub(crate) fn hostcall<F: FnOnce() -> T, T: Copy>(f: F) -> T {
     if frame.is_null() || !unsafe { (*frame).active.swap(false, Ordering::SeqCst) } {
         return f();
     }
+    // Core code runs with the Core's FP control state; the guest gets its own back.
+    let guest_fp = sys::fp_control();
+    unsafe { sys::set_fp_control((*frame).core_fp) };
     let result = f(); // callbacks catch Rust panics before leaving this scope
     unsafe {
         if (*frame).deadline.is_some_and(|d| Instant::now() >= d) {
             (*frame).trap_kind.store(TrapKind::Timeout as u32, Ordering::SeqCst);
             sys::siglongjmp((*frame).jmp_buf.get(), 1);
         }
+        sys::set_fp_control(guest_fp);
         (*frame).active.store(true, Ordering::SeqCst);
     }
     result
@@ -1754,6 +1763,38 @@ mod isolation_tests {
         }).join());
         assert!(matches!(result, Ok(Err(PalError::OsError { op: "sigaltstack", .. }))), "{result:?}");
         assert!(!ran.load(Ordering::SeqCst), "a corrupt guest SP could not be contained");
+    }
+
+    #[test]
+    fn core_fp_control_is_restored_after_every_guest_end() {
+        #[cfg(target_arch = "aarch64")]
+        const GUEST_MODE: u64 = 0b11 << 22; // FPCR.RMode: toward zero
+        #[cfg(target_arch = "x86_64")]
+        const GUEST_MODE: u64 = 0b11 << 13 | 0b11 << (32 + 10); // MXCSR.RC, x87 CW.RC
+        let core = sys::fp_control();
+        let guest = || unsafe { sys::set_fp_control(core ^ GUEST_MODE) };
+        assert_eq!(unsafe { trap_run(0, guest) }, Ok(()));
+        assert_eq!(sys::fp_control(), core, "normal return");
+        let fault = unsafe { trap_run::<_, ()>(0, || {
+            guest();
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!("udf #0", options(noreturn));
+            #[cfg(target_arch = "x86_64")]
+            core::arch::asm!("ud2", options(noreturn));
+        }) };
+        assert!(matches!(fault, Err(PalError::Trap(TrapInfo { kind: TrapKind::Ill, .. }))));
+        assert_eq!(sys::fp_control(), core, "signal recovery");
+        let seen = unsafe { trap_run(0, || {
+            guest();
+            (hostcall(sys::fp_control), sys::fp_control())
+        }) };
+        assert_eq!(seen, Ok((core, core ^ GUEST_MODE)), "hostcalls run with the Core's state, then the guest's");
+        let late = unsafe { trap_run(5, || {
+            guest();
+            hostcall(|| thread::sleep(Duration::from_millis(30)));
+        }) };
+        assert!(matches!(late, Err(PalError::Trap(TrapInfo { kind: TrapKind::Timeout, .. }))));
+        assert_eq!(sys::fp_control(), core, "hostcall deadline recovery");
     }
 
     #[test]

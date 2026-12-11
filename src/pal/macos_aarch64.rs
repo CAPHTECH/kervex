@@ -682,6 +682,21 @@ pub(crate) unsafe fn set_handler(sig: i32, handler: usize) -> Option<(usize, boo
         .then_some((old.sa_sigaction, old.sa_flags & SA_SIGINFO != 0))
 }
 
+/// The calling thread's floating-point control state (`FPCR`: rounding mode,
+/// flush-to-zero, default NaN, trap enables). Neither `setjmp` nor signal
+/// recovery restores it.
+#[inline(always)]
+pub(crate) fn fp_control() -> u64 {
+    let value: u64;
+    unsafe { core::arch::asm!("mrs {}, fpcr", out(reg) value, options(nomem, nostack, preserves_flags)) };
+    value
+}
+
+#[inline(always)]
+pub(crate) unsafe fn set_fp_control(value: u64) {
+    core::arch::asm!("msr fpcr, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+}
+
 /// Install (`Some`) or disable (`None`) the calling thread's alternate signal stack.
 pub(crate) unsafe fn set_alt_stack(stack: Option<(*mut u8, usize)>) -> bool {
     let (sp, size) = stack.unwrap_or((ptr::null_mut(), 0));

@@ -574,6 +574,30 @@ pub(crate) unsafe fn set_handler(sig: i32, handler: usize) -> Option<(usize, boo
         .then_some((old.sa_sigaction, old.sa_flags & SA_SIGINFO != 0))
 }
 
+/// The calling thread's floating-point control state: `MXCSR` (low 32 bits)
+/// and the x87 control word (bits 32..48). Neither `setjmp` nor signal
+/// recovery restores it.
+#[inline(always)]
+pub(crate) fn fp_control() -> u64 {
+    let (mut mxcsr, mut cw) = (0u32, 0u16);
+    unsafe {
+        core::arch::asm!(
+            "stmxcsr [{m}]", "fnstcw [{c}]",
+            m = in(reg) &mut mxcsr, c = in(reg) &mut cw, options(nostack, preserves_flags),
+        );
+    }
+    u64::from(mxcsr) | u64::from(cw) << 32
+}
+
+#[inline(always)]
+pub(crate) unsafe fn set_fp_control(value: u64) {
+    let (mxcsr, cw) = (value as u32, (value >> 32) as u16);
+    core::arch::asm!(
+        "ldmxcsr [{m}]", "fldcw [{c}]",
+        m = in(reg) &mxcsr, c = in(reg) &cw, options(nostack, preserves_flags, readonly),
+    );
+}
+
 /// Install (`Some`) or disable (`None`) the calling thread's alternate signal stack.
 pub(crate) unsafe fn set_alt_stack(stack: Option<(*mut u8, usize)>) -> bool {
     let (sp, size) = stack.unwrap_or((ptr::null_mut(), 0));
