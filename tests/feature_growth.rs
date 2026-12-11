@@ -769,6 +769,14 @@ KERVEX_EXTEND: {"module":"cursor","module_ensures":[{"id":"op_kill_to_end","expr
         parse_feature_extension_spec(placeholder_only),
         Err(ExtendError::InvalidProposal(ref m)) if m.contains("malformed KERVEX_EXTEND JSON")
     ));
+
+    // A decline wins over a proposal in the same response (fail closed); a mid-line
+    // mention is prose, not a decline.
+    assert!(matches!(
+        parse_feature_extension_spec(&format!("{prose_then_valid}\nKERVEX_EXTEND_CONFLICT: ens at 0x1: r")),
+        Err(ExtendError::ProposalDeclined(ref c)) if c == "ens at 0x1: r"
+    ));
+    assert!(parse_feature_extension_spec(&format!("{prose_then_valid} KERVEX_EXTEND_CONFLICT: no")).is_ok());
 }
 
 type ScriptedTurnQueue = Arc<Mutex<Vec<(Option<String>, String)>>>;
@@ -892,7 +900,7 @@ fn offline_extend_retries_malformed_proposal_and_records_failure_trace() {
         reqs_a[1]
             .prior_feedback
             .as_deref()
-            .is_some_and(|f| f.contains("malformed KERVEX_EXTEND JSON")),
+            .is_some_and(|f| f.contains("malformed KERVEX_EXTEND JSON") && f.contains("KERVEX_EXTEND_CONFLICT:")),
         "turn 2 must carry exact KERVEX_EXTEND parse feedback: {:?}",
         reqs_a[1].prior_feedback
     );
@@ -972,6 +980,55 @@ fn offline_extend_rewrite_failure_trace_records_every_iteration() {
     ] {
         assert!(trace.contains(want), "missing {want:?} in\n{trace}");
     }
+}
+
+/// A proposer that finds the goal contradicts an existing `[[ensures]]` declines with
+/// `KERVEX_EXTEND_CONFLICT:` instead of being pushed by parse-retry feedback into an
+/// extension no binary can satisfy: the turn is denied at once with the claim labelled
+/// unverified, and nothing is retried, staged, synthesized or committed.
+#[test]
+fn offline_extend_denies_declined_proposal_without_retry_or_synthesis() {
+    let dir = TempDirGuard::new("extend-declined");
+    let work = dir.path().join("work");
+    let user = dir.path().join("user");
+    std::fs::create_dir_all(&user).unwrap();
+    let claim = "display_width_classification at cp=0x1f1e6: existing ensures fix width 1, the goal needs 2";
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let backend = RecordingExtendBackend {
+        responses: Arc::new(Mutex::new(vec![(
+            None,
+            format!("KERVEX_EXTEND_CONFLICT: {claim}"),
+        )])),
+        seen_requests: Arc::clone(&seen),
+    };
+    let core = TrustedCore::with_backend(dir.path().join("state"), Box::new(backend)).unwrap();
+    let mut host = AgentLoopHost::new(
+        core,
+        VerificationGate::from_driver(MockShaDriver::default()),
+        LoopHostConfig::new(&user, dir.path().join("store"), &work)
+            .with_seed_slots(Some(repo_root().join("slots")))
+            .user_slots_dir(&user),
+    )
+    .expect("init host");
+
+    let rep = host.handle_line("/extend tty.char_width --module wide treat U+1F1E6..U+1F1FF as width 2");
+    assert!(!rep.ok);
+    assert!(rep.output.starts_with("[DENIED]"), "{}", rep.output);
+    assert!(rep.output.contains("unverified agent claim"), "{}", rep.output);
+    assert!(rep.output.contains(claim), "{}", rep.output);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "a decline is final: no proposal retry and no synthesis turn");
+    assert!(seen[0].prompt.contains("KERVEX_EXTEND_CONFLICT:"), "the prompt must offer the decline");
+    assert_eq!(std::fs::read_dir(&user).unwrap().count(), 0, "nothing committed");
+    assert!(
+        !std::fs::read_dir(&work)
+            .unwrap()
+            .any(|e| e.unwrap().file_name().to_string_lossy().starts_with("extend_turn_")),
+        "nothing staged"
+    );
+    let trace = std::fs::read_to_string(work.join("last_failure.log")).expect("trace written");
+    assert!(trace.contains("phase: extend.propose"), "{trace}");
+    assert!(trace.contains(claim), "{trace}");
 }
 
 /// A slot change committed to disk keeps the journal record of the accepted run that

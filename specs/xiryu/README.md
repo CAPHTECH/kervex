@@ -224,7 +224,7 @@ Model check of the earlier variants. P6/P7 hold for the fixed model. Copies of t
 
 **Sources**
 - src/overlay.rs: `install_staged_dir` 585-588, `publish_dir` 597-611, `sync_tree` 613-623, `exchange_paths` 626-655, CoW 177-247.
-- Callers: audit.rs:731-801, extend.rs:690-727.
+- Callers: audit.rs:731-801, extend.rs:708-745.
 - Discovery skips dot-directories: loop_host.rs:187-194.
 
 | Property | Result |

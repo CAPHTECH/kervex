@@ -2364,7 +2364,7 @@ impl AgentLoopHost {
                     );
                     if retryable && attempt < MAX_EXTEND_PROPOSAL_ATTEMPTS {
                         req.prior_feedback = Some(format!(
-                            "Your previous response failed KERVEX_EXTEND parsing ({err}). Do NOT write prose or placeholder braces; output ONLY a single line starting with `KERVEX_EXTEND: ` followed by one valid RFC 8259 JSON object."
+                            "Your previous response failed KERVEX_EXTEND parsing ({err}). Do NOT write prose or placeholder braces; output ONLY a single line starting with `KERVEX_EXTEND: ` followed by one valid RFC 8259 JSON object, or the single `KERVEX_EXTEND_CONFLICT:` line if the goal contradicts an existing [[ensures]]."
                         ));
                     }
                     last_err = Some(err);

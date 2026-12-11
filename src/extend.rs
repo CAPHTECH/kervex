@@ -31,7 +31,7 @@ use crate::overlay::{
 use crate::pal;
 use crate::paths::validate_slot_write;
 use crate::regression::edit_suite_regression;
-use crate::rewrite::{RewriteConfig, RewriteError, SelfRewritingLoop};
+use crate::rewrite::{sanitize_untrusted_text, RewriteConfig, RewriteError, SelfRewritingLoop};
 use crate::toml::{decode_toml_string, is_key_byte, toml_assignments};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -68,6 +68,9 @@ impl FeatureExtensionSpec {
 pub enum ExtendError {
     EmptyProposal,
     InvalidProposal(String),
+    /// The proposing agent declined with `KERVEX_EXTEND_CONFLICT:`: it reports that
+    /// the goal contradicts an existing clause. Unverified; it only ever denies.
+    ProposalDeclined(String),
     DuplicateEnsureId(String),
     InvalidEnsure(String),
     MonotonicityViolation(String),
@@ -85,6 +88,10 @@ impl fmt::Display for ExtendError {
                 "feature extension proposal contains no new ensures or test cases"
             ),
             ExtendError::InvalidProposal(msg) => write!(f, "invalid extension proposal: {msg}"),
+            ExtendError::ProposalDeclined(claim) => write!(
+                f,
+                "proposing agent declined: goal conflicts with the existing contract (unverified agent claim; nothing staged): {claim}"
+            ),
             ExtendError::DuplicateEnsureId(id) => {
                 write!(f, "duplicate [[ensures]] id '{id}' violates monotonicity")
             }
@@ -403,7 +410,16 @@ fn extension_error_rank(err: &ExtendError) -> u8 {
 /// Parse a `KERVEX_EXTEND: { ... }` (or fenced JSON) extension proposal returned
 /// by an [`AgentBackend`], scanning all candidate blocks so an earlier prose
 /// placeholder does not shadow the actual JSON payload.
+///
+/// A line starting with `KERVEX_EXTEND_CONFLICT:` is a decline and wins over any
+/// proposal in the same response (fail closed).
 pub fn parse_feature_extension_spec(raw: &str) -> Result<FeatureExtensionSpec, ExtendError> {
+    if let Some(claim) = raw
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("KERVEX_EXTEND_CONFLICT:"))
+    {
+        return Err(ExtendError::ProposalDeclined(sanitize_untrusted_text(claim.trim(), 400)));
+    }
     let candidates = extract_objects(raw, "KERVEX_EXTEND:");
     let mut best_err: Option<ExtendError> = None;
     for slice in candidates {
@@ -435,8 +451,10 @@ pub fn build_extension_proposal_prompt(
     out.push_str(
         "Propose a STRICTLY MONOTONIC, APPEND-ONLY feature extension for a Kervex peripheral slot.\n\
          Existing [[ensures]] clauses and suite test vectors MUST NOT be edited or deleted.\n\
+         Appended [[ensures]] must be satisfiable together with every existing one: an extension may only constrain results the existing clauses leave open. \
+         If the goal needs a result that an existing [[ensures]] already rules out for some input, do not propose; output ONLY a single line `KERVEX_EXTEND_CONFLICT: <existing ensures id> at <input>: <reason>`.\n\
          All required contract and suite files are already inlined below; do NOT run tools to scan the repository—emit the KERVEX_EXTEND JSON object directly.\n\
-         Output ONLY a single line starting with `KERVEX_EXTEND: ` followed by one valid RFC 8259 JSON object—no prose preamble, no placeholder braces, and no markdown fences.\n\n",
+         Otherwise output ONLY a single line starting with `KERVEX_EXTEND: ` followed by one valid RFC 8259 JSON object—no prose preamble, no placeholder braces, and no markdown fences.\n\n",
     );
     out.push_str(&format!("Slot: {}\nGoal: {}\n", slot.slot_id, goal));
     if let Some(m) = module_name {
