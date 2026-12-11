@@ -415,8 +415,7 @@ fn test_4_linked_assembly_native_execution_and_live_module_hot_swap() {
         .join(host_link_filename());
     let manifest = parse_link_manifest(&link_path).expect("parse linked_pipeline manifest");
 
-    let mut assembly = LinkedAssembly::load_from_manifest(&manifest, &BTreeMap::new())
-        .expect("load slots/linked_pipeline natively");
+    let mut assembly = common::load_accepted_linked(&manifest);
 
     let main_sha_before = assembly
         .module_sha256("main")
@@ -534,4 +533,31 @@ fn test_5_live_mukoz_verified_linked_pipeline_executes_natively() {
             .expect("native main.run(0)"),
         1
     );
+}
+
+#[test]
+fn run_linked_executes_only_a_module_set_mukoz_accepted() {
+    use kervex::pal::TestCommandExt;
+    let mukoz = find_live_mukoz_bin().expect("live mukoz binary required; set MUKOZ_BIN");
+    let tmp = TempDirGuard::new("run-linked-verified");
+    let linked = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots/linked_pipeline");
+    let suite = linked.join(host_link_filename().replace("link.", "suite."));
+    let manifest = parse_link_manifest(&linked.join(host_link_filename())).unwrap();
+    let main_bin = &manifest.modules.iter().find(|m| m.name == "main").unwrap().path;
+    let run = |extra: &[String]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_kervex"))
+            .args(["run-linked", "--suite", suite.to_str().unwrap(), "--entry", "main.run", "--arg-u64", "20"])
+            .args(["--store", tmp.path().join("store").to_str().unwrap(), "--mukoz", mukoz.to_str().unwrap()])
+            .args(extra)
+            .output_guarded()
+            .unwrap()
+    };
+    let accepted = run(&[]);
+    assert!(accepted.status.success(), "{}", String::from_utf8_lossy(&accepted.stderr));
+    assert!(String::from_utf8_lossy(&accepted.stdout).contains("Result (u64):   41"));
+
+    // A set mukoz rejects is never mapped or executed.
+    let tampered = run(&["--module".into(), format!("transform={}", main_bin.display())]);
+    assert_eq!(tampered.status.code(), Some(11), "{}", String::from_utf8_lossy(&tampered.stderr));
+    assert!(!String::from_utf8_lossy(&tampered.stdout).contains("Result"));
 }

@@ -156,8 +156,7 @@ fn sanitize_slot_never_receives_inputs_beyond_its_verified_max_len() {
 fn test_1_tty_char_width_native_matches_rust_across_all_unicode_boundaries() {
     let _guard = DOGFOOD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let manifest = parse_link_manifest(&host_link_path()).expect("parse tty_char_width link");
-    let assembly =
-        LinkedAssembly::load_from_manifest(&manifest, &BTreeMap::new()).expect("load linked");
+    let assembly = common::load_accepted_linked(&manifest);
 
     let samples: &[u32] = &[
         0x00, 0x09, 0x0A, 0x1F, 0x20, 0x41, 0x7E, 0x7F, 0x9F, 0xA0, 0x02FF, 0x0300, 0x036F,

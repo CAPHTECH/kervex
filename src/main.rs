@@ -2151,7 +2151,9 @@ fn require_link_module(manifest: &LinkManifest, name: &str) -> Result<(), String
 }
 
 fn cmd_run_linked(args: &[String]) -> ExitCode {
-    let mut link_path: Option<PathBuf> = None;
+    let mut suite_path: Option<PathBuf> = None;
+    let mut store = PathBuf::from(".mukoz");
+    let mut mukoz_bin: Option<PathBuf> = None;
     let mut entry: Option<String> = None;
     let mut arg_u64: Option<u64> = None;
     let mut module_override_paths: Vec<(String, PathBuf)> = Vec::new();
@@ -2160,8 +2162,16 @@ fn cmd_run_linked(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--link" => match next_cli_path(args, &mut i, "--link") {
-                Ok(v) => link_path = Some(PathBuf::from(v)),
+            "--suite" => match next_cli_path(args, &mut i, "--suite") {
+                Ok(v) => suite_path = Some(PathBuf::from(v)),
+                Err(e) => return argument_error(format_args!("Error: {e}")),
+            },
+            "--store" => match next_cli_path(args, &mut i, "--store") {
+                Ok(v) => store = PathBuf::from(v),
+                Err(e) => return argument_error(format_args!("Error: {e}")),
+            },
+            "--mukoz" => match next_cli_path(args, &mut i, "--mukoz") {
+                Ok(v) => mukoz_bin = Some(PathBuf::from(v)),
                 Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--entry" => match next_arg(args, &mut i, "--entry") {
@@ -2198,7 +2208,7 @@ fn cmd_run_linked(args: &[String]) -> ExitCode {
             },
             "-h" | "--help" => {
                 println!(
-                    "USAGE: kervex run-linked --link <link.toml> --entry <module.symbol> --arg-u64 <n> [--module <name>=<file>]... [--timeout-ms <ms>]"
+                    "USAGE: kervex run-linked --suite <suite.toml> --entry <module.symbol> --arg-u64 <n> [--module <name>=<file>]... [--store <dir>] [--mukoz <bin>] [--timeout-ms <ms>]\nThe suite's link manifest, with any --module overrides, is verified by mukoz and mapped only as the accepted module set."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -2209,10 +2219,18 @@ fn cmd_run_linked(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let (Some(link_path), Some(entry), Some(arg_u64)) = (link_path, entry, arg_u64) else {
-        return argument_error(format_args!("Error: --link <link.toml>, --entry <module.symbol>, and --arg-u64 <n> are required"));
+    let (Some(suite_path), Some(entry), Some(arg_u64)) = (suite_path, entry, arg_u64) else {
+        return argument_error(format_args!("Error: --suite <suite.toml>, --entry <module.symbol>, and --arg-u64 <n> are required"));
     };
 
+    let link_path = match parse_suite_metadata(&suite_path).map(|meta| meta.link_path) {
+        Ok(Some(link)) => link,
+        Ok(None) => return argument_error(format_args!("Error: --suite must name a linked (mukoz.link/1) suite")),
+        Err(err) => {
+            eprintln!("[FAIL] Failed to parse suite '{}': {err}", suite_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
     let manifest = match parse_link_manifest(&link_path) {
         Ok(m) => m,
         Err(err) => {
@@ -2243,7 +2261,21 @@ fn cmd_run_linked(args: &[String]) -> ExitCode {
         }
     }
 
-    let assembly = match LinkedAssembly::load_from_manifest(&manifest, &overrides) {
+    let mut req = GateRequest::new(suite_path, store);
+    for (name, path) in module_override_paths {
+        req = req.module(name, path);
+    }
+    if !admit_gate_paths(&mut req) { return ExitCode::from(2); }
+    let Ok(gate) = admit_cli_gate(mukoz_bin.as_deref()) else { return ExitCode::from(2); };
+    let report = match gate.verify_candidate(&req) {
+        Ok(report) => report,
+        Err(err) => {
+            eprintln!("[DENIED] {err}");
+            return exit_code_for_gate_error(&err);
+        }
+    };
+    let code_base = pal::target_info().default_code_base;
+    let assembly = match LinkedAssembly::load_verified(&manifest, &overrides, &report.scope.artifact_digest, code_base) {
         Ok(a) => a,
         Err(err) => {
             eprintln!("[FAIL] Failed to load linked assembly: {err}");

@@ -267,8 +267,7 @@ impl AgentBackend for ScriptedExtendBackend {
 fn offline_tty_line_editor_native_step_matches_rust_across_all_ops() {
     let manifest =
         parse_link_manifest(&host_line_editor_link_path()).expect("parse tty.line_editor link");
-    let assembly =
-        LinkedAssembly::load_from_manifest(&manifest, &BTreeMap::new()).expect("load linked slot");
+    let assembly = common::load_accepted_linked(&manifest);
 
     let cases: &[(Vec<char>, usize, u8, u32)] = &[
         (vec![], 0, EDITOR_OP_INSERT, 'あ' as u32),
