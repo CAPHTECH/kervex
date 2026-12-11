@@ -1832,8 +1832,12 @@ mod tests {
         let (last, parents) = path.split_last().unwrap();
         let mut cur = &mut root;
         for key in parents {
-            let json::JsonValue::Object(map) = cur else { panic!("{key} is not in an object") };
-            cur = map.get_mut(*key).unwrap();
+            cur = match cur {
+                json::JsonValue::Object(map) => map.get_mut(*key),
+                json::JsonValue::Array(items) => items.get_mut(key.parse::<usize>().unwrap()),
+                _ => None,
+            }
+            .unwrap_or_else(|| panic!("{key} is not in the fixture"));
         }
         let json::JsonValue::Object(map) = cur else { panic!("{last} is not in an object") };
         match value {
@@ -1871,6 +1875,19 @@ mod tests {
             .verify_candidate(&req)
         };
         verify(data.clone()).expect("the well-formed report is admitted");
+        let text = |s: &str| Some(json::JsonValue::String(s.into()));
+        // A REJECT naming a finding, for the finding's own required fields.
+        let finding = json::obj([
+            ("counterexample_id", json::JsonValue::String("cx-1".into())),
+            ("property", json::JsonValue::String("ensures.copied".into())),
+            ("case_id", json::JsonValue::String("case-1".into())),
+        ]);
+        let rejected = edit_json(
+            &edit_json(&data, &["assessment", "admission"], text("REJECT")),
+            &["findings"],
+            Some(json::JsonValue::Array(vec![finding])),
+        );
+        assert!(matches!(verify(rejected.clone()), Err(GateError::AdmissionDenied { .. })));
 
         let scope = ["assessment", "scope"];
         let mut fields: Vec<Vec<&str>> = [
@@ -1896,12 +1913,12 @@ mod tests {
             fields.push([&scope[..], &["input_summary", "input.src", key]].concat());
         }
         let mut malformed = Vec::new();
-        for path in &fields {
-            malformed.push((format!("{path:?} missing"), edit_json(&data, path, None)));
-            malformed.push((format!("{path:?} null"), edit_json(&data, path, Some(json::JsonValue::Null))));
+        let finding_fields = ["counterexample_id", "property", "case_id"].map(|key| vec!["findings", "0", key]);
+        for (base, path) in fields.iter().map(|path| (&data, path)).chain(finding_fields.iter().map(|path| (&rejected, path))) {
+            malformed.push((format!("{path:?} missing"), edit_json(base, path, None)));
+            malformed.push((format!("{path:?} null"), edit_json(base, path, Some(json::JsonValue::Null))));
         }
         let number = |n: &str| Some(json::JsonValue::Number(n.into()));
-        let text = |s: &str| Some(json::JsonValue::String(s.into()));
         for (what, path, value) in [
             ("cases_skipped as a string", [&scope[..], &["cases_skipped"]].concat(), text("0")),
             ("a limitation that is not a string", vec!["assessment", "limitations"], Some(json::JsonValue::Array(vec![json::JsonValue::Number("1".into())]))),
