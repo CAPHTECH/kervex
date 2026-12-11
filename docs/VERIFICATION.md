@@ -145,7 +145,7 @@ wall_ms_per_case = 1000
 
 - **Multi-Module-First Composition (`mukoz.link/1`):** Kervex treats multi-module composition as the default periphery growth strategy (with single-binary slots as the 1-module base case). Up to 16 small, focused modules (up to 1 MiB each) reuse already-verified siblings through a read-only import table (`0x000f_0000` by default on `linux-x86_64`, or `import_table_addr = 0x80000f0000` on `macos-aarch64` above `__PAGEZERO` so the exact same verified modules map and execute natively via `src/linked.rs` / `kervex run-linked` / REPL `/call <linked_slot> <u64>`).
   - `gate::parse_suite_metadata` automatically resolves `SuiteMetadata.{link_path, entry_symbol}` from `binding.toml`, and `build_option_b_prompt` embeds `[Multi-Module Composition (mukoz.link/1)]` (import table address, exact AArch64/x86-64 indirect-call sequences, existing module byte sizes & exports, `[imports]`, and `[monitors]`) so Growth Drivers synthesize **only** the targeted small module in raw machine code.
-  - `[monitors]` binds callee suites to exported symbols so `SelfRewritingLoop::run_module` (`kervex rewrite --module <name>` / REPL `/rewrite <slot_id> [--module <name>] <objective>`, forwarding `--module <name>=<file>` and optional `--policy <file>` to `mukoz check`) verifies the replaced module in context, feeds back precise `caller` (`link.<symbol>.requires`) vs. `callee` (`link.<symbol>.ensures` / `link.<symbol>.abi`) blame with `return_to`, checks `scope.modules[]` SHA-256 parity with TOCTOU re-read, and hands the verified bytes to `LinkedAssembly::hot_swap_module`.
+  - `[monitors]` binds callee suites to exported symbols so `SelfRewritingLoop::run_module` (`kervex rewrite --module <name>` / REPL `/rewrite <slot_id> [--module <name>] <objective>`, forwarding `--module <name>=<file>` and optional `--policy <file>` to `mukoz check`) verifies the replaced module in context, feeds back precise `caller` (`link.<symbol>.requires`) vs. `callee` (`link.<symbol>.ensures` / `link.<symbol>.abi`) blame with `return_to`, checks the candidate's `scope.modules[]` SHA-256 (re-reading the file to guard against TOCTOU), and hands the verified bytes to `LinkedAssembly::hot_swap_module`, which maps them only if the resulting live module set hashes to the accepted composite `scope.artifact.digest`.
 - **Per-Case Template Patching (`[[patch]]`):** For routines parameterized by compile-time immediates or jump offsets, `binding.toml` can declare `[[patch]]` rules (`aarch64_add_imm12`, `aarch64_movz_movk64`, `aarch64_b_imm26`, `u32_le`, `u64_le`) swept across contract inputs; out-of-range values fail closed (`PATCH_OUT_OF_RANGE` -> `HOLD`).
 
 ---
@@ -154,11 +154,11 @@ wall_ms_per_case = 1000
 
 ### Host Qualification (`mukoz platform`)
 
-Before `emulated` checks can pass on a host, Kervex runs (or requires):
+`emulated` checks need a qualified engine in the store. Kervex does **not** qualify automatically on admission; the operator runs `kervex qualify [--isa <x86_64|aarch64>] [--store <dir>]` once per store, which invokes:
 1. `mukoz platform probe` — probes host CPU, OS, and OS isolation capabilities (`HostProbe`).
 2. `mukoz platform qualify --isa <x86_64|aarch64>` — runs known-answer instruction reference tests for `mukoz-emu-icicle` (`EngineQualification`).
 
-If qualification is missing or fails, `mukoz` refuses to guess and returns `HOLD` (`ENGINE_NOT_QUALIFIED`). `mukoz` **never falls back** automatically from one executor to another.
+If qualification is missing or fails, `mukoz` refuses to guess and returns `HOLD` (`ENGINE_NOT_QUALIFIED`), which Kervex treats as a non-recoverable denial. `mukoz` **never falls back** automatically from one executor to another.
 
 ### Executor Modes
 
@@ -190,7 +190,7 @@ Kervex implements a **hybrid Verification Gate** (`src/gate/`) behind the `Mukoz
   mukoz check <suite.toml> --artifact <candidate.bin> --store <store_dir> --gate
   ```
   `mukoz` writes one JSON envelope to stdout: `{"api_version": "mukoz/1", "command": "check", "ok": ..., "data": ..., "errors": [...]}`.
-  - The CLI driver requires `api_version = "mukoz/1"`. `--mukoz` overrides a nonempty `MUKOZ_BIN`; a bare selection uses `PATH` only and a selection containing `/` uses that exact path (including `./`). If neither is set, the driver looks for `mukoz` on `PATH`, then in `~/bin`, then beside the Kervex executable. It executes the resolved absolute path, which is also what `kervex doctor` reports for the same selection and environment.
+  - The CLI driver requires `api_version = "mukoz/1"`. `--mukoz` overrides a nonempty `MUKOZ_BIN`; a bare selection uses `PATH` only and a selection containing `/` uses that exact path (including `./`). If neither is set, the driver looks for `mukoz` on `PATH`, then in `~/bin`, then in the installed Kervex executable's directory (for a supervised Core, `KERVEX_TWIN_INSTALL_DIR`, since the Core itself runs from a private boot copy). It executes the resolved absolute path, which is also what `kervex doctor` reports for the same selection and environment.
   - **`ok: true` means the tool completed, NOT that the binary passed.** Always inspect `data.assessment.admission` (and note `data.assessment.release_authorized` is always `false`).
   - **Exit Codes under `--gate`:**
     - `0`: `ACCEPT_WITHIN_SCOPE`
@@ -199,6 +199,8 @@ Kervex implements a **hybrid Verification Gate** (`src/gate/`) behind the `Mukoz
     - `2`: Usage or load-time rejection (`FORMAT_MISMATCH`, `ARTIFACT_TOO_LARGE`, `SFI_VIOLATION`, `SLOT_MISMATCH`, `BINDING_MISMATCH`, `CONTRACT_GAP`)
     - `3`: Internal `mukoz` error
     - `4`: Saving evidence to `.mukoz/` failed
+
+    `kervex qualify`, `gate-check`, `promote`, `rewrite` and `run-linked` exit with the verdict code (`10`/`11`) or pass through `mukoz`'s own nonzero exit code; other gate failures (missing verifier, protocol or digest mismatch) exit `2`.
 - **Optional Rust Library Fast Path (`crates/kervex-mukoz-api`, `InProcessMukozDriver`, ADR-29):**
   To keep root `kervex` 100% standalone and zero-dependency (never requiring a sibling `../mukoz` checkout during default builds), the in-process library adapter lives in an excluded companion crate [`crates/kervex-mukoz-api`](../crates/kervex-mukoz-api/Cargo.toml) linking `kervex`, `mukoz`, and `serde_json`. It exposes `InProcessMukozDriver` (implementing `kervex::gate::MukozDriver`) and `inproc_gate(...)`, calling `mukoz::api::check_with_options(suite, artifact, store, &CheckOptions { policy, modules, fail_fast })` alongside `mukoz::api::{platform_probe, platform_qualify, show, shrink, replay, sfi_check}` directly in-process. This reuses the persistent `mukoz-emu-icicle` child worker across checks (~0.34–0.55 ms warm p50 vs ~100 ms cold SLEIGH compile) while keeping the emulator isolated in its own OS process.
   - Because `mukoz` specifies `rust-version = "1.97"`, building the companion crate requires Rust 1.97+ (e.g. `cargo +1.98.0 test --manifest-path crates/kervex-mukoz-api/Cargo.toml`). Set `MUKOZ_EMU` to the emulator file before starting the process; any explicit driver setting must agree. The in-process API refuses finite timeouts; `timeout_ms = 0` opts into an unbounded call. Use the CLI driver for bounded calls, including rewrite loops.
@@ -216,7 +218,7 @@ Three cross-platform reference slots verified against `mukoz check --gate` on bo
 
 | `mukoz` Verdict | Meaning | Kervex Core Action |
 | :--- | :--- | :--- |
-| **`ACCEPT_WITHIN_SCOPE`** | The verifier accepted within its reported scope. | **Admit only after checks:** Verify the candidate digest (for linked reports, use the specific module), expected target and pinned digests when applicable, and any required attestation. Refuse skipped cases, `fail_fast_skipped_*`, `regression_cases_excluded`, and `regression_limit_reached_*` before staging. |
+| **`ACCEPT_WITHIN_SCOPE`** | The verifier accepted within its reported scope. | **Admit only after checks:** Verify the on-disk candidate digest (for linked reports, the entry or overridden module's `scope.modules[]` digest; the composite digest is then checked against the exact mapped bytes by `LinkedAssembly::load_verified` / `hot_swap_module`), the expected target and pinned or caller-supplied specification digests when applicable, and any required attestation. Refuse skipped cases, `fail_fast_skipped_*`, `regression_cases_excluded`, and `regression_limit_reached_*` before staging. |
 | **`REJECT`** | At least one property (`ensures`, `machine.memory.access`, `machine.abi.*`, `effects.no_forbidden`, etc.) failed. | **Deny:** Do not stage. Inspect via `mukoz show <id> --disasm`, minimize via `mukoz shrink <id>`, and return structured counterexample JSON to the agent. |
 | **`HOLD`** | Evaluation was incomplete or blocked (`BUDGET_EXHAUSTED`, `UNSUPPORTED_DURING_RUN`, `ENGINE_NOT_QUALIFIED`, `NATIVE_NOT_PERMITTED`, `VACUOUS_SCOPE`, `LOW_ADMITTED_CASES`). | **Deny (Fail-Closed):** Never treat `HOLD` as pass. Abort promotion, surface the `HOLD` reason to the agent or operator, and retain the active slot generation. |
 
@@ -243,8 +245,9 @@ Three cross-platform reference slots verified against `mukoz check --gate` on bo
          v
   [Gate] Full mukoz check (NO --fail-fast, --gate) or mukoz::api::check
          |
-         |-- ACCEPT_WITHIN_SCOPE --> Core verifies scope digests (incl. scope.modules[])
-         |                           -> Stage & Swap (LinkedAssembly::hot_swap_module / SlotRegistry)
+         |-- ACCEPT_WITHIN_SCOPE --> Core checks candidate / scope.modules[] digest
+         |                           -> Stage & Swap (SlotRegistry, or LinkedAssembly::hot_swap_module
+         |                              against the composite scope.artifact.digest)
          |                                                            |
          '-- HOLD / REJECT --> Deny                                   v
                                                               Runtime Monitor (pal_trap)
@@ -268,7 +271,7 @@ Linked candidates use `run_module`, not the single-artifact `run`; module optimi
 
 ### Threat Model
 
-- **In-process native execution is unsafe:** The caller must trust the image to obey the target ABI, access only permitted memory, and avoid Rust unwinding or resource-owning Rust frames while recovery is armed. Nested recovery is rejected; default hostcalls disarm recovery before entering allocating or panicking Rust code. The native assembly landing point keeps Rust resource owners outside the frames abandoned by signal recovery. The handler's `pthread_getspecific` lookup is not guaranteed async-signal-safe by POSIX (F8); a watchdog signal between guest return and disarm can still turn a successful return into a timeout (R10a). An isolated worker keeps guest memory out of the host address space; require the OS sandbox where the isolation policy needs it. See [Platform Abstraction](PLATFORM_ABSTRACTION.md) for the platform boundary.
+- **In-process native execution is unsafe:** The caller must trust the image to obey the target ABI, access only permitted memory, and avoid Rust unwinding or resource-owning Rust frames while recovery is armed. Nested recovery is rejected; default hostcalls disarm recovery before entering allocating or panicking Rust code. The native assembly landing point keeps Rust resource owners outside the frames abandoned by signal recovery. The handler's `pthread_getspecific` lookup is not guaranteed async-signal-safe by POSIX (F8); a watchdog signal between guest return and disarm can still turn a successful return into a timeout (R10a). Production dispatch runs in-process this way; it is not an OS sandbox and does not block syscalls. The fail-closed worker primitive `pal::trap::isolated_call` (fork + FD closure + rlimits + Seatbelt / `SECCOMP_MODE_STRICT`) keeps guest writes out of the Core but is used only by tests and the explicit `TrustedCore::dispatch_isolated` API. See [Platform Abstraction](PLATFORM_ABSTRACTION.md) for the platform boundary.
 - **Invalid instructions, unclosed control flow, and memory access:** AArch64 SFI checks the selected static instruction/control-flow policy; emulation checks memory and ABI for evaluated cases. Runtime recovery handles supported faults that actually occur, not silent writes to mapped memory or general ABI violations. Fixed-address mappings and ordinary dispatch buffers have no general guard-page guarantee.
 - **Non-termination and effects:** Verification uses instruction/time limits and the declared `[effects]` policy. The in-process watchdog is not OS syscall sandboxing and does not undo side effects.
 - **Untrusted output / prompt injection (`docs/08` §8.6):** `mukoz` isolates subject-controlled strings in escaped fields marked `untrusted`; Kervex's Core never parses subject stdout as agent instructions or admission metadata.

@@ -1,12 +1,13 @@
 //! Thin Platform Abstraction Layer (PAL) for Kervex.
 //!
-//! Exposes only the five minimal OS/ISA primitives specified in `docs/PLATFORM_ABSTRACTION.md`:
+//! Exposes only the six minimal OS/ISA primitives specified in `docs/PLATFORM_ABSTRACTION.md`:
 //! - `mem`  (`pal_mem`):  `W^X` executable code regions, guard pages, fixed guest placement, I-cache sync.
 //! - `abi`  (`pal_abi`):  Fixed C-ABI trampoline (`apple-arm64` / `sysv-x86_64`).
 //! - `trap` (`pal_trap`): Synchronous hardware fault (`SIGSEGV`/`SIGBUS`/`SIGILL`/`SIGFPE`/`SIGTRAP`)
 //!   and watchdog `Timeout` containment using `SA_SIGINFO | SA_ONSTACK` + `sigsetjmp`/`siglongjmp`.
 //! - `proc` (`pal_proc`): Clean allowlisted-env subprocess runner (`proc_run`) and streaming stdio child (`PalChild`).
 //! - `fs`   (`pal_fs`):   Crash-safe atomic write (`atomic_write`) and durable append (`append_sync`).
+//! - `tty`  (`pal_tty`):  Raw-mode guard for interactive UTF-8 line editing.
 
 use std::ffi::c_void;
 use std::fmt;
@@ -664,7 +665,7 @@ pub(crate) fn status_output_len(status: i64, out_cap: usize) -> usize {
 
 pub mod trap {
     //! `pal_trap` synchronous fault & watchdog timeout containment, plus OS-isolated
-    //! worker-process execution (`isolated_call`).
+    //! worker-process execution (`isolated_call`), which production dispatch does not use.
 
     pub use super::{IsolatedCallConfig, IsolatedCallOutcome, IsolationStatus};
     use super::{PalError, TrapInfo};
