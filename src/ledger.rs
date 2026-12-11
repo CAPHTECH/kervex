@@ -1529,7 +1529,7 @@ mod review_tests {
         std::fs::rename(&saved, &journal).unwrap();
         // Rolled forward again, the unproven generation is active: admission fails closed.
         TwinSupervisor::open(&f.twin).unwrap().manual_rollback().unwrap();
-        let refused = f.store.list_entries().err().expect("an unproven active generation is never adopted");
+        let refused = f.store.list_entries().expect_err("an unproven active generation is never adopted");
         assert!(refused.to_string().contains("Twin journal"), "{refused}");
     }
 
