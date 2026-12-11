@@ -2,6 +2,8 @@
 name = "kervex"
 version = "0.1.0"
 edition = "2021"
+# `File::lock`/`try_lock` (src/journal.rs) are stable since 1.89.
+rust-version = "1.89"
 license = "Apache-2.0"
 default-run = "kervex"
 description = "Kervex: Verified self-growing App Seed kernel (Kernel + Verify + Extend)"
