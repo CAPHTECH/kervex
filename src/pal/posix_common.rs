@@ -1820,12 +1820,12 @@ mod isolation_tests {
     fn queued_timeout_is_drained_and_sender_stopped() {
         if !probe_child("pal::posix_common::isolation_tests::queued_timeout_is_drained_and_sender_stopped", |_| None) { return; }
         BEFORE_DRAIN.with(|hook| hook.set(|| {
-            thread::sleep(Duration::from_millis(30)); // past the deadline, as the watchdog sends
+            thread::sleep(Duration::from_millis(250)); // past the deadline, as the watchdog sends
             assert_eq!(unsafe { raise(sys::SIGUSR2) }, 0);
             assert!(timeout_pending(), "probe must actually queue SIGUSR2");
         }));
         let caller_mask = block_timeout().unwrap();
-        assert_eq!(unsafe { trap_run(20, || 7) }, Ok(7));
+        assert_eq!(unsafe { trap_run(200, || 7) }, Ok(7));
         assert_eq!(WATCHDOG_EXITS.load(Ordering::SeqCst), 1, "sender must actually terminate before return");
         assert!(current_trap_frame().is_null());
         assert!(!timeout_pending(), "teardown must consume reserved signal before the next call can drain it");

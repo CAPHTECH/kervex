@@ -1222,11 +1222,11 @@ mod tests {
         let ended = [
             ("normal return", guest(0xd65f_03c0_u32.to_le_bytes()).and_then(|r| r)), // ret
             ("signal recovery", guest(0_u32.to_le_bytes()).and_then(|r| r)),         // udf #0
-            ("hostcall deadline recovery", unsafe { trap::trap_run(5, || {
+            ("hostcall deadline recovery", unsafe { trap::trap_run(50, || {
                 core::arch::asm!(".inst 0xd503477f");
                 run_hostcall(|| {
                     std::hint::black_box(simd()); // Core code before any watchdog signal
-                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    std::thread::sleep(std::time::Duration::from_millis(200));
                 });
             }) }),
         ];

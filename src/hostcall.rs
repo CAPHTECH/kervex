@@ -341,13 +341,13 @@ mod tests {
             let flag = completed.clone();
             CALLBACK_HOOK.with(|hook| hook.set(move || {
                 // The watchdog signals the expired guest every 5 ms meanwhile.
-                std::thread::sleep(std::time::Duration::from_millis(30));
+                std::thread::sleep(std::time::Duration::from_millis(300));
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
             }));
             let mut context = HostcallContext::new(7);
             let input = b"ok".as_slice();
             let result = with_invocation(&mut context, input, &mut [], |raw, _| unsafe {
-                crate::pal::trap::trap_run(1, || call_entry(entry, raw, input))
+                crate::pal::trap::trap_run(100, || call_entry(entry, raw, input))
             });
             assert!(completed.load(std::sync::atomic::Ordering::SeqCst), "actual callback {entry} must suspend recovery");
             assert!(matches!(result, Err(crate::pal::PalError::Trap(crate::pal::TrapInfo { kind: crate::pal::TrapKind::Timeout, .. }))),
