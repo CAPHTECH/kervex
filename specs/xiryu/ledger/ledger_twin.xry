@@ -1,0 +1,135 @@
+# Evolution ledger vs Twin generations — safety (k-induction).
+# Derived from src/ledger.rs, src/upgrade.rs, src/evolve.rs, src/twin.rs at commit 0ddc499.
+#
+# Abstraction: one tracked evolution entry `e`. For each Twin slot the ledger either has a
+# snapshot bound to that slot's current record (generation, sha256) or not
+# (LedgerSnapshot, ledger.rs:283-289; snapshot_for, ledger.rs:736-740), with a baseline
+# kind and e's persisted status in it. Snapshots of overwritten records (orphans) are not
+# tracked: they only feed `adopt`, which is over-approximated (see `admit_adopt`).
+mode induction
+steps 1
+
+# ---- Twin (twin.rs:148-156), reduced ---------------------------------------------
+enum act = a | b
+enum pending = none | a | b
+enum rec_a = empty | staged | committed
+enum rec_b = empty | staged | committed
+# ---- ledger.json (LedgerState, ledger.rs:176-183) --------------------------------
+var bound                                      # LedgerState.twin_dir is Some
+enum snap_a = none | empty | known | unknown   # snapshot for slot A's record + its baseline:
+enum snap_b = none | empty | known | unknown   #  empty = ("",""), known = package version/fingerprint, unknown = UNKNOWN_BASELINE
+enum st_a = absent | active | absorbed | nr | disabled   # e.status in that snapshot (EvolutionStatus, ledger.rs:29-39)
+enum st_b = absent | active | absorbed | nr | disabled
+enum sel = unset | on | off                    # LedgerState.selection[e] (ledger.rs:182)
+# ---- one admitted view (AdmittedLedger, ledger.rs:185-189) -----------------------
+var adm                                        # an admission is current (checked_current, ledger.rs:250-259)
+var has_view                                   # the admission produced a snapshot for the committed active record
+enum vbl = empty | known | unknown             # its baseline
+enum vst = absent | active | absorbed | nr | disabled  # e's status in it
+var adopted                                    # the view was synthesized by adopt (ledger.rs:710-734)
+enum vs = a | b                                # ghost: slot whose record the view belongs to
+# ---- ghosts for the properties -----------------------------------------------------
+var replayed_absorbed                          # an absorbed entry was replayed
+var nr_fixed_outside_upgrade                   # an nr entry became active in a new snapshot not via upgrade
+var evolved_on_adopted                         # evolve staged on an adopted (unknown) baseline
+
+init act==a and pending==none and rec_a==committed and rec_b==empty
+init not bound and snap_a==none and snap_b==none and st_a==absent and st_b==absent and sel==unset
+init not adm and not replayed_absorbed and not nr_fixed_outside_upgrade and not evolved_on_adopted
+
+# =================================================================================
+# Twin actions (any change invalidates a pending admission: checked_current refuses)
+# =================================================================================
+# Stage outside the ledger: `kervex-supervisor stage`, `--sync-core`, evolve without
+# --ledger, or a ledger stage interrupted between stage_candidate and stage_snapshot
+# (evolve.rs:935 / upgrade.rs:397,578 before ledger.rs:549). New record => no snapshot.
+action tw_stage_a: act==b => next.rec_a==staged and next.pending==a and next.snap_a==none and next.st_a==absent and not next.adm
+action tw_stage_b: act==a => next.rec_b==staged and next.pending==b and next.snap_b==none and next.st_b==absent and not next.adm
+# commit_ready (twin.rs:980-1011)
+action tw_commit_a: pending==a => next.act==a and next.rec_a==committed and next.pending==none and not next.adm
+action tw_commit_b: pending==b => next.act==b and next.rec_b==committed and next.pending==none and not next.adm
+# boot failure rollback / manual discard (twin.rs:1388, 1326-1327)
+action tw_discard: pending!=none => next.pending==none and not next.adm
+# crash recovery / manual rollback flip to the committed standby (twin.rs:1248-1251, 1355-1356)
+action tw_flip_a: act==b and rec_a==committed => next.act==a and next.pending==none and not next.adm
+action tw_flip_b: act==a and rec_b==committed => next.act==b and next.pending==none and not next.adm
+
+# =================================================================================
+# Admission (LedgerStore::admit, ledger.rs:311-344)
+# =================================================================================
+# Unbound ledger (or bound only by this admission, upgrade admit(Some), ledger.rs:314):
+# no adopt (ledger.rs:711), no snapshot -> no entries.
+action admit_unbound: not bound => next.adm and not next.has_view and not next.adopted and next.vst==absent and next.vbl==empty
+# ---- active == A --------------------------------------------------------------
+# snapshot for the committed active record exists (snapshot_for, ledger.rs:736-740)
+action admit_matched_a: bound and act==a and snap_a!=none => next.adm and next.has_view and not next.adopted and next.vs==a and next.vst==st_a and (snap_a==empty -> next.vbl==empty) and (snap_a==known -> next.vbl==known) and (snap_a==unknown -> next.vbl==unknown)
+# adopt: unknown baseline, newest known entries with Active -> NeedsRebase (ledger.rs:710-734).
+# Over-approximation: e's adopted status is any non-Active status (or absent).
+action admit_adopt_a: bound and act==a and snap_a==none => next.adm and next.has_view and next.adopted and next.vs==a and next.vbl==unknown and next.vst!=active and havoc(vst)
+# ---- active == B --------------------------------------------------------------
+# snapshot for the committed active record exists (snapshot_for, ledger.rs:736-740)
+action admit_matched_b: bound and act==b and snap_b!=none => next.adm and next.has_view and not next.adopted and next.vs==b and next.vst==st_b and (snap_b==empty -> next.vbl==empty) and (snap_b==known -> next.vbl==known) and (snap_b==unknown -> next.vbl==unknown)
+# adopt: unknown baseline, newest known entries with Active -> NeedsRebase (ledger.rs:710-734).
+# Over-approximation: e's adopted status is any non-Active status (or absent).
+action admit_adopt_b: bound and act==b and snap_b==none => next.adm and next.has_view and next.adopted and next.vs==b and next.vbl==unknown and next.vst!=active and havoc(vst)
+# =================================================================================
+# Ledger mutations. Each consumes the admission. prepare_stage binds an unbound ledger and
+# records an empty snapshot for the active record (ledger.rs:263-280); write_state persists
+# an adopted view (ledger.rs:575-652); stage_snapshot writes the standby snapshot with a
+# known baseline (ledger.rs:481-552) after stage_candidate (twin.rs:783-937).
+# =================================================================================
+# ---- active == A, staging into B -------------------------------------------------
+# /evolve-core --ledger (evolve.rs:678-735, 922-990): validate_evolve_baseline (ledger.rs:212-223)
+# admits only an unused ("" baseline, no entries) or known baseline; replays exactly the
+# entries whose effective status is Active (ledger.rs:199-205, 677-683); entries are copied.
+action evolve_replay_a: adm and act==a and (not has_view or vbl==known or (vbl==empty and vst==absent)) and has_view and (vst==active or vst==disabled) and (sel==on or (sel==unset and vst!=disabled)) => not next.adm and next.bound and next.rec_b==staged and next.pending==b and next.snap_b==known and next.st_b==vst and (adopted -> next.snap_a==unknown and next.st_a==vst) and (not bound -> next.snap_a==empty and next.st_a==absent) and (bound and not adopted -> next.snap_a==snap_a and next.st_a==st_a) and (next.replayed_absorbed <-> (replayed_absorbed or vst==absorbed)) and (next.evolved_on_adopted <-> (evolved_on_adopted or adopted))
+# not replayed: copied as-is; an absent e may be created as a new Active entry (ledger.rs:510-535)
+action evolve_skip_a: adm and act==a and (not has_view or vbl==known or (vbl==empty and vst==absent)) and not (has_view and (vst==active or vst==disabled) and (sel==on or (sel==unset and vst!=disabled))) => not next.adm and next.bound and next.rec_b==staged and next.pending==b and next.snap_b==known and (next.st_b==vst or (vst==absent and next.st_b==active)) and (adopted -> next.snap_a==unknown and next.st_a==vst) and (not bound -> next.snap_a==empty and next.st_a==absent) and (bound and not adopted -> next.snap_a==snap_a and next.st_a==st_a) and (next.nr_fixed_outside_upgrade <-> (nr_fixed_outside_upgrade or (vst==nr and next.st_b==active))) and (next.evolved_on_adopted <-> (evolved_on_adopted or adopted))
+# `kervex upgrade`, rebase path for the selected entry (upgrade.rs:330, 438-547, 571-630):
+# selected = not absorbed and selection, default status != Disabled (ledger.rs:686-693).
+action upgrade_replay_a: adm and act==a and vst!=absent and vst!=absorbed and (sel==on or (sel==unset and vst!=disabled)) => not next.adm and next.bound and next.rec_b==staged and next.pending==b and next.snap_b==known and (next.st_b==active or next.st_b==absorbed) and (adopted -> next.snap_a==unknown and next.st_a==vst) and (not bound -> next.snap_a==empty and next.st_a==absent) and (bound and not adopted -> next.snap_a==snap_a and next.st_a==st_a) and (next.replayed_absorbed <-> (replayed_absorbed or vst==absorbed))
+# unselected: absorbed stays absorbed (upgrade.rs:361-365), others -> Absorbed or NeedsRebase
+# (upgrade.rs:366-372); with nothing selected this is the binary fast path (upgrade.rs:382-421).
+action upgrade_skip_a: adm and act==a and not (vst!=absent and vst!=absorbed and (sel==on or (sel==unset and vst!=disabled))) => not next.adm and next.bound and next.rec_b==staged and next.pending==b and next.snap_b==known and ((vst==absent and next.st_b==absent) or (vst==absorbed and next.st_b==absorbed) or (vst!=absent and vst!=absorbed and (next.st_b==absorbed or next.st_b==nr))) and (adopted -> next.snap_a==unknown and next.st_a==vst) and (not bound -> next.snap_a==empty and next.st_a==absent) and (bound and not adopted -> next.snap_a==snap_a and next.st_a==st_a)
+# operator selection (set_status_with_ready, ledger.rs:449-478): only Active/Disabled are
+# accepted (456-464); changes the selection map, never e.status. Requires a found entry.
+action select_on_a: adm and act==a and has_view and vst!=absent and bound => not next.adm and next.sel==on and (adopted -> next.snap_a==unknown and next.st_a==vst) and (not bound -> next.snap_a==empty and next.st_a==absent) and (bound and not adopted -> next.snap_a==snap_a and next.st_a==st_a)
+action select_off_a: adm and act==a and has_view and vst!=absent and bound => not next.adm and next.sel==off and (adopted -> next.snap_a==unknown and next.st_a==vst) and (not bound -> next.snap_a==empty and next.st_a==absent) and (bound and not adopted -> next.snap_a==snap_a and next.st_a==st_a)
+# ---- active == B, staging into A -------------------------------------------------
+# /evolve-core --ledger (evolve.rs:678-735, 922-990): validate_evolve_baseline (ledger.rs:212-223)
+# admits only an unused ("" baseline, no entries) or known baseline; replays exactly the
+# entries whose effective status is Active (ledger.rs:199-205, 677-683); entries are copied.
+action evolve_replay_b: adm and act==b and (not has_view or vbl==known or (vbl==empty and vst==absent)) and has_view and (vst==active or vst==disabled) and (sel==on or (sel==unset and vst!=disabled)) => not next.adm and next.bound and next.rec_a==staged and next.pending==a and next.snap_a==known and next.st_a==vst and (adopted -> next.snap_b==unknown and next.st_b==vst) and (not bound -> next.snap_b==empty and next.st_b==absent) and (bound and not adopted -> next.snap_b==snap_b and next.st_b==st_b) and (next.replayed_absorbed <-> (replayed_absorbed or vst==absorbed)) and (next.evolved_on_adopted <-> (evolved_on_adopted or adopted))
+# not replayed: copied as-is; an absent e may be created as a new Active entry (ledger.rs:510-535)
+action evolve_skip_b: adm and act==b and (not has_view or vbl==known or (vbl==empty and vst==absent)) and not (has_view and (vst==active or vst==disabled) and (sel==on or (sel==unset and vst!=disabled))) => not next.adm and next.bound and next.rec_a==staged and next.pending==a and next.snap_a==known and (next.st_a==vst or (vst==absent and next.st_a==active)) and (adopted -> next.snap_b==unknown and next.st_b==vst) and (not bound -> next.snap_b==empty and next.st_b==absent) and (bound and not adopted -> next.snap_b==snap_b and next.st_b==st_b) and (next.nr_fixed_outside_upgrade <-> (nr_fixed_outside_upgrade or (vst==nr and next.st_a==active))) and (next.evolved_on_adopted <-> (evolved_on_adopted or adopted))
+# `kervex upgrade`, rebase path for the selected entry (upgrade.rs:330, 438-547, 571-630):
+# selected = not absorbed and selection, default status != Disabled (ledger.rs:686-693).
+action upgrade_replay_b: adm and act==b and vst!=absent and vst!=absorbed and (sel==on or (sel==unset and vst!=disabled)) => not next.adm and next.bound and next.rec_a==staged and next.pending==a and next.snap_a==known and (next.st_a==active or next.st_a==absorbed) and (adopted -> next.snap_b==unknown and next.st_b==vst) and (not bound -> next.snap_b==empty and next.st_b==absent) and (bound and not adopted -> next.snap_b==snap_b and next.st_b==st_b) and (next.replayed_absorbed <-> (replayed_absorbed or vst==absorbed))
+# unselected: absorbed stays absorbed (upgrade.rs:361-365), others -> Absorbed or NeedsRebase
+# (upgrade.rs:366-372); with nothing selected this is the binary fast path (upgrade.rs:382-421).
+action upgrade_skip_b: adm and act==b and not (vst!=absent and vst!=absorbed and (sel==on or (sel==unset and vst!=disabled))) => not next.adm and next.bound and next.rec_a==staged and next.pending==a and next.snap_a==known and ((vst==absent and next.st_a==absent) or (vst==absorbed and next.st_a==absorbed) or (vst!=absent and vst!=absorbed and (next.st_a==absorbed or next.st_a==nr))) and (adopted -> next.snap_b==unknown and next.st_b==vst) and (not bound -> next.snap_b==empty and next.st_b==absent) and (bound and not adopted -> next.snap_b==snap_b and next.st_b==st_b)
+# operator selection (set_status_with_ready, ledger.rs:449-478): only Active/Disabled are
+# accepted (456-464); changes the selection map, never e.status. Requires a found entry.
+action select_on_b: adm and act==b and has_view and vst!=absent and bound => not next.adm and next.sel==on and (adopted -> next.snap_b==unknown and next.st_b==vst) and (not bound -> next.snap_b==empty and next.st_b==absent) and (bound and not adopted -> next.snap_b==snap_b and next.st_b==st_b)
+action select_off_b: adm and act==b and has_view and vst!=absent and bound => not next.adm and next.sel==off and (adopted -> next.snap_b==unknown and next.st_b==vst) and (not bound -> next.snap_b==empty and next.st_b==absent) and (bound and not adopted -> next.snap_b==snap_b and next.st_b==st_b)
+# ---- properties -------------------------------------------------------------------
+# P1: once bound, every admission of a committed active generation yields a view of it,
+#     including generations staged outside the ledger (via adopt).
+forbid adm and bound and not has_view
+#     The view is of the committed active record: the persisted snapshot when one exists
+#     (snapshot_for), adopted only when none exists (ledger.rs:711).
+forbid adm and has_view and vs!=act
+forbid adm and has_view and not adopted and ((vs==a and snap_a==none) or (vs==b and snap_b==none))
+forbid adm and adopted and ((vs==a and snap_a!=none) or (vs==b and snap_b!=none))
+# P2: an AbsorbedByUpstream entry is never replayed (evolve or upgrade).
+forbid replayed_absorbed
+# P3: a NeedsRebase entry only becomes Active again through `kervex upgrade`.
+forbid nr_fixed_outside_upgrade
+# P4: evolve never builds on an adopted (unknown-baseline) view of a foreign generation.
+forbid evolved_on_adopted
+# P5: the active generation's persisted snapshot never claims a baseline with entries it
+#     did not record: an "unused" (empty) baseline carries no entry.
+forbid (snap_a==empty and st_a!=absent) or (snap_b==empty and st_b!=absent)
+# Twin invariants (proved in specs/xiryu/twin/twin_safety.xry; re-proved for this reduction)
+forbid (act==a and rec_a!=committed) or (act==b and rec_b!=committed)
+forbid (pending==a and act==a) or (pending==b and act==b)

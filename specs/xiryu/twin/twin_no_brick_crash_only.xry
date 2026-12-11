@@ -1,0 +1,16 @@
+# Twin Core A/B — liveness "no brick loop" (complete LTL) under an extra assumption.
+# Claim: if a committed slot holds a healthy, digest-intact Core, every supervisor
+# invocation eventually brings some Core to readiness.
+# EXPECTED RESULT: VERIFIED.
+mode ltl_complete
+steps 24
+include twin_model.xry
+include twin_live_init.xry
+
+assume (rec_a==committed and good_a and ok_a) or (rec_b==committed and good_b and ok_b)
+# ADDITIONAL ASSUMPTION (not guaranteed by the code): before readiness an unhealthy Core
+# only crashes (is_crash), hangs, writes a bad token or exits 0 (FallbackFailed); it
+# never exits with an ordinary nonzero code such as 1 or 2.
+init not ord_early
+
+eventually pc==running
