@@ -31,7 +31,6 @@ use kervex::twin::{CoreSlot, PreflightPolicy, TwinSupervisor};
 use kervex::upgrade::{CoreUpgrader, EntryUpgradeAction, UpgradeConfig, UpgradeError, UpgradeMode};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -188,17 +187,7 @@ fn build_synthetic_project(dir: &Path, version: &str, main_rs: &str) -> PathBuf 
     )
     .unwrap();
     std::fs::write(dir.join("src/main.rs"), main_rs).unwrap();
-
-    let mut cmd = Command::new("cargo");
-    cmd.args(["build", "--offline", "--bin", "kervex"])
-        .current_dir(dir);
-    #[cfg(target_os = "macos")]
-    if Path::new("/Library/Developer/CommandLineTools").is_dir() {
-        cmd.env("DEVELOPER_DIR", "/Library/Developer/CommandLineTools");
-    }
-    let st = cmd.status_guarded().expect("cargo build synthetic");
-    assert!(st.success(), "cargo build failed for {}", dir.display());
-    dir.join("target/debug/kervex")
+    common::build_synthetic_kervex(dir)
 }
 
 fn write_synthetic_v1(dir: &Path, version: &str) -> PathBuf {
@@ -888,7 +877,7 @@ fn test_cli_evolutions_slots_and_upgrade_subcommands() {
     let kervex_bin = PathBuf::from(env!("CARGO_BIN_EXE_kervex"));
     let tmp = TempDirGuard::new("cli-evo-slots");
 
-    let ev = Command::new(&kervex_bin)
+    let ev = common::kervex_command(&kervex_bin)
         .args(["evolutions", "list", "--home", tmp.path().to_str().unwrap()])
         .output_guarded()
         .expect("run kervex evolutions list");
@@ -896,7 +885,7 @@ fn test_cli_evolutions_slots_and_upgrade_subcommands() {
     let ev_out = String::from_utf8_lossy(&ev.stdout);
     assert!(ev_out.contains("Kervex Core Evolution Ledger"));
 
-    let sl = Command::new(&kervex_bin)
+    let sl = common::kervex_command(&kervex_bin)
         .args(["slots", "status", "--home", tmp.path().to_str().unwrap()])
         .output_guarded()
         .expect("run kervex slots status");
@@ -905,7 +894,7 @@ fn test_cli_evolutions_slots_and_upgrade_subcommands() {
     assert!(sl_out.contains("Kervex Layered Peripheral Slots"));
     assert!(sl_out.contains("slot.copy_bounded"));
 
-    let up = Command::new(&kervex_bin)
+    let up = common::kervex_command(&kervex_bin)
         .args([
             "upgrade",
             "--dry-run",
@@ -1178,7 +1167,7 @@ fn rejected_upgrade_leaves_user_origin_and_suite_unchanged() {
 #[test]
 fn upgrade_requires_explicit_target_source() {
     let tmp = TempDirGuard::new("explicit-upgrade-source");
-    let output = Command::new(env!("CARGO_BIN_EXE_kervex"))
+    let output = common::kervex_command(env!("CARGO_BIN_EXE_kervex"))
         .args(["upgrade", "--dry-run", "--home"])
         .arg(tmp.path())
         .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -1261,7 +1250,7 @@ fn explicit_seed_cli_keeps_default_user_overlay_and_import_destination() {
     let seed_suite = seed.join("copy_bounded").join(suite);
     let bundle = export_reference_bundle(tmp.path(), &seed.join("copy_bounded"));
     let before = std::fs::read(&seed_suite).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_kervex"))
+    let output = common::kervex_command(env!("CARGO_BIN_EXE_kervex"))
         .args(["import-bundle", "--bundle"])
         .arg(&bundle)
         .arg("--home")
@@ -1279,7 +1268,7 @@ fn explicit_seed_cli_keeps_default_user_overlay_and_import_destination() {
     let user_catalog =
         SlotCatalog::discover(&home.join("slots"), pal::target_info().pal_id).unwrap();
     assert!(user_catalog.get("slot.copy_bounded").is_some());
-    let output = Command::new(env!("CARGO_BIN_EXE_kervex"))
+    let output = common::kervex_command(env!("CARGO_BIN_EXE_kervex"))
         .args(["run", "--backend", "codex", "--home"])
         .arg(&home)
         .arg("--slots-dir")
@@ -1903,7 +1892,7 @@ fn implicit_checkout_seed_cannot_be_selected_as_the_user_layer() {
     let bundle = export_reference_bundle(tmp.path(), &slot);
     let before = tree_bytes(&seed);
     for command in ["run", "import-bundle", "slots"] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kervex"));
+        let mut cmd = common::kervex_command(env!("CARGO_BIN_EXE_kervex"));
         cmd.current_dir(&checkout)
             .arg(command)
             .arg("--home")
@@ -2046,7 +2035,7 @@ fn explicit_import_rejections_leave_ready_and_destination_untouched() {
         let args: Vec<_> = ["import-bundle", "--bundle", input.to_str().unwrap(), "--home", home.to_str().unwrap(),
             "--user-slots-dir", user.to_str().unwrap(), "--name", name]
             .into_iter().chain(extra.iter().copied()).map(str::to_owned).collect();
-        let direct = Command::new(core).args(&args)
+        let direct = common::kervex_command(core).args(&args)
             .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test")
             .output_guarded().unwrap();
         assert!(!direct.status.success());
@@ -2060,7 +2049,7 @@ fn explicit_import_rejections_leave_ready_and_destination_untouched() {
         std::fs::write(state.join("twin_state.json"), &pending).unwrap();
     }
     let args = vec!["verify-bundle".to_owned(), "--bundle".to_owned(), missing_manifest.to_str().unwrap().to_owned()];
-    let direct = Command::new(core).args(&args)
+    let direct = common::kervex_command(core).args(&args)
         .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test")
         .output_guarded().unwrap();
     assert_eq!(direct.status.code(), Some(2));
@@ -2070,7 +2059,7 @@ fn explicit_import_rejections_leave_ready_and_destination_untouched() {
     assert!(matches!(result, kervex::twin::SuperviseOutcome::RolledBackToActive { fallback_exit_code: 2, .. }), "{result:?}");
     std::fs::write(state.join("twin_state.json"), &pending).unwrap();
     assert!(std::fs::read_dir(missing_manifest).unwrap().next().is_none());
-    let direct = Command::new(core)
+    let direct = common::kervex_command(core)
         .args(["import-bundle", "--verify", "--bundle", bundle.to_str().unwrap(), "--home", home.to_str().unwrap(), "--user-slots-dir", user.to_str().unwrap(), "--name", "new"])
         .env("MUKOZ_BIN", missing_mukoz)
         .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test")
@@ -2104,7 +2093,7 @@ fn relocated_distribution_cannot_be_used_as_home_even_with_an_explicit_seed() {
     let copied_exe = &supervisor.status().active_record().unwrap().binary_path;
     for launched in [&exe, copied_exe] {
         for explicit in [None, Some(other.as_path())] {
-            let mut child = Command::new(launched);
+            let mut child = common::kervex_command(launched);
             child
                 .current_dir(&cwd)
                 .args(["import-bundle", "--home"])
@@ -2267,7 +2256,7 @@ fn review_supervised_discovery_with_populated_user_and_seedless_origin() {
         TwinSupervisor::init(&twin, Path::new(env!("CARGO_BIN_EXE_kervex")), "real core").unwrap();
     let cwd = tmp.path().join("outside-project");
     std::fs::create_dir_all(&cwd).unwrap();
-    let output = Command::new(&sup.status().active_record().unwrap().binary_path)
+    let output = common::kervex_command(&sup.status().active_record().unwrap().binary_path)
         .args(["run", "--home"])
         .arg(&home)
         .args(["--backend", "codex", "--once", "/slots"])
@@ -2286,7 +2275,7 @@ fn review_supervised_discovery_with_populated_user_and_seedless_origin() {
         "distributed seed must still be discovered: {text}"
     );
     let custom = tmp.path().join("custom-user");
-    let output = Command::new(&sup.status().active_record().unwrap().binary_path)
+    let output = common::kervex_command(&sup.status().active_record().unwrap().binary_path)
         .args(["run", "--home"])
         .arg(&home)
         .arg("--user-slots-dir")
@@ -2345,7 +2334,7 @@ fn review_cli_and_repl_import_reject_nested_and_parent_layers_without_seed_mutat
             host.is_err(),
             "REPL must reject the overlapping configuration before any import can run"
         );
-        let output = Command::new(env!("CARGO_BIN_EXE_kervex"))
+        let output = common::kervex_command(env!("CARGO_BIN_EXE_kervex"))
             .args(["import-bundle", "--bundle"])
             .arg(&req.bundle_dir)
             .arg("--slots-dir")
@@ -2524,7 +2513,7 @@ fn review_explicit_binary_storage_is_invalid_for_every_command() {
     let seed = twin.join("slots");
     let before = tree_bytes(&twin);
     for command in ["run", "doctor", "slots", "import-bundle"] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kervex"));
+        let mut cmd = common::kervex_command(env!("CARGO_BIN_EXE_kervex"));
         cmd.arg(command)
             .arg("--slots-dir")
             .arg(&seed)
@@ -3188,7 +3177,7 @@ fn pending_child_can_preview_but_cannot_apply_an_upgrade_to_its_home() {
         "--new-source", source.to_str().unwrap()].into_iter().map(str::to_owned).collect();
 
     let token = tmp.path().join("apply-ready");
-    let applying = Command::new(core).args(&args).arg("--new-bin").arg(core)
+    let applying = common::kervex_command(core).args(&args).arg("--new-bin").arg(core)
         .env("KERVEX_TWIN_STATE", &alias)
         .env("KERVEX_TWIN_GENERATION", pending.generation.to_string())
         .env("KERVEX_TWIN_READY_FILE", &token).env("KERVEX_TWIN_TOKEN", "test")
@@ -3272,7 +3261,7 @@ fn cli_selection_writes_only_the_exact_committed_entry_id() {
     let pending_manifest = std::fs::read(&twin_manifest).unwrap();
     let boot_ready = tmp.path().join("pending-ready");
     let core = Path::new(env!("CARGO_BIN_EXE_kervex"));
-    let same_home = Command::new(core).args(["upgrade", "--no-ai"])
+    let same_home = common::kervex_command(core).args(["upgrade", "--no-ai"])
         .arg("--home").arg(tmp.path().join("home"))
         .arg("--new-source").arg(&source)
         .arg("--new-bin").arg(&bin)
@@ -3306,7 +3295,7 @@ fn cli_selection_writes_only_the_exact_committed_entry_id() {
     let pending = std::fs::read(&manifest).unwrap();
     let scratch = tmp.path().join("no-scratch");
     let foreign_ready = tmp.path().join("foreign-ready");
-    let result = Command::new(core).args(["evolve-core", "--goal", "fixture", "--backend", "codex"])
+    let result = common::kervex_command(core).args(["evolve-core", "--goal", "fixture", "--backend", "codex"])
         .arg("--ledger").arg(&ledger).arg("--twin-state").arg(&foreign)
         .arg("--source-dir").arg(&source).arg("--work-dir").arg(&scratch)
         .env("KERVEX_CODEX_BIN", "/usr/bin/false")
@@ -3326,7 +3315,7 @@ fn cli_selection_writes_only_the_exact_committed_entry_id() {
     std::fs::write(&ledger_path, aliased).unwrap();
     let ready = tmp.path().join("ready");
     let invoke = |action: &str| {
-        Command::new(env!("CARGO_BIN_EXE_kervex"))
+        common::kervex_command(env!("CARGO_BIN_EXE_kervex"))
             .args(["evolutions", action, entry.id.as_str(), "--ledger"])
             .arg(&ledger)
             .env("KERVEX_TWIN_READY_FILE", &ready)

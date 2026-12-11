@@ -547,7 +547,7 @@ fn run_linked_executes_only_a_module_set_mukoz_accepted() {
     let manifest = parse_link_manifest(&linked.join(host_link_filename())).unwrap();
     let main_bin = &manifest.modules.iter().find(|m| m.name == "main").unwrap().path;
     let run_with = |arg: &str, extra: &[String]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_kervex"))
+        common::kervex_command(env!("CARGO_BIN_EXE_kervex"))
             .args(["run-linked", "--suite", suite.to_str().unwrap(), "--entry", "main.run", "--arg-u64", arg])
             .args(["--store", tmp.path().join("store").to_str().unwrap(), "--mukoz", mukoz.to_str().unwrap()])
             .args(extra)
@@ -567,7 +567,7 @@ fn run_linked_executes_only_a_module_set_mukoz_accepted() {
 
     // The check entered the set only through the binding's `main.run`: another export,
     // here the monitored callee `transform.apply`, is never called directly.
-    let other_entry = std::process::Command::new(env!("CARGO_BIN_EXE_kervex"))
+    let other_entry = common::kervex_command(env!("CARGO_BIN_EXE_kervex"))
         .args(["run-linked", "--suite", suite.to_str().unwrap(), "--entry", "transform.apply", "--arg-u64", "20"])
         .args(["--store", tmp.path().join("store").to_str().unwrap(), "--mukoz", mukoz.to_str().unwrap()])
         .output_guarded()
@@ -613,7 +613,7 @@ fn linked_admission_requires_the_host_target() {
     let suite = slots.join("linked_pipeline").join(host_suite_filename());
 
     // run-linked
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_kervex"))
+    let out = common::kervex_command(env!("CARGO_BIN_EXE_kervex"))
         .args(["run-linked", "--suite", suite.to_str().unwrap(), "--entry", "main.run", "--arg-u64", "21"])
         .args(["--store", tmp.path().join("store").to_str().unwrap(), "--mukoz", mukoz.to_str().unwrap()])
         .output_guarded()
@@ -650,7 +650,7 @@ fn run_linked_maps_modules_only_at_the_bases_mukoz_verified() {
         &format!("\"0x{:x}\"", second + kervex::linked::MODULE_STRIDE),
     );
     let suite = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots/linked_pipeline").join(host_suite_filename());
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_kervex"))
+    let out = common::kervex_command(env!("CARGO_BIN_EXE_kervex"))
         .args(["run-linked", "--suite", suite.to_str().unwrap(), "--entry", "main.run", "--arg-u64", "21"])
         .args(["--store", tmp.path().join("store").to_str().unwrap(), "--mukoz", mukoz.to_str().unwrap()])
         .output_guarded()

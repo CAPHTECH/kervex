@@ -10,6 +10,8 @@
 //! 7. Real `ssh-keygen -Y sign/verify -n kervex-core-attestation` preflight test (valid sig stages; tampered binary or bad sig rejected).
 //! 8. Real compiled `kervex` binary (`env!("CARGO_BIN_EXE_kervex")`) supervised end-to-end (`init` -> `launch self-test` -> `stage` -> `launch twin-status` confirming `slot=B`).
 
+mod common;
+
 use kervex::pal::TestCommandExt;
 use kervex::journal::sha256_hex;
 use kervex::twin::{
@@ -568,7 +570,7 @@ fn test_8_real_compiled_kervex_binary_supervised_a_to_b() {
 #[test]
 fn test_9_interactive_mode_promotes_and_forwards_stdin() {
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let sup_bin = PathBuf::from(env!("CARGO_BIN_EXE_kervex-supervisor"));
     let kervex_bin = PathBuf::from(env!("CARGO_BIN_EXE_kervex"));
@@ -594,7 +596,7 @@ fn test_9_interactive_mode_promotes_and_forwards_stdin() {
     // 2. Launch via `kervex-supervisor launch --interactive --follow-handoff -- run ...`
     //    with piped stdin (`/slots\n/quit\n`) verifying stdin is inherited (no premature EOF)
     //    AND pending Slot B is promoted A -> B cleanly!
-    let mut child = Command::new(&sup_bin)
+    let mut child = common::kervex_command(&sup_bin)
         .args([
             "launch",
             "--state-dir",
@@ -996,7 +998,7 @@ fn trusted_core_init_failure_never_signals_ready() {
     )
     .unwrap();
     let ready = tmp.path().join("ready");
-    let output = Command::new(env!("CARGO_BIN_EXE_kervex"))
+    let output = common::kervex_command(env!("CARGO_BIN_EXE_kervex"))
         .args([
             "run",
             "--journal",
@@ -1032,7 +1034,7 @@ fn chained_interactive_handoffs_preserve_slots_and_digests() {
     let second = make_stager("second.sh", &final_core);
     let first = make_stager("first.sh", &second);
     TwinSupervisor::init(&dir, &first, "initial").unwrap();
-    let mut child = Command::new(supervisor)
+    let mut child = common::kervex_command(supervisor)
         .args([
             "launch",
             "--state-dir",
@@ -1106,7 +1108,7 @@ fn ready_pending_commits_and_second_supervisor_fails() {
     .unwrap();
     let supervisor = env!("CARGO_BIN_EXE_kervex-supervisor");
     let mut child = ChildGuard(
-        Command::new(supervisor)
+        common::kervex_command(supervisor)
             .args([
                 "launch",
                 "--state-dir",
@@ -1135,7 +1137,7 @@ fn ready_pending_commits_and_second_supervisor_fails() {
         CoreSlot::B,
         "commit before child exits"
     );
-    let second = Command::new(supervisor)
+    let second = common::kervex_command(supervisor)
         .args(["launch", "--state-dir", dir.to_str().unwrap()])
         .output_guarded()
         .unwrap();
@@ -1158,7 +1160,7 @@ fn ready_pending_commits_and_second_supervisor_fails() {
         !ready.parent().unwrap().exists(),
         "private boot directory cleaned up"
     );
-    let relaunched = Command::new(supervisor)
+    let relaunched = common::kervex_command(supervisor)
         .args(["launch", "--state-dir", dir.to_str().unwrap()])
         .output_guarded()
         .unwrap();
@@ -1182,7 +1184,7 @@ fn supervisor_exits_128_plus_signal_when_a_signal_ends_the_core() {
     );
     let dir = tmp.path().join("state");
     TwinSupervisor::init(&dir, &core, "initial").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_kervex-supervisor"))
+    let out = common::kervex_command(env!("CARGO_BIN_EXE_kervex-supervisor"))
         .args(["launch", "--state-dir", dir.to_str().unwrap()])
         .output_guarded()
         .unwrap();
@@ -1193,7 +1195,7 @@ fn supervisor_exits_128_plus_signal_when_a_signal_ends_the_core() {
 fn manifest_rejects_slot_symlinks_and_relative_cli_state_works() {
     let tmp = TempDirGuard::new("relative-symlink");
     let binary = make_healthy_core_script(tmp.path(), "good.sh", "good");
-    let output = Command::new(env!("CARGO_BIN_EXE_kervex-supervisor"))
+    let output = common::kervex_command(env!("CARGO_BIN_EXE_kervex-supervisor"))
         .current_dir(tmp.path())
         .args([
             "init",
@@ -1229,7 +1231,7 @@ fn manifest_rejects_slot_symlinks_and_relative_cli_state_works() {
             std::str::from_utf8(&saved).unwrap(),
         );
     }
-    let status = Command::new(env!("CARGO_BIN_EXE_kervex-supervisor"))
+    let status = common::kervex_command(env!("CARGO_BIN_EXE_kervex-supervisor"))
         .current_dir(tmp.path())
         .args(["status", "--state-dir", "state"])
         .output_guarded()
@@ -1672,7 +1674,7 @@ fn rewrite_backend_failure_does_not_touch_the_requested_journal() {
     std::fs::write(&suite, "schema = \"mukoz.suite/1\"\n").unwrap();
     let journal = tmp.path().join("journal");
     let ready = tmp.path().join("ready");
-    let child = Command::new(env!("CARGO_BIN_EXE_kervex"))
+    let child = common::kervex_command(env!("CARGO_BIN_EXE_kervex"))
         .args(["rewrite", "--slot", "slot.test", "--suite", suite.to_str().unwrap(), "--journal", journal.to_str().unwrap(), "--backend", "codex", "--mukoz", "/usr/bin/false"])
         .env("KERVEX_CODEX_BIN", tmp.path().join("missing-agent"))
         .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test")
@@ -1723,7 +1725,7 @@ fn invalid_audit_option_combinations_never_signal_or_promote() {
             journal.to_str().unwrap().into(),
         ];
         args.extend(opts.iter().map(|s| (*s).to_owned()));
-        let direct = Command::new(&core)
+        let direct = common::kervex_command(&core)
             .args(&args)
             .env("KERVEX_TWIN_READY_FILE", &ready)
             .env("KERVEX_TWIN_TOKEN", "test-token")
@@ -1779,7 +1781,7 @@ fn inadmissible_evolution_inputs_never_signal_or_create_scratch() {
     std::os::unix::fs::symlink(&sentinel, source.join("src/alias.rs")).unwrap();
     TwinSupervisor::init(&state, Path::new(core), "initial").unwrap();
     let invoke = |args: &[&str]| {
-        let out = Command::new(core).current_dir(tmp.path()).args(args)
+        let out = common::kervex_command(core).current_dir(tmp.path()).args(args)
             .env("KERVEX_TWIN_READY_FILE", &token).env("KERVEX_TWIN_TOKEN", "test-token")
             .env("KERVEX_CODEX_BIN", "/usr/bin/false").output_guarded().unwrap();
         if token.exists() { std::fs::remove_file(&token).unwrap(); (out, true) }
@@ -1859,7 +1861,7 @@ fn unused_verification_options_and_unknown_modules_are_not_admitted() {
     let digest = "a".repeat(64);
     let spec_digests = ["--expected-contract-digest", "--expected-binding-digest", "--expected-suite-digest"];
     let cli = |args: &[&str]| {
-        Command::new(&core).args(args).current_dir(tmp.path())
+        common::kervex_command(&core).args(args).current_dir(tmp.path())
             .env("KERVEX_HOME", tmp.path().join("home"))
             .env("KERVEX_CODEX_BIN", "/usr/bin/false")
             .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test")
@@ -1959,7 +1961,7 @@ fn upgrade_consumes_explicit_source_metadata_in_apply_and_preview() {
     std::fs::write(source.join("src/main.rs"), "fn main() {}\n").unwrap();
     let cargo = source.join("Cargo.toml");
     let invoke = |preview: bool, explicit: Option<&Path>| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kervex"));
+        let mut cmd = common::kervex_command(env!("CARGO_BIN_EXE_kervex"));
         cmd.current_dir(&source)
             .arg("upgrade").arg("--no-ai").arg("--ledger").arg(&ledger)
             .arg("--seed-slots").arg(&seed_slots).arg("--user-slots").arg(&user_slots)
@@ -2074,7 +2076,7 @@ fn every_cli_path_option_rejects_explicit_empty_before_ready() {
     for (binary, cases) in [(env!("CARGO_BIN_EXE_kervex"), cases), (env!("CARGO_BIN_EXE_kervex-supervisor"), supervisor_cases)] {
         for (command, options) in cases {
             for option in *options {
-                let mut cmd = Command::new(binary);
+                let mut cmd = common::kervex_command(binary);
                 cmd.current_dir(tmp.path()).arg(command).arg(option).arg("")
                     .env("KERVEX_HOME", tmp.path().join("home"))
                     .env("KERVEX_TWIN_READY_FILE", &ready).env("KERVEX_TWIN_TOKEN", "test");
@@ -2092,7 +2094,7 @@ fn every_cli_path_option_rejects_explicit_empty_before_ready() {
     }
     assert!(failures.is_empty(), "unvalidated path arguments: {failures:?}");
     for value in ["", "transform="] {
-        let out = Command::new(env!("CARGO_BIN_EXE_kervex"))
+        let out = common::kervex_command(env!("CARGO_BIN_EXE_kervex"))
             .current_dir(tmp.path())
             .args(["run-linked", "--module", value, "--round7-invalid-tail"])
             .env("KERVEX_TWIN_READY_FILE", &ready)
@@ -2117,7 +2119,7 @@ fn gate_check_sends_fail_fast_only_in_diagnostic_mode() {
     std::fs::write(&suite, "schema = \"mukoz.suite/1\"\n").unwrap();
     std::fs::write(&policy, "# argv fixture\n").unwrap();
     for fast in [false, true] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kervex"));
+        let mut cmd = common::kervex_command(env!("CARGO_BIN_EXE_kervex"));
         cmd.arg("gate-check").arg("--suite").arg(&suite).arg("--policy").arg(&policy)
             .arg("--mukoz").arg(&fixture).arg("--store").arg(tmp.path().join("store"));
         if fast { cmd.arg("--fail-fast"); }
@@ -2147,7 +2149,7 @@ fn upgrade_rejects_options_unused_by_the_resolved_mode() {
         (&["--skip-clippy"][..], "rebase build options require"),
         (&["--no-tests"][..], "rebase build options require"),
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_kervex"))
+        let out = common::kervex_command(env!("CARGO_BIN_EXE_kervex"))
             .current_dir(tmp.path())
             .args(["upgrade", "--dry-run", "--home", "home", "--new-source", "."])
             .args(options)
@@ -2184,7 +2186,7 @@ fn supervisor_rejects_budget_and_stage_options_without_their_modes() {
         TwinSupervisor::init(&state, &core, "active").unwrap();
         let manifest = state.join("twin_state.json");
         let before = std::fs::read(&manifest).unwrap();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kervex-supervisor"));
+        let mut cmd = common::kervex_command(env!("CARGO_BIN_EXE_kervex-supervisor"));
         cmd.args([*subcommand, "--state-dir", state.to_str().unwrap()]).args(*flags);
         match *subcommand {
             "stage" => { cmd.arg("--candidate").arg(&core); }
@@ -2305,10 +2307,9 @@ fn invalid_arguments_in_other_cli_families_do_not_signal() {
     // No AI backend is installed: a usage error must not depend on one.
     let missing_backend = tmp.path().join("missing-backend");
     for (args, diagnostic) in cases {
-        let out = Command::new(env!("CARGO_BIN_EXE_kervex"))
+        let out = common::kervex_command(env!("CARGO_BIN_EXE_kervex"))
             .current_dir(tmp.path())
             .args(*args)
-            .env_remove("KERVEX_BACKEND")
             .env("KERVEX_CODEX_BIN", &missing_backend)
             .env("KERVEX_CLAUDE_BIN", &missing_backend)
             .env("KERVEX_AGY_BIN", &missing_backend)
@@ -2583,7 +2584,7 @@ exit 2
 
     let supervisor_bin = PathBuf::from(env!("CARGO_BIN_EXE_kervex-supervisor"));
     let kervex_bin = PathBuf::from(env!("CARGO_BIN_EXE_kervex"));
-    let out = Command::new(&supervisor_bin)
+    let out = common::kervex_command(&supervisor_bin)
         .env("KERVEX_CLAUDE_BIN", &mock_claude)
         .args([
             "start",
@@ -2630,7 +2631,7 @@ fn supervisor_start_sync_core_stages_and_promotes_newer_binary() {
     let supervisor_bin = PathBuf::from(env!("CARGO_BIN_EXE_kervex-supervisor"));
 
     // Boot 1 initializes Slot A = v1.
-    let out1 = Command::new(&supervisor_bin)
+    let out1 = common::kervex_command(&supervisor_bin)
         .args([
             "start",
             "--no-interactive",
@@ -2646,7 +2647,7 @@ fn supervisor_start_sync_core_stages_and_promotes_newer_binary() {
     assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
 
     // Boot 2 without --sync-core warns and keeps v1 active.
-    let out2 = Command::new(&supervisor_bin)
+    let out2 = common::kervex_command(&supervisor_bin)
         .args([
             "start",
             "--no-interactive",
@@ -2667,7 +2668,7 @@ fn supervisor_start_sync_core_stages_and_promotes_newer_binary() {
     assert!(stdout2.contains("label=v1"), "must keep v1 without --sync-core: {stdout2}");
 
     // Boot 3 with --sync-core stages v2 into Slot B and promotes it cleanly.
-    let out3 = Command::new(&supervisor_bin)
+    let out3 = common::kervex_command(&supervisor_bin)
         .args([
             "start",
             "--no-interactive",
@@ -2734,7 +2735,7 @@ fn one_shot_handoff_boots_the_candidate_without_replaying_the_command() {
     );
     let state = tmp.path().join("state");
     // The supervision `kervex --once` requests: no handoff following, no crash restarts.
-    let once = Command::new(supervisor)
+    let once = common::kervex_command(supervisor)
         .args(["start", "--state-dir", state.to_str().unwrap(), "--core-bin", core.to_str().unwrap()])
         .args(["--no-follow-handoff", "--no-auto-recover", "--", "--once", "/evolve-core"])
         .output_guarded()
