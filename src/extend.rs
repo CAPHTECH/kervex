@@ -696,7 +696,6 @@ fn commit_staged_slot(
         .unwrap_or(0);
     let tag = format!("{}-{}-{nonce}", dir_name.to_string_lossy(), std::process::id());
     let staging = req.writable_slots_dir.join(format!(".kervex-extend-{tag}"));
-    let backup = req.writable_slots_dir.join(format!(".kervex-extend-bak-{tag}"));
     let replace = dest.exists();
     copy_slot_dir_exclusive(if replace { &dest } else { stage_slot }, &staging)
         .map_err(ExtendError::Overlay)?;
@@ -716,7 +715,7 @@ fn commit_staged_slot(
                 ExtendError::Io(format!("failed to stage '{}': {e}", dst_file.display()))
             })?;
         }
-        install_staged_dir(&staging, &dest, &backup, replace).map_err(ExtendError::Overlay)
+        install_staged_dir(&staging, &dest, replace).map_err(ExtendError::Overlay)
     })();
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&staging);

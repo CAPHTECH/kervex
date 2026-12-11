@@ -543,13 +543,7 @@ fn compute_missing_regressions(
 }
 
 /// Publish the fully built `staging` directory at `target` (see [`publish_dir`]).
-/// `_backup` is unused: replacement is a single atomic exchange, never a park-and-move.
-pub(crate) fn install_staged_dir(
-    staging: &Path,
-    target: &Path,
-    _backup: &Path,
-    replace: bool,
-) -> Result<(), String> {
+pub(crate) fn install_staged_dir(staging: &Path, target: &Path, replace: bool) -> Result<(), String> {
     publish_dir(staging, target, replace)
         .map_err(|e| format!("failed to install slot into '{}': {e}", target.display()))
 }
@@ -738,18 +732,18 @@ mod tests {
         let root = std::env::temp_dir().join(format!("kervex-install-swap-{}", std::process::id()));
         let target = root.join("slot");
         let staging = root.join(".kervex-import-slot");
-        let backup = root.join(".kervex-import-bak-slot");
         std::fs::create_dir_all(&target).unwrap();
         std::fs::create_dir_all(&staging).unwrap();
         std::fs::write(target.join("old"), "old").unwrap();
         std::fs::write(staging.join("new"), "new").unwrap();
-        install_staged_dir(&staging, &target, &backup, true).unwrap();
+        install_staged_dir(&staging, &target, true).unwrap();
         assert_eq!(std::fs::read_to_string(target.join("new")).unwrap(), "new");
         assert!(!target.join("old").exists());
-        assert!(!staging.exists() && !backup.exists());
+        let left: Vec<_> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["slot"], "no staging or backup tree remains");
         // A missing target is never created by a replacing install.
         std::fs::create_dir_all(&staging).unwrap();
-        assert!(install_staged_dir(&staging, &root.join("missing"), &backup, true).is_err());
+        assert!(install_staged_dir(&staging, &root.join("missing"), true).is_err());
         assert!(staging.is_dir() && !root.join("missing").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
