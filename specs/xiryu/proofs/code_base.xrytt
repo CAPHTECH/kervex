@@ -1,4 +1,4 @@
-; Linked code-base allocation (src/loop_host.rs:1793-1796), over unbounded Nat.
+; Linked code-base allocation (src/loop_host.rs:1791-1794), over unbounded Nat.
 ;
 ;   code_base(i) = default_code_base + i * 0x0100_0000      (i = linked_code_bases.len()
 ;                                                            when slot i was first loaded)

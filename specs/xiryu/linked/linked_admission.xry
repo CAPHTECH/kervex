@@ -41,18 +41,18 @@ assume adm==accept -> ((rep0==u and rep1==u and acc_uu) or (rep0==u and rep1==v 
 # A new gate run (`mukoz check`) produced a report (any verdict for any set).
 action gate_run: sw==idle => havoc(adm, rep0, rep1)
 
-# ensure_linked_assembly (loop_host.rs:1762-1777): verify_candidate returns a report only
+# ensure_linked_assembly (loop_host.rs:1760-1775): verify_candidate returns a report only
 # on ACCEPT (gate/mod.rs:911-917); load_verified maps on-disk bytes only if their composite
-# digest equals the report digest (linked.rs:495-500, loop_host.rs:1781-1800).
+# digest equals the report digest (linked.rs:495-500, loop_host.rs:1779-1798).
 action ensure_load: sw==idle and not asm and adm==accept => next.asm and next.rx0 and next.rx1 and next.c0==rep0 and next.c1==rep1
 # (a digest mismatch / mapping failure leaves the slot unloaded: no state change)
 
 # hot_swap_linked_module on an UNLOADED slot: load on-disk siblings + override
-# (loop_host.rs:976-979) — same digest binding as ensure_load.
+# (loop_host.rs:974-977) — same digest binding as ensure_load.
 action hs_load_unloaded: sw==idle and not asm and adm==accept => next.asm and next.rx0 and next.rx1 and next.c0==rep0 and next.c1==rep1
 
-# hot_swap_linked_module on a LOADED slot (loop_host.rs:972-975 -> linked.rs:538-590).
-# Checks before any mapping change: report is ACCEPT (loop_host.rs:972), assembly fully
+# hot_swap_linked_module on a LOADED slot (loop_host.rs:970-973 -> linked.rs:538-590).
+# Checks before any mapping change: report is ACCEPT (loop_host.rs:970), assembly fully
 # executable (linked.rs:544, 592-598), composite(live siblings + new bytes) == report
 # digest (linked.rs:572-576). Then free (581) and re-map/seal at the same address (583-585).
 action hs_m1_free: sw==idle and asm and adm==accept and rx0 and rx1 and c0==rep0 => next.sw==m1_freed and not next.rx1 and next.nb==rep1 and next.pre0==c0 and next.pre1==c1
@@ -64,10 +64,10 @@ action hs_m0_seal: sw==m0_freed => next.sw==idle and next.rx0 and next.c0==nb
 action hs_reject_early: sw==idle and asm => next.sw==err and next.pre0==c0 and next.pre1==c1
 # ... or alloc/write/seal failed after the free: the assembly is left non-executable.
 action hs_fail_after_free: sw==m1_freed or sw==m0_freed => next.sw==err
-# Host reaction to any hot-swap Err: drop the assembly (loop_host.rs:980-982).
+# Host reaction to any hot-swap Err: drop the assembly (loop_host.rs:978-980).
 action hs_unload: sw==err => next.sw==idle and not next.asm
 
-# Other unloads: import_bundle (loop_host.rs:1678); Drop frees all regions.
+# Other unloads: import_bundle (loop_host.rs:1676); Drop frees all regions.
 action unload: sw==idle => not next.asm
 
 # Dispatch through the assembly: entry_addr requires every module executable

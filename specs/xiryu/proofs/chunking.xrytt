@@ -1,4 +1,4 @@
-; Sanitizer chunking (src/loop_host.rs:931-941, `pre.chunks(chunk_len)`), over unbounded Nat.
+; Sanitizer chunking (src/loop_host.rs:931-939, `pre.chunks(chunk_len)`), over unbounded Nat.
 ;
 ; Model: `run c f r` is the total length of the chunks emitted for `r` remaining bytes with
 ; chunk length `c` and `f` iterations of fuel. Each iteration emits `min c r` bytes and
@@ -13,7 +13,7 @@
 ; `a <= b` is encoded as (Eq Nat (sub a b) 0) with truncated subtraction.
 ; Not covered: usize overflow (none arises: sums never exceed n), and chunk_len = 0 —
 ; the code makes chunk_len >= 1 by construction (contract_min_max_len filters n > 0,
-; loop_host.rs:2958-2965), so `chunks(0)` (which would panic) is unreachable.
+; core.rs:715-722), so `chunks(0)` (which would panic) is unreachable.
 
 (def add
   (-> Nat Nat Nat)

@@ -139,7 +139,7 @@ At `0ddc499`, crash and FallbackFailed recovery relaunched a one-shot run with t
 ## 2. Linked slot admission and hot-swap — `linked/linked_admission.xry`
 
 **Sources**
-- src/loop_host.rs: `hot_swap_linked_module` 964-984, `ensure_linked_assembly` 1762-1777, `load_linked_assembly` 1781-1801, unload at 980-982 and 1678.
+- src/loop_host.rs: `hot_swap_linked_module` 962-982, `ensure_linked_assembly` 1760-1775, `load_linked_assembly` 1779-1799, unload at 978-980 and 1676.
 - src/linked.rs: `load_verified` 356-530 (digest check 495-500), `hot_swap_module` 538-590, `entry_addr` 681-682.
 - src/gate/mod.rs: `verify_candidate` 902-1000 (ACCEPT only 911-917).
 
@@ -169,7 +169,7 @@ At `0ddc499`, crash and FallbackFailed recovery relaunched a one-shot run with t
 - src/ledger.rs: `EvolutionStatus` 29-39, `AdmittedLedger::entries` 199-206, `validate_evolve_baseline` 212-223, `prepare_stage` 263-280, `admit` 311-344, `set_status_with_ready` 449-478, `stage_snapshot` 481-552, `write_state` 575-652, `effective_status` 677-683, `selected` 686-693, `adopt` 705-758, `snapshot_for` 760-764.
 - src/twin.rs: `commit_parents` (journal replay) 779-830; `BootCommitted` names the previously active slot (1045, 1058-1063).
 - src/upgrade.rs: 330, 361-372, 382-421, 438-547, 571-630.
-- src/evolve.rs: 694-751, 938-1006.
+- src/evolve.rs: 700-757, 940-1008.
 
 | Property | Result |
 | --- | --- |
@@ -239,7 +239,7 @@ Model check of the earlier variants. P6/P7 hold for the fixed model. Copies of t
 
 Out of scope: `inspect_user_slot` (overlay.rs:388-469) rewrites the user suite and the origin JSON in two separate atomic writes. A crash between them leaves them inconsistent until the next sync, which appears to self-heal; this was not modelled.
 
-## 5. Proof: sanitizer chunking — `proofs/chunking.xrytt` (loop_host.rs:925-941)
+## 5. Proof: sanitizer chunking — `proofs/chunking.xrytt` (loop_host.rs:925-939)
 
 **Theorems**
 - `chunks_sum`: `∀ c' f r, r ≤ f → run (S c') f r = r`, and `chunks_sum_n`: `∀ c' n, run (S c') n n = n`. With chunk_len ≥ 1, the chunk lengths sum to n.
@@ -248,13 +248,14 @@ Out of scope: `inspect_user_slot` (overlay.rs:388-469) rewrites the user suite a
 All definitions are QED, over unbounded Nat. `run` uses fuel only to make the recursion structural, and fuel = n always suffices.
 
 **Code-level answers**
-- `chunk_len = 0` cannot occur. `contract_min_max_len` (loop_host.rs:2958-2965) maps every `max_len` to `parse::<usize>().ok().filter(|&n| n > 0)` and takes `.min()?` over `Option`. Because `None < Some`, a single zero, unparsable or missing `max_len` yields `None`, and `sanitize_via_slot` returns `None` (no slot path, fail closed). So `pre.chunks(chunk_len)` (which panics on 0) is unreachable with 0.
+- `chunk_len` is the bound `verify_and_promote_slot` read from the contract the active generation was verified against (core.rs:395-406), returned by `verified_input_bound` (core.rs:703-710); a later change to the contract on disk does not change it.
+- `chunk_len = 0` cannot occur. `contract_min_max_len` (core.rs:715-722) maps every `max_len` to `parse::<usize>().ok().filter(|&n| n > 0)` and takes `.min()?` over `Option`. Because `None < Some`, a single zero, unparsable or missing `max_len` yields `None`, no bound is recorded for that generation, and `sanitize_via_slot` returns `None` (no slot path, fail closed). So `pre.chunks(chunk_len)` (which panics on 0) is unreachable with 0.
 - `&out_buf[..chunk.len()]`-style use is in bounds because each chunk is ≤ chunk_len = `out_buf.len()`.
-- Inputs longer than `dispatch_out_cap` are rejected first (loop_host.rs:931).
+- Inputs longer than `dispatch_out_cap` are rejected before chunking (loop_host.rs:931).
 - The sums never exceed n, so no usize overflow is possible.
 - Observation, not a bug: `out_buf = vec![0u8; chunk_len]` sizes the buffer from the contract's `max_len` rather than `min(chunk_len, pre.len())`. A very large declared `max_len` therefore allocates that much on every call, and an absurd value aborts on allocation failure.
 
-## 6. Proof: linked code-base allocation — `proofs/code_base.xrytt` (loop_host.rs:1793-1796)
+## 6. Proof: linked code-base allocation — `proofs/code_base.xrytt` (loop_host.rs:1791-1794)
 
 **Theorem.** `code_base_disjoint`: `∀ b i d size k`, with stride S = size + k (so size ≤ S),
 
@@ -267,7 +268,7 @@ So the end of assembly i is ≤ the base of every later assembly j > i: the regi
   - An assembly has 1..=16 modules (`MAX_LINK_MODULES`, linked.rs:19, checked 368-378).
   - Module k is placed at `code_base + k·MODULE_STRIDE` (1 MiB, linked.rs:21, 470).
   - Each module is ≤ `MAX_MODULE_BYTES` = 1 MiB on load (453-459) and on hot-swap (555-561).
-  - The span is therefore ≤ 16 MiB = `0x0100_0000`, the stride used at loop_host.rs:1795.
+  - The span is therefore ≤ 16 MiB = `0x0100_0000`, the stride used at loop_host.rs:1793.
   - Regions are page-rounded with no guard pages, so adjacent assemblies may touch. They do not overlap.
 - **Bases are stable per slot.** `linked_code_bases` entries are never removed (`entry().or_insert`), so a reloaded slot keeps its base. A fresh slot always gets index `len()`, which no earlier slot holds.
 - **The import table is placed independently.** Its placement is checked against `min_fixed_addr`, page alignment and *this* assembly's code range (linked.rs:383-414), but not against other assemblies' code ranges or other import tables. Shipped manifests use distinct addresses: on x86_64 `slots/tty_char_width` 0xe0000, `slots/tty_line_editor` 0xd0000, and `slots/linked_pipeline` the default 0xf0000; on aarch64 0x80_000e_0000, 0x80_000d_0000 and 0x80_000f_0000. Each lies below its platform's `DEFAULT_CODE_BASE` (0x10_0000 / 0x80_0010_0000), so they cannot overlap any code region. A collision would fail closed: Linux mappings use `MAP_FIXED_NOREPLACE` (pal/linux_x86_64.rs:251, 416) and macOS uses `VM_FLAGS_FIXED`, so `FixedPlacementFailed` is returned rather than clobbering a mapping. Non-overlap with other import tables is a convention, not an invariant.
