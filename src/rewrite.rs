@@ -456,6 +456,10 @@ impl RewriteError {
 
 /// Every iteration's outcome with its full reason, for a failure trace such as `last_failure.log`.
 pub fn format_iteration_trace(history: &[RewriteIterationRecord]) -> String {
+    // At most 8 reasons, as in `format_report_feedback`.
+    fn reasons_of(reasons: &[String]) -> impl Iterator<Item = (&'static str, &str)> {
+        reasons.iter().take(8).map(|r| ("reason", r.as_str()))
+    }
     let mut out = String::new();
     for record in history {
         let (kind, fields): (&str, Vec<(&str, &str)>) = match &record.outcome {
@@ -464,15 +468,15 @@ pub fn format_iteration_trace(history: &[RewriteIterationRecord]) -> String {
                 counterexample_id,
             } => (
                 "REJECT",
-                reasons.iter().map(|r| ("reason", r.as_str()))
+                reasons_of(reasons)
                     .chain(counterexample_id.as_deref().map(|id| ("counterexample", id)))
                     .collect(),
             ),
             RewriteIterationOutcome::HoldRecoverable { reasons } => {
-                ("HOLD", reasons.iter().map(|r| ("reason", r.as_str())).collect())
+                ("HOLD", reasons_of(reasons).collect())
             }
             RewriteIterationOutcome::HoldNonRecoverable { reasons } => {
-                ("non-recoverable HOLD", reasons.iter().map(|r| ("reason", r.as_str())).collect())
+                ("non-recoverable HOLD", reasons_of(reasons).collect())
             }
             RewriteIterationOutcome::LoadRejected { code, message } => {
                 ("load error", vec![("code", code), ("message", message)])
@@ -2573,6 +2577,25 @@ mod tests {
         assert_eq!(clean, "a\\u{009b}31mb\\u{0080}\\u{0085}\\u{009f}\u{a0}c");
     }
 
+    #[test]
+    fn iteration_trace_bounds_reasons_like_feedback() {
+        let record = RewriteIterationRecord {
+            iteration: 1,
+            session_id: None,
+            artifact_path: None,
+            artifact_bytes_len: None,
+            artifact_sha256: None,
+            outcome: RewriteIterationOutcome::Rejected {
+                reasons: (0..10).map(|i| format!("VIOLATED: p{i}")).collect(),
+                counterexample_id: Some("cx".into()),
+            },
+            feedback_sent: None,
+        };
+        let trace = format_iteration_trace(&[record]);
+        assert_eq!(trace.matches("  reason: ").count(), 8, "{trace}");
+        assert!(trace.contains("VIOLATED: p7") && !trace.contains("VIOLATED: p8"), "{trace}");
+        assert!(trace.contains("  counterexample: cx"), "{trace}");
+    }
 
     #[test]
     fn feedback_and_hold_classification_work() {
