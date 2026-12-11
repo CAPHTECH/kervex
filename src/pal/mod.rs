@@ -1396,6 +1396,15 @@ mod tests {
         assert_eq!(to.kind, TrapKind::Timeout);
     }
 
+    #[test]
+    fn isolated_cpu_limit_exhaustion_is_a_timeout() {
+        let cfg = IsolatedCallConfig { timeout_ms: 20_000, cpu_limit_secs: 1, ..IsolatedCallConfig::default() };
+        let start = std::time::Instant::now();
+        let trap = trap::isolated_call(code_infinite_loop(), b"", 8, &cfg).unwrap().unwrap_err();
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "the CPU limit, not the parent deadline, must end it");
+        assert_eq!(trap.kind, TrapKind::Timeout);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn isolated_call_fails_closed_when_sandbox_cannot_be_entered() {

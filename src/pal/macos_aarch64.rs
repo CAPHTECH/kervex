@@ -53,7 +53,7 @@ const O_RDONLY: i32 = 0;
 const O_DIRECTORY: i32 = 0x10_0000;
 const O_CLOEXEC: i32 = 0x100_0000;
 
-const RLIMIT_CPU: i32 = 0;
+pub(crate) const RLIMIT_CPU: i32 = 0;
 const RLIMIT_FSIZE: i32 = 1;
 const RLIMIT_CORE: i32 = 4;
 const PROC_PIDLISTFDS: i32 = 1;
@@ -831,23 +831,12 @@ pub(crate) unsafe fn child_close_fds_except(keep_fd: i32) -> bool {
     }
 }
 
-pub(crate) unsafe fn child_apply_rlimits(cpu_limit_secs: u64) -> bool {
-    let cpu = RLimit {
-        rlim_cur: cpu_limit_secs.max(1),
-        rlim_max: cpu_limit_secs.max(1),
-    };
-    let fsize = RLimit {
-        rlim_cur: 16 * 1024 * 1024,
-        rlim_max: 16 * 1024 * 1024,
-    };
-    let core = RLimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // Note: RLIMIT_AS returns EINVAL on macOS; apply RLIMIT_CPU, RLIMIT_FSIZE, and RLIMIT_CORE.
-    setrlimit(RLIMIT_CPU, &cpu) == 0
-        && setrlimit(RLIMIT_FSIZE, &fsize) == 0
-        && setrlimit(RLIMIT_CORE, &core) == 0
+/// Worker limits besides `RLIMIT_CPU` as `(resource, soft, hard)`.
+/// `RLIMIT_AS` returns EINVAL on macOS.
+pub(crate) const WORKER_RLIMITS: &[(i32, u64, u64)] = &[(RLIMIT_FSIZE, 16 << 20, 16 << 20), (RLIMIT_CORE, 0, 0)];
+
+pub(crate) unsafe fn set_rlimit(resource: i32, soft: u64, hard: u64) -> bool {
+    setrlimit(resource, &RLimit { rlim_cur: soft, rlim_max: hard }) == 0
 }
 
 pub(crate) unsafe fn child_scrub_env() {

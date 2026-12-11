@@ -1323,7 +1323,7 @@ unsafe fn isolated_child(
         child_fail(pipe_wr, STEP_CLOSE_FDS, sys::last_errno());
     }
     sys::child_scrub_env();
-    if !sys::child_apply_rlimits(cfg.cpu_limit_secs) {
+    if !child_apply_rlimits(cfg.cpu_limit_secs) {
         child_fail(pipe_wr, STEP_RLIMIT, sys::last_errno());
     }
     // The same W^X path as in-process generations (incl. macos-hardened-jit).
@@ -1348,6 +1348,15 @@ unsafe fn isolated_child(
     raw_write_all(pipe_wr, &encode_isolated_ok_header(status, out_len as u32));
     raw_write_all(pipe_wr, &out.as_slice()[..out_len]);
     sys::raw_sys_exit(0)
+}
+
+/// Soft < hard CPU limit: the kernel sends SIGXCPU, a Timeout, at the soft
+/// limit. With soft == hard Linux sends only SIGKILL, which reads as a trap.
+unsafe fn child_apply_rlimits(cpu_limit_secs: u64) -> bool {
+    let cpu = cpu_limit_secs.max(1);
+    std::iter::once((sys::RLIMIT_CPU, cpu, cpu.saturating_add(1)))
+        .chain(sys::WORKER_RLIMITS.iter().copied())
+        .all(|(resource, soft, hard)| unsafe { sys::set_rlimit(resource, soft, hard) })
 }
 
 /// The child has no Core hostcall state. Reject an attempted callback explicitly

@@ -49,7 +49,7 @@ const O_RDONLY: i32 = 0;
 const O_DIRECTORY: i32 = 0x1_0000;
 const O_CLOEXEC: i32 = 0x8_0000;
 
-const RLIMIT_CPU: i32 = 0;
+pub(crate) const RLIMIT_CPU: i32 = 0;
 const RLIMIT_FSIZE: i32 = 1;
 const RLIMIT_CORE: i32 = 4;
 const RLIMIT_NOFILE: i32 = 7;
@@ -706,27 +706,12 @@ unsafe fn close_fd_range(first: u32, last: u32) -> bool {
     syscall(436, first as usize, last as usize, 0usize) == 0
 }
 
-pub(crate) unsafe fn child_apply_rlimits(cpu_limit_secs: u64) -> bool {
-    let cpu = RLimit {
-        rlim_cur: cpu_limit_secs.max(1),
-        rlim_max: cpu_limit_secs.max(1),
-    };
-    let fsize = RLimit {
-        rlim_cur: 16 * 1024 * 1024,
-        rlim_max: 16 * 1024 * 1024,
-    };
-    let nofile = RLimit {
-        rlim_cur: 64,
-        rlim_max: 64,
-    };
-    let core = RLimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    setrlimit(RLIMIT_CPU, &cpu) == 0
-        && setrlimit(RLIMIT_FSIZE, &fsize) == 0
-        && setrlimit(RLIMIT_NOFILE, &nofile) == 0
-        && setrlimit(RLIMIT_CORE, &core) == 0
+/// Worker limits besides `RLIMIT_CPU` as `(resource, soft, hard)`.
+pub(crate) const WORKER_RLIMITS: &[(i32, u64, u64)] =
+    &[(RLIMIT_FSIZE, 16 << 20, 16 << 20), (RLIMIT_NOFILE, 64, 64), (RLIMIT_CORE, 0, 0)];
+
+pub(crate) unsafe fn set_rlimit(resource: i32, soft: u64, hard: u64) -> bool {
+    setrlimit(resource, &RLimit { rlim_cur: soft, rlim_max: hard }) == 0
 }
 
 pub(crate) fn isolated_pipe() -> Result<(i32, i32), PalError> {
