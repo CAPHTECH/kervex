@@ -700,21 +700,23 @@ pub mod trap {
     /// Execute raw peripheral machine code inside an OS-isolated forked worker child
     /// (trap handler, FD closure, removed environment enumeration, rlimits, and Seatbelt
     /// deny-default on `macos-aarch64` or `SECCOMP_MODE_STRICT` on `linux-x86_64`).
+    /// The worker marks guest entry on its result pipe; the parent classifies by it.
     ///
     /// - `Ok(Ok(outcome))`: peripheral returned cleanly with `status`, the first `status`
     ///   output bytes, and `isolation` (every control above was applied).
-    /// - `Ok(Err(trap))`: peripheral faulted (`SIGILL`/`SIGSEGV`/`SIGBUS`/`SIGFPE`/`SIGTRAP`)
-    ///   or exceeded `cfg.timeout_ms` (`TrapKind::Timeout`) and was contained without affecting
-    ///   the Trusted Core process.
-    /// - `Err(pal_err)`: worker setup failed, fail closed: FD closure, rlimits, trap handler
-    ///   or OS sandbox could not be applied (e.g. Seatbelt nested in an outer sandbox),
-    ///   or setup faulted before the guest was entered.
+    /// - `Ok(Err(trap))`: after guest entry the peripheral faulted (`SIGILL`/`SIGSEGV`/
+    ///   `SIGBUS`/`SIGFPE`/`SIGTRAP`), exceeded `cfg.timeout_ms` (`TrapKind::Timeout`), or
+    ///   ended without a valid result frame, contained without affecting the Trusted Core process.
+    /// - `Err(pal_err)`: the guest was never entered, fail closed: FD closure, rlimits, trap
+    ///   handler or OS sandbox could not be applied (e.g. Seatbelt nested in an outer sandbox),
+    ///   or setup faulted or died (`PalError::Io`) or was still running at the deadline
+    ///   (`PalError::Timeout`). It never blames, or rolls back, the generation.
     ///
     /// `cfg.timeout_ms` must be nonzero. Workers inherit Core memory: this is fault
     /// containment, not confidentiality, and environment removal is not erasure.
     /// Hostcall attempts are explicitly rejected with an error, without rollback.
-    /// macOS Seatbelt setup after multithreaded fork can still deadlock; the parent
-    /// deadline bounds waiting but cannot distinguish setup hangs from guest timeouts.
+    /// Seatbelt setup and `clearenv` after multithreaded fork can still deadlock; the
+    /// deadline bounds waiting, and such a hang is a setup `PalError::Timeout`.
     pub fn isolated_call(
         code_bytes: &[u8],
         input: &[u8],
