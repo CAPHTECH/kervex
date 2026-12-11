@@ -1438,11 +1438,11 @@ mod tests {
             CHAINED.fetch_add(1, Ordering::SeqCst);
         }
         extern "C" {
-            fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+            fn signal(sig: i32, handler: usize) -> usize;
             fn raise(sig: i32) -> i32;
         }
         const SIGTRAP: i32 = 5;
-        unsafe { signal(SIGTRAP, previous) };
+        unsafe { signal(SIGTRAP, previous as *const () as usize) };
         assert_eq!(unsafe { trap::trap_run(0, || 1) }, Ok(1), "installs Kervex over `previous`");
         assert_eq!(unsafe { raise(SIGTRAP) }, 0);
         assert_eq!(CHAINED.load(Ordering::SeqCst), 1, "a host fault must reach the previous handler");
@@ -1456,6 +1456,62 @@ mod tests {
             assert_eq!(trap.kind, TrapKind::Trap, "guest faults must still be contained");
         }
         assert_eq!(CHAINED.load(Ordering::SeqCst), 1, "guest faults must not be chained");
+    }
+
+    #[test]
+    fn ignored_signals_sent_by_a_process_stay_ignored() {
+        // Installs process-wide dispositions before the trap runtime: run alone.
+        if !probe_child("pal::tests::ignored_signals_sent_by_a_process_stay_ignored", |_| None) {
+            return;
+        }
+        extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+            fn raise(sig: i32) -> i32;
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIG_IGN: usize = 1;
+        const SENT: [i32; 2] = [5, 8]; // SIGTRAP, SIGFPE
+        for sig in SENT {
+            unsafe { signal(sig, SIG_IGN) };
+        }
+        assert_eq!(unsafe { trap::trap_run(0, || 1) }, Ok(1), "installs Kervex over SIG_IGN");
+        for sig in SENT {
+            assert_eq!(unsafe { raise(sig) }, 0);
+            assert_eq!(unsafe { kill(std::process::id() as i32, sig) }, 0);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100)); // process-directed delivery
+        let trap = trapped(unsafe { trap::trap_run::<_, ()>(0, || {
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!("brk #0", options(noreturn));
+            #[cfg(target_arch = "x86_64")]
+            core::arch::asm!("int3", options(noreturn));
+        }) });
+        assert_eq!(trap.kind, TrapKind::Trap, "guest faults must still be contained");
+    }
+
+    /// Kernel `siginfo` values of faults (which still terminate under a previous
+    /// SIG_IGN) and of sent signals (which stay ignored).
+    #[test]
+    fn sent_signals_are_told_apart_from_faults() {
+        let info = |code: i32, pid: i32| {
+            let mut raw = [0u8; 128];
+            raw[sys::SIGINFO_SI_CODE_OFFSET..][..4].copy_from_slice(&code.to_ne_bytes());
+            raw[sys::SIGINFO_SI_PID_OFFSET..][..4].copy_from_slice(&pid.to_ne_bytes());
+            raw
+        };
+        let sent = |sig: i32, code: i32, pid: i32| unsafe { sys::sent_by_process(sig, info(code, pid).as_ptr().cast()) };
+        #[cfg(target_os = "macos")]
+        {
+            // Observed on XNU arm64: brk, kill/raise of SIGTRAP and SIGFPE, udf.
+            assert!(!sent(5, 0, 0) && sent(5, 0, 4242) && sent(8, 0, 0));
+            assert!(!sent(8, 1, 0) && !sent(4, 2, 0) && !sent(11, 2, 0));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // TRAP_BRKPT, SI_KERNEL (int3), FPE_INTDIV; SI_USER, SI_QUEUE, SI_TKILL.
+            assert!(!sent(5, 1, 0) && !sent(5, 0x80, 0) && !sent(8, 1, 0));
+            assert!(sent(5, 0, 4242) && sent(8, -1, 4242) && sent(5, -6, 4242));
+        }
     }
 
     #[test]

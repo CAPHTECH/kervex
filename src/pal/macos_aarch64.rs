@@ -99,6 +99,8 @@ const SS_DISABLE: i32 = 0x0004;
 //   __darwin_mcontext64.__ss = 16
 //   __darwin_arm_thread_state64.__pc = 256
 const SIGINFO_SI_ADDR_OFFSET: usize = 24;
+pub(crate) const SIGINFO_SI_CODE_OFFSET: usize = 8;
+pub(crate) const SIGINFO_SI_PID_OFFSET: usize = 12;
 const UCONTEXT_MCONTEXT_OFFSET: usize = 48;
 const MCONTEXT_SS_PC_OFFSET: usize = 16 + 256;
 
@@ -729,6 +731,19 @@ pub(crate) fn signal_to_trap_kind(sig: i32) -> TrapKind {
         SIGTRAP => TrapKind::Trap,
         SIGUSR2 | SIGALRM | 24 /* SIGXCPU */ => TrapKind::Timeout,
         _ => TrapKind::None,
+    }
+}
+
+/// Whether a process or thread sent `sig` (kill, raise, pthread_kill) rather than
+/// a fault of the interrupted instruction. XNU reports only the sender's pid for
+/// SIGTRAP and a zero code for a sent SIGFPE; it fills a sent SIGILL, SIGBUS or
+/// SIGSEGV with fault codes, so those cannot be told apart and count as faults.
+pub(crate) unsafe fn sent_by_process(sig: i32, info: *const c_void) -> bool {
+    let field = |offset: usize| ptr::read_unaligned((info as *const u8).add(offset) as *const i32);
+    match sig {
+        SIGTRAP => field(SIGINFO_SI_PID_OFFSET) != 0,
+        SIGFPE => field(SIGINFO_SI_CODE_OFFSET) == 0,
+        _ => false,
     }
 }
 

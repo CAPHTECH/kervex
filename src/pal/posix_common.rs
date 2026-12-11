@@ -209,13 +209,15 @@ unsafe extern "C" fn trap_signal_handler(sig: i32, info: *const c_void, ucontext
 
 /// A fault outside an armed guest frame belongs to the host: hand it to the
 /// disposition replaced at install (e.g. Rust's stack-overflow reporter) while
-/// Kervex's handler stays installed for later guest calls. A default or ignored
-/// disposition is re-raised under `SIG_DFL`, which terminates for every fault
-/// signal (an ignored hardware fault cannot be resumed).
+/// Kervex's handler stays installed for later guest calls. An ignored signal
+/// that a process or thread sent stays ignored. A fault under a default or
+/// ignored disposition is re-raised under `SIG_DFL`, which terminates for every
+/// fault signal (an ignored hardware fault cannot be resumed).
 unsafe fn chain_previous_handler(sig: i32, info: *const c_void, ucontext: *const c_void) {
     extern "C" { fn raise(sig: i32) -> i32; }
     let Some(index) = sys::FAULT_SIGNALS.iter().position(|&s| s == sig) else { return };
     match PREVIOUS_HANDLER[index].load(Ordering::Acquire) {
+        SIG_IGN if sys::sent_by_process(sig, info) => {}
         SIG_DFL | SIG_IGN => {
             sys::set_handler(sig, SIG_DFL);
             raise(sig);

@@ -93,6 +93,9 @@ const SS_DISABLE: i32 = 0x0002;
 //   siginfo_t._sifields._sigfault.si_addr = 16
 //   ucontext_t.uc_mcontext.gregs[REG_RIP (16)] = 40 + 16 * 8 = 168
 const SIGINFO_SI_ADDR_OFFSET: usize = 16;
+pub(crate) const SIGINFO_SI_CODE_OFFSET: usize = 8;
+#[cfg(test)]
+pub(crate) const SIGINFO_SI_PID_OFFSET: usize = 16;
 const UCONTEXT_REG_RIP_OFFSET: usize = 40 + 16 * 8;
 
 type PthreadT = usize;
@@ -623,6 +626,12 @@ pub(crate) fn signal_to_trap_kind(sig: i32) -> TrapKind {
         SIGUSR2 | SIGALRM | 24 /* SIGXCPU */ => TrapKind::Timeout,
         _ => TrapKind::None,
     }
+}
+
+/// Whether a process or thread sent `sig` (kill, sigqueue, tgkill, ...) rather
+/// than a fault of the interrupted instruction: `si_code <= 0` (`SI_FROMUSER`).
+pub(crate) unsafe fn sent_by_process(_sig: i32, info: *const c_void) -> bool {
+    ptr::read_unaligned((info as *const u8).add(SIGINFO_SI_CODE_OFFSET) as *const i32) <= 0
 }
 
 pub(crate) unsafe fn extract_fault_addr(sig: i32, info: *const c_void) -> usize {
