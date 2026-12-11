@@ -10,10 +10,10 @@ pub fn find_live_mukoz_bin() -> Option<PathBuf> {
     mukoz::resolve_live_mukoz_bin([fixture])
 }
 
-/// A `Command` for a program that runs Kervex code (`kervex`, `kervex-supervisor`, a slot
-/// copy, or this test binary re-executed) without the caller's `KERVEX_*` variables, so
-/// its outcome depends only on the ones the test sets. Ambient ones, such as the
-/// uninitialized `KERVEX_TWIN_STATE` a candidate verification supplies, are dropped.
+/// A `Command` for a Kervex program (`kervex`, `kervex-supervisor` or a slot copy) without
+/// the caller's `KERVEX_*` variables, so its outcome depends only on the ones the test
+/// sets. Ambient ones, such as the uninitialized `KERVEX_TWIN_STATE` a candidate
+/// verification supplies, are dropped.
 #[allow(dead_code)]
 pub fn kervex_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut cmd = Command::new(program);
