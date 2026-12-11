@@ -19,7 +19,7 @@ use crate::core::{CoreError, PromotionResult, TrustedCore};
 use crate::gate::{
     module_digest, parse_suite_metadata, read_regular_file, regular_metadata, sha256_matches,
     Admission, AttestationRequirement, CounterexampleDiagnostic, GateError, GateReport,
-    GateRequest, OptimizeReport, SuiteMetadata, VerificationGate, NONBLOCK,
+    write_new_file, GateRequest, OptimizeReport, SuiteMetadata, VerificationGate, NONBLOCK,
 };
 use crate::journal::sha256_hex;
 use crate::linked::{parse_link_manifest, DEFAULT_IMPORT_TABLE_ADDR};
@@ -699,8 +699,8 @@ fn decode_strict_hex(raw: &str, label: &str) -> Result<Vec<u8>, RewriteError> {
 }
 
 /// Sanitizes untrusted strings (subject outputs, counterexample fields, stderr)
-/// before injecting them into agent prompts (`docs/08` §8.6 prompt-injection
-/// hygiene): strips ANSI CSI sequences, escapes control bytes, and truncates
+/// before injecting them into agent prompts (mukoz `docs/08-security.md` §8.6,
+/// prompt-injection hygiene): strips ANSI CSI sequences, escapes control bytes, and truncates
 /// cleanly at a UTF-8 char boundary.
 pub fn sanitize_untrusted_text(input: &str, max_chars: usize) -> String {
     let mut out = String::new();
@@ -1015,12 +1015,7 @@ impl SelfRewritingLoop {
 
             let artifact_sha = sha256_hex(&raw_bytes);
             let candidate_path = cfg.work_dir.join(format!("iter_{iter}.bin"));
-            std::fs::write(&candidate_path, &raw_bytes).map_err(|e| {
-                RewriteError::Io(format!(
-                    "failed to write candidate {}: {e}",
-                    candidate_path.display()
-                ))
-            })?;
+            write_candidate(&candidate_path, &raw_bytes)?;
 
             check_total_deadline(started, cfg.total_timeout_ms, &history)?;
 
@@ -1126,6 +1121,8 @@ impl SelfRewritingLoop {
             let mut optimized_report: Option<OptimizeReport> = None;
             if cfg.enable_optimize {
                 let opt_path = cfg.work_dir.join(format!("iter_{iter}_opt.bin"));
+                // `mukoz optimize` writes `opt_path` as given: hand it a file Kervex made.
+                write_candidate(&opt_path, &[])?;
                 if let Ok(opt) = gate.optimize_candidate(
                     &cfg.suite_path,
                     &candidate_path,
@@ -1356,12 +1353,7 @@ impl SelfRewritingLoop {
             };
             let artifact_sha = sha256_hex(&raw_bytes);
             let candidate_path = cfg.work_dir.join(format!("iter_{iter}.bin"));
-            std::fs::write(&candidate_path, &raw_bytes).map_err(|e| {
-                RewriteError::Io(format!(
-                    "failed to write candidate {}: {e}",
-                    candidate_path.display()
-                ))
-            })?;
+            write_candidate(&candidate_path, &raw_bytes)?;
 
             check_total_deadline(started, cfg.total_timeout_ms, &history)?;
 
@@ -1573,6 +1565,14 @@ fn append_spec_contexts(
             prompt.push_str(&format!("\n\n[{binding_heading}]\n{}", text.trim_end()));
         }
     }
+}
+
+/// Write a candidate into the work directory, which is the agent's working directory.
+/// An entry there that cannot be replaced ends the rewrite (see [`write_new_file`]).
+fn write_candidate(path: &Path, bytes: &[u8]) -> Result<(), RewriteError> {
+    write_new_file(path, bytes).map_err(|e| {
+        RewriteError::Io(format!("failed to write candidate {}: {e}", path.display()))
+    })
 }
 
 fn extract_raw_or_retry_feedback(
@@ -2585,6 +2585,8 @@ mod tests {
                 artifact_bytes: 52,
                 modules: Vec::new(),
                 io_bound: 64,
+                scalar_range: None,
+                entry_symbol: None,
                 cases_planned: 272,
                 cases_completed: 1,
                 cases_failed: 1,
@@ -2814,8 +2816,8 @@ mod tests {
                         "admission": "{admission}",
                         "release_authorized": {auth},
                         "scope": {{
-                          "contract_id": "pipeline.double_inc",
-                          "binding_id": "pipeline.double_inc@macos-aarch64",
+                          "contract": "pipeline.double_inc",
+                          "binding": "pipeline.double_inc@macos-aarch64",
                           "contract_digest": "{cd}",
                           "binding_digest": "{bd}",
                           "suite_digest": "{sd}",
@@ -2830,6 +2832,7 @@ mod tests {
                             {{"name": "main", "base": "0x8000100000", "bytes": 32, "digest": "{main_sha}"}},
                             {{"name": "transform", "base": "0x8000200000", "bytes": {len}, "digest": "{mod_sha}"}}
                           ],
+                          "input_summary": {{ "input.n": {{ "type": "bv64", "min": "0x0", "max": "0xffff" }} }},
                           "cases_planned": 8,
                           "cases_completed": 8,
                           "cases_failed": {cases_failed},
@@ -2838,6 +2841,7 @@ mod tests {
                         "limitations": [],
                         "reasons": {reasons}
                       }},
+                      "claims": [],
                       "findings": {findings}
                     }}"#,
                     auth = is_good,
@@ -3028,7 +3032,7 @@ mod tests {
                     format!(r#"[{{"name":"cursor","base":"0x8000200000","bytes":4,"digest":"{sha}"}}]"#)
                 };
                 let data_json = format!(
-                    r#"{{"run_id":"r-ok","assessment":{{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"reasons":[],"limitations":[],"scope":{{"contract":"c","binding":"b","contract_digest":"{cd}","binding_digest":"{bd}","suite_digest":"{sd}","evaluator":"emulated","target":"aarch64/raw/apple-arm64/none","artifact":{{"path":"{}","digest":"{sha}","bytes":4}},"modules":{mods_json},"cases_planned":1,"cases_completed":1,"cases_failed":0,"cases_skipped":0}}}},"findings":[]}}"#,
+                    r#"{{"run_id":"r-ok","assessment":{{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"reasons":[],"limitations":[],"scope":{{"contract":"c","binding":"b","contract_digest":"{cd}","binding_digest":"{bd}","suite_digest":"{sd}","evaluator":"emulated","target":"aarch64/raw/apple-arm64/none","artifact":{{"path":"{}","digest":"{sha}","bytes":4}},"modules":{mods_json},"input_summary":{{}},"cases_planned":1,"cases_completed":1,"cases_failed":0,"cases_skipped":0}}}},"claims":[],"findings":[]}}"#,
                     path.display()
                 );
                 Ok(DriverCheckOutput {

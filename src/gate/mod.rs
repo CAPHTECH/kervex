@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
+use std::ops::RangeInclusive;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -168,6 +169,18 @@ pub struct ScopeInfo {
     /// `bytes` operands of `scope.input_summary` (0 if it exercised none). Code this
     /// report admits is verified only for inputs and outputs of at most this many bytes.
     pub io_bound: usize,
+    /// The values a lone scalar argument was exercised over: the `[min, max]` of the
+    /// bit-vector operand of `scope.input_summary` when it is the only operand. `None`
+    /// otherwise: a scalar call supplies one argument, so with any other operand the
+    /// register or memory that operand is bound to would hold a value no case exercised.
+    pub scalar_range: Option<RangeInclusive<u64>>,
+    /// The one symbol the check entered a linked set through: the `[entry] symbol` of
+    /// the suite's binding, which [`VerificationGate::verify_candidate`] reads from the
+    /// suite it checked after `mukoz` returns. `mukoz` does not report it, and Kervex
+    /// cannot compare this read with `binding_digest` (a residual: docs/VERIFICATION.md).
+    /// Linked dispatch is bound to it; with `None` (a single-artifact report, or a
+    /// binding without a symbol entry) no linked set is mapped.
+    pub entry_symbol: Option<String>,
     pub cases_planned: u64,
     pub cases_completed: u64,
     pub cases_failed: u64,
@@ -960,6 +973,9 @@ impl VerificationGate {
             // The composite `scope.artifact.digest` binds the whole module set; the linked
             // loader checks it against the bytes it maps (`LinkedAssembly::load_verified`).
             // Every explicitly overridden module must match its reported `scope.modules[]` digest.
+            // Linked dispatch is bound to the binding's entry (`LinkedAssembly::load_verified`
+            // refuses a report without one).
+            report.scope.entry_symbol = parse_suite_metadata(&req.suite)?.entry_symbol;
             let mut identities = BTreeMap::new();
             let mut names = BTreeSet::new();
             for (mod_name, mod_path) in &req.modules {
@@ -994,8 +1010,8 @@ impl VerificationGate {
                 let expected = if let Some(name) = named.filter(|_| req.artifact.is_none()) {
                     module_digest(&report.scope, name)?.to_owned()
                 } else {
-                    let metadata = parse_suite_metadata(&req.suite)?;
-                    let entry = metadata
+                    let entry = report
+                        .scope
                         .entry_symbol
                         .as_deref()
                         .and_then(|symbol| symbol.split_once('.'))
@@ -1286,12 +1302,30 @@ pub(crate) fn copy_regular_file(src: &Path, dst: &Path) -> io::Result<u64> {
     copy_regular_with(src, dst, io::copy::<File, File>)
 }
 
+/// Create `path` as a new private file; an entry already there, even a dangling link,
+/// fails the open instead of being followed or written through.
+fn create_new_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    File::options().write(true).create_new(true).mode(0o600).open(path)
+}
+
+/// Write `bytes` as a new file at `path` in a directory an agent can write to. Whatever
+/// entry is there (a link or file the agent left) is unlinked, never followed or written
+/// through; one planted again before the exclusive create, or one that cannot be
+/// unlinked (a directory), fails the write.
+pub(crate) fn write_new_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    io::Write::write_all(&mut create_new_file(path)?, bytes)
+}
+
 fn copy_regular_with(
     src: &Path, dst: &Path, copy: impl FnOnce(&mut File, &mut File) -> io::Result<u64>,
 ) -> io::Result<u64> {
-    use std::os::unix::fs::OpenOptionsExt;
     let (mut input, metadata) = open_regular_file(src)?;
-    let mut output = File::options().write(true).create_new(true).mode(0o600).open(dst)?;
+    let mut output = create_new_file(dst)?;
     let result = copy(&mut input, &mut output).and_then(|copied| {
         output.set_permissions(metadata.permissions())?;
         Ok(copied)
@@ -1380,153 +1414,120 @@ fn require_envelope_version(envelope: &json::JsonValue) -> Result<(), GateError>
     Ok(())
 }
 
+/// Parse a `mukoz check` `data` object. Every field it reads is required with its type
+/// (only a finding's `reason`, `detail`, `blame` and `return_to`, read on the finding,
+/// under `detail` or, for `return_to`, in `detail.violations[]`, and a claim's
+/// `counterexamples` are optional, as `mukoz` omits them): a missing or mistyped field refuses the report
+/// rather than reading as a default that could pass admission. So is an ACCEPT whose
+/// case counts `mukoz` never reports for one.
 fn parse_gate_report(output: &DriverCheckOutput) -> Result<GateReport, GateError> {
     let data = json::parse_json(&output.data_json, json::GATE_DEPTH)
         .map_err(|e| GateError::Protocol(format!("failed to parse check data JSON: {e}")))?;
-
-    let run_id = data
-        .get("run_id")
-        .and_then(json::JsonValue::as_str)
-        .unwrap_or_default()
-        .to_string();
-
-    let assessment = data
-        .get("assessment")
-        .ok_or_else(|| GateError::Protocol("check data missing `assessment` object".to_string()))?;
-
+    let assessment = object_field(&data, "assessment")?;
     let admission = parse_check_admission(&data)?;
-
-    let release_authorized = assessment
-        .get("release_authorized")
-        .and_then(json::JsonValue::as_bool)
-        .unwrap_or(false);
-
-    let scope_val = assessment.get("scope").ok_or_else(|| {
-        GateError::Protocol("check data missing `assessment.scope` object".to_string())
-    })?;
-
-    let artifact_obj = scope_val.get("artifact");
-    let mut modules = Vec::new();
-    if let Some(arr) = scope_val.get("modules").and_then(json::JsonValue::as_array) {
-        for item in arr {
-            let name = str_field(item, "name");
-            if !name.is_empty() {
-                modules.push(ModuleScopeInfo {
-                    name,
-                    base: str_field(item, "base"),
-                    bytes: item
-                        .get("bytes")
-                        .and_then(json::JsonValue::as_u64)
-                        .unwrap_or(0) as usize,
-                    digest: str_field(item, "digest"),
-                });
-            }
-        }
-    }
-    let io_bound = scope_val
-        .get("input_summary")
-        .and_then(json::JsonValue::as_object)
-        .into_iter()
-        .flat_map(|operands| operands.values())
-        .filter(|operand| operand.get("type").and_then(json::JsonValue::as_str) == Some("bytes"))
-        .map(|operand| {
-            let len_max = operand.get("len_max").and_then(json::JsonValue::as_u64);
-            len_max.and_then(|n| usize::try_from(n).ok()).unwrap_or(0)
+    let scope_val = object_field(assessment, "scope")?;
+    let artifact = object_field(scope_val, "artifact")?;
+    let modules = field(scope_val, "modules", "an array", json::JsonValue::as_array)?
+        .iter()
+        .map(|item| {
+            Ok(ModuleScopeInfo {
+                name: str_field(item, "name")?,
+                base: str_field(item, "base")?,
+                bytes: usize_field(item, "bytes")?,
+                digest: str_field(item, "digest")?,
+            })
         })
-        .min()
-        .unwrap_or(0);
+        .collect::<Result<_, GateError>>()?;
+    let (io_bound, scalar_range) = parse_input_bounds(scope_val)?;
     let scope = ScopeInfo {
-        contract_id: str_field(scope_val, "contract"),
-        binding_id: str_field(scope_val, "binding"),
-        contract_digest: str_field(scope_val, "contract_digest"),
-        binding_digest: str_field(scope_val, "binding_digest"),
-        suite_digest: str_field(scope_val, "suite_digest"),
-        evaluator: str_field(scope_val, "evaluator"),
-        target: str_field(scope_val, "target"),
-        artifact_path: artifact_obj
-            .map(|a| str_field(a, "path"))
-            .unwrap_or_default(),
-        artifact_digest: artifact_obj
-            .map(|a| str_field(a, "digest"))
-            .unwrap_or_default(),
-        artifact_bytes: artifact_obj
-            .and_then(|a| a.get("bytes"))
-            .and_then(json::JsonValue::as_u64)
-            .unwrap_or(0) as usize,
+        contract_id: str_field(scope_val, "contract")?,
+        binding_id: str_field(scope_val, "binding")?,
+        contract_digest: str_field(scope_val, "contract_digest")?,
+        binding_digest: str_field(scope_val, "binding_digest")?,
+        suite_digest: str_field(scope_val, "suite_digest")?,
+        evaluator: str_field(scope_val, "evaluator")?,
+        target: str_field(scope_val, "target")?,
+        artifact_path: str_field(artifact, "path")?,
+        artifact_digest: str_field(artifact, "digest")?,
+        artifact_bytes: usize_field(artifact, "bytes")?,
         modules,
         io_bound,
-        cases_planned: u64_field(scope_val, "cases_planned"),
-        cases_completed: u64_field(scope_val, "cases_completed"),
-        cases_failed: u64_field(scope_val, "cases_failed"),
-        cases_skipped: u64_field(scope_val, "cases_skipped"),
+        scalar_range,
+        entry_symbol: None,
+        cases_planned: u64_field(scope_val, "cases_planned")?,
+        cases_completed: u64_field(scope_val, "cases_completed")?,
+        cases_failed: u64_field(scope_val, "cases_failed")?,
+        cases_skipped: u64_field(scope_val, "cases_skipped")?,
     };
-
-    let limitations = str_vec_field(assessment, "limitations");
-    let reasons = str_vec_field(assessment, "reasons");
+    // mukoz accepts only after running every planned case, at least one, with none failed.
+    if admission == Admission::AcceptWithinScope
+        && (scope.cases_failed != 0
+            || scope.cases_completed == 0
+            || scope.cases_completed != scope.cases_planned)
+    {
+        return Err(GateError::Protocol(format!(
+            "accepted report has inconsistent case counts: {} planned, {} completed, {} failed",
+            scope.cases_planned, scope.cases_completed, scope.cases_failed
+        )));
+    }
 
     let mut findings = Vec::new();
     let mut counterexample_ids = Vec::new();
-
-    if let Some(arr) = data.get("findings").and_then(json::JsonValue::as_array) {
-        for item in arr {
-            let cx_id = str_field(item, "counterexample_id");
-            let property = str_field(item, "property");
-            let case_id = str_field(item, "case_id");
-            let reason = item
+    for item in field(&data, "findings", "an array", json::JsonValue::as_array)? {
+        let cx_id = str_field(item, "counterexample_id")?;
+        let detail = item.get("detail");
+        let blame = detail
+            .and_then(|d| d.get("blame"))
+            .or_else(|| item.get("blame"))
+            .and_then(json::JsonValue::as_str)
+            .map(str::to_string);
+        let return_to = detail
+            .and_then(|d| d.get("return_to"))
+            .and_then(json::JsonValue::as_str)
+            .or_else(|| {
+                detail
+                    .and_then(|d| d.get("violations"))
+                    .and_then(json::JsonValue::as_array)
+                    .and_then(|vs| {
+                        vs.iter()
+                            .find_map(|v| v.get("return_to").and_then(json::JsonValue::as_str))
+                    })
+            })
+            .or_else(|| item.get("return_to").and_then(json::JsonValue::as_str))
+            .map(str::to_string);
+        if !cx_id.is_empty() && !counterexample_ids.contains(&cx_id) {
+            counterexample_ids.push(cx_id.clone());
+        }
+        findings.push(FindingSummary {
+            counterexample_id: cx_id,
+            property: str_field(item, "property")?,
+            case_id: str_field(item, "case_id")?,
+            reason: item
                 .get("reason")
                 .and_then(json::JsonValue::as_str)
-                .map(str::to_string);
-            let detail = item.get("detail");
-            let blame = detail
-                .and_then(|d| d.get("blame"))
-                .or_else(|| item.get("blame"))
-                .and_then(json::JsonValue::as_str)
-                .map(str::to_string);
-            let return_to = detail
-                .and_then(|d| d.get("return_to"))
-                .and_then(json::JsonValue::as_str)
-                .or_else(|| {
-                    detail
-                        .and_then(|d| d.get("violations"))
-                        .and_then(json::JsonValue::as_array)
-                        .and_then(|vs| {
-                            vs.iter()
-                                .find_map(|v| v.get("return_to").and_then(json::JsonValue::as_str))
-                        })
-                })
-                .or_else(|| item.get("return_to").and_then(json::JsonValue::as_str))
-                .map(str::to_string);
-            if !cx_id.is_empty() && !counterexample_ids.contains(&cx_id) {
-                counterexample_ids.push(cx_id.clone());
-            }
-            findings.push(FindingSummary {
-                counterexample_id: cx_id,
-                property,
-                case_id,
-                reason,
-                blame,
-                return_to,
-            });
-        }
+                .map(str::to_string),
+            blame,
+            return_to,
+        });
     }
-
-    if let Some(claims) = data.get("claims").and_then(json::JsonValue::as_array) {
-        for claim in claims {
-            for cx_id in str_vec_field(claim, "counterexamples") {
-                if !cx_id.is_empty() && !counterexample_ids.contains(&cx_id) {
-                    counterexample_ids.push(cx_id);
-                }
+    for claim in field(&data, "claims", "an array", json::JsonValue::as_array)? {
+        if claim.get("counterexamples").is_none() {
+            continue;
+        }
+        for cx_id in str_vec_field(claim, "counterexamples")? {
+            if !cx_id.is_empty() && !counterexample_ids.contains(&cx_id) {
+                counterexample_ids.push(cx_id);
             }
         }
     }
 
     Ok(GateReport {
-        run_id,
+        run_id: str_field(&data, "run_id")?,
         admission,
-        release_authorized,
+        release_authorized: field(assessment, "release_authorized", "a boolean", json::JsonValue::as_bool)?,
         scope,
-        limitations,
-        reasons,
+        limitations: str_vec_field(assessment, "limitations")?,
+        reasons: str_vec_field(assessment, "reasons")?,
         counterexample_ids,
         findings,
         disk_artifact_sha256: None,
@@ -1536,27 +1537,78 @@ fn parse_gate_report(output: &DriverCheckOutput) -> Result<GateReport, GateError
     })
 }
 
-fn str_field(obj: &json::JsonValue, key: &str) -> String {
-    obj.get(key)
-        .and_then(json::JsonValue::as_str)
-        .unwrap_or_default()
-        .to_string()
+/// `scope.input_summary` as the bounds dispatch keeps inputs inside: the smallest
+/// `len_max` over its `bytes` operands ([`ScopeInfo::io_bound`]), and the range its
+/// only operand, if that is a bit-vector, was exercised over ([`ScopeInfo::scalar_range`]).
+fn parse_input_bounds(
+    scope: &json::JsonValue,
+) -> Result<(usize, Option<RangeInclusive<u64>>), GateError> {
+    let operands = field(scope, "input_summary", "an object", json::JsonValue::as_object)?;
+    let mut io_bound = None::<usize>;
+    let mut scalar_range = None;
+    for operand in operands.values() {
+        match str_field(operand, "type")?.as_str() {
+            "bytes" => {
+                let len_max = usize_field(operand, "len_max")?;
+                io_bound = Some(io_bound.map_or(len_max, |bound| bound.min(len_max)));
+            }
+            "bool" => {}
+            ty if ty.starts_with("bv") => {
+                scalar_range = Some(hex_field(operand, "min")?..=hex_field(operand, "max")?);
+            }
+            ty => {
+                return Err(GateError::Protocol(format!(
+                    "check data `input_summary` operand has unknown type `{ty}`"
+                )))
+            }
+        }
+    }
+    // A scalar call supplies one argument; any other operand would be left unchecked.
+    Ok((io_bound.unwrap_or(0), scalar_range.filter(|_| operands.len() == 1)))
 }
 
-fn u64_field(obj: &json::JsonValue, key: &str) -> u64 {
-    obj.get(key).and_then(json::JsonValue::as_u64).unwrap_or(0)
+/// The value of `obj[key]` as `ty`, or a protocol error naming the field.
+fn field<'a, T>(
+    obj: &'a json::JsonValue,
+    key: &str,
+    ty: &str,
+    as_ty: impl FnOnce(&'a json::JsonValue) -> Option<T>,
+) -> Result<T, GateError> {
+    obj.get(key).and_then(as_ty).ok_or_else(|| {
+        GateError::Protocol(format!("check data `{key}` is missing or not {ty}"))
+    })
 }
 
-fn str_vec_field(obj: &json::JsonValue, key: &str) -> Vec<String> {
-    obj.get(key)
-        .and_then(json::JsonValue::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(json::JsonValue::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+fn object_field<'a>(obj: &'a json::JsonValue, key: &str) -> Result<&'a json::JsonValue, GateError> {
+    field(obj, key, "an object", |v| v.as_object().map(|_| v))
+}
+
+fn str_field(obj: &json::JsonValue, key: &str) -> Result<String, GateError> {
+    field(obj, key, "a string", json::JsonValue::as_str).map(str::to_string)
+}
+
+fn u64_field(obj: &json::JsonValue, key: &str) -> Result<u64, GateError> {
+    field(obj, key, "an unsigned integer", json::JsonValue::as_u64)
+}
+
+fn usize_field(obj: &json::JsonValue, key: &str) -> Result<usize, GateError> {
+    field(obj, key, "a size", |v| usize::try_from(v.as_u64()?).ok())
+}
+
+/// A `0x`-prefixed hexadecimal string, as `mukoz` reports bit-vector values.
+fn hex_field(obj: &json::JsonValue, key: &str) -> Result<u64, GateError> {
+    field(obj, key, "a 0x-prefixed hex string", |v| {
+        u64::from_str_radix(v.as_str()?.strip_prefix("0x")?, 16).ok()
+    })
+}
+
+fn str_vec_field(obj: &json::JsonValue, key: &str) -> Result<Vec<String>, GateError> {
+    field(obj, key, "an array of strings", |v| {
+        v.as_array()?
+            .iter()
+            .map(|item| item.as_str().map(str::to_string))
+            .collect()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1667,6 +1719,10 @@ mod tests {
                             "digest": "{artifact_digest}",
                             "bytes": 8
                         }},
+                        "modules": [],
+                        "input_summary": {{
+                            "input.src": {{ "type": "bytes", "len_min": 0, "len_max": 64 }}
+                        }},
                         "cases_planned": 100,
                         "cases_completed": 100,
                         "cases_failed": 0,
@@ -1750,6 +1806,148 @@ mod tests {
     }
 
     #[test]
+    fn input_summary_bounds_byte_lengths_and_lone_scalars() {
+        let bounds = |summary: &str| {
+            let scope = format!(r#"{{"input_summary":{summary}}}"#);
+            parse_input_bounds(&json::parse_json(&scope, json::GATE_DEPTH).unwrap()).unwrap()
+        };
+        let bv = |name: &str, ty: &str, min: &str, max: &str| {
+            format!(r#""{name}":{{"type":"{ty}","min":"{min}","max":"{max}"}}"#)
+        };
+        assert_eq!(bounds("{}"), (0, None));
+        assert_eq!(bounds(&format!("{{{}}}", bv("input.n", "bv64", "0x0", "0xffff"))), (0, Some(0..=0xffff)));
+        // `call_u64_1` supplies one argument: with a second operand, a register the check
+        // exercised only inside that operand's range would hold an unchecked value.
+        let two = format!("{{{},{}}}", bv("input.a", "bv64", "0x10", "0xffff"), bv("input.b", "bv8", "0x0", "0xff"));
+        assert_eq!(bounds(&two), (0, None));
+        // A bytes or bool operand is not a lone scalar; bytes bound lengths by the shortest.
+        let n = bv("input.n", "bv64", "0x0", "0xff");
+        assert_eq!(
+            bounds(&format!(r#"{{{n},"input.src":{{"type":"bytes","len_max":64}},"before.dst":{{"type":"bytes","len_max":32}}}}"#)),
+            (32, None)
+        );
+        assert_eq!(bounds(&format!(r#"{{{n},"input.f":{{"type":"bool","true":1,"false":1}}}}"#)), (0, None));
+    }
+
+    /// A copy of the JSON `data` with the field at `path` removed (`None`) or replaced.
+    fn edit_json(data: &str, path: &[&str], value: Option<json::JsonValue>) -> String {
+        let mut root = json::parse_json(data, json::GATE_DEPTH).unwrap();
+        let (last, parents) = path.split_last().unwrap();
+        let mut cur = &mut root;
+        for key in parents {
+            cur = match cur {
+                json::JsonValue::Object(map) => map.get_mut(*key),
+                json::JsonValue::Array(items) => items.get_mut(key.parse::<usize>().unwrap()),
+                _ => None,
+            }
+            .unwrap_or_else(|| panic!("{key} is not in the fixture"));
+        }
+        let json::JsonValue::Object(map) = cur else { panic!("{last} is not in an object") };
+        match value {
+            Some(value) => map.insert(last.to_string(), value),
+            None => map.remove(*last),
+        }
+        .unwrap_or_else(|| panic!("{path:?} is not in the fixture"));
+        root.to_json_string()
+    }
+
+    /// Every field a report is read for must be present with its type: a report that
+    /// omits one, or gives it another type, is refused instead of read as a default.
+    #[test]
+    fn malformed_reports_are_refused_not_defaulted() {
+        let dir = temp_dir("malformed");
+        let art = dir.join("cand.bin");
+        std::fs::write(&art, b"abcdefgh").unwrap();
+        let data = sample_check_data_json(
+            "ACCEPT_WITHIN_SCOPE",
+            &art,
+            &sha256_hex(b"abcdefgh"),
+            "aarch64/raw/apple-arm64/none",
+            0,
+        );
+        let req = GateRequest::new(dir.join("suite.toml"), &dir).artifact(&art);
+        let verify = |data: String| {
+            VerificationGate::from_driver(MockDriver {
+                check_result: Ok(DriverCheckOutput {
+                    exit_code: Some(0),
+                    raw_stdout: data.clone(),
+                    data_json: data,
+                }),
+                qualify_passed: true,
+            })
+            .verify_candidate(&req)
+        };
+        verify(data.clone()).expect("the well-formed report is admitted");
+        let text = |s: &str| Some(json::JsonValue::String(s.into()));
+        // A REJECT naming a finding, for the finding's own required fields.
+        let finding = json::obj([
+            ("counterexample_id", json::JsonValue::String("cx-1".into())),
+            ("property", json::JsonValue::String("ensures.copied".into())),
+            ("case_id", json::JsonValue::String("case-1".into())),
+        ]);
+        let rejected = edit_json(
+            &edit_json(&data, &["assessment", "admission"], text("REJECT")),
+            &["findings"],
+            Some(json::JsonValue::Array(vec![finding])),
+        );
+        assert!(matches!(verify(rejected.clone()), Err(GateError::AdmissionDenied { .. })));
+
+        let scope = ["assessment", "scope"];
+        let mut fields: Vec<Vec<&str>> = [
+            vec!["run_id"],
+            vec!["claims"],
+            vec!["findings"],
+            vec!["assessment", "release_authorized"],
+            vec!["assessment", "limitations"],
+            vec!["assessment", "reasons"],
+        ]
+        .into();
+        for key in [
+            "contract", "binding", "contract_digest", "binding_digest", "suite_digest",
+            "evaluator", "target", "artifact", "modules", "input_summary", "cases_planned",
+            "cases_completed", "cases_failed", "cases_skipped",
+        ] {
+            fields.push([&scope[..], &[key]].concat());
+        }
+        for key in ["path", "digest", "bytes"] {
+            fields.push([&scope[..], &["artifact", key]].concat());
+        }
+        for key in ["type", "len_max"] {
+            fields.push([&scope[..], &["input_summary", "input.src", key]].concat());
+        }
+        let mut malformed = Vec::new();
+        let finding_fields = ["counterexample_id", "property", "case_id"].map(|key| vec!["findings", "0", key]);
+        for (base, path) in fields.iter().map(|path| (&data, path)).chain(finding_fields.iter().map(|path| (&rejected, path))) {
+            malformed.push((format!("{path:?} missing"), edit_json(base, path, None)));
+            malformed.push((format!("{path:?} null"), edit_json(base, path, Some(json::JsonValue::Null))));
+        }
+        let number = |n: &str| Some(json::JsonValue::Number(n.into()));
+        for (what, path, value) in [
+            ("cases_skipped as a string", [&scope[..], &["cases_skipped"]].concat(), text("0")),
+            ("a limitation that is not a string", vec!["assessment", "limitations"], Some(json::JsonValue::Array(vec![json::JsonValue::Number("1".into())]))),
+            ("an unknown operand type", [&scope[..], &["input_summary", "input.src", "type"]].concat(), text("blob")),
+            ("a module without a digest", [&scope[..], &["modules"]].concat(), Some(json::JsonValue::Array(vec![json::obj([("name", json::JsonValue::String("main".into())), ("base", json::JsonValue::String("0x0".into())), ("bytes", json::JsonValue::Number("8".into()))])]))),
+            ("a bit-vector operand without a minimum", [&scope[..], &["input_summary"]].concat(), Some(json::obj([("input.n", json::obj([("type", json::JsonValue::String("bv64".into())), ("max", json::JsonValue::String("0xffff".into()))]))]))),
+            ("a negative case count", [&scope[..], &["cases_skipped"]].concat(), number("-1")),
+            // Real mukoz accepts only after running every planned case (at least one)
+            // without a failure; an ACCEPT with other counts is inconsistent.
+            ("an accepted run with a failed case", [&scope[..], &["cases_failed"]].concat(), number("1")),
+            ("an accepted run that completed fewer cases than planned", [&scope[..], &["cases_completed"]].concat(), number("99")),
+            ("an accepted run that completed more cases than planned", [&scope[..], &["cases_completed"]].concat(), number("101")),
+            ("an accepted run that completed no case", [&scope[..], &["cases_completed"]].concat(), number("0")),
+        ] {
+            malformed.push((what.to_string(), edit_json(&data, &path, value)));
+        }
+        for (what, data) in malformed {
+            assert!(
+                matches!(verify(data), Err(GateError::Protocol(_))),
+                "a report with {what} must be refused"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_gate_reject_hold_and_unqualified_fail_closed() {
         let dir = temp_dir("deny");
         let art = dir.join("cand.bin");
@@ -1799,7 +1997,13 @@ mod tests {
                         "suite_digest": "{s}",
                         "evaluator": "mukoz-0.1.0",
                         "target": "aarch64/raw/apple-arm64/none",
-                        "artifact": {{ "path": "{p}", "digest": "{digest}", "bytes": 4 }}
+                        "artifact": {{ "path": "{p}", "digest": "{digest}", "bytes": 4 }},
+                        "modules": [],
+                        "input_summary": {{}},
+                        "cases_planned": 1,
+                        "cases_completed": 1,
+                        "cases_failed": 1,
+                        "cases_skipped": 0
                     }},
                     "limitations": []
                 }},
@@ -1960,11 +2164,11 @@ if [ "$1" = "check" ]; then
       exit 2
       ;;
     *mismatch*)
-      printf '{{"api_version":"mukoz/1","command":"check","ok":true,"data":{{"run_id":"r1","assessment":{{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"scope":{{"contract":"c","binding":"b","contract_digest":"{c}","binding_digest":"{b}","suite_digest":"{s}","evaluator":"e","target":"t","artifact":{{"path":"{p}","digest":"{d}","bytes":8}}}},"limitations":[],"reasons":[]}},"claims":[],"findings":[]}},"errors":[]}}\n'
+      printf '{{"api_version":"mukoz/1","command":"check","ok":true,"data":{{"run_id":"r1","assessment":{{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"scope":{{"contract":"c","binding":"b","contract_digest":"{c}","binding_digest":"{b}","suite_digest":"{s}","evaluator":"e","target":"t","artifact":{{"path":"{p}","digest":"{d}","bytes":8}},"modules":[],"input_summary":{{}},"cases_planned":1,"cases_completed":1,"cases_failed":0,"cases_skipped":0}},"limitations":[],"reasons":[]}},"claims":[],"findings":[]}},"errors":[]}}\n'
       exit 11
       ;;
     *)
-      printf '{{"api_version":"mukoz/1","command":"check","ok":true,"data":{{"run_id":"r-ok","assessment":{{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"scope":{{"contract":"c","binding":"b","contract_digest":"{c}","binding_digest":"{b}","suite_digest":"{s}","evaluator":"e","target":"aarch64/raw/apple-arm64/none","artifact":{{"path":"{p}","digest":"{d}","bytes":8}}}},"limitations":[],"reasons":[]}},"claims":[],"findings":[]}},"errors":[]}}\n'
+      printf '{{"api_version":"mukoz/1","command":"check","ok":true,"data":{{"run_id":"r-ok","assessment":{{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"scope":{{"contract":"c","binding":"b","contract_digest":"{c}","binding_digest":"{b}","suite_digest":"{s}","evaluator":"e","target":"aarch64/raw/apple-arm64/none","artifact":{{"path":"{p}","digest":"{d}","bytes":8}},"modules":[],"input_summary":{{}},"cases_planned":1,"cases_completed":1,"cases_failed":0,"cases_skipped":0}},"limitations":[],"reasons":[]}},"claims":[],"findings":[]}},"errors":[]}}\n'
       exit 0
       ;;
   esac
@@ -2179,7 +2383,13 @@ slot = { offset = 0x40, len = 0x10 }
                         "suite_digest": "{s}",
                         "evaluator": "mukoz-0.1.0",
                         "target": "aarch64/raw/apple-arm64/none",
-                        "artifact": {{ "path": "main.bin", "digest": "{d}", "bytes": 40 }}
+                        "artifact": {{ "path": "main.bin", "digest": "{d}", "bytes": 40 }},
+                        "modules": [],
+                        "input_summary": {{}},
+                        "cases_planned": 2,
+                        "cases_completed": 2,
+                        "cases_failed": 2,
+                        "cases_skipped": 0
                     }},
                     "limitations": []
                 }},
@@ -2263,6 +2473,7 @@ slot = { offset = 0x40, len = 0x10 }
                             {{ "name": "main", "base": "0x8000100000", "bytes": 4, "digest": "{m}" }},
                             {{ "name": "transform", "base": "0x8000200000", "bytes": 4, "digest": "{x}" }}
                         ],
+                        "input_summary": {{ "input.n": {{ "type": "bv64", "min": "0x0", "max": "0xffff" }} }},
                         "cases_planned": 10,
                         "cases_completed": 10,
                         "cases_failed": 0,

@@ -263,6 +263,7 @@ impl MukozDriver for MockShaDriver {
                   \"evaluator\":\"emulated\",\
                   \"target\":\"{target}\",\
                   \"artifact\":{{\"path\":\"{}\",\"digest\":\"{sha}\",\"bytes\":{}}},\
+                  \"modules\":[],\
                   \"input_summary\":{{\"input.src\":{{\"type\":\"bytes\",\"len_max\":64}}}},\
                   \"cases_planned\":64,\
                   \"cases_completed\":64,\
@@ -270,6 +271,7 @@ impl MukozDriver for MockShaDriver {
                   \"cases_skipped\":0\
                 }}\
               }},\
+              \"claims\":[],\
               \"findings\":{findings}\
             }}",
             art.display(),

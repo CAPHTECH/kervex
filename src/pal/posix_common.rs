@@ -19,6 +19,7 @@ use std::sync::{Arc, Condvar, Mutex, Once};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use super::process_group::ProcessGroup;
 use super::{
     sys, IsolatedCallConfig, IsolatedCallOutcome, IsolationStatus, PalError, ProcResult, ProcSpec,
     TrapInfo, TrapKind,
@@ -69,11 +70,19 @@ pub(crate) fn probe_child(
 
 #[cfg(test)]
 pub(crate) fn probe_child_exit(name: &str, exit: i32) -> bool {
-    probe_child_impl(name, |_| None, Some(exit))
+    probe_child_impl(name, |_| None, Some((Some(exit), None)))
 }
 
 #[cfg(test)]
-fn probe_child_impl(name: &str, configure: impl FnOnce(&mut Command) -> Option<File>, expected_exit: Option<i32>) -> bool {
+pub(crate) fn probe_child_signal(name: &str, signal: i32) -> bool {
+    probe_child_impl(name, |_| None, Some((None, Some(signal))))
+}
+
+/// `expected_end`: the probe's `(exit code, terminating signal)`; `None` for a passing test.
+#[cfg(test)]
+fn probe_child_impl(
+    name: &str, configure: impl FnOnce(&mut Command) -> Option<File>, expected_end: Option<(Option<i32>, Option<i32>)>,
+) -> bool {
     if std::env::var("KERVEX_PAL_PROBE").as_deref() == Ok(name) {
         return true;
     }
@@ -90,8 +99,9 @@ fn probe_child_impl(name: &str, configure: impl FnOnce(&mut Command) -> Option<F
         thread::sleep(Duration::from_millis(2));
     }
     let output = child.wait_with_output().unwrap();
-    if let Some(exit) = expected_exit {
-        assert_eq!(output.status.code(), Some(exit), "probe must hit its explicit termination witness");
+    if let Some(end) = expected_end {
+        assert_eq!((output.status.code(), output.status.signal()), end,
+            "probe must hit its explicit termination witness: {}", String::from_utf8_lossy(&output.stderr));
         return false;
     }
     assert!(output.status.success(), "{}{}",
@@ -105,9 +115,12 @@ fn probe_child_impl(name: &str, configure: impl FnOnce(&mut Command) -> Option<F
 #[cfg(test)]
 pub(crate) static HOST_FAULT_EXIT: AtomicBool = AtomicBool::new(false);
 
+/// Ends the whole probe process, from whichever thread faulted: `_exit` is
+/// `exit_group` on Linux, where `raw_sys_exit` would end only that thread.
 #[cfg(test)]
 pub(crate) fn exit_on_host_fault_probe() {
-    if HOST_FAULT_EXIT.load(Ordering::Relaxed) { unsafe { sys::raw_sys_exit(120); } }
+    extern "C" { fn _exit(status: i32) -> !; }
+    if HOST_FAULT_EXIT.load(Ordering::Relaxed) { unsafe { _exit(120) } }
 }
 
 /// Storage outlives both the signal recovery point and watchdog. Fields touched
@@ -121,6 +134,8 @@ pub(crate) struct TrapFrame {
     pub fault_pc: AtomicUsize,
     deadline: Option<Instant>,
     guest_mask: sys::SigSet,
+    /// The Core's FP control state at entry, for Core code during and after the guest.
+    core_fp: u64,
 }
 
 const ALT_STACK_SIZE: usize = 128 * 1024;
@@ -129,11 +144,17 @@ const SIG_IGN: usize = 1;
 
 static TRAP_INIT: Once = Once::new();
 static TRAP_TLS_KEY: AtomicUsize = AtomicUsize::new(0);
-/// Dispositions of `FAULT_SIGNALS` replaced at install: `(handler, SA_SIGINFO)`.
-static PREVIOUS_HANDLER: [AtomicUsize; sys::FAULT_SIGNALS.len()] =
-    [const { AtomicUsize::new(SIG_DFL) }; sys::FAULT_SIGNALS.len()];
-static PREVIOUS_SIGINFO: [AtomicBool; sys::FAULT_SIGNALS.len()] =
-    [const { AtomicBool::new(false) }; sys::FAULT_SIGNALS.len()];
+/// Dispositions of `trap_signals()` replaced at install: `(handler, SA_SIGINFO)`.
+static PREVIOUS_HANDLER: [AtomicUsize; sys::FAULT_SIGNALS.len() + 1] =
+    [const { AtomicUsize::new(SIG_DFL) }; sys::FAULT_SIGNALS.len() + 1];
+static PREVIOUS_SIGINFO: [AtomicBool; sys::FAULT_SIGNALS.len() + 1] =
+    [const { AtomicBool::new(false) }; sys::FAULT_SIGNALS.len() + 1];
+
+/// The fault signals and the watchdog's `SIGUSR2`: Kervex's handler owns each
+/// for the life of the trap runtime.
+fn trap_signals() -> impl Iterator<Item = i32> {
+    sys::FAULT_SIGNALS.into_iter().chain([sys::SIGUSR2])
+}
 
 fn current_trap_frame() -> *mut TrapFrame {
     if !TRAP_INIT.is_completed() {
@@ -149,12 +170,24 @@ unsafe fn set_trap_frame(frame: *mut TrapFrame) {
 
 struct AltStackGuard(*mut [u8]);
 
+#[cfg(test)]
+thread_local! { static ALT_STACK_TOO_SMALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
 impl AltStackGuard {
-    fn install() -> Self {
+    /// Fails closed: without an alternate stack a guest fault with a corrupt SP
+    /// would kill the process instead of being contained.
+    fn install() -> Result<Self, PalError> {
         let stack = Box::into_raw(vec![0u8; ALT_STACK_SIZE].into_boxed_slice());
-        let installed = unsafe { sys::set_alt_stack(Some((stack.cast(), ALT_STACK_SIZE))) };
-        debug_assert!(installed, "sigaltstack install failed");
-        Self(stack)
+        #[cfg(test)]
+        let size = if ALT_STACK_TOO_SMALL.get() { 1 } else { ALT_STACK_SIZE };
+        #[cfg(not(test))]
+        let size = ALT_STACK_SIZE;
+        if unsafe { sys::set_alt_stack(Some((stack.cast(), size))) } {
+            return Ok(Self(stack));
+        }
+        let errno = sys::last_errno();
+        drop(unsafe { Box::from_raw(stack) });
+        Err(PalError::OsError { op: "sigaltstack", errno })
     }
 }
 
@@ -168,14 +201,27 @@ impl Drop for AltStackGuard {
 }
 
 thread_local! {
-    static THREAD_ALT_STACK: AltStackGuard = AltStackGuard::install();
+    static THREAD_ALT_STACK: Result<AltStackGuard, PalError> = AltStackGuard::install();
 }
 
 unsafe extern "C" fn trap_signal_handler(sig: i32, info: *const c_void, ucontext: *const c_void) {
+    // XNU delivers signals in the interrupted thread's SME mode; this is Core code.
+    sys::leave_streaming_mode();
     // Target embedding assumption, not a POSIX guarantee: initialized libpthread
     // TLS lookup must be usable in a signal handler. See F8 residual in PAL docs.
     let frame = current_trap_frame();
-    if !frame.is_null()
+    // A guest outcome is only what the guest caused, or a timeout once the
+    // frame's deadline has passed (only then does the watchdog send SIGUSR2).
+    // Every other signal gets its pre-Kervex disposition, even while a guest runs.
+    let timeout = sig == sys::SIGUSR2;
+    let sent = timeout || sys::sent_by_process(sig, info);
+    let ours = if timeout {
+        !frame.is_null() && (*frame).deadline.is_some_and(|deadline| Instant::now() >= deadline)
+    } else {
+        !sent
+    };
+    if ours
+        && !frame.is_null()
         && (*frame).active.compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst).is_ok()
     {
         (*frame).trap_kind.store(sys::signal_to_trap_kind(sig) as u32, Ordering::SeqCst);
@@ -183,56 +229,71 @@ unsafe extern "C" fn trap_signal_handler(sig: i32, info: *const c_void, ucontext
         (*frame).fault_pc.store(sys::extract_fault_pc(ucontext), Ordering::SeqCst);
         sys::siglongjmp((*frame).jmp_buf.get(), 1);
     }
-    // Late or stray watchdog signal after trap_run disarmed: ignore cleanly.
-    if sig == sys::SIGUSR2 {
+    // A timeout during a hostcall (which checks the deadline on return) or
+    // after the frame disarmed.
+    if timeout && ours {
         return;
     }
     #[cfg(test)]
     exit_on_host_fault_probe();
-    chain_previous_handler(sig, info, ucontext);
+    chain_previous_handler(sig, sent, info, ucontext);
 }
 
-/// A fault outside an armed guest frame belongs to the host: hand it to the
-/// disposition replaced at install (e.g. Rust's stack-overflow reporter) while
-/// Kervex's handler stays installed for later guest calls. A default or ignored
-/// disposition is re-raised under `SIG_DFL`, which terminates for every fault
-/// signal (an ignored hardware fault cannot be resumed).
-unsafe fn chain_previous_handler(sig: i32, info: *const c_void, ucontext: *const c_void) {
+/// A signal that is no guest outcome belongs to the host: hand it to the
+/// disposition replaced at install (e.g. Rust's stack-overflow reporter). An
+/// ignored signal that was sent stays ignored. A fault under a default or
+/// ignored disposition, and a sent signal under a default one, is re-raised
+/// under `SIG_DFL`, which terminates for every trap signal (an ignored hardware
+/// fault cannot be resumed). Kervex's handler stays installed whatever a chained
+/// handler does. Rust's resets its own disposition to `SIG_DFL` for a fault
+/// outside a guard page: after a sent signal Kervex's handler is reinstalled,
+/// and a fault ends here under `SIG_DFL`, as it asked, rather than recurring
+/// into Kervex's handler forever.
+unsafe fn chain_previous_handler(sig: i32, sent: bool, info: *const c_void, ucontext: *const c_void) {
     extern "C" { fn raise(sig: i32) -> i32; }
-    let Some(index) = sys::FAULT_SIGNALS.iter().position(|&s| s == sig) else { return };
+    let Some(index) = trap_signals().position(|s| s == sig) else { return };
+    let terminate = || {
+        sys::set_handler(sig, SIG_DFL);
+        raise(sig);
+    };
     match PREVIOUS_HANDLER[index].load(Ordering::Acquire) {
-        SIG_DFL | SIG_IGN => {
-            sys::set_handler(sig, SIG_DFL);
-            raise(sig);
+        SIG_IGN if sent => {}
+        SIG_DFL | SIG_IGN => terminate(),
+        handler => {
+            if PREVIOUS_SIGINFO[index].load(Ordering::Acquire) {
+                std::mem::transmute::<usize, unsafe extern "C" fn(i32, *const c_void, *const c_void)>(handler)(
+                    sig, info, ucontext,
+                );
+            } else {
+                std::mem::transmute::<usize, unsafe extern "C" fn(i32)>(handler)(sig);
+            }
+            let ours = trap_signal_handler as *const () as usize;
+            if sys::set_handler(sig, ours).map(|(left, _)| left) != Some(ours) && !sent {
+                terminate();
+            }
         }
-        handler if PREVIOUS_SIGINFO[index].load(Ordering::Acquire) => std::mem::transmute::<
-            usize,
-            unsafe extern "C" fn(i32, *const c_void, *const c_void),
-        >(handler)(sig, info, ucontext),
-        handler => std::mem::transmute::<usize, unsafe extern "C" fn(i32)>(handler)(sig),
     }
 }
 
-fn ensure_trap_runtime_initialized() {
+fn ensure_trap_runtime_initialized() -> Result<(), PalError> {
     TRAP_INIT.call_once(|| {
         let mut key: sys::PthreadKey = 0;
         let rc = unsafe { sys::pthread_key_create(&mut key, None) };
         assert_eq!(rc, 0, "pthread_key_create failed");
         TRAP_TLS_KEY.store(key as usize, Ordering::Release);
 
+        sys::leave_streaming_mode(); // detects SME before the handler can need it
         let handler = trap_signal_handler as *const () as usize;
-        for (index, sig) in sys::FAULT_SIGNALS.into_iter().enumerate() {
+        for (index, sig) in trap_signals().enumerate() {
             let (previous, siginfo) = unsafe { sys::set_handler(sig, handler) }
                 .unwrap_or_else(|| panic!("sigaction install failed for signal {sig}"));
             PREVIOUS_HANDLER[index].store(previous, Ordering::Release);
             PREVIOUS_SIGINFO[index].store(siginfo, Ordering::Release);
         }
-        let usr2 = unsafe { sys::set_handler(sys::SIGUSR2, handler) };
-        assert!(usr2.is_some(), "sigaction install failed for SIGUSR2");
     });
 
-    // Ensure current thread has its 128 KiB sigaltstack installed.
-    THREAD_ALT_STACK.with(|_| {});
+    // The current thread must have its 128 KiB sigaltstack installed.
+    THREAD_ALT_STACK.with(|stack| stack.as_ref().map(|_| ()).map_err(Clone::clone))
 }
 
 struct TrapGuard {
@@ -340,7 +401,7 @@ pub unsafe fn trap_run<F: FnOnce() -> T, T>(timeout_ms: u64, f: F) -> Result<T, 
     }
     let mut guest_mask = mask.0;
     sys::sigdelset(&mut guest_mask, sys::SIGUSR2);
-    ensure_trap_runtime_initialized();
+    ensure_trap_runtime_initialized()?;
     drain_timeout();
     let mut invocation = Box::new(Invocation {
         frame: TrapFrame {
@@ -351,6 +412,7 @@ pub unsafe fn trap_run<F: FnOnce() -> T, T>(timeout_ms: u64, f: F) -> Result<T, 
             fault_pc: AtomicUsize::new(0),
             deadline: (timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(timeout_ms)),
             guest_mask,
+            core_fp: sys::fp_control(),
         },
         f: Some(f), out: MaybeUninit::uninit(),
     });
@@ -392,6 +454,8 @@ pub unsafe fn trap_run<F: FnOnce() -> T, T>(timeout_ms: u64, f: F) -> Result<T, 
         (*frame).jmp_buf.get(), invoke_trapped::<F, T>,
         invocation_ptr.cast(),
     );
+    // Every guest end (return, signal or hostcall-deadline recovery) lands here.
+    sys::set_fp_control((*frame).core_fp);
     // Do not let libc siglongjmp restore a setup-time mask: the exact caller
     // mask is restored explicitly with pthread_sigmask by TimeoutMask instead.
     let _recovered_mask = block_timeout().unwrap_or_else(|_| std::process::abort());
@@ -421,16 +485,22 @@ pub(crate) fn hostcall<F: FnOnce() -> T, T: Copy>(f: F) -> T {
     unsafe {
         core::arch::asm!("cld", options(nomem, nostack));
     }
+    // A guest calls a non-streaming function, like the Core, outside SME streaming mode.
+    sys::leave_streaming_mode();
     let frame = current_trap_frame();
     if frame.is_null() || !unsafe { (*frame).active.swap(false, Ordering::SeqCst) } {
         return f();
     }
+    // Core code runs with the Core's FP control state; the guest gets its own back.
+    let guest_fp = sys::fp_control();
+    unsafe { sys::set_fp_control((*frame).core_fp) };
     let result = f(); // callbacks catch Rust panics before leaving this scope
     unsafe {
         if (*frame).deadline.is_some_and(|d| Instant::now() >= d) {
             (*frame).trap_kind.store(TrapKind::Timeout as u32, Ordering::SeqCst);
             sys::siglongjmp((*frame).jmp_buf.get(), 1);
         }
+        sys::set_fp_control(guest_fp);
         (*frame).active.store(true, Ordering::SeqCst);
     }
     result
@@ -695,20 +765,17 @@ pub fn proc_run(spec: &ProcSpec) -> Result<ProcResult, PalError> {
     }
 
     let mut cmd = build_command(spec, spec.stdin_data.is_some())?;
-    let mut child = spawn_command(&mut cmd).map_err(map_spawn_error)?;
-    let result = collect_child(&mut child, spec);
-    if result.is_err() {
-        // No error path may leave a running, unreaped child behind.
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    result
+    // Dropping the group on any error path kills and reaps it.
+    let mut group = ProcessGroup::spawn(&mut cmd).map_err(map_spawn_error)?;
+    collect_child(&mut group, spec)
 }
 
-fn collect_child(child: &mut Child, spec: &ProcSpec) -> Result<ProcResult, PalError> {
-    let mut stdin_handle = child.stdin.take();
-    let mut stdout_handle = child.stdout.take();
-    let mut stderr_handle = child.stderr.take();
+/// Longest wait between checks for the leader's exit while its pipes stay open.
+const EXIT_POLL_MS: i32 = 10;
+
+fn collect_child(group: &mut ProcessGroup, spec: &ProcSpec) -> Result<ProcResult, PalError> {
+    let (mut stdin_handle, stdout, stderr) = group.take_pipes();
+    let (mut stdout_handle, mut stderr_handle) = (Some(stdout), Some(stderr));
 
     if let Some(ref f) = stdin_handle {
         set_nonblocking(f.as_raw_fd())?;
@@ -737,15 +804,18 @@ fn collect_child(child: &mut Child, spec: &ProcSpec) -> Result<ProcResult, PalEr
     let mut stdout_truncated = false;
     let mut stderr_truncated = false;
     let mut timed_out = false;
+    let io_error = |e: io::Error| PalError::Io(e.to_string());
 
-    while stdin_handle.is_some() || stdout_handle.is_some() || stderr_handle.is_some() {
-        let timeout = match remaining_ms(deadline) {
-            Some(ms) => ms,
-            None => {
-                timed_out = true;
-                break;
-            }
+    // Until the leader exits: a descendant may hold a pipe open after that.
+    let status = loop {
+        if let Some(status) = group.try_finish().map_err(io_error)? {
+            break status;
+        }
+        let Some(remaining) = remaining_ms(deadline) else {
+            timed_out = true;
+            break group.reap().map_err(io_error)?;
         };
+        let timeout = if remaining < 0 { EXIT_POLL_MS } else { remaining.min(EXIT_POLL_MS) };
 
         let mut fds = [
             PollFd {
@@ -799,11 +869,6 @@ fn collect_child(child: &mut Child, spec: &ProcSpec) -> Result<ProcResult, PalEr
                 errno: err,
             });
         }
-        if rc == 0 {
-            timed_out = true;
-            break;
-        }
-
         if let Some(idx) = stdin_idx {
             let rev = fds[idx].revents;
             if (rev & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
@@ -859,32 +924,15 @@ fn collect_child(child: &mut Child, spec: &ProcSpec) -> Result<ProcResult, PalEr
                 }
             }
         }
-    }
-
-    drop(stdin_handle);
-    drop(stdout_handle);
-    drop(stderr_handle);
-
-    let status = if timed_out {
-        let _ = child.kill();
-        child.wait().map_err(|e| PalError::Io(e.to_string()))?
-    } else {
-        loop {
-            match child.try_wait().map_err(|e| PalError::Io(e.to_string()))? {
-                Some(st) => break st,
-                None => {
-                    if let Some(dl) = deadline {
-                        if Instant::now() >= dl {
-                            timed_out = true;
-                            let _ = child.kill();
-                            break child.wait().map_err(|e| PalError::Io(e.to_string()))?;
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            }
-        }
     };
+
+    // The group is dead: take what it wrote without waiting for an escaped descendant.
+    if let Some(f) = &stdout_handle {
+        drain_fd_bounded(f.as_raw_fd(), &mut stdout_buf, spec.max_stdout_bytes, &mut stdout_truncated)?;
+    }
+    if let Some(f) = &stderr_handle {
+        drain_fd_bounded(f.as_raw_fd(), &mut stderr_buf, spec.max_stderr_bytes, &mut stderr_truncated)?;
+    }
 
     Ok(ProcResult {
         exit_code: status.code(),
@@ -901,7 +949,7 @@ fn collect_child(child: &mut Child, spec: &ProcSpec) -> Result<ProcResult, PalEr
 /// and `poll(2)`-enforced line read timeouts (designed for protocols such as
 /// `codex app-server` newline-delimited JSON-RPC over stdio).
 pub struct PalChild {
-    child: Child,
+    child: ProcessGroup,
     stdin: Option<ChildStdin>,
     stdout: Option<ChildStdout>,
     stderr: Option<ChildStderr>,
@@ -917,12 +965,13 @@ impl PalChild {
             return Err(PalError::InvalidArgument("empty program name"));
         }
         let mut cmd = build_command(spec, true)?;
-        let mut child = spawn_command(&mut cmd).map_err(map_spawn_error)?;
-        // Own the child first: an error below drops it, which kills and reaps.
+        let mut child = ProcessGroup::spawn(&mut cmd).map_err(map_spawn_error)?;
+        // Own the group first: an error below drops it, which kills and reaps.
+        let (stdin, stdout, stderr) = child.take_pipes();
         let pal_child = Self {
-            stdin: child.stdin.take(),
-            stdout: child.stdout.take(),
-            stderr: child.stderr.take(),
+            stdin,
+            stdout: Some(stdout),
+            stderr: Some(stderr),
             child,
             stdout_buf: Vec::new(),
             stdout_eof: false,
@@ -1100,7 +1149,7 @@ impl PalChild {
     pub fn try_wait(&mut self) -> Result<Option<i32>, PalError> {
         match self
             .child
-            .try_wait()
+            .try_finish()
             .map_err(|e| PalError::Io(e.to_string()))?
         {
             Some(status) => Ok(Some(
@@ -1132,18 +1181,8 @@ impl PalChild {
     }
 
     pub fn kill(&mut self) -> Result<(), PalError> {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.stop();
         Ok(())
-    }
-}
-
-impl Drop for PalChild {
-    fn drop(&mut self) {
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
     }
 }
 
@@ -1251,7 +1290,6 @@ const STEP_MAP: u8 = 1;
 const STEP_SEAL: u8 = 2;
 const STEP_SANDBOX: u8 = 3;
 const STEP_RLIMIT: u8 = 4;
-const STEP_HOSTCALL: u8 = 5;
 const STEP_CLOSE_FDS: u8 = 6;
 const STEP_TRAP_HANDLER: u8 = 7;
 
@@ -1332,7 +1370,7 @@ unsafe fn isolated_child(
         child_fail(pipe_wr, STEP_CLOSE_FDS, sys::last_errno());
     }
     sys::child_scrub_env();
-    if !sys::child_apply_rlimits(cfg.cpu_limit_secs) {
+    if !child_apply_rlimits(cfg.cpu_limit_secs) {
         child_fail(pipe_wr, STEP_RLIMIT, sys::last_errno());
     }
     // The same W^X path as in-process generations (incl. macos-hardened-jit).
@@ -1349,9 +1387,9 @@ unsafe fn isolated_child(
     }
 
     raw_write_all(pipe_wr, &[ISOLATED_TAG_ENTERED]);
-    let mut host_ctx = isolated_host_ctx(pipe_wr);
+    // Exactly as verified: x0 = 0, no HostCtx and so no hostcalls.
     let status = sys::abi_call_trampoline(
-        entry, &mut host_ctx, input.as_ptr(), input.len(), out.base_mut(), out_cap,
+        entry, std::ptr::null_mut(), input.as_ptr(), input.len(), out.base_mut(), out_cap,
     );
     let out_len = super::status_output_len(status, out_cap);
     raw_write_all(pipe_wr, &encode_isolated_ok_header(status, out_len as u32));
@@ -1359,38 +1397,14 @@ unsafe fn isolated_child(
     sys::raw_sys_exit(0)
 }
 
-/// The child has no Core hostcall state. Reject an attempted callback explicitly
-/// instead of passing a null context and blaming the resulting SEGV on its code.
-pub(crate) fn isolated_host_ctx(pipe_fd: i32) -> super::HostCtx {
-    use crate::hostcall::HOSTCALL_ABI_VERSION;
-    super::HostCtx {
-        user_data: pipe_fd as usize as *mut c_void,
-        hostcall_table: (&ISOLATED_HOSTCALL_TABLE as *const crate::hostcall::HostcallTable).cast(),
-        flags: u64::from(HOSTCALL_ABI_VERSION),
-    }
+/// Soft < hard CPU limit: the kernel sends SIGXCPU, a Timeout, at the soft
+/// limit. With soft == hard Linux sends only SIGKILL, which reads as a trap.
+unsafe fn child_apply_rlimits(cpu_limit_secs: u64) -> bool {
+    let cpu = cpu_limit_secs.max(1);
+    std::iter::once((sys::RLIMIT_CPU, cpu, cpu.saturating_add(1)))
+        .chain(sys::WORKER_RLIMITS.iter().copied())
+        .all(|(resource, soft, hard)| unsafe { sys::set_rlimit(resource, soft, hard) })
 }
-
-unsafe fn reject_isolated_hostcall(data: *mut c_void) -> ! {
-    child_fail(data as usize as i32, STEP_HOSTCALL, 0)
-}
-
-extern "C" fn reject_log(data: *mut c_void, _: u32, _: *const u8, _: usize) -> i64 {
-    unsafe { reject_isolated_hostcall(data) }
-}
-extern "C" fn reject_metric(data: *mut c_void, _: u32, _: i64) -> i64 {
-    unsafe { reject_isolated_hostcall(data) }
-}
-extern "C" fn reject_generation(data: *mut c_void) -> u64 {
-    unsafe { reject_isolated_hostcall(data) }
-}
-
-static ISOLATED_HOSTCALL_TABLE: crate::hostcall::HostcallTable = crate::hostcall::HostcallTable {
-    abi_version: crate::hostcall::HOSTCALL_ABI_VERSION,
-    table_size: std::mem::size_of::<crate::hostcall::HostcallTable>() as u32,
-    log_bytes: reject_log,
-    record_metric: reject_metric,
-    get_generation: reject_generation,
-};
 
 const SIGKILL_POSIX: i32 = 9;
 const WNOHANG_POSIX: i32 = 1;
@@ -1584,8 +1598,7 @@ pub(crate) fn isolated_parent_wait(
 }
 
 /// Before `ISOLATED_TAG_ENTERED` any end (frame, death or deadline, `wstatus ==
-/// None`) is a worker setup error; after it any end is a guest outcome, except
-/// the documented hostcall rejection, which the guest can always provoke anyway.
+/// None`) is a worker setup error; after it any end is a guest outcome.
 fn decode_isolated_result(
     buf: &[u8], wstatus: Option<i32>, effective_out_cap: usize,
 ) -> Result<Result<IsolatedCallOutcome, TrapInfo>, PalError> {
@@ -1617,9 +1630,6 @@ fn decode_isolated_result(
             fault_addr: le_u64(frame, 8) as usize,
             fault_pc: le_u64(frame, 16) as usize,
         })),
-        ISOLATED_TAG_SETUP_ERR if frame[1] == STEP_HOSTCALL => {
-            Err(PalError::InvalidArgument("hostcalls unsupported in isolated worker"))
-        }
         _ => {
             // The guest ended without a result frame (e.g. a Linux SECCOMP_MODE_STRICT
             // SIGKILL) or wrote some other bytes to its result descriptor.
@@ -1755,12 +1765,49 @@ mod isolation_tests {
         assert!(matches!(died, Ok(Err(TrapInfo { kind: TrapKind::Trap, .. }))), "{died:?}");
         let hung = classify_worker(50, |fd| { enter_guest(fd); hang() });
         assert!(matches!(hung, Ok(Err(TrapInfo { kind: TrapKind::Timeout, .. }))), "{hung:?}");
-        // The documented contract: a hostcall attempt is an explicit error without rollback.
-        let hostcall = classify_worker(5_000, |fd| {
-            enter_guest(fd);
-            unsafe { raw_write_all(fd, &encode_isolated_setup_err_header(STEP_HOSTCALL, 0)) };
-        });
-        assert!(matches!(hostcall, Err(PalError::InvalidArgument(_))), "{hostcall:?}");
+    }
+
+    #[test]
+    fn guest_never_runs_without_an_alternate_signal_stack() {
+        let ran = AtomicBool::new(false);
+        let result = thread::scope(|scope| scope.spawn(|| {
+            ALT_STACK_TOO_SMALL.set(true); // a real sigaltstack failure (ENOMEM)
+            unsafe { trap_run(0, || ran.store(true, Ordering::SeqCst)) }
+        }).join());
+        assert!(matches!(result, Ok(Err(PalError::OsError { op: "sigaltstack", .. }))), "{result:?}");
+        assert!(!ran.load(Ordering::SeqCst), "a corrupt guest SP could not be contained");
+    }
+
+    #[test]
+    fn core_fp_control_is_restored_after_every_guest_end() {
+        #[cfg(target_arch = "aarch64")]
+        const GUEST_MODE: u64 = 0b11 << 22; // FPCR.RMode: toward zero
+        #[cfg(target_arch = "x86_64")]
+        const GUEST_MODE: u64 = 0b11 << 13 | 0b11 << (32 + 10); // MXCSR.RC, x87 CW.RC
+        let core = sys::fp_control();
+        let guest = || unsafe { sys::set_fp_control(core ^ GUEST_MODE) };
+        assert_eq!(unsafe { trap_run(0, guest) }, Ok(()));
+        assert_eq!(sys::fp_control(), core, "normal return");
+        let fault = unsafe { trap_run::<_, ()>(0, || {
+            guest();
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!("udf #0", options(noreturn));
+            #[cfg(target_arch = "x86_64")]
+            core::arch::asm!("ud2", options(noreturn));
+        }) };
+        assert!(matches!(fault, Err(PalError::Trap(TrapInfo { kind: TrapKind::Ill, .. }))));
+        assert_eq!(sys::fp_control(), core, "signal recovery");
+        let seen = unsafe { trap_run(0, || {
+            guest();
+            (hostcall(sys::fp_control), sys::fp_control())
+        }) };
+        assert_eq!(seen, Ok((core, core ^ GUEST_MODE)), "hostcalls run with the Core's state, then the guest's");
+        let late = unsafe { trap_run(5, || {
+            guest();
+            hostcall(|| thread::sleep(Duration::from_millis(30)));
+        }) };
+        assert!(matches!(late, Err(PalError::Trap(TrapInfo { kind: TrapKind::Timeout, .. }))));
+        assert_eq!(sys::fp_control(), core, "hostcall deadline recovery");
     }
 
     #[test]
@@ -1773,11 +1820,12 @@ mod isolation_tests {
     fn queued_timeout_is_drained_and_sender_stopped() {
         if !probe_child("pal::posix_common::isolation_tests::queued_timeout_is_drained_and_sender_stopped", |_| None) { return; }
         BEFORE_DRAIN.with(|hook| hook.set(|| {
+            thread::sleep(Duration::from_millis(250)); // past the deadline, as the watchdog sends
             assert_eq!(unsafe { raise(sys::SIGUSR2) }, 0);
             assert!(timeout_pending(), "probe must actually queue SIGUSR2");
         }));
         let caller_mask = block_timeout().unwrap();
-        assert_eq!(unsafe { trap_run(1_000, || 7) }, Ok(7));
+        assert_eq!(unsafe { trap_run(200, || 7) }, Ok(7));
         assert_eq!(WATCHDOG_EXITS.load(Ordering::SeqCst), 1, "sender must actually terminate before return");
         assert!(current_trap_frame().is_null());
         assert!(!timeout_pending(), "teardown must consume reserved signal before the next call can drain it");

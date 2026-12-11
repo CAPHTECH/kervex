@@ -106,6 +106,7 @@ Run `specs/xiryu/check.sh`. It needs `xiryu` 0.3.2 or later on `PATH` and the Ca
 ### Prerequisites
 
 - **Platforms:** macOS on Apple Silicon (`macos-aarch64`) or Linux on x86-64 (`linux-x86_64`; the isolated worker primitive needs Linux >= 5.9 for `close_range`). Other targets fail to compile (`compile_error!` in `src/pal/mod.rs`).
+- **Linux verification status:** `linux-x86_64` has **not been run on a real Linux machine**. It is type-checked (`cargo clippy --target x86_64-unknown-linux-gnu`), and the test suite has run only under `qemu-user` 7.0 x86-64 emulation on Apple Silicon, where emulator limits (qemu's own image at `0x200000`, no `close_range`, no strict seccomp) keep linked-module execution and the isolated worker from running at all. Treat Linux support as unverified; see [Platform Abstraction](docs/PLATFORM_ABSTRACTION.md).
 - **Rust:** 1.89 or newer for Kervex itself (`rust-version` in `Cargo.toml`). The optional `crates/kervex-mukoz-api` companion crate needs 1.97+ (see below).
 
 #### Install `mukoz`
@@ -159,7 +160,7 @@ You can also run `cargo run` directly (`kervex` is configured as `default-run`),
 
 ### Inside the REPL
 
-- **Operator commands:** `/help`, `/slots`, `/use <codex|claude|agy>`, `/call <slot_id> <text|hex:...>` (or `/call <linked_slot> <n|0x...>` for native `u64` dispatch on `mukoz.link/1` assemblies via `LinkedAssembly`), `/rewrite <slot_id> [--module <name>] <objective>` (on linked multi-module slots, defaults `--module` to the last non-entry module, verifies via `SelfRewritingLoop::run_module`, and hot-swaps live into `LinkedAssembly::hot_swap_module` for this session only: nothing is written to the slot, so a restart re-verifies and loads the on-disk module set), `/extend <slot_id> [--module <name>] <goal>` (monotonically appends new `[[ensures]]` clauses and `[generate.vars.*]` cases to `<home>/slots/`, verifies both linked and monitored leaf suites with `mukoz check --gate`, commits Copy-on-Write as `UserOverride` so the extension persists, and hot-swaps live without restarting), `/import-bundle <bundle_dir> [slot_dir_name] [--verify] [--overwrite]`, `/evolve-core <goal>` (bypasses natural-language routing), `/journal [n]`, `/quit`.
+- **Operator commands:** `/help`, `/slots`, `/use <codex|claude|agy>`, `/call <slot_id> <text|hex:...>` (or `/call <linked_slot> <n|0x...>` for native `u64` dispatch on `mukoz.link/1` assemblies via `LinkedAssembly`, refused outside the range the accepting check exercised; only the suite's entry symbol is called), `/rewrite <slot_id> [--module <name>] <objective>` (on linked multi-module slots, defaults `--module` to the last non-entry module, verifies via `SelfRewritingLoop::run_module`, and hot-swaps live into `LinkedAssembly::hot_swap_module` for this session only: nothing is written to the slot, so a restart re-verifies and loads the on-disk module set), `/extend <slot_id> [--module <name>] <goal>` (monotonically appends new `[[ensures]]` clauses and `[generate.vars.*]` cases to `<home>/slots/`, verifies both linked and monitored leaf suites with `mukoz check --gate`, commits Copy-on-Write as `UserOverride` so the extension persists, and hot-swaps live without restarting), `/import-bundle <bundle_dir> [slot_dir_name] [--verify] [--overwrite]`, `/evolve-core <goal>` (bypasses natural-language routing), `/journal [n]`, `/quit`.
 - **Natural-language instructions:** routed through the active `AgentBackend` into structured actions (`Dispatch` with automatic `mukoz`-gated self-rewrite auto-healing if a slot is still at `gen-0` safe-mode or traps, `Rewrite` with optional `module` target and immediate verification dispatch, `Extend` for monotonic append-only feature growth inside existing slots, `Status`, or `Respond`). Core evolution is never executed by natural-language routing: it can only suggest that the operator explicitly run `/evolve-core <goal>`.
 - **Binary overrides:** set `KERVEX_CODEX_BIN`, `KERVEX_CLAUDE_BIN`, or `KERVEX_AGY_BIN` to pin an explicit backend executable path.
 - **Default synthesis models:** defaults to `gpt-6.2-sol` (Codex), `claude-opus-5-5` (Claude Code), and `gemini-4-neon-high` (AGY), overrideable via `KERVEX_CODEX_MODEL`, `KERVEX_CLAUDE_MODEL`, or `KERVEX_AGY_MODEL`. Planning, `/extend` proposals, and each peripheral synthesis turn (`/rewrite`, `/extend`) default to a `300,000 ms` (5 min) budget, overrideable via `KERVEX_AGENT_TIMEOUT_MS`. Core evolution turns (`/evolve-core`, `kervex evolve-core`, AI rebase in `kervex upgrade`) ignore that variable: they default to `600,000 ms` (10 min) per turn, set with `--evolve-timeout-ms`. Each rewrite loop has a total budget of `max(1,200,000 ms, per-turn budget)`. `/rewrite` runs one loop; `/extend` runs up to 3 proposal turns plus one loop per ISA suite of the slot (about 3,300 s worst case for the bundled two-ISA slots at the defaults).
@@ -172,7 +173,6 @@ You can also run `cargo run` directly (`kervex` is configured as `default-run`),
 
 ```sh
 # Default build: pure Rust std + minimal OS FFI (no external crates).
-# Live verifier tests need mukoz: set MUKOZ_BIN (mukoz-emu-icicle beside it).
 cargo test --all-targets
 
 # Inspect host PAL target, agent backends, and run live W^X + fault-rollback self-test
@@ -180,6 +180,14 @@ cargo run -- status
 cargo run -- backends
 cargo run -- self-test
 ```
+
+The tests themselves need:
+- `mukoz` and `mukoz-emu-icicle` side by side, with `MUKOZ_BIN` naming `mukoz` and its directory on `PATH` (live verifier tests).
+- `cargo clippy` (evolve and upgrade tests run it on scratch builds).
+- `ssh-keygen`, run by a user with a passwd entry (attestation tests).
+- `/bin/sh`, `mkfifo`, `stty` and `ps`.
+- A non-root user: some tests check that unreadable or unwritable paths are refused.
+- On Linux: the kernel features listed in [Platform Abstraction](docs/PLATFORM_ABSTRACTION.md), no inherited seccomp filter (in Docker, `--security-opt seccomp=unconfined`), and an `RLIMIT_NOFILE` hard limit of at least 4097.
 
 ### Verify, Promote & Self-Rewrite Peripheral Slots with `mukoz`
 
@@ -328,7 +336,7 @@ cargo run --bin kervex -- run-linked \
   --store /tmp/kervex-mukoz-store
 ```
 
-`run-linked` reads the link manifest named by the suite; each `--module <name>=<file>` override is passed to `mukoz check` as `--module` and must belong to the manifest. The module set is mapped only through `LinkedAssembly::load_verified` against the accepted composite digest. `--store` defaults to `.mukoz` (as for `gate-check`). `import-bundle --slots-dir` names an existing seed directory; the bundle is installed into `<home>/slots` (or `--user-slots-dir`).
+`run-linked` reads the link manifest named by the suite; each `--module <name>=<file>` override is passed to `mukoz check` as `--module` and must belong to the manifest. The module set is mapped only through `LinkedAssembly::load_verified` against the accepted composite digest, `--entry` must be the suite binding's `[entry] symbol` (the only export the check entered through; `main.run` for `linked_pipeline`), and `--arg-u64` runs only if the suite has a single input, a bit-vector, and the value lies inside the range the accepting check exercised for it (`scope.input_summary`; `0x0..=0xffff` for `linked_pipeline`). `--store` defaults to `.mukoz` (as for `gate-check`). `import-bundle --slots-dir` names an existing seed directory; the bundle is installed into `<home>/slots` (or `--user-slots-dir`).
 
 ### Upstream Upgrades & Growth Isolation (`upgrade`, `evolutions`, `slots`)
 

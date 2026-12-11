@@ -18,11 +18,32 @@ pub struct LinkedScope {
     pub modules_json: String,
 }
 
-/// The report an accepted check of `manifest`'s set (on-disk modules, or `overrides`) gives on this host.
+/// What an accepted check of a linked slot's suite reports beyond the module set: the
+/// binding's entry symbol and the bounds of `scope.input_summary`, as `mukoz` gives them.
+#[allow(dead_code)]
+pub struct LinkedSlotScope {
+    pub entry: &'static str,
+    pub io_bound: usize,
+    pub scalar_range: Option<std::ops::RangeInclusive<u64>>,
+}
+
+/// `input.n` over `0x0..=0xffff`.
+#[allow(dead_code)]
+pub const LINKED_PIPELINE: LinkedSlotScope = LinkedSlotScope { entry: "main.run", io_bound: 0, scalar_range: Some(0..=0xffff) };
+/// `input.cp` over `0x0..=0x10ffff`.
+#[allow(dead_code)]
+pub const TTY_CHAR_WIDTH: LinkedSlotScope = LinkedSlotScope { entry: "main.width", io_bound: 0, scalar_range: Some(0..=0x10ffff) };
+/// `input.src` up to 4104 bytes and `before.dst` up to 4108: no lone scalar.
+#[allow(dead_code)]
+pub const TTY_LINE_EDITOR: LinkedSlotScope = LinkedSlotScope { entry: "main.step", io_bound: 4104, scalar_range: None };
+
+/// The report an accepted check of `manifest`'s set (on-disk modules, or `overrides`)
+/// through `slot`'s suite gives on this host.
 #[allow(dead_code)]
 pub fn accepted_linked_report(
     manifest: &kervex::linked::LinkManifest,
     overrides: &std::collections::BTreeMap<String, Vec<u8>>,
+    slot: &LinkedSlotScope,
 ) -> kervex::gate::GateReport {
     let shas: Vec<String> = manifest.modules.iter()
         .map(|m| kervex::journal::sha256_hex(&overrides.get(&m.name).cloned().unwrap_or_else(|| std::fs::read(&m.path).unwrap())))
@@ -43,8 +64,9 @@ pub fn accepted_linked_report(
                 bytes: 0,
                 digest: sha.clone(),
             }).collect(),
-            // As mukoz reports for tty.line_editor (input.src len_max).
-            io_bound: 4104,
+            io_bound: slot.io_bound,
+            scalar_range: slot.scalar_range.clone(),
+            entry_symbol: Some(slot.entry.to_string()),
             ..Default::default()
         },
         limitations: Vec::new(),
@@ -58,11 +80,12 @@ pub fn accepted_linked_report(
     }
 }
 
-/// Load `manifest`'s on-disk modules under the report an accepted check of them gives.
+/// Load `manifest`'s on-disk modules under the report an accepted check of them through
+/// `slot`'s suite gives.
 #[allow(dead_code)]
-pub fn load_accepted_linked(manifest: &kervex::linked::LinkManifest) -> kervex::linked::LinkedAssembly {
+pub fn load_accepted_linked(manifest: &kervex::linked::LinkManifest, slot: &LinkedSlotScope) -> kervex::linked::LinkedAssembly {
     kervex::linked::LinkedAssembly::load_verified(
-        manifest, &Default::default(), &accepted_linked_report(manifest, &Default::default()),
+        manifest, &Default::default(), &accepted_linked_report(manifest, &Default::default(), slot),
     ).expect("load accepted linked assembly")
 }
 

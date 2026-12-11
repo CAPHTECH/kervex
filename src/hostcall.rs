@@ -336,25 +336,22 @@ mod tests {
 
     #[test]
     fn hostcall_scope_defers_signals_until_host_return() {
-        extern "C" { fn raise(sig: i32) -> i32; }
-        #[cfg(target_os = "macos")]
-        const SIGUSR2: i32 = 31;
-        #[cfg(target_os = "linux")]
-        const SIGUSR2: i32 = 12;
         for entry in 0..3 {
             let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let flag = completed.clone();
             CALLBACK_HOOK.with(|hook| hook.set(move || {
-                unsafe { raise(SIGUSR2); }
+                // The watchdog signals the expired guest every 5 ms meanwhile.
+                std::thread::sleep(std::time::Duration::from_millis(300));
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
             }));
             let mut context = HostcallContext::new(7);
             let input = b"ok".as_slice();
             let result = with_invocation(&mut context, input, &mut [], |raw, _| unsafe {
-                crate::pal::trap::trap_run(0, || call_entry(entry, raw, input))
+                crate::pal::trap::trap_run(100, || call_entry(entry, raw, input))
             });
-            assert_eq!(result, Ok([2, 0, 7][entry]), "actual callback {entry} must suspend recovery");
-            assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(completed.load(std::sync::atomic::Ordering::SeqCst), "actual callback {entry} must suspend recovery");
+            assert!(matches!(result, Err(crate::pal::PalError::Trap(crate::pal::TrapInfo { kind: crate::pal::TrapKind::Timeout, .. }))),
+                "the expired deadline is delivered on host return: {result:?}");
         }
     }
 
@@ -532,8 +529,9 @@ mod tests {
     #[test]
     fn genuine_host_fault_is_not_recovered_as_a_guest_fault() {
         if !crate::pal::probe_child_exit("hostcall::tests::genuine_host_fault_is_not_recovered_as_a_guest_fault", 120) { return; }
-        // Test-only exit witness on the genuine Core/default-handler path avoids
-        // OS crash-report files while proving no guest longjmp handles the fault.
+        // Test-only witness: a fault while the frame is disarmed (hostcall Rust) is not a
+        // guest fault, so Kervex's handler does not longjmp. Where it would chain to the
+        // replaced disposition, it ends the whole process with status 120 (no OS crash report).
         crate::pal::HOST_FAULT_EXIT.store(true, std::sync::atomic::Ordering::SeqCst);
         CALLBACK_HOOK.with(|hook| hook.set(|| unsafe {
             #[cfg(target_arch = "aarch64")]

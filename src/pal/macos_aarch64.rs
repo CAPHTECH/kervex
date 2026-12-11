@@ -53,7 +53,7 @@ const O_RDONLY: i32 = 0;
 const O_DIRECTORY: i32 = 0x10_0000;
 const O_CLOEXEC: i32 = 0x100_0000;
 
-const RLIMIT_CPU: i32 = 0;
+pub(crate) const RLIMIT_CPU: i32 = 0;
 const RLIMIT_FSIZE: i32 = 1;
 const RLIMIT_CORE: i32 = 4;
 const PROC_PIDLISTFDS: i32 = 1;
@@ -99,6 +99,8 @@ const SS_DISABLE: i32 = 0x0004;
 //   __darwin_mcontext64.__ss = 16
 //   __darwin_arm_thread_state64.__pc = 256
 const SIGINFO_SI_ADDR_OFFSET: usize = 24;
+pub(crate) const SIGINFO_SI_CODE_OFFSET: usize = 8;
+pub(crate) const SIGINFO_SI_PID_OFFSET: usize = 12;
 const UCONTEXT_MCONTEXT_OFFSET: usize = 48;
 const MCONTEXT_SS_PC_OFFSET: usize = 16 + 256;
 
@@ -189,6 +191,7 @@ extern "C" {
     fn syscall(number: i32, ...) -> i32;
     fn getpid() -> i32;
     fn setrlimit(resource: i32, rlp: *const RLimit) -> i32;
+    fn sysctlbyname(name: *const c_char, old: *mut c_void, oldlen: *mut usize, new: *mut c_void, newlen: usize) -> i32;
     fn proc_pidinfo(
         pid: i32,
         flavor: i32,
@@ -660,7 +663,9 @@ pub unsafe fn abi_call_trampoline(
     out_cap: usize,
 ) -> i64 {
     compiler_fence(Ordering::SeqCst);
+    leave_streaming_mode(); // detects SME before the guest can enter streaming mode
     let ret = entry(ctx, in_ptr, in_len, out_ptr, out_cap);
+    leave_streaming_mode();
     compiler_fence(Ordering::SeqCst);
     ret
 }
@@ -680,6 +685,48 @@ pub(crate) unsafe fn set_handler(sig: i32, handler: usize) -> Option<(usize, boo
     let mut old = act;
     (sigaction(sig, &act, &mut old) == 0)
         .then_some((old.sa_sigaction, old.sa_flags & SA_SIGINFO != 0))
+}
+
+/// The calling thread's floating-point control state (`FPCR`: rounding mode,
+/// flush-to-zero, default NaN, trap enables). Neither `setjmp` nor signal
+/// recovery restores it.
+#[inline(always)]
+pub(crate) fn fp_control() -> u64 {
+    let value: u64;
+    unsafe { core::arch::asm!("mrs {}, fpcr", out(reg) value, options(nomem, nostack, preserves_flags)) };
+    value
+}
+
+#[inline(always)]
+pub(crate) unsafe fn set_fp_control(value: u64) {
+    core::arch::asm!("msr fpcr, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+}
+
+/// Leave SME streaming mode and turn ZA off (`smstop`): a guest can enter them
+/// with `smstart`, and Advanced SIMD in Core code is illegal in streaming mode.
+/// XNU keeps them across signal delivery and does not restore them on
+/// `sigreturn`. The first call reads `hw.optional.arm.FEAT_SME` (`smstop` is
+/// undefined without SME); it must come before any guest can enter streaming
+/// mode, and outside a signal handler.
+pub(crate) fn leave_streaming_mode() {
+    static HAS_SME: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let (mut value, mut len) = (0i32, std::mem::size_of::<i32>());
+        let rc = unsafe {
+            sysctlbyname(c"hw.optional.arm.FEAT_SME".as_ptr(), (&raw mut value).cast(), &mut len, ptr::null_mut(), 0)
+        };
+        rc == 0 && value == 1
+    });
+    if *HAS_SME {
+        // Leaving streaming mode zeroes the vector registers.
+        unsafe {
+            core::arch::asm!(
+                ".inst 0xd503467f", clobber_abi("C"),
+                out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+                out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+                options(nomem, nostack),
+            );
+        }
+    }
 }
 
 /// Install (`Some`) or disable (`None`) the calling thread's alternate signal stack.
@@ -714,6 +761,19 @@ pub(crate) fn signal_to_trap_kind(sig: i32) -> TrapKind {
         SIGTRAP => TrapKind::Trap,
         SIGUSR2 | SIGALRM | 24 /* SIGXCPU */ => TrapKind::Timeout,
         _ => TrapKind::None,
+    }
+}
+
+/// Whether a process or thread sent `sig` (kill, raise, pthread_kill) rather than
+/// a fault of the interrupted instruction. XNU reports only the sender's pid for
+/// SIGTRAP and a zero code for a sent SIGFPE; it fills a sent SIGILL, SIGBUS or
+/// SIGSEGV with fault codes, so those cannot be told apart and count as faults.
+pub(crate) unsafe fn sent_by_process(sig: i32, info: *const c_void) -> bool {
+    let field = |offset: usize| ptr::read_unaligned((info as *const u8).add(offset) as *const i32);
+    match sig {
+        SIGTRAP => field(SIGINFO_SI_PID_OFFSET) != 0,
+        SIGFPE => field(SIGINFO_SI_CODE_OFFSET) == 0,
+        _ => false,
     }
 }
 
@@ -816,23 +876,12 @@ pub(crate) unsafe fn child_close_fds_except(keep_fd: i32) -> bool {
     }
 }
 
-pub(crate) unsafe fn child_apply_rlimits(cpu_limit_secs: u64) -> bool {
-    let cpu = RLimit {
-        rlim_cur: cpu_limit_secs.max(1),
-        rlim_max: cpu_limit_secs.max(1),
-    };
-    let fsize = RLimit {
-        rlim_cur: 16 * 1024 * 1024,
-        rlim_max: 16 * 1024 * 1024,
-    };
-    let core = RLimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // Note: RLIMIT_AS returns EINVAL on macOS; apply RLIMIT_CPU, RLIMIT_FSIZE, and RLIMIT_CORE.
-    setrlimit(RLIMIT_CPU, &cpu) == 0
-        && setrlimit(RLIMIT_FSIZE, &fsize) == 0
-        && setrlimit(RLIMIT_CORE, &core) == 0
+/// Worker limits besides `RLIMIT_CPU` as `(resource, soft, hard)`.
+/// `RLIMIT_AS` returns EINVAL on macOS.
+pub(crate) const WORKER_RLIMITS: &[(i32, u64, u64)] = &[(RLIMIT_FSIZE, 16 << 20, 16 << 20), (RLIMIT_CORE, 0, 0)];
+
+pub(crate) unsafe fn set_rlimit(resource: i32, soft: u64, hard: u64) -> bool {
+    setrlimit(resource, &RLimit { rlim_cur: soft, rlim_max: hard }) == 0
 }
 
 pub(crate) unsafe fn child_scrub_env() {

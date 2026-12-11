@@ -124,7 +124,7 @@ impl MukozDriver for AcceptingDriver {
         let sha = kervex::journal::sha256_hex(&bytes);
         let mock = kervex::journal::sha256_hex(b"mock");
         let data_json = format!(
-            r#"{{"run_id":"accepting","assessment":{{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"reasons":[],"limitations":[],"scope":{{"contract":"core.sanitize_bytes","binding":"mock","contract_digest":"{mock}","binding_digest":"{mock}","suite_digest":"{mock}","evaluator":"emulated","target":"{}","artifact":{{"path":"{}","digest":"{sha}","bytes":{}}},"input_summary":{{"input.src":{{"type":"bytes","len_max":64}},"before.dst":{{"type":"bytes","len_max":64}}}},"cases_planned":1,"cases_completed":1,"cases_failed":0,"cases_skipped":0}}}},"findings":[]}}"#,
+            r#"{{"run_id":"accepting","assessment":{{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"reasons":[],"limitations":[],"scope":{{"contract":"core.sanitize_bytes","binding":"mock","contract_digest":"{mock}","binding_digest":"{mock}","suite_digest":"{mock}","evaluator":"emulated","target":"{}","artifact":{{"path":"{}","digest":"{sha}","bytes":{}}},"modules":[],"input_summary":{{"input.src":{{"type":"bytes","len_max":64}},"before.dst":{{"type":"bytes","len_max":64}}}},"cases_planned":1,"cases_completed":1,"cases_failed":0,"cases_skipped":0}}}},"claims":[],"findings":[]}}"#,
             pal::target_info().mukoz_routine_target,
             art.display(),
             bytes.len()
@@ -231,7 +231,7 @@ fn sanitize_slot_never_receives_inputs_beyond_its_verified_max_len() {
 fn test_1_tty_char_width_native_matches_rust_across_all_unicode_boundaries() {
     let _guard = DOGFOOD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let manifest = parse_link_manifest(&host_link_path()).expect("parse tty_char_width link");
-    let assembly = common::load_accepted_linked(&manifest);
+    let assembly = common::load_accepted_linked(&manifest, &common::TTY_CHAR_WIDTH);
 
     let samples: &[u32] = &[
         0x00, 0x09, 0x0A, 0x1F, 0x20, 0x41, 0x7E, 0x7F, 0x9F, 0xA0, 0x02FF, 0x0300, 0x036F,
@@ -284,6 +284,17 @@ fn test_2_tty_char_width_and_linked_pipeline_coexist_and_hotswap_live_repl() {
     let cw = host.handle_line("/call tty.char_width 0x3042");
     assert!(cw.ok, "tty.char_width failed: {}", cw.output);
     assert!(cw.output.contains("-> 2"));
+
+    // A scalar outside what the accepting check exercised (`n <= 0xffff`,
+    // `cp <= 0x10ffff`) is refused before it reaches the code.
+    for (call, result) in [
+        ("/call pipeline.double_inc 65536", "-> 131073"),
+        ("/call tty.char_width 0x110000", "-> "),
+    ] {
+        let refused = host.handle_line(call);
+        assert!(!refused.ok && !refused.output.contains(result), "{call}: {}", refused.output);
+        assert!(refused.output.contains("exercised"), "{call}: {}", refused.output);
+    }
 
     // Drive the live REPL reader using `host.resolve_char_display_width`:
     // Typing "あい" then Backspace (`0x7f`) then Return must erase 2 columns (`\x08 \x08\x08 \x08`).

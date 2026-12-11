@@ -285,12 +285,14 @@ impl MukozDriver for MockLinkedModuleDriver {
                   \"target\":\"{target}\",\
                   \"artifact\":{{\"path\":\"{}\",\"digest\":\"{digest}\",\"bytes\":{artifact_bytes}}},\
                   \"modules\":[{modules}],\
+                  \"input_summary\":{{\"input.n\":{{\"type\":\"bv64\",\"min\":\"0x0\",\"max\":\"0xffff\"}}}},\
                   \"cases_planned\":64,\
                   \"cases_completed\":64,\
                   \"cases_failed\":{failed},\
                   \"cases_skipped\":0\
                 }}\
               }},\
+              \"claims\":[],\
               \"findings\":{findings}\
             }}",
             artifact_path.display(),

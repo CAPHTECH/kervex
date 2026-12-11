@@ -31,6 +31,9 @@ use linux_x86_64 as sys;
 compile_error!("Kervex PAL currently supports only macos-aarch64 and linux-x86_64");
 
 mod posix_common;
+mod process_group;
+
+pub(crate) use process_group::ProcessGroup;
 
 pub use posix_common::PalChild;
 pub(crate) use posix_common::spawn_command;
@@ -51,7 +54,7 @@ pub(crate) use posix_common::TestHook;
 #[cfg(test)]
 pub(crate) use posix_common::probe_child;
 #[cfg(test)]
-pub(crate) use posix_common::{probe_child_exit, HOST_FAULT_EXIT};
+pub(crate) use posix_common::{probe_child_exit, probe_child_signal, HOST_FAULT_EXIT};
 
 #[allow(dead_code)]
 pub(crate) const REGION_FLAG_GUARDED: i32 = 1 << 0;
@@ -714,7 +717,8 @@ pub mod trap {
     ///
     /// `cfg.timeout_ms` must be nonzero. Workers inherit Core memory: this is fault
     /// containment, not confidentiality, and environment removal is not erasure.
-    /// Hostcall attempts are explicitly rejected with an error, without rollback.
+    /// The guest is called with a null `HostCtx`, exactly as verification calls it: the
+    /// worker has no hostcalls, and an attempt is a guest fault like any other.
     /// Seatbelt setup and `clearenv` after multithreaded fork can still deadlock; the
     /// deadline bounds waiting, and such a hang is a setup `PalError::Timeout`.
     pub fn isolated_call(
@@ -1194,6 +1198,44 @@ mod tests {
         }
     }
 
+    /// Without SME the guest's `smstart` itself is an illegal instruction.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn core_leaves_sme_streaming_mode_after_every_guest_end() {
+        // A failure kills the process with SIGILL: observe it in a probe process.
+        if !probe_child("pal::tests::core_leaves_sme_streaming_mode_after_every_guest_end", |_| None) {
+            return;
+        }
+        let simd = || {
+            let lanes: u64;
+            unsafe { core::arch::asm!("movi v0.16b, #1", "addv b0, v0.16b", "fmov {:w}, s0", out(reg) lanes, out("v0") _) };
+            lanes
+        };
+        const SMSTART: [u8; 4] = 0xd503_477f_u32.to_le_bytes(); // SM and ZA
+        let guest = |tail: [u8; 4]| {
+            let mut region = mem::alloc_rw(0, 64).unwrap();
+            region.write(0, &[SMSTART, tail].concat()).unwrap();
+            region.seal_rx().unwrap();
+            let (mut ctx, mut out) = (HostCtx::empty(), [0u8; 8]);
+            unsafe { trap::trap_run(0, || abi::call_region(&region, &mut ctx, b"", &mut out).map(drop)) }
+        };
+        let ended = [
+            ("normal return", guest(0xd65f_03c0_u32.to_le_bytes()).and_then(|r| r)), // ret
+            ("signal recovery", guest(0_u32.to_le_bytes()).and_then(|r| r)),         // udf #0
+            ("hostcall deadline recovery", unsafe { trap::trap_run(50, || {
+                core::arch::asm!(".inst 0xd503477f");
+                run_hostcall(|| {
+                    std::hint::black_box(simd()); // Core code before any watchdog signal
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                });
+            }) }),
+        ];
+        for (end, result) in ended {
+            assert!(matches!(result, Ok(()) | Err(PalError::Trap(_))), "{end}: {result:?}");
+            assert_eq!(simd(), 16, "{end}: Advanced SIMD in Core code after the guest");
+        }
+    }
+
     #[test]
     fn test_pal_proc_env_isolation_bounds_and_timeout() {
         // Ambient secret should NOT leak to child when not allowlisted.
@@ -1224,6 +1266,56 @@ mod tests {
             .timeout_ms(80);
         let slow_res = proc::proc_run(&slow_spec).expect("proc_run timeout");
         assert!(slow_res.timed_out);
+    }
+
+    #[test]
+    fn proc_descendants_do_not_outlive_their_owner() {
+        extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
+        let gone = |pid: i32| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while unsafe { kill(pid, 0) } == 0 {
+                if std::time::Instant::now() >= deadline {
+                    unsafe { kill(pid, 9) };
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            true
+        };
+        let pid_of = |out: &[u8]| String::from_utf8_lossy(out).trim().parse::<i32>().unwrap();
+        let grandchild = ["-c", "sleep 30 & echo $!; wait"];
+
+        let timed_out = proc::proc_run(&ProcSpec::new("/bin/sh").args(grandchild).timeout_ms(300)).unwrap();
+        assert!(timed_out.timed_out);
+        assert!(gone(pid_of(&timed_out.stdout)), "a deadline must kill the whole group");
+
+        // Without a deadline, a descendant holding stdout must not block forever.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(proc::proc_run(&ProcSpec::new("/bin/sh").args(["-c", "sleep 30 & echo $!"])));
+        });
+        let exited = rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("proc_run must return once the leader exits").unwrap();
+        assert_eq!(exited.exit_code, Some(0));
+        assert!(gone(pid_of(&exited.stdout)), "reaping the leader must kill its group");
+
+        for drop_only in [false, true] {
+            let mut child = PalChild::spawn(&ProcSpec::new("/bin/sh").args(grandchild)).unwrap();
+            let pid = pid_of(child.read_line_timeout(2_000, 64).unwrap().unwrap().as_bytes());
+            if !drop_only { child.kill().unwrap(); }
+            drop(child);
+            assert!(gone(pid), "PalChild kill/drop must kill the whole group");
+        }
+    }
+
+    #[test]
+    fn pal_child_status_stays_available_after_the_reap() {
+        let mut child = PalChild::spawn(&ProcSpec::new("/bin/sh").args(["-c", "exit 3"])).unwrap();
+        assert_eq!(child.wait_timeout(5_000), Ok(Some(3)));
+        // The reaped PID may already name another process: never wait on it again.
+        assert_eq!(child.try_wait(), Ok(Some(3)));
+        child.kill().unwrap();
+        assert_eq!(child.wait_timeout(0), Ok(Some(3)));
     }
 
     #[test]
@@ -1353,6 +1445,15 @@ mod tests {
         assert_eq!(to.kind, TrapKind::Timeout);
     }
 
+    #[test]
+    fn isolated_cpu_limit_exhaustion_is_a_timeout() {
+        let cfg = IsolatedCallConfig { timeout_ms: 20_000, cpu_limit_secs: 1, ..IsolatedCallConfig::default() };
+        let start = std::time::Instant::now();
+        let trap = trap::isolated_call(code_infinite_loop(), b"", 8, &cfg).unwrap().unwrap_err();
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "the CPU limit, not the parent deadline, must end it");
+        assert_eq!(trap.kind, TrapKind::Timeout);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn isolated_call_fails_closed_when_sandbox_cannot_be_entered() {
@@ -1385,11 +1486,11 @@ mod tests {
             CHAINED.fetch_add(1, Ordering::SeqCst);
         }
         extern "C" {
-            fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+            fn signal(sig: i32, handler: usize) -> usize;
             fn raise(sig: i32) -> i32;
         }
         const SIGTRAP: i32 = 5;
-        unsafe { signal(SIGTRAP, previous) };
+        unsafe { signal(SIGTRAP, previous as *const () as usize) };
         assert_eq!(unsafe { trap::trap_run(0, || 1) }, Ok(1), "installs Kervex over `previous`");
         assert_eq!(unsafe { raise(SIGTRAP) }, 0);
         assert_eq!(CHAINED.load(Ordering::SeqCst), 1, "a host fault must reach the previous handler");
@@ -1403,6 +1504,225 @@ mod tests {
             assert_eq!(trap.kind, TrapKind::Trap, "guest faults must still be contained");
         }
         assert_eq!(CHAINED.load(Ordering::SeqCst), 1, "guest faults must not be chained");
+    }
+
+    #[test]
+    fn ignored_signals_sent_by_a_process_stay_ignored() {
+        // Installs process-wide dispositions before the trap runtime: run alone.
+        if !probe_child("pal::tests::ignored_signals_sent_by_a_process_stay_ignored", |_| None) {
+            return;
+        }
+        extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+            fn raise(sig: i32) -> i32;
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIG_IGN: usize = 1;
+        const SENT: [i32; 2] = [5, 8]; // SIGTRAP, SIGFPE
+        for sig in SENT {
+            unsafe { signal(sig, SIG_IGN) };
+        }
+        assert_eq!(unsafe { trap::trap_run(0, || 1) }, Ok(1), "installs Kervex over SIG_IGN");
+        for sig in SENT {
+            assert_eq!(unsafe { raise(sig) }, 0);
+            assert_eq!(unsafe { kill(std::process::id() as i32, sig) }, 0);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100)); // process-directed delivery
+        let trap = trapped(unsafe { trap::trap_run::<_, ()>(0, || {
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!("brk #0", options(noreturn));
+            #[cfg(target_arch = "x86_64")]
+            core::arch::asm!("int3", options(noreturn));
+        }) });
+        assert_eq!(trap.kind, TrapKind::Trap, "guest faults must still be contained");
+    }
+
+    #[test]
+    fn signals_sent_during_a_guest_are_not_guest_outcomes() {
+        // Installs process-wide dispositions before the trap runtime: run alone.
+        if !probe_child("pal::tests::signals_sent_during_a_guest_are_not_guest_outcomes", |_| None) {
+            return;
+        }
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+        static CHAINED: AtomicU64 = AtomicU64::new(0);
+        static SENT: AtomicBool = AtomicBool::new(false);
+        extern "C" fn previous(_: i32) {
+            CHAINED.fetch_add(1, Ordering::SeqCst);
+        }
+        extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        const SIGTRAP: i32 = 5;
+        const SIGFPE: i32 = 8;
+        unsafe {
+            signal(SIGTRAP, previous as *const () as usize);
+            signal(SIGFPE, 1); // SIG_IGN
+        }
+        let guest_thread = unsafe { sys::pthread_self() } as usize;
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            for sig in [SIGTRAP, SIGFPE] {
+                assert_eq!(unsafe { sys::pthread_kill(guest_thread as _, sig) }, 0);
+            }
+            SENT.store(true, Ordering::SeqCst);
+        });
+        let result = unsafe { trap::trap_run(5_000, || {
+            while !SENT.load(Ordering::SeqCst) { core::hint::spin_loop() }
+            let settle = Instant::now();
+            while settle.elapsed() < Duration::from_millis(50) {}
+            7
+        }) };
+        sender.join().unwrap();
+        assert_eq!(result, Ok(7), "a signal another thread sent is not a guest fault");
+        assert_eq!(CHAINED.load(Ordering::SeqCst), 1, "it gets the disposition it had without Kervex");
+        // Kervex's own watchdog signal stays a guest timeout.
+        let spin = trapped(unsafe { trap::trap_run::<_, ()>(50, || loop { core::hint::spin_loop() }) });
+        assert_eq!(spin.kind, TrapKind::Timeout);
+    }
+
+    /// What Rust's stack-overflow handler does for a fault outside a guard page.
+    extern "C" fn reset_to_default(sig: i32) {
+        extern "C" { fn signal(sig: i32, handler: usize) -> usize; }
+        unsafe { signal(sig, 0) };
+    }
+
+    fn guest_brk() -> Result<(), PalError> {
+        unsafe { trap::trap_run::<_, ()>(0, || {
+            #[cfg(target_arch = "aarch64")]
+            core::arch::asm!("brk #0", options(noreturn));
+            #[cfg(target_arch = "x86_64")]
+            core::arch::asm!("int3", options(noreturn));
+        }) }
+    }
+
+    #[test]
+    fn a_chained_handler_that_resets_its_disposition_cannot_disarm_recovery() {
+        // Installs process-wide dispositions before the trap runtime: run alone.
+        if !probe_child("pal::tests::a_chained_handler_that_resets_its_disposition_cannot_disarm_recovery", |_| None) {
+            return;
+        }
+        extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+            fn raise(sig: i32) -> i32;
+        }
+        const SIGTRAP: i32 = 5;
+        unsafe { signal(SIGTRAP, reset_to_default as *const () as usize) };
+        assert_eq!(unsafe { trap::trap_run(0, || 1) }, Ok(1), "installs Kervex over `reset_to_default`");
+        assert_eq!(unsafe { raise(SIGTRAP) }, 0, "a sent signal is chained and swallowed");
+        for _ in 0..2 {
+            assert_eq!(trapped(guest_brk()).kind, TrapKind::Trap, "guest faults must still be contained");
+        }
+        // The reported case: Linux tells a sent SIGSEGV apart and chains it to
+        // Rust's real stack-overflow handler.
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(unsafe { raise(11) }, 0);
+            let segv = trapped(unsafe { trap::trap_run::<_, ()>(0, || {
+                core::arch::asm!("xor eax, eax", "mov eax, [rax]", options(noreturn));
+            }) });
+            assert_eq!(segv.kind, TrapKind::Segv, "guest faults must still be contained");
+        }
+    }
+
+    #[test]
+    fn a_host_fault_its_chained_handler_gives_up_on_terminates() {
+        // Kervex's handler must not be reinstalled under a real fault: the
+        // fault would recur forever (or, after int3, the host would run on).
+        if !probe_child_signal("pal::tests::a_host_fault_its_chained_handler_gives_up_on_terminates", 5) {
+            return;
+        }
+        extern "C" { fn signal(sig: i32, handler: usize) -> usize; }
+        unsafe { signal(5, reset_to_default as *const () as usize) };
+        assert_eq!(unsafe { trap::trap_run(0, || 1) }, Ok(1), "installs Kervex over `reset_to_default`");
+        #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("brk #0") };
+        #[cfg(target_arch = "x86_64")]
+        unsafe { core::arch::asm!("int3") };
+        panic!("a host SIGTRAP must terminate");
+    }
+
+    #[test]
+    fn only_kervex_watchdog_signal_is_a_guest_timeout() {
+        // Installs a process-wide disposition before the trap runtime: run alone.
+        if !probe_child("pal::tests::only_kervex_watchdog_signal_is_a_guest_timeout", |_| None) {
+            return;
+        }
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+        static CHAINED: AtomicU64 = AtomicU64::new(0);
+        static SENT: AtomicBool = AtomicBool::new(false);
+        extern "C" fn previous(_: i32) {
+            CHAINED.fetch_add(1, Ordering::SeqCst);
+        }
+        extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+            fn kill(pid: i32, sig: i32) -> i32;
+            fn getppid() -> i32;
+            fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+            fn _exit(status: i32) -> !;
+        }
+        unsafe { signal(sys::SIGUSR2, previous as *const () as usize) };
+        let guest = |timeout_ms| unsafe { trap::trap_run(timeout_ms, || {
+            while !SENT.load(Ordering::SeqCst) { core::hint::spin_loop() }
+            let settle = Instant::now();
+            while settle.elapsed() < Duration::from_millis(50) {}
+            7
+        }) };
+        let guest_thread = unsafe { sys::pthread_self() } as usize;
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(unsafe { sys::pthread_kill(guest_thread as _, sys::SIGUSR2) }, 0);
+            SENT.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(guest(5_000), Ok(7), "before the deadline no SIGUSR2 is a timeout");
+        sender.join().unwrap();
+        assert_eq!(CHAINED.load(Ordering::SeqCst), 1, "it gets the disposition it had without Kervex");
+
+        SENT.store(false, Ordering::SeqCst);
+        let sender = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            let pid = unsafe { fork_test_child() };
+            if pid == 0 {
+                unsafe { kill(getppid(), sys::SIGUSR2); _exit(0) }
+            }
+            assert!(pid > 0);
+            assert_eq!(unsafe { waitpid(pid, &mut 0, 0) }, pid);
+            SENT.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(guest(0), Ok(7), "without a deadline no SIGUSR2 is a timeout");
+        sender.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2); // process-directed: any thread
+        while CHAINED.load(Ordering::SeqCst) < 2 && Instant::now() < deadline { std::thread::yield_now() }
+        assert_eq!(CHAINED.load(Ordering::SeqCst), 2, "it gets the disposition it had without Kervex");
+
+        let spin = trapped(unsafe { trap::trap_run::<_, ()>(50, || loop { core::hint::spin_loop() }) });
+        assert_eq!(spin.kind, TrapKind::Timeout, "Kervex's own watchdog signal stays a guest timeout");
+    }
+
+    /// Kernel `siginfo` values of faults (which still terminate under a previous
+    /// SIG_IGN) and of sent signals (which stay ignored).
+    #[test]
+    fn sent_signals_are_told_apart_from_faults() {
+        let info = |code: i32, pid: i32| {
+            let mut raw = [0u8; 128];
+            raw[sys::SIGINFO_SI_CODE_OFFSET..][..4].copy_from_slice(&code.to_ne_bytes());
+            raw[sys::SIGINFO_SI_PID_OFFSET..][..4].copy_from_slice(&pid.to_ne_bytes());
+            raw
+        };
+        let sent = |sig: i32, code: i32, pid: i32| unsafe { sys::sent_by_process(sig, info(code, pid).as_ptr().cast()) };
+        #[cfg(target_os = "macos")]
+        {
+            // Observed on XNU arm64: brk, kill/raise of SIGTRAP and SIGFPE, udf.
+            assert!(!sent(5, 0, 0) && sent(5, 0, 4242) && sent(8, 0, 0));
+            assert!(!sent(8, 1, 0) && !sent(4, 2, 0) && !sent(11, 2, 0));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // TRAP_BRKPT, SI_KERNEL (int3), FPE_INTDIV; SI_USER, SI_QUEUE, SI_TKILL.
+            assert!(!sent(5, 1, 0) && !sent(5, 0x80, 0) && !sent(8, 1, 0));
+            assert!(sent(5, 0, 4242) && sent(8, -1, 4242) && sent(5, -6, 4242));
+        }
     }
 
     #[test]

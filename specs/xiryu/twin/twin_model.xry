@@ -134,7 +134,7 @@ action dec_zero: pc==decide and ex==zero => next.pc==done                       
 # The relaunch keeps the same arguments (twin.rs:1227).
 action dec_handoff_follow: pc==decide and ex==handoff and not once and pending!=none and h<2 => next.pc==launch and next.h==h+1 and not next.cr_a and not next.cr_b and not next.restart
 action dec_handoff_stop: pc==decide and ex==handoff and (once or pending==none or h==2) => next.pc==done   # twin.rs:1229
-# auto_recover on and restarts < max (twin.rs:1232-1241, 1245-1268; is_crash 1704-1715)
+# auto_recover on and restarts < max (twin.rs:1232-1241, 1245-1268; is_crash 1715-1726)
 action dec_crash_recover: pc==decide and (ex==crash or ex==ffail or ex==digest) and not once and r<2 => next.pc==recover and next.r==r+1
 action dec_give_up: pc==decide and (ex==crash or ex==ffail or ex==digest) and (once or r==2) => next.pc==done # twin.rs:1243, 1269
 action dec_term_other: pc==decide and (ex==term or ex==other) => next.pc==done                    # not is_crash (twin.rs:1713-1726)
