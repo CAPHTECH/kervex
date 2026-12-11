@@ -7,7 +7,9 @@
 //! 1. Copying the target slot into an isolated staging directory.
 //! 2. Monotonically appending new `[[ensures]]` clauses to `contract.toml` and new
 //!    boundary test cases to `suite.*.toml` while strictly preserving existing
-//!    bytes as a prefix (never removing or weakening prior guarantees).
+//!    bytes as a prefix (never removing or weakening prior guarantees), then
+//!    requiring `mukoz check` to load every staged contract and suite, so an
+//!    ill-formed or ill-typed proposal goes back to the proposer before synthesis.
 //! 3. Synthesizing updated raw machine code via the active `AgentBackend` for
 //!    every ISA suite of the slot and running fail-closed `mukoz check --gate`
 //!    verification on each linked assembly (plus its `[monitors]` leaf suite)
@@ -18,8 +20,8 @@
 
 use crate::agent::AgentBackend;
 use crate::gate::{
-    parse_suite_metadata, read_regular_file, read_regular_text, GateReport, SuiteMetadata,
-    VerificationGate,
+    parse_suite_metadata, read_regular_file, read_regular_text, GateError, GateReport, GateRequest,
+    SuiteMetadata, VerificationGate,
 };
 use crate::json::{extract_objects, parse_json, JsonValue};
 use crate::linked::{module_monitor_suite, parse_link_manifest};
@@ -31,7 +33,7 @@ use crate::overlay::{
 use crate::pal;
 use crate::paths::validate_slot_write;
 use crate::regression::edit_suite_regression;
-use crate::rewrite::{RewriteConfig, RewriteError, SelfRewritingLoop};
+use crate::rewrite::{sanitize_untrusted_text, RewriteConfig, RewriteError, SelfRewritingLoop};
 use crate::toml::{decode_toml_string, is_key_byte, toml_assignments};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -63,11 +65,21 @@ impl FeatureExtensionSpec {
     }
 }
 
-/// Errors returned by [`parse_feature_extension_spec`] and [`execute_slot_extension`].
+/// Errors returned by [`parse_feature_extension_spec`], [`stage_slot_extension`] and
+/// [`complete_slot_extension`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtendError {
     EmptyProposal,
     InvalidProposal(String),
+    /// The proposing agent declined with `KERVEX_EXTEND_CONFLICT:`: it reports that
+    /// the goal contradicts an existing clause. Unverified; it only ever denies.
+    ProposalDeclined(String),
+    /// `mukoz` refused to load a staged contract or suite (e.g. `CONTRACT_TYPE_ERROR`);
+    /// raised before synthesis so the proposer can fix it.
+    IllFormedProposal(String),
+    /// A pre-synthesis check failed with an error that names nothing the proposal
+    /// added (e.g. `EMULATOR_UNAVAILABLE`, a committed binary that fails to load); final.
+    NotFromProposal(String),
     DuplicateEnsureId(String),
     InvalidEnsure(String),
     MonotonicityViolation(String),
@@ -85,6 +97,17 @@ impl fmt::Display for ExtendError {
                 "feature extension proposal contains no new ensures or test cases"
             ),
             ExtendError::InvalidProposal(msg) => write!(f, "invalid extension proposal: {msg}"),
+            ExtendError::ProposalDeclined(claim) => write!(
+                f,
+                "proposing agent declined: goal conflicts with the existing contract (unverified agent claim; nothing staged): {claim}"
+            ),
+            ExtendError::IllFormedProposal(msg) => {
+                write!(f, "mukoz rejects the extended contract or suite: {msg}")
+            }
+            ExtendError::NotFromProposal(msg) => write!(
+                f,
+                "environment or committed-slot failure, not attributable to the proposal; not retried: {msg}"
+            ),
             ExtendError::DuplicateEnsureId(id) => {
                 write!(f, "duplicate [[ensures]] id '{id}' violates monotonicity")
             }
@@ -403,7 +426,16 @@ fn extension_error_rank(err: &ExtendError) -> u8 {
 /// Parse a `KERVEX_EXTEND: { ... }` (or fenced JSON) extension proposal returned
 /// by an [`AgentBackend`], scanning all candidate blocks so an earlier prose
 /// placeholder does not shadow the actual JSON payload.
+///
+/// A line starting with `KERVEX_EXTEND_CONFLICT:` is a decline and wins over any
+/// proposal in the same response (fail closed).
 pub fn parse_feature_extension_spec(raw: &str) -> Result<FeatureExtensionSpec, ExtendError> {
+    if let Some(claim) = raw
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("KERVEX_EXTEND_CONFLICT:"))
+    {
+        return Err(ExtendError::ProposalDeclined(sanitize_untrusted_text(claim.trim(), 400)));
+    }
     let candidates = extract_objects(raw, "KERVEX_EXTEND:");
     let mut best_err: Option<ExtendError> = None;
     for slice in candidates {
@@ -435,8 +467,10 @@ pub fn build_extension_proposal_prompt(
     out.push_str(
         "Propose a STRICTLY MONOTONIC, APPEND-ONLY feature extension for a Kervex peripheral slot.\n\
          Existing [[ensures]] clauses and suite test vectors MUST NOT be edited or deleted.\n\
+         Appended [[ensures]] must be satisfiable together with every existing one: an extension may only constrain results the existing clauses leave open. \
+         If the goal needs a result that an existing [[ensures]] already rules out for some input, do not propose; output ONLY a single line `KERVEX_EXTEND_CONFLICT: <existing ensures id> at <input>: <reason>`.\n\
          All required contract and suite files are already inlined below; do NOT run tools to scan the repository—emit the KERVEX_EXTEND JSON object directly.\n\
-         Output ONLY a single line starting with `KERVEX_EXTEND: ` followed by one valid RFC 8259 JSON object—no prose preamble, no placeholder braces, and no markdown fences.\n\n",
+         Otherwise output ONLY a single line starting with `KERVEX_EXTEND: ` followed by one valid RFC 8259 JSON object—no prose preamble, no placeholder braces, and no markdown fences.\n\n",
     );
     out.push_str(&format!("Slot: {}\nGoal: {}\n", slot.slot_id, goal));
     if let Some(m) = module_name {
@@ -727,15 +761,29 @@ fn commit_staged_slot(
     result.map(|()| dest)
 }
 
-/// Execute an isolated, monotonic, fail-closed feature extension against `req.slot`:
-/// stages in `work_dir`, applies append-only edits, synthesizes raw machine code for
-/// every ISA suite of the slot (contracts are shared, so every binding must satisfy
-/// them), verifies each via `mukoz check --gate`, and only when all reach
-/// `ACCEPT_WITHIN_SCOPE` swaps the result into `req.writable_slots_dir`.
-pub fn execute_slot_extension(
+/// A proposal applied to a staged copy of the slot whose every suite `mukoz` loads;
+/// [`complete_slot_extension`] synthesizes, verifies and commits it.
+pub struct StagedExtension {
+    src_slot_dir: PathBuf,
+    dir_name: std::ffi::OsString,
+    stage_slot: PathBuf,
+    builds: Vec<IsaBuild>,
+    module: Option<String>,
+    modified_rel_paths: Vec<PathBuf>,
+    added_ensures: usize,
+    added_values: usize,
+}
+
+/// Stage `spec` in `work_dir`: copy the slot, plan every ISA build, apply the append-only
+/// edits, then have `mukoz check` load every staged suite (each ISA's suite, which also
+/// loads its `[monitors]` contracts, and each `[monitors]` suite) against the committed
+/// binaries. A load error naming a clause or variable the proposal added is
+/// [`ExtendError::IllFormedProposal`]; any other failure is final
+/// ([`ExtendError::NotFromProposal`]). The verdict is ignored.
+pub fn stage_slot_extension(
     req: &ExtendRequest<'_>,
     spec: &FeatureExtensionSpec,
-) -> Result<ExtendOutcome, ExtendError> {
+) -> Result<StagedExtension, ExtendError> {
     if spec.is_empty() {
         return Err(ExtendError::EmptyProposal);
     }
@@ -846,6 +894,109 @@ pub fn execute_slot_extension(
         }
     }
 
+    // mukoz must load every staged suite before synthesis spends a turn on it. A scratch
+    // store keeps this check's runs out of the real one, seeded with its regressions,
+    // which the gate plans first (mukoz store.rs:97-100, run.rs:442).
+    let store = req.work_dir.join("extend_wellformed_store");
+    if store.exists() {
+        std::fs::remove_dir_all(&store)
+            .map_err(|e| ExtendError::Io(format!("failed to clean check store: {e}")))?;
+    }
+    std::fs::create_dir_all(&store)
+        .map_err(|e| ExtendError::Io(format!("failed to create check store: {e}")))?;
+    let regressions = req.store_dir.join("regressions");
+    if regressions.is_dir() {
+        copy_slot_dir_exclusive(&regressions, &store.join("regressions")).map_err(ExtendError::Io)?;
+    }
+    // A standalone suite names its committed binary (its own `[artifact]` path); linked
+    // and `[monitors]` suites load theirs from the link manifest or their `[artifact]`.
+    let suites: BTreeMap<&Path, Option<&Path>> = builds
+        .iter()
+        .flat_map(|b| {
+            let own = b.meta.link_path.is_none().then_some(b.artifact_dest.as_path());
+            std::iter::once((b.suite.as_path(), own))
+                .chain(b.monitor_suite.as_deref().map(|m| (m, None)))
+        })
+        .collect();
+    for (suite, artifact) in suites {
+        let mut check = GateRequest::new(suite, &store).fail_fast(true);
+        if let Some(artifact) = artifact {
+            check = check.artifact(artifact);
+        }
+        match req.gate.diagnose_fast(&check) {
+            Ok(_) => {}
+            Err(GateError::DriverError { message, .. }) if names_proposed_item(spec, &message) => {
+                return Err(ExtendError::IllFormedProposal(format!(
+                    "{}: {}",
+                    rel_inside(&stage_slot, suite)?.display(),
+                    sanitize_untrusted_text(&message, 400)
+                )))
+            }
+            Err(e) => {
+                return Err(ExtendError::NotFromProposal(format!(
+                    "mukoz could not check staged suite '{}': {}",
+                    rel_inside(&stage_slot, suite)?.display(),
+                    sanitize_untrusted_text(&e.to_string(), 400)
+                )))
+            }
+        }
+    }
+
+    Ok(StagedExtension {
+        src_slot_dir: src_slot_dir.to_path_buf(),
+        dir_name: dir_name.to_os_string(),
+        stage_slot,
+        builds,
+        module,
+        modified_rel_paths,
+        added_ensures,
+        added_values,
+    })
+}
+
+/// Whether a mukoz load diagnostic names an `[[ensures]]` id or suite variable `spec`
+/// added: the only load errors a proposal can cause. mukoz reports these as
+/// `CONTRACT_TYPE_ERROR: ensures `<id>`...` (spec.rs:194-198),
+/// `CONTRACT_GAP: duplicate ensures id `<id>`` (spec.rs:201) and
+/// `generate.vars.<var>...` (plan.rs:84-343), the last under the fallback code
+/// `INPUT_ERROR` (cli.rs:64-71) that also covers unreadable files; a `[monitors]` load
+/// error carries the prefix ``monitor `<sym>`: `` (image.rs:692-694).
+fn names_proposed_item(spec: &FeatureExtensionSpec, message: &str) -> bool {
+    let msg = message
+        .strip_prefix("monitor `")
+        .and_then(|rest| rest.split_once("`: "))
+        .map_or(message, |(_, inner)| inner);
+    spec.root_ensures.iter().chain(&spec.module_ensures).any(|e| {
+        msg.starts_with(&format!("CONTRACT_TYPE_ERROR: ensures `{}`", e.id))
+            || msg == format!("CONTRACT_GAP: duplicate ensures id `{}`", e.id)
+    }) || spec
+        .root_suite_values
+        .keys()
+        .chain(spec.module_suite_values.keys())
+        .any(|v| {
+            msg.starts_with(&format!("generate.vars.{v}:"))
+                || msg.starts_with(&format!("generate.vars.{v}."))
+        })
+}
+
+/// Synthesize raw machine code for every ISA suite of a [`StagedExtension`] (contracts
+/// are shared, so every binding must satisfy them), verify each via `mukoz check --gate`,
+/// and only when all reach `ACCEPT_WITHIN_SCOPE` swap the result into
+/// `req.writable_slots_dir`.
+pub fn complete_slot_extension(
+    req: &ExtendRequest<'_>,
+    staged: StagedExtension,
+) -> Result<ExtendOutcome, ExtendError> {
+    let StagedExtension {
+        src_slot_dir,
+        dir_name,
+        stage_slot,
+        builds,
+        module,
+        mut modified_rel_paths,
+        added_ensures,
+        added_values,
+    } = staged;
     // Synthesize and verify every ISA; the host build goes first and goes live.
     let mut iterations_used = 0usize;
     let mut host_artifact = None;
@@ -895,7 +1046,7 @@ pub fn execute_slot_extension(
     let host = host_artifact.ok_or_else(|| ExtendError::Io("slot has no ISA suites".into()))?;
 
     let dest_slot_dir =
-        commit_staged_slot(req, src_slot_dir, dir_name, &stage_slot, modified_rel_paths)?;
+        commit_staged_slot(req, &src_slot_dir, &dir_name, &stage_slot, modified_rel_paths)?;
 
     Ok(ExtendOutcome {
         slot_id: req.slot.slot_id.clone(),

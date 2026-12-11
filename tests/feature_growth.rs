@@ -102,10 +102,12 @@ fn cursor_v2_hexes_host_first() -> [&'static str; 2] {
     }
 }
 
-/// Accepts every check, except that it fails checks of suites under `fail_under`.
+/// Accepts every check, except that it fails checks of suites under `fail_under`: with
+/// mukoz's `(code, message)` from `fail_with`, else with an outage.
 #[derive(Default)]
 struct MockShaDriver {
     fail_under: Option<PathBuf>,
+    fail_with: Option<(&'static str, &'static str)>,
 }
 
 impl MukozDriver for MockShaDriver {
@@ -123,7 +125,15 @@ impl MukozDriver for MockShaDriver {
 
     fn check(&self, req: &DriverCheckRequest) -> Result<DriverCheckOutput, GateError> {
         if self.fail_under.as_ref().is_some_and(|dir| req.suite.starts_with(dir)) {
-            return Err(GateError::Protocol(format!("mock outage for {}", req.suite.display())));
+            return Err(match self.fail_with {
+                Some((code, message)) => GateError::DriverError {
+                    op: "check",
+                    code: code.to_string(),
+                    message: message.to_string(),
+                    exit_code: Some(2),
+                },
+                None => GateError::Protocol(format!("mock outage for {}", req.suite.display())),
+            });
         }
         let meta = parse_suite_metadata(&req.suite).ok();
         let link_art = meta
@@ -769,6 +779,14 @@ KERVEX_EXTEND: {"module":"cursor","module_ensures":[{"id":"op_kill_to_end","expr
         parse_feature_extension_spec(placeholder_only),
         Err(ExtendError::InvalidProposal(ref m)) if m.contains("malformed KERVEX_EXTEND JSON")
     ));
+
+    // A decline wins over a proposal in the same response (fail closed); a mid-line
+    // mention is prose, not a decline.
+    assert!(matches!(
+        parse_feature_extension_spec(&format!("{prose_then_valid}\nKERVEX_EXTEND_CONFLICT: ens at 0x1: r")),
+        Err(ExtendError::ProposalDeclined(ref c)) if c == "ens at 0x1: r"
+    ));
+    assert!(parse_feature_extension_spec(&format!("{prose_then_valid} KERVEX_EXTEND_CONFLICT: no")).is_ok());
 }
 
 type ScriptedTurnQueue = Arc<Mutex<Vec<(Option<String>, String)>>>;
@@ -892,7 +910,7 @@ fn offline_extend_retries_malformed_proposal_and_records_failure_trace() {
         reqs_a[1]
             .prior_feedback
             .as_deref()
-            .is_some_and(|f| f.contains("malformed KERVEX_EXTEND JSON")),
+            .is_some_and(|f| f.contains("malformed KERVEX_EXTEND JSON") && f.contains("KERVEX_EXTEND_CONFLICT:")),
         "turn 2 must carry exact KERVEX_EXTEND parse feedback: {:?}",
         reqs_a[1].prior_feedback
     );
@@ -974,6 +992,208 @@ fn offline_extend_rewrite_failure_trace_records_every_iteration() {
     }
 }
 
+/// A proposer that finds the goal contradicts an existing `[[ensures]]` declines with
+/// `KERVEX_EXTEND_CONFLICT:` instead of being pushed by parse-retry feedback into an
+/// extension no binary can satisfy: the turn is denied at once with the claim labelled
+/// unverified, and nothing is retried, staged, synthesized or committed.
+#[test]
+fn offline_extend_denies_declined_proposal_without_retry_or_synthesis() {
+    let dir = TempDirGuard::new("extend-declined");
+    let work = dir.path().join("work");
+    let user = dir.path().join("user");
+    std::fs::create_dir_all(&user).unwrap();
+    let claim = "display_width_classification at cp=0x1f1e6: existing ensures fix width 1, the goal needs 2";
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let backend = RecordingExtendBackend {
+        responses: Arc::new(Mutex::new(vec![(
+            None,
+            format!("KERVEX_EXTEND_CONFLICT: {claim}"),
+        )])),
+        seen_requests: Arc::clone(&seen),
+    };
+    let core = TrustedCore::with_backend(dir.path().join("state"), Box::new(backend)).unwrap();
+    let mut host = AgentLoopHost::new(
+        core,
+        VerificationGate::from_driver(MockShaDriver::default()),
+        LoopHostConfig::new(&user, dir.path().join("store"), &work)
+            .with_seed_slots(Some(repo_root().join("slots")))
+            .user_slots_dir(&user),
+    )
+    .expect("init host");
+
+    let rep = host.handle_line("/extend tty.char_width --module wide treat U+1F1E6..U+1F1FF as width 2");
+    assert!(!rep.ok);
+    assert!(rep.output.starts_with("[DENIED]"), "{}", rep.output);
+    assert!(rep.output.contains("unverified agent claim"), "{}", rep.output);
+    assert!(rep.output.contains(claim), "{}", rep.output);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "a decline is final: no proposal retry and no synthesis turn");
+    assert!(seen[0].prompt.contains("KERVEX_EXTEND_CONFLICT:"), "the prompt must offer the decline");
+    assert_eq!(std::fs::read_dir(&user).unwrap().count(), 0, "nothing committed");
+    assert!(
+        !std::fs::read_dir(&work)
+            .unwrap()
+            .any(|e| e.unwrap().file_name().to_string_lossy().starts_with("extend_turn_")),
+        "nothing staged"
+    );
+    let trace = std::fs::read_to_string(work.join("last_failure.log")).expect("trace written");
+    assert!(trace.contains("phase: extend.propose"), "{trace}");
+    assert!(trace.contains(claim), "{trace}");
+}
+
+/// A proposal whose clause real `mukoz` cannot type-check goes back to the proposer with
+/// mukoz's diagnostic before any synthesis turn, instead of aborting the rewrite loop at
+/// its first gate run; the corrected proposal then extends the entry module `main`.
+#[test]
+fn live_mukoz_extend_retries_ill_typed_proposal_before_synthesis() {
+    let _guard = LIVE_LOCK.lock().unwrap();
+    let mukoz = find_live_mukoz_bin().expect("configured MUKOZ_BIN must resolve");
+    let dir = TempDirGuard::new("live-extend-ill-typed");
+    let store = dir.path().join("store");
+    let work = dir.path().join("work");
+    let user = dir.path().join("user");
+    std::fs::create_dir_all(&user).unwrap();
+    let gate = VerificationGate::with_cli(CliMukozDriver::with_binary(&mukoz));
+    gate.ensure_qualified("aarch64", &store).expect("qualify aarch64");
+    gate.ensure_qualified("x86_64", &store).expect("qualify x86_64");
+
+    let main_hex = |isa_dir: &str| -> String {
+        std::fs::read(repo_root().join(format!("slots/tty_line_editor/bindings/{isa_dir}/main.bin")))
+            .unwrap()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let [host_dir, other_dir] = if cfg!(target_arch = "aarch64") {
+        ["macos-aarch64", "linux-x86_64"]
+    } else {
+        ["linux-x86_64", "macos-aarch64"]
+    };
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let backend = RecordingExtendBackend {
+        responses: Arc::new(Mutex::new(vec![
+            (
+                None,
+                r#"KERVEX_EXTEND: {"module":"main","root_ensures":[{"id":"bad_forall","expr":"forall (i) in bv64(0)..bv64(1): true"}]}"#.into(),
+            ),
+            (
+                None,
+                r#"KERVEX_EXTEND: {"module":"main","root_ensures":[{"id":"typed_ok","expr":"true"}]}"#.into(),
+            ),
+            (None, format!("KERVEX_ARTIFACT_HEX: {}", main_hex(host_dir))),
+            (None, format!("KERVEX_ARTIFACT_HEX: {}", main_hex(other_dir))),
+        ])),
+        seen_requests: Arc::clone(&seen),
+    };
+    let core = TrustedCore::with_backend(dir.path().join("state"), Box::new(backend)).unwrap();
+    let mut host = AgentLoopHost::new(
+        core,
+        gate,
+        LoopHostConfig::new(&user, &store, &work)
+            .with_seed_slots(Some(repo_root().join("slots")))
+            .user_slots_dir(&user)
+            .max_iterations(1),
+    )
+    .expect("init host");
+
+    let rep = host.handle_line("/extend tty.line_editor --module main add a typed clause");
+    assert!(rep.ok, "the corrected proposal must extend the slot: {rep:?}");
+    assert!(rep.output.contains("[EXTENDED]"), "{}", rep.output);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 4, "two proposal turns, then one synthesis turn per ISA");
+    let feedback = seen[1].prior_feedback.as_deref().unwrap_or_default();
+    assert!(
+        feedback.contains("CONTRACT_TYPE_ERROR") && feedback.contains("expected variable after forall"),
+        "the proposer must get mukoz's diagnostic: {feedback:?}"
+    );
+    for synth in &seen[2..] {
+        assert!(synth.prompt.contains("typed_ok"), "synthesis sees the staged contract");
+        assert!(!synth.prompt.contains("bad_forall"), "synthesis never sees the ill-typed clause");
+    }
+    let committed = std::fs::read_to_string(user.join("tty_line_editor/contract.toml")).unwrap();
+    assert!(committed.contains("typed_ok") && !committed.contains("bad_forall"), "{committed}");
+}
+
+/// Only a load error naming what the proposal added goes back to the proposer: an
+/// environment failure ends the turn after one proposal, with no retry feedback, and
+/// says it is not attributable to the proposal; a `[monitors]` contract error naming a
+/// proposed clause is retried. The check's scratch store carries the real store's
+/// regressions, which the gate would plan.
+#[test]
+fn offline_extend_retries_only_load_errors_the_proposal_caused() {
+    let run = |fail_with: (&'static str, &'static str), proposal: &str| {
+        let dir = TempDirGuard::new("extend-load-error");
+        let work = dir.path().join("work");
+        let user = dir.path().join("user");
+        std::fs::create_dir_all(&user).unwrap();
+        let regression = Path::new("regressions/tty.line_editor/d/t/reg.json");
+        let stored = dir.path().join("store").join(regression);
+        std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+        std::fs::write(&stored, "{}").unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let backend = RecordingExtendBackend {
+            responses: Arc::new(Mutex::new(vec![(None, proposal.to_string()); 3])),
+            seen_requests: Arc::clone(&seen),
+        };
+        let core = TrustedCore::with_backend(dir.path().join("state"), Box::new(backend)).unwrap();
+        let driver = MockShaDriver { fail_under: Some(work.clone()), fail_with: Some(fail_with) };
+        let mut host = AgentLoopHost::new(
+            core,
+            VerificationGate::from_driver(driver),
+            LoopHostConfig::new(&user, dir.path().join("store"), &work)
+                .with_seed_slots(Some(repo_root().join("slots")))
+                .user_slots_dir(&user),
+        )
+        .expect("init host");
+        let rep = host.handle_line("/extend tty.line_editor --module cursor add Ctrl-K");
+        assert!(!rep.ok);
+        assert_eq!(std::fs::read_dir(&user).unwrap().count(), 0, "nothing committed");
+        let seen = seen.lock().unwrap().clone();
+        let turn = std::fs::read_dir(&work)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("extend_turn_"))
+            .expect("staged turn");
+        assert!(
+            turn.join("extend_wellformed_store").join(regression).is_file(),
+            "the check store must carry the real store's regressions"
+        );
+        (rep.output, seen)
+    };
+    let proposal = r#"KERVEX_EXTEND: {"module":"cursor","module_ensures":[{"id":"op_kill","expr":"true"}],"module_suite_values":{"op":["9"]}}"#;
+
+    let (output, seen) = run(("EMULATOR_UNAVAILABLE", "EMULATOR_UNAVAILABLE: mukoz-emu-icicle not found"), proposal);
+    assert_eq!(seen.len(), 1, "an environment failure is final: {output}");
+    assert!(seen[0].prior_feedback.is_none());
+    assert!(output.contains("EMULATOR_UNAVAILABLE"), "{output}");
+    assert!(output.contains("not attributable to the proposal; not retried"), "{output}");
+
+    // A type error in a clause the slot already had is not the proposal's.
+    let (output, seen) =
+        run(("CONTRACT_TYPE_ERROR", "CONTRACT_TYPE_ERROR: ensures `op_insert`: x"), proposal);
+    assert_eq!(seen.len(), 1, "an existing clause's type error is final: {output}");
+    assert!(seen[0].prior_feedback.is_none());
+
+    // A bad value for a suite variable the proposal appended to is the proposal's.
+    let (output, seen) =
+        run(("INPUT_ERROR", "generate.vars.op.values: value 0x1z does not fit in bv64"), proposal);
+    assert_eq!(seen.len(), 3, "a proposed variable's value error is retried: {output}");
+    assert!(
+        seen[1].prior_feedback.as_deref().unwrap_or_default().contains("generate.vars.op.values"),
+        "{:?}",
+        seen[1].prior_feedback
+    );
+
+    let (output, seen) = run(
+        ("INPUT_ERROR", "monitor `cursor.plan`: CONTRACT_TYPE_ERROR: ensures `op_kill`: expected variable after forall"),
+        proposal,
+    );
+    assert_eq!(seen.len(), 3, "a proposed clause's type error is retried: {output}");
+    let feedback = seen[1].prior_feedback.as_deref().unwrap_or_default();
+    assert!(feedback.contains("CONTRACT_TYPE_ERROR: ensures `op_kill`"), "{feedback}");
+    assert!(output.contains("mukoz rejects the extended contract or suite"), "{output}");
+}
+
 /// A slot change committed to disk keeps the journal record of the accepted run that
 /// admitted it even when live activation fails, and nothing claims it went live.
 #[test]
@@ -990,7 +1210,7 @@ fn offline_extend_committed_but_not_live_still_journals_the_accepted_run() {
     ]);
     let core = TrustedCore::with_backend(dir.path().join("state"), Box::new(backend)).unwrap();
     // The staged checks pass; promotion of the committed User Layer slot cannot be verified.
-    let driver = MockShaDriver { fail_under: Some(user_slots_dir.clone()) };
+    let driver = MockShaDriver { fail_under: Some(user_slots_dir.clone()), ..Default::default() };
     let mut host = AgentLoopHost::new(
         core,
         VerificationGate::from_driver(driver),
