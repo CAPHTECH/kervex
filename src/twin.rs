@@ -186,7 +186,7 @@ impl TwinCoreState {
 /// (`None` for an `Initialized` root), replayed from the journal.
 pub type CommitParents = BTreeMap<(u64, String), Option<(u64, String)>>;
 
-/// Advisory events written to `twin_journal.jsonl` (no authenticated chain or sequence).
+/// Events written to `twin_journal.jsonl` (unauthenticated: no chain or sequence).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TwinJournalEvent {
     Initialized {
