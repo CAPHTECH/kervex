@@ -1,5 +1,6 @@
-# Twin Core A/B — liveness "no brick loop" (complete LTL) under an extra assumption.
-# Claim: if a committed slot holds a healthy, digest-intact Core, every supervisor
+# Twin Core A/B — liveness "no brick loop" (complete LTL) under the named assumption
+# CRASH_ONLY (design decision T-1, see specs/xiryu/README.md).
+# Claim: if a committed slot holds a healthy, digest-intact Core, every default supervisor
 # invocation eventually brings some Core to readiness.
 # EXPECTED RESULT: VERIFIED.
 mode ltl_complete
@@ -8,9 +9,17 @@ include twin_model.xry
 include twin_live_init.xry
 
 assume (rec_a==committed and good_a and ok_a) or (rec_b==committed and good_b and ok_b)
-# ADDITIONAL ASSUMPTION (not guaranteed by the code): before readiness an unhealthy Core
-# only crashes (is_crash), hangs, writes a bad token or exits 0 (FallbackFailed); it
-# never exits with an ordinary nonzero code such as 1 or 2.
+# SCOPE: default invocations (`kervex`, `kervex-supervisor start`). A one-shot run
+# (`kervex --once`) disables auto-recovery by design (main.rs:1125-1127), so it never
+# tries the standby within the invocation.
+assume not once
+# ASSUMPTION CRASH_ONLY (intended, not enforced by the code): before readiness a Core whose
+# generation is broken only crashes (is_crash), hangs, writes a bad token or exits 0
+# (FallbackFailed). An ordinary nonzero exit (1, 2, 75, ...) of the committed active Core
+# before readiness is treated as an environment or argument error and is deliberately
+# NOT auto-recovered: that generation already reached readiness once, so a durable rollback
+# would downgrade a healthy generation. Recovery is operator-driven
+# (`kervex-supervisor rollback`). twin_no_brick.xry shows the assumption is needed.
 init not ord_early
 
 eventually pc==running

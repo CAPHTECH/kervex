@@ -6,9 +6,9 @@ include twin_init.xry
 init relaunch
 # operator/CLI actions are enabled (the constant is free, so both settings are covered)
 
-# S1: the active slot always holds a committed record (load_twin_state admission, twin.rs:2019-2021)
+# S1: the active slot always holds a committed record (load_twin_state admission, twin.rs:2011-2013)
 invariant (active==a -> rec_a==committed) and (active==b -> rec_b==committed)
-# S2: pending is never the active slot and its record is never committed (twin.rs:2022-2027)
+# S2: pending is never the active slot and its record is never committed (twin.rs:2014-2019)
 forbid (pending==a and active==a) or (pending==b and active==b)
 forbid (pending==a and rec_a!=staged) or (pending==b and rec_b!=staged)
 # S3: a candidate that never signaled readiness is never committed / active
@@ -16,21 +16,23 @@ forbid rec_a==committed and not vch_a
 forbid rec_b==committed and not vch_b
 # S4: a termination signal never changes the active generation
 forbid ex==term and active!=act_x
-# S5: a running (ready) Core always executes digest-verified bytes (twin.rs:1444)
+# S5: a running (ready) Core always executes digest-verified bytes (twin.rs:1436)
 forbid pc==running and ((cur==a and not ok_a) or (cur==b and not ok_b))
-# S6: after a followed --once handoff, the one-shot command is never replayed (twin.rs:1164-1166)
-forbid once_after_ho
+# S6: a one-shot run neither follows a handoff nor auto-recovers (main.rs:1125-1127)
+forbid once and (h>0 or r>0)
+# S8: a one-shot command runs at most once per supervisor invocation (formerly probe T-2)
+forbid once_runs==2
 
-# S7: loop decisions follow the documented contract (twin.rs:1102-1117, 1153-1210)
+# S7: loop decisions follow the documented contract (twin.rs:1099-1114, 1148-1202)
 #  - only crash-class outcomes (is_crash, FallbackFailed, DigestMismatch) enter recovery
 forbid pc==recover and (ex==zero or ex==handoff or ex==term or ex==other)
-#  - a crash / watchdog failure never ends the loop while restart budget remains
-forbid pc==done and (ex==crash or ex==ffail) and r<2
-#  - a handoff with a staged candidate is followed while handoff budget remains
-forbid pc==done and ex==handoff and pending!=none and h<2
+#  - with auto-recovery on, a crash / watchdog failure never ends the loop while restart budget remains
+forbid pc==done and (ex==crash or ex==ffail) and r<2 and not once
+#  - with handoff following on, a handoff with a staged candidate is followed while handoff budget remains
+forbid pc==done and ex==handoff and pending!=none and h<2 and not once
 
-# Helper invariants (proved, not assumed): --once is replaced by the probe on the first handoff
-forbid once and h>0
+# Helper invariants (proved, not assumed)
+forbid once_runs>0 and (not once or pc==launch or pc==boot or pc==judge or pc==recover)
 forbid pc==off and ex!=none
 forbid pc==running and cur!=active
 forbid (pc==boot or pc==judge) and not cur_pend and cur!=active

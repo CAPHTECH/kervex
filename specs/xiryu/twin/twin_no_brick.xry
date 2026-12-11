@@ -1,16 +1,16 @@
-# Twin Core A/B — liveness "no brick loop" (complete LTL), code-faithful variant.
-# Claim: if a committed slot holds a healthy, digest-intact Core, every supervisor
-# invocation eventually brings some Core to readiness.
-# EXPECTED RESULT: VIOLATION (real gap, see README "Counterexamples" T-1).
+# Twin Core A/B — liveness "no brick loop" (complete LTL) WITHOUT assumption CRASH_ONLY.
+# Documents limitation T-1 (intended, see specs/xiryu/README.md): an ordinary nonzero exit
+# of the committed active Core before readiness (e.g. exit 1 `AgentLoopHost init failed`,
+# main.rs:1684-1687) ends the invocation without trying the committed standby; the
+# operator recovers with `kervex-supervisor rollback`.
+# EXPECTED RESULT: VIOLATION (shows CRASH_ONLY in twin_no_brick_crash_only.xry is needed).
 mode ltl_complete
 steps 24
 include twin_model.xry
 include twin_live_init.xry
 
-# Premise (assumption): a previously committed Core is healthy and intact.
 assume (rec_a==committed and good_a and ok_a) or (rec_b==committed and good_b and ok_b)
-# Code-faithful: an unhealthy active Core may exit with an ordinary nonzero code before
-# readiness (e.g. exit 1 `AgentLoopHost init failed`, main.rs:1631-1634).
+assume not once   # same scope as twin_no_brick_crash_only.xry
 init ord_early
 
 eventually pc==running

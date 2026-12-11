@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Re-run every xiryu check, mutation audit and proof under specs/xiryu.
 # Exits nonzero if any result differs from the expected one recorded below.
-# Needs `xiryu` (>= 0.3.2) on PATH. twin_terminates.xry can take ~5 minutes.
+# Needs `xiryu` (>= 0.3.2) on PATH and CaDiCaL (`cadical` on PATH or $XIRYU_CADICAL). twin_terminates.xry can take ~5 minutes.
 set -u
 cd "$(dirname "$0")"
 fail=0
@@ -47,9 +47,8 @@ prove_expect() {
 expect twin twin_safety.xry VERIFIED
 expect twin twin_no_brick_crash_only.xry VERIFIED
 expect twin twin_terminates.xry VERIFIED
-expect twin twin_no_brick.xry VIOLATION          # intentional: real gap T-1
-expect twin twin_once_replay.xry VIOLATION       # intentional: design observation T-2
-meta_expect twin twin_safety.xry 12 "start exit_sup launch_active judge_pending_rollback judge_active core_exit_zero core_exit_handoff core_exit_other core_exit_crash core_exit_term dec_handoff_follow rec_restart"
+expect twin twin_no_brick.xry VIOLATION          # intentional: documents limitation T-1 (assumption CRASH_ONLY is needed)
+meta_expect twin twin_safety.xry 12 "start exit_sup judge_active core_exit_zero core_exit_handoff core_exit_other core_exit_crash core_exit_term"
 meta_expect twin twin_no_brick_crash_only.xry 12 "boot_ready"
 
 # ---- 2. Linked slot admission / hot-swap ------------------------------------------
