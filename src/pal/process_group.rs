@@ -400,7 +400,7 @@ mod tests {
     use std::process::Stdio;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
-    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::fd::AsFd;
     use std::os::unix::process::ExitStatusExt;
     use std::sync::atomic::AtomicBool;
 
@@ -500,11 +500,11 @@ mod tests {
         status.unwrap()
     }
 
-    fn spawn_fixture(test: &str, name: &str, value: impl AsRef<std::ffi::OsStr>) -> Child {
+    fn spawn_fixture(test: &str, name: &str, value: impl AsRef<std::ffi::OsStr>, stdin: Stdio) -> Child {
         Command::new(env::current_exe().unwrap())
             .args(["--exact", test, "--nocapture"])
             .env(name, value)
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .spawn_guarded()
             .unwrap()
     }
@@ -666,6 +666,7 @@ mod tests {
             "pal::process_group::tests::signal_abi_fixture",
             "KERVEX_TEST_SIGNAL_ABI_MODE",
             "trap",
+            Stdio::null(),
         );
         assert_eq!(wait_for_host(&mut host).signal(), Some(15));
     }
@@ -676,6 +677,7 @@ mod tests {
             "pal::process_group::tests::signal_abi_fixture",
             "KERVEX_TEST_SIGNAL_ABI_MODE",
             "fork",
+            Stdio::null(),
         );
         assert!(wait_for_host(&mut host).success());
     }
@@ -689,12 +691,13 @@ mod tests {
                 "pal::process_group::tests::darwin_backend_spawn_excludes_other_process_creation_until_exec",
                 FIXTURE,
                 "1",
+                Stdio::null(),
             );
             assert!(wait_for_host(&mut host).success());
             return;
         }
 
-        let (mut parent, mut child) = UnixStream::pair().unwrap();
+        let (mut parent, mut child) = std::os::unix::net::UnixStream::pair().unwrap();
         parent.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let publisher = thread::spawn(move || {
             let mut cmd = Command::new("/usr/bin/true");
@@ -725,10 +728,9 @@ mod tests {
             return;
         };
         let root = PathBuf::from(root);
-        let listener = UnixListener::bind(root.join("socket")).unwrap();
-        // The filesystem socket can appear during bind, before listen completes.
-        std::fs::File::create(root.join("listening")).unwrap();
-        let (mut release, _) = listener.accept().unwrap();
+        // The release channel is this fixture's stdin pipe, so no filesystem
+        // socket path (bounded by SUN_LEN) depends on how deep TMPDIR is.
+        let mut release = std::fs::File::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
         let mut ready = std::fs::File::create(root.join("child-pid")).unwrap();
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "sleep 0.2; printf mutation > sentinel"])
@@ -781,14 +783,10 @@ mod tests {
             "pal::process_group::tests::spawn_signal_fixture",
             "KERVEX_TEST_SPAWN_SIGNAL_ROOT",
             &root,
+            Stdio::piped(),
         );
         let mut fixture = Fixture { host, root };
-        assert!(wait_for(|| fixture.root.join("listening").exists()));
-        let mut release = {
-            #[cfg(target_os = "macos")]
-            let _creation = crate::pal::lock_process_creation();
-            UnixStream::connect(fixture.root.join("socket")).unwrap()
-        };
+        let mut release = fixture.host.stdin.take().unwrap();
         assert!(wait_for(|| std::fs::metadata(
             fixture.root.join("child-pid")
         )
