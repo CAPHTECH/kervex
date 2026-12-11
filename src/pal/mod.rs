@@ -1271,6 +1271,16 @@ mod tests {
     }
 
     #[test]
+    fn pal_child_status_stays_available_after_the_reap() {
+        let mut child = PalChild::spawn(&ProcSpec::new("/bin/sh").args(["-c", "exit 3"])).unwrap();
+        assert_eq!(child.wait_timeout(5_000), Ok(Some(3)));
+        // The reaped PID may already name another process: never wait on it again.
+        assert_eq!(child.try_wait(), Ok(Some(3)));
+        child.kill().unwrap();
+        assert_eq!(child.wait_timeout(0), Ok(Some(3)));
+    }
+
+    #[test]
     fn test_pal_child_interactive_stdio() {
         let spec = ProcSpec::new("/bin/sh")
             .args([

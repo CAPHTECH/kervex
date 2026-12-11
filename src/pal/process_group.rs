@@ -276,6 +276,8 @@ fn install_handlers() -> io::Result<SignalSet> {
 pub(crate) struct ProcessGroup {
     child: Child,
     registry_slot: Option<usize>,
+    /// The reaped leader's status: its PID may by then name another process.
+    status: Option<ExitStatus>,
 }
 
 impl ProcessGroup {
@@ -312,6 +314,7 @@ impl ProcessGroup {
         Ok(Self {
             child,
             registry_slot: Some(slot),
+            status: None,
         })
     }
 
@@ -329,6 +332,9 @@ impl ProcessGroup {
 
     /// Reaps (and kills the group) once the leader has exited; `None` while it runs.
     pub(crate) fn try_finish(&mut self) -> io::Result<Option<ExitStatus>> {
+        if self.registry_slot.is_none() {
+            return self.reap().map(Some);
+        }
         let mut info = WaitInfo {
             signo: 0,
             rest: [0; 124],
@@ -365,8 +371,10 @@ impl ProcessGroup {
             // Signal descendants while the leader is still unreaped.
             kill_group(self.child.id() as i32);
             REGISTRY.retire(slot, thread::yield_now);
+            self.status = Some(self.child.wait()?);
         }
-        self.child.wait()
+        // Never wait on the leader's PID again once it is reaped or unpinned.
+        self.status.ok_or_else(|| io::Error::from_raw_os_error(ECHILD))
     }
 
     pub(crate) fn stop(&mut self) {
