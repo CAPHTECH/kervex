@@ -6,8 +6,8 @@
 # - generations are identified by slot + record state; `next_generation` (twin.rs:178)
 #   monotonicity is not modeled (only the slot's record identity matters here);
 # - host I/O errors (`TwinError::Io`, lock contention) are not modeled;
-# - "integrity failure" = DigestMismatch (twin.rs:1805-1810); a *missing* slot file
-#   (FallbackFailed, twin.rs:1798-1799) is not modeled separately;
+# - "integrity failure" = DigestMismatch (twin.rs:1862-1867); a *missing* slot file
+#   (FallbackFailed, twin.rs:1855-1856) is not modeled separately;
 # - hang, invalid readiness token, ENOEXEC spawn rejection and exit-0-without-readiness
 #   all surface as TwinError::FallbackFailed and are merged into outcome `ffail`;
 # - budgets are fixed at max_handoffs = 2, max_restarts = 2 (kervex-supervisor `start`
@@ -21,27 +21,27 @@ enum active = a | b                     # TwinCoreState.active_slot (twin.rs:146
 enum pending = none | a | b             # TwinCoreState.pending_slot (twin.rs:147)
 enum rec_a = empty | staged | committed # slot_a + committed_at_unix_ms (twin.rs:148, 139)
 enum rec_b = empty | staged | committed # slot_b (twin.rs:149)
-var ok_a      # slot A bytes hash to the recorded sha256 (verified_slot_bytes, twin.rs:1793-1813)
+var ok_a      # slot A bytes hash to the recorded sha256 (verified_slot_bytes, twin.rs:1850-1870)
 var ok_b
 # ---- environment / ghost -------------------------------------------------------
 var good_a    # ghost: slot A binary always signals readiness and never crashes
 var good_b
-var vch_a     # ghost: slot A record was installed by init (twin.rs:684-692) or observed ready
+var vch_a     # ghost: slot A record was installed by init (twin.rs:688-696) or observed ready
 var vch_b
 var env_term  # constant: environment may deliver termination signals (TERM/KILL/INT/HUP)
 var ord_early # constant: an unhealthy Core may exit with an ordinary nonzero code before readiness
 var env_ops   # constant: operator/CLI actions while no supervisor runs (stage, rollback, tamper)
 var relaunch  # constant: the supervisor may be started again after it exits
-# ---- supervise_loop control state (twin.rs:1115-1204) --------------------------
+# ---- supervise_loop control state (twin.rs:1172-1261) --------------------------
 enum pc = off | launch | boot | judge | running | decide | recover | done
 enum cur = a | b      # slot of the Core being booted / running
-var cur_pend          # this boot is the pending candidate (BootStarted.is_pending, twin.rs:1028-1032)
-var fb                # this boot is the rollback fallback (rollback_and_launch_active, twin.rs:1365-1413)
-var restart           # `restart` record set by recovery (twin.rs:1124, 1166, 1018-1022)
+var cur_pend          # this boot is the pending candidate (BootStarted.is_pending, twin.rs:1085-1089)
+var fb                # this boot is the rollback fallback (rollback_and_launch_active, twin.rs:1422-1470)
+var restart           # `restart` record set by recovery (twin.rs:1181, 1223, 1075-1079)
 enum ex = none | zero | handoff | crash | term | other | ffail | digest
-int h 0..2            # handoffs (twin.rs:1121)
-int r 0..2            # restarts (twin.rs:1122)
-var cr_a              # crashed_slots[A] (twin.rs:1123)
+int h 0..2            # handoffs (twin.rs:1178)
+int r 0..2            # restarts (twin.rs:1179)
+var cr_a              # crashed_slots[A] (twin.rs:1180)
 var cr_b
 var once              # one-shot run: `--once` with --no-follow-handoff --no-auto-recover (main.rs:1125-1127)
 int once_runs 0..2    # ghost: how many times the one-shot command ran after readiness
@@ -53,14 +53,14 @@ enum act_x = a | b    # ghost: active slot when the current exit outcome was obs
 
 # `stage_candidate` from the CLI (`kervex-supervisor stage`, `--sync-core`
 # kervex-supervisor.rs:173-207, upgrade, evolve without --ledger). Always targets
-# `standby = active.other()` (twin.rs:890); record published uncommitted before the
-# rename (twin.rs:895-913), so a crash in between leaves ok=false (havoc ok).
+# `standby = active.other()` (twin.rs:947); record published uncommitted before the
+# rename (twin.rs:952-970), so a crash in between leaves ok=false (havoc ok).
 action stage_cli_a: env_ops and pc==off and active==b => next.pending==a and next.rec_a==staged and not next.vch_a and havoc(ok_a, good_a)
 action stage_cli_b: env_ops and pc==off and active==a => next.pending==b and next.rec_b==staged and not next.vch_b and havoc(ok_b, good_b)
 
-# `manual_rollback` (twin.rs:1313-1363): discard pending, else flip to the verified,
-# previously committed standby (twin.rs:1337-1349). Refuses to race a supervisor
-# (execution lease, twin.rs:1314) -> only while off.
+# `manual_rollback` (twin.rs:1370-1420): discard pending, else flip to the verified,
+# previously committed standby (twin.rs:1394-1406). Refuses to race a supervisor
+# (execution lease, twin.rs:1371) -> only while off.
 action rb_discard: env_ops and pc==off and pending!=none => next.pending==none
 action rb_flip_to_a: env_ops and pc==off and pending==none and active==b and rec_a==committed and ok_a => next.active==a
 action rb_flip_to_b: env_ops and pc==off and pending==none and active==a and rec_b==committed and ok_b => next.active==b
@@ -69,54 +69,54 @@ action rb_flip_to_b: env_ops and pc==off and pending==none and active==a and rec
 action tamper_a: env_ops and pc==off => not next.ok_a
 action tamper_b: env_ops and pc==off => not next.ok_b
 
-# `kervex-supervisor start|launch` -> supervise_loop (twin.rs:1120-1125).
+# `kervex-supervisor start|launch` -> supervise_loop (twin.rs:1177-1182).
 action start: pc==off => next.pc==launch and next.h==0 and next.r==0 and not next.cr_a and not next.cr_b and not next.restart and next.ex==none and next.once_runs==0 and havoc(once)
 
 # supervise_loop returned (Ok or Err); the supervisor process exits (and may be restarted).
 action exit_sup: pc==done and relaunch => next.pc==off and next.ex==none   # loop-local outcome ends with the process
 
 # =================================================================================
-# supervise_launch_inner (twin.rs:1010-1097)
+# supervise_launch_inner (twin.rs:1067-1154)
 # =================================================================================
 
-# pending boot only when no restart record is set (twin.rs:1018-1023)
+# pending boot only when no restart record is set (twin.rs:1075-1080)
 action launch_pending_a: pc==launch and not restart and pending==a => next.pc==boot and next.cur==a and next.cur_pend and not next.fb
 action launch_pending_b: pc==launch and not restart and pending==b => next.pc==boot and next.cur==b and next.cur_pend and not next.fb
-# active (or restart record = active record, twin.rs:1073-1078)
+# active (or restart record = active record, twin.rs:1130-1135)
 action launch_active: pc==launch and (restart or pending==none) => next.pc==boot and next.cur==active and not next.cur_pend and not next.fb and not next.restart
 
 # =================================================================================
-# run_monitored_child_at_spawn (twin.rs:1425-1602): one boot outcome per step
+# run_monitored_child_at_spawn (twin.rs:1482-1659): one boot outcome per step
 # =================================================================================
 
-# verified_slot_bytes before exec (twin.rs:1436): digest mismatch -> Err(DigestMismatch)
+# verified_slot_bytes before exec (twin.rs:1493): digest mismatch -> Err(DigestMismatch)
 action boot_digest: pc==boot and ((cur==a and not ok_a) or (cur==b and not ok_b)) => next.pc==judge and next.ex==digest and next.act_x==active
 
-# Valid readiness token observed (twin.rs:1500-1503) -> commit_ready (twin.rs:977-1008):
-# only if this record is still the pending one (twin.rs:980-982).
+# Valid readiness token observed (twin.rs:1557-1560) -> commit_ready (twin.rs:1034-1065):
+# only if this record is still the pending one (twin.rs:1037-1039).
 action boot_ready: pc==boot and ((cur==a and ok_a) or (cur==b and ok_b)) => next.pc==running and next.ex==none and (next.vch_a <-> (vch_a or cur==a)) and (next.vch_b <-> (vch_b or cur==b)) and (cur_pend -> next.active==cur and next.pending==none) and (not cur_pend -> next.active==active and next.pending==pending) and (cur_pend and cur==a -> next.rec_a==committed) and (not (cur_pend and cur==a) -> next.rec_a==rec_a) and (cur_pend and cur==b -> next.rec_b==committed) and (not (cur_pend and cur==b) -> next.rec_b==rec_b) and (once and once_runs<2 -> next.once_runs==once_runs+1) and (not (once and once_runs<2) -> next.once_runs==once_runs)
 
-# FallbackFailed: watchdog (twin.rs:1523-1528), invalid token (twin.rs:1693), ENOEXEC
-# (twin.rs:1471-1478), exit 0 without readiness (twin.rs:1589-1594). Unhealthy only.
+# FallbackFailed: watchdog (twin.rs:1580-1585), invalid token (twin.rs:1750), ENOEXEC
+# (twin.rs:1528-1535), exit 0 without readiness (twin.rs:1646-1651). Unhealthy only.
 action boot_ffail: pc==boot and ((cur==a and ok_a and not good_a) or (cur==b and ok_b and not good_b)) => next.pc==judge and next.ex==ffail and next.act_x==active
 
-# Exit before readiness with a nonzero code -> Ok(MonitoredOutput{ready:false}) (twin.rs:1596-1601)
+# Exit before readiness with a nonzero code -> Ok(MonitoredOutput{ready:false}) (twin.rs:1653-1658)
 action boot_crash_early: pc==boot and ((cur==a and ok_a and not good_a) or (cur==b and ok_b and not good_b)) => next.pc==judge and next.ex==crash and next.act_x==active
 action boot_other_early: pc==boot and ord_early and ((cur==a and ok_a and not good_a) or (cur==b and ok_b and not good_b)) => next.pc==judge and next.ex==other and next.act_x==active
 action boot_handoff_early: pc==boot and ord_early and ((cur==a and ok_a and not good_a) or (cur==b and ok_b and not good_b)) => next.pc==judge and next.ex==handoff and next.act_x==active
 action boot_term_early: pc==boot and env_term and ((cur==a and ok_a) or (cur==b and ok_b)) => next.pc==judge and next.ex==term and next.act_x==active
 
 # ---- judging a non-ready boot ---------------------------------------------------
-# Pending candidate: any non-ready outcome rolls back (twin.rs:1047-1069) via
-# rollback_and_launch_active (twin.rs:1365-1413): pending cleared, active relaunched.
+# Pending candidate: any non-ready outcome rolls back (twin.rs:1104-1126) via
+# rollback_and_launch_active (twin.rs:1422-1470): pending cleared, active relaunched.
 action judge_pending_rollback: pc==judge and cur_pend => next.pc==boot and next.pending==none and next.cur==active and not next.cur_pend and next.fb
-# Active / fallback boot: Err(FallbackFailed | DigestMismatch) propagates (twin.rs:1086-1087,
-# 1402); a nonzero exit is returned as ActiveRan / RolledBackToActive (twin.rs:1089-1095, 1404-1412).
+# Active / fallback boot: Err(FallbackFailed | DigestMismatch) propagates (twin.rs:1143-1144,
+# 1459); a nonzero exit is returned as ActiveRan / RolledBackToActive (twin.rs:1146-1152, 1461-1469).
 action judge_active: pc==judge and not cur_pend => next.pc==decide
 
 # ---- Core running after readiness ----------------------------------------------
 # A running Core may stage into standby itself; with a pending slot the stage needs the
-# execution lease held by this supervisor and fails (twin.rs:879-889), so only pending==none.
+# execution lease held by this supervisor and fails (twin.rs:936-946), so only pending==none.
 action core_stage_a: pc==running and pending==none and active==b => next.pending==a and next.rec_a==staged and not next.vch_a and havoc(ok_a, good_a)
 action core_stage_b: pc==running and pending==none and active==a => next.pending==b and next.rec_b==staged and not next.vch_b and havoc(ok_b, good_b)
 action core_exit_zero: pc==running => next.pc==decide and next.ex==zero and next.act_x==active
@@ -126,26 +126,26 @@ action core_exit_crash: pc==running and ((cur==a and not good_a) or (cur==b and 
 action core_exit_term: pc==running and env_term => next.pc==decide and next.ex==term and next.act_x==active
 
 # =================================================================================
-# supervise_loop decision (twin.rs:1133-1202)
+# supervise_loop decision (twin.rs:1190-1259)
 # =================================================================================
-action dec_zero: pc==decide and ex==zero => next.pc==done                                  # twin.rs:1148-1150
-# handoff followed: follow_handoff on, pending set and != ran slot, handoffs < max (twin.rs:1152-1160);
+action dec_zero: pc==decide and ex==zero => next.pc==done                                  # twin.rs:1205-1207
+# handoff followed: follow_handoff on, pending set and != ran slot, handoffs < max (twin.rs:1209-1217);
 # ran slot == active here (Promoted/ActiveRan/RolledBackToActive all report the active slot).
-# The relaunch keeps the same arguments (twin.rs:1159).
+# The relaunch keeps the same arguments (twin.rs:1216).
 action dec_handoff_follow: pc==decide and ex==handoff and not once and pending!=none and h<2 => next.pc==launch and next.h==h+1 and not next.cr_a and not next.cr_b and not next.restart
-action dec_handoff_stop: pc==decide and ex==handoff and (once or pending==none or h==2) => next.pc==done   # twin.rs:1161
-# auto_recover on and restarts < max (twin.rs:1164-1173, 1177-1200; is_crash 1647-1658)
+action dec_handoff_stop: pc==decide and ex==handoff and (once or pending==none or h==2) => next.pc==done   # twin.rs:1218
+# auto_recover on and restarts < max (twin.rs:1221-1230, 1234-1257; is_crash 1704-1715)
 action dec_crash_recover: pc==decide and (ex==crash or ex==ffail or ex==digest) and not once and r<2 => next.pc==recover and next.r==r+1
-action dec_give_up: pc==decide and (ex==crash or ex==ffail or ex==digest) and (once or r==2) => next.pc==done # twin.rs:1175, 1201
-action dec_term_other: pc==decide and (ex==term or ex==other) => next.pc==done                    # not is_crash (twin.rs:1645-1658)
+action dec_give_up: pc==decide and (ex==crash or ex==ffail or ex==digest) and (once or r==2) => next.pc==done # twin.rs:1232, 1258
+action dec_term_other: pc==decide and (ex==term or ex==other) => next.pc==done                    # not is_crash (twin.rs:1702-1715)
 
 # =================================================================================
-# recover_after_runtime_crash (twin.rs:1206-1278)
+# recover_after_runtime_crash (twin.rs:1263-1335)
 # =================================================================================
-# flip to the standby iff not crashed in this loop, committed and digest-verified (twin.rs:1221-1256)
+# flip to the standby iff not crashed in this loop, committed and digest-verified (twin.rs:1278-1313)
 action rec_flip_to_b: pc==recover and active==a and not cr_b and rec_b==committed and ok_b => next.pc==launch and next.cr_a and next.active==b and next.pending==none and next.restart
 action rec_flip_to_a: pc==recover and active==b and not cr_a and rec_a==committed and ok_a => next.pc==launch and next.cr_b and next.active==a and next.pending==none and next.restart
-# no usable standby: integrity failure returns Err (twin.rs:1258-1260) ...
+# no usable standby: integrity failure returns Err (twin.rs:1315-1317) ...
 action rec_integrity_err: pc==recover and ex==digest and ((active==a and (cr_b or rec_b!=committed or not ok_b)) or (active==b and (cr_a or rec_a!=committed or not ok_a))) => next.pc==done and (next.cr_a <-> (cr_a or active==a)) and (next.cr_b <-> (cr_b or active==b))
-# ... otherwise restart the active record (twin.rs:1261-1274)
+# ... otherwise restart the active record (twin.rs:1318-1331)
 action rec_restart: pc==recover and ex!=digest and ((active==a and (cr_b or rec_b!=committed or not ok_b)) or (active==b and (cr_a or rec_a!=committed or not ok_a))) => next.pc==launch and next.restart and (next.cr_a <-> (cr_a or active==a)) and (next.cr_b <-> (cr_b or active==b))

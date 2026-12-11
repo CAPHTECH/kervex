@@ -1,4 +1,4 @@
-# Initial state of a fresh Twin home: `TwinSupervisor::init` (twin.rs:656-713).
+# Initial state of a fresh Twin home: `TwinSupervisor::init` (twin.rs:660-717).
 init active==a and pending==none and rec_a==committed and rec_b==empty
 init ok_a and vch_a and not vch_b
 init pc==off and ex==none and h==0 and r==0 and not cr_a and not cr_b

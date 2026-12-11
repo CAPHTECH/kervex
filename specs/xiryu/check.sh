@@ -57,7 +57,7 @@ meta_expect linked linked_admission.xry 8 "gate_run hs_unload"
 
 # ---- 3. Evolution ledger vs Twin generations ---------------------------------------
 expect ledger ledger_twin.xry VERIFIED
-meta_expect ledger ledger_twin.xry 10 "tw_commit_a tw_commit_b tw_discard select_on_a select_off_a select_on_b select_off_b"
+meta_expect ledger ledger_twin.xry 10 "tw_commit_a tw_commit_b tw_discard"
 
 # ---- 4. Overlay install crash-safety -----------------------------------------------
 expect overlay overlay_publish.xry VERIFIED

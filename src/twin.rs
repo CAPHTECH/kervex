@@ -182,6 +182,10 @@ impl TwinCoreState {
     }
 }
 
+/// Committed generation `(generation, sha256)` -> the generation active before it
+/// (`None` for an `Initialized` root), replayed from the journal.
+pub type CommitParents = BTreeMap<(u64, String), Option<(u64, String)>>;
+
 /// Advisory events written to `twin_journal.jsonl` (no authenticated chain or sequence).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TwinJournalEvent {
@@ -770,6 +774,59 @@ impl TwinSupervisor {
             .filter(|l| !l.is_empty())
             .map(str::to_string)
             .collect())
+    }
+
+    /// Replay the journal into the lineage of committed generations, keyed by
+    /// `(generation, sha256)`: `Initialized` has no parent, and `BootCommitted` has the
+    /// generation that was active just before it. Rollback events are replayed so that
+    /// every commit must name the slot that was active; an inconsistent journal is an error.
+    pub fn commit_parents(&self) -> Result<CommitParents, TwinError> {
+        let mut committed: [Option<(u64, String)>; 2] = [None, None];
+        let mut active = None;
+        let mut parents = BTreeMap::new();
+        for (index, line) in self.journal_events()?.iter().enumerate() {
+            let corrupt = |why: &str| TwinError::StateCorrupt(format!("twin journal line {}: {why}", index + 1));
+            let event = crate::json::parse_json(line, 4).map_err(|e| corrupt(&e))?;
+            let field = |key: &str| event.get(key).ok_or_else(|| corrupt(&format!("missing '{key}'")));
+            let slot = |key: &str| {
+                field(key)?.as_str().and_then(|s| s.parse::<CoreSlot>().ok())
+                    .ok_or_else(|| corrupt(&format!("invalid '{key}'")))
+            };
+            let generation = |key: &str| field(key)?.as_u64().ok_or_else(|| corrupt(&format!("invalid '{key}'")));
+            let record = || -> Result<(u64, String), TwinError> {
+                let sha = field("sha256")?.as_str().ok_or_else(|| corrupt("invalid 'sha256'"))?;
+                Ok((generation("generation")?, sha.to_string()))
+            };
+            match field("kind")?.as_str() {
+                Some("Initialized") => {
+                    let slot = slot("slot")?;
+                    committed = [None, None];
+                    committed[slot_index(slot)] = Some(record()?);
+                    parents.insert(record()?, None);
+                    active = Some(slot);
+                }
+                Some("BootCommitted") => {
+                    let previous = slot("previous_slot")?;
+                    let parent = committed[slot_index(previous)].clone()
+                        .filter(|_| active == Some(previous))
+                        .ok_or_else(|| corrupt("commit does not follow the replayed active slot"))?;
+                    let slot = slot("slot")?;
+                    committed[slot_index(slot)] = Some(record()?);
+                    parents.insert(record()?, Some(parent));
+                    active = Some(slot);
+                }
+                Some("ManualRollback") => {
+                    let to = slot("to_slot")?;
+                    if committed[slot_index(to)].as_ref().map(|r| r.0) != Some(generation("to_generation")?) {
+                        return Err(corrupt("rollback target is not a replayed committed generation"));
+                    }
+                    active = Some(to);
+                }
+                Some("RuntimeCrashRolledBack") => active = Some(slot("rolled_back_to")?),
+                _ => {}
+            }
+        }
+        Ok(parents)
     }
 
     /// Stage a candidate Core binary into the standby slot (`active_slot.other()`),
