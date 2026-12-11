@@ -394,6 +394,7 @@ impl MukozDriver for MockRewriteDriver {
                   \"evaluator\":\"emulated\",\
                   \"target\":\"{target}\",\
                   \"artifact\":{{\"path\":\"{artifact_path}\",\"digest\":\"{artifact_sha}\",\"bytes\":{}}}{modules},\
+                  \"input_summary\":{{\"input.src\":{{\"type\":\"bytes\",\"len_max\":64}}}},\
                   \"cases_planned\":64,\
                   \"cases_completed\":64,\
                   \"cases_failed\":{failed},\

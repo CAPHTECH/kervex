@@ -43,6 +43,8 @@ pub fn accepted_linked_report(
                 bytes: 0,
                 digest: sha.clone(),
             }).collect(),
+            // As mukoz reports for tty.line_editor (input.src len_max).
+            io_bound: 4104,
             ..Default::default()
         },
         limitations: Vec::new(),

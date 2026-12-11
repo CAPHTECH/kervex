@@ -17,7 +17,8 @@ use std::path::{Path, PathBuf};
 use crate::gate::{Admission, GateReport};
 use crate::journal::sha256_hex;
 use crate::pal::mem::{CodeRegion, DataRegion};
-use crate::pal::{self, HostCtx, PalError, SlotEntryFn, TrapInfo};
+use crate::pal::{self, PalError, SlotEntryFn, TrapInfo};
+use crate::slot::{verified_out_cap, InputOverBound};
 
 /// Maximum number of modules permitted in a `mukoz.link/1` assembly.
 pub const MAX_LINK_MODULES: usize = 16;
@@ -73,6 +74,8 @@ pub enum LinkedError {
     Unverified { expected: String, actual: String },
     /// The report did not accept the module set for this host.
     Unadmitted(String),
+    /// Refused before execution: see [`crate::slot::verified_out_cap`].
+    InputOverBound(InputOverBound),
 }
 
 impl fmt::Display for LinkedError {
@@ -98,6 +101,7 @@ impl fmt::Display for LinkedError {
                 "linked module set digest {actual} does not match verified digest {expected}"
             ),
             LinkedError::Unadmitted(msg) => write!(f, "linked module set not admitted on this host: {msg}"),
+            LinkedError::InputOverBound(err) => write!(f, "linked dispatch refused: {err}"),
         }
     }
 }
@@ -371,6 +375,8 @@ pub struct LinkedAssembly {
     /// `scope.{contract,binding}_digest` of the report that admitted the set: a hot-swap
     /// must be verified against the same contract and binding.
     spec_digests: (String, String),
+    /// `scope.io_bound` of the report that admitted the live set (see [`Self::call_slot_entry`]).
+    io_bound: usize,
 }
 
 /// Map `bytes` at the fixed `base` as sealed `W^X` code.
@@ -557,6 +563,7 @@ impl LinkedAssembly {
             modules: loaded_modules,
             parked: false,
             spec_digests: (report.scope.contract_digest.clone(), report.scope.binding_digest.clone()),
+            io_bound: report.scope.io_bound,
         })
     }
 
@@ -653,6 +660,7 @@ impl LinkedAssembly {
         self.modules[mod_idx].region = map_code(base_addr, new_bytes)?;
         self.modules[mod_idx].sha256 = sha.clone();
         self.modules[mod_idx].bytes = new_bytes.to_vec();
+        self.io_bound = report.scope.io_bound;
         Ok(sha)
     }
 
@@ -694,15 +702,16 @@ impl LinkedAssembly {
     }
 
     /// Invoke a `SlotEntryFn`-shaped entry symbol through `pal::abi::abi_call` under
-    /// `pal::trap::trap_run` hardware fault & timeout containment.
+    /// `pal::trap::trap_run` hardware fault & timeout containment, inside what the
+    /// admitting check exercised: a null `HostCtx` and byte operands of at most its
+    /// `io_bound` bytes ([`verified_out_cap`]).
     ///
     /// # Safety
     /// The entry and imports must conform to the [`SlotEntryFn`] C ABI and guest
-    /// memory/non-unwinding contract; `ctx` must provide only compatible callbacks.
+    /// memory/non-unwinding contract.
     pub unsafe fn call_slot_entry(
         &self,
         entry_symbol: &str,
-        ctx: *mut HostCtx,
         input: &[u8],
         out_buf: &mut [u8],
         timeout_ms: u64,
@@ -712,10 +721,11 @@ impl LinkedAssembly {
         let in_ptr = input.as_ptr();
         let in_len = input.len();
         let out_ptr = out_buf.as_mut_ptr();
-        let out_cap = out_buf.len();
+        let out_cap = verified_out_cap(Some(self.io_bound), in_len, out_buf.len())
+            .map_err(LinkedError::InputOverBound)?;
 
         let trapped = pal::trap::trap_run(timeout_ms, || {
-            pal::abi::abi_call(entry, ctx, in_ptr, in_len, out_ptr, out_cap)
+            pal::abi::abi_call(entry, std::ptr::null_mut(), in_ptr, in_len, out_ptr, out_cap)
         })
         .map_err(LinkedError::from)?;
         trapped.map_err(LinkedError::Pal)
@@ -847,6 +857,7 @@ mod tests {
                     bytes: 0,
                     digest: digest.clone(),
                 }).collect(),
+                io_bound: 64,
                 ..Default::default()
             },
             limitations: Vec::new(),
@@ -1134,10 +1145,46 @@ mod tests {
         assert!(assembly.hot_swap_module("transform", &bytes, &digest).is_err());
         assert!(matches!(assembly.entry_addr("main.run"), Err(LinkedError::Pal(PalError::NotExecutable))));
         assert!(matches!(unsafe { assembly.call_u64_1("main.run", 1, 100) }, Err(LinkedError::Pal(PalError::NotExecutable))));
-        assert!(matches!(unsafe { assembly.call_slot_entry("main.run", std::ptr::null_mut(), &[], &mut [], 100) }, Err(LinkedError::Pal(PalError::NotExecutable))));
+        assert!(matches!(unsafe { assembly.call_slot_entry("main.run", &[], &mut [], 100) }, Err(LinkedError::Pal(PalError::NotExecutable))));
         let digest = report_with(&assembly, "transform", &native_transform_x2());
         assert!(assembly.hot_swap_module("transform", &native_transform_x2(), &digest).is_err(), "unusable assembly cannot be revived");
         assert!(assembly.ensure_mapped().is_err() && assembly.unmap().is_err(), "nor remapped");
+    }
+
+    /// `main.ctx` returns its HostCtx argument, `main.cap` its out_cap argument.
+    #[cfg(target_arch = "aarch64")]
+    fn native_probe() -> Vec<u8> {
+        [0xD65F_03C0u32, 0xAA04_03E0, 0xD65F_03C0].iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn native_probe() -> Vec<u8> {
+        vec![0x48, 0x89, 0xF8, 0xC3, 0x4C, 0x89, 0xC0, 0xC3]
+    }
+
+    #[test]
+    fn slot_entries_run_only_inside_the_operands_the_check_exercised() {
+        let _guard = LINKED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let manifest = LinkManifest {
+            schema: "mukoz.link/1".to_string(),
+            import_table_addr: Some(NATIVE_FIXTURE_IMPORT_TABLE as u64),
+            modules: vec![LinkModuleSpec {
+                name: "main".to_string(),
+                path: PathBuf::from("main.bin"),
+                exports: BTreeMap::from([("ctx".to_string(), 0), ("cap".to_string(), 4)]),
+            }],
+            imports: BTreeMap::new(),
+            monitors: BTreeMap::new(),
+        };
+        let overrides = BTreeMap::from([("main".to_string(), native_probe())]);
+        let assembly = load_accepted(&manifest, &overrides).expect("load");
+        let mut out = vec![0u8; 4096];
+        // The fixture report exercised byte operands of at most 64 bytes, with x0 = bv64(0).
+        assert_eq!(unsafe { assembly.call_slot_entry("main.ctx", &[], &mut out, 500) }.unwrap(), 0);
+        assert_eq!(unsafe { assembly.call_slot_entry("main.cap", &[0; 64], &mut out, 500) }.unwrap(), 64);
+        assert!(matches!(
+            unsafe { assembly.call_slot_entry("main.cap", &[0; 65], &mut out, 500) },
+            Err(LinkedError::InputOverBound(InputOverBound { len: 65, bound: 64 }))
+        ));
     }
 
     #[test]

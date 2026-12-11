@@ -358,6 +358,64 @@ fn the_input_bound_is_what_the_accepting_report_exercised_not_the_contract_on_di
     assert_eq!(core.verified_input_bound("slot.mock"), Some(8));
 }
 
+/// Returns its out_cap argument (`mov x0, x4` / `mov rax, r8`).
+#[cfg(target_arch = "aarch64")]
+fn returning_out_cap_code() -> Vec<u8> {
+    [0xAA04_03E0u32, 0xD65F_03C0].iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+#[cfg(target_arch = "x86_64")]
+fn returning_out_cap_code() -> Vec<u8> {
+    vec![0x4C, 0x89, 0xC0, 0xC3]
+}
+
+/// Returns its HostCtx argument (`ret` / `mov rax, rdi`).
+#[cfg(target_arch = "aarch64")]
+fn returning_ctx_code() -> Vec<u8> {
+    0xD65F_03C0u32.to_le_bytes().to_vec()
+}
+#[cfg(target_arch = "x86_64")]
+fn returning_ctx_code() -> Vec<u8> {
+    vec![0x48, 0x89, 0xF8, 0xC3]
+}
+
+/// Promote `code` under a mock ACCEPT whose check exercised byte operands of at most 64 bytes.
+fn promote_mock(dir: &Path, core: &TrustedCore, slot: &str, code: &[u8]) {
+    let artifact_path = dir.join(format!("{slot}.bin"));
+    std::fs::write(&artifact_path, code).unwrap();
+    std::fs::write(dir.join("suite.toml"), "# mock suite\n").unwrap();
+    let data_json = mock_check_data_json(
+        "ACCEPT_WITHIN_SCOPE", &artifact_path, &sha256_hex(code), pal::target_info().mukoz_routine_target, &[], &[], &[],
+    );
+    let gate = VerificationGate::from_driver(MockDriver::from_data_json(0, data_json));
+    core.register_slot(slot).expect("register slot");
+    core.verify_and_promote_slot(slot, &gate, &GateRequest::new(dir.join("suite.toml"), dir.join("store")).artifact(&artifact_path))
+        .expect("promote");
+}
+
+#[test]
+fn verified_code_runs_only_inside_the_operands_its_check_exercised() {
+    let dir = TempDirGuard::new("verified-env");
+    let core = TrustedCore::new(dir.path().join("state")).expect("init core");
+    promote_mock(dir.path(), &core, "slot.cap", &returning_out_cap_code());
+    promote_mock(dir.path(), &core, "slot.ctx", &returning_ctx_code());
+
+    // In-process dispatch (/call, NL dispatch, auto-heal retry, /rewrite --verify-input).
+    let mut out = vec![0u8; 4096];
+    let (status, _) = unsafe { core.dispatch_with_hostcalls("slot.cap", &[0u8; 64], &mut out, 500) }.expect("within bound");
+    assert_eq!(status, 64, "out_cap is capped at the verified 64 bytes");
+    let over = unsafe { core.dispatch_with_hostcalls("slot.cap", &[0u8; 65], &mut out, 500) };
+    assert!(matches!(over, Err(CoreError::Dispatch(ref e)) if !e.is_runtime_fault()), "65 input bytes are refused: {over:?}");
+    assert_eq!(core.slot_status("slot.cap").unwrap().active_generation, GenerationId::new(1), "a refusal is not a fault");
+    // Every binding pins x0 = bv64(0): verified code never saw a HostCtx.
+    let (ctx, _) = unsafe { core.dispatch_with_hostcalls("slot.ctx", &[], &mut out, 500) }.expect("ctx probe");
+    assert_eq!(ctx, 0, "verified code receives the null HostCtx it was verified with");
+
+    // Isolated dispatch.
+    let cfg = pal::IsolatedCallConfig::default();
+    assert_eq!(core.dispatch_isolated("slot.cap", &[], 4096, &cfg).expect("isolated").status, 64);
+    assert!(core.dispatch_isolated("slot.cap", &[0u8; 65], 4096, &cfg).is_err(), "isolated over-bound input is refused");
+}
+
 #[test]
 fn offline_tampered_artifact_digest_blocked_before_pal_mem() {
     let dir = TempDirGuard::new("offline-tamper");

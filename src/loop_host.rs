@@ -851,14 +851,13 @@ impl AgentLoopHost {
         if chars.len() <= EDITOR_MAX_LINE_CHARS {
             if let Ok(assembly) = self.mapped_linked("tty.line_editor") {
                 let in_buf = encode_line_editor_input(chars, clamped_cursor, op, arg);
-                // Exactly one frame of headroom: with at most EDITOR_MAX_LINE_CHARS chars,
-                // src and dst stay inside the contract's verified max_len (4104 / 4108).
+                // One char of headroom. With at most EDITOR_MAX_LINE_CHARS chars src stays
+                // within the 4104 bytes the check exercised; call_slot_entry caps dst at the
+                // same bound, so an insert into a full line returns -1 and the Rust step runs.
                 let mut out_buf = vec![0u8; 8 + (chars.len() + 1) * 4];
-                let mut host_ctx = crate::pal::HostCtx::empty();
                 let res = unsafe {
                     assembly.call_slot_entry(
                         "main.step",
-                        &mut host_ctx,
                         &in_buf,
                         &mut out_buf,
                         timeout_ms,
@@ -1839,9 +1838,8 @@ impl AgentLoopHost {
                 }
             };
             let mut out_buf = vec![0u8; out_cap];
-            let mut ctx = crate::pal::HostCtx::empty();
             return match unsafe {
-                assembly.call_slot_entry(&entry_symbol, &mut ctx, input_bytes, &mut out_buf, timeout_ms)
+                assembly.call_slot_entry(&entry_symbol, input_bytes, &mut out_buf, timeout_ms)
             } {
                 Ok(ret) => {
                     if let Some(s) = self.catalog.get_mut(&slot_info.slot_id) {

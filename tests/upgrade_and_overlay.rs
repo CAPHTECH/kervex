@@ -2801,7 +2801,7 @@ impl kervex::gate::MukozDriver for ReviewAcceptDriver {
         let context_digest = sha256_hex(b"review-scope");
         let target = pal::target_info().mukoz_routine_target;
         let data_json = format!(
-            r#"{{"run_id":"review-accept","assessment":{{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"reasons":[],"limitations":[],"scope":{{"contract":"review","binding":"review@host","contract_digest":"{context_digest}","binding_digest":"{context_digest}","suite_digest":"{context_digest}","evaluator":"emulated","target":"{target}","artifact":{{"path":"{}","digest":"{digest}","bytes":{len}}},"modules":[{modules}],"cases_planned":1,"cases_completed":1,"cases_failed":0,"cases_skipped":0}}}},"findings":[]}}"#,
+            r#"{{"run_id":"review-accept","assessment":{{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"reasons":[],"limitations":[],"scope":{{"contract":"review","binding":"review@host","contract_digest":"{context_digest}","binding_digest":"{context_digest}","suite_digest":"{context_digest}","evaluator":"emulated","target":"{target}","artifact":{{"path":"{}","digest":"{digest}","bytes":{len}}},"modules":[{modules}],"input_summary":{{"input.src":{{"type":"bytes","len_max":64}}}},"cases_planned":1,"cases_completed":1,"cases_failed":0,"cases_skipped":0}}}},"findings":[]}}"#,
             path.display(),
         );
         Ok(kervex::gate::DriverCheckOutput {

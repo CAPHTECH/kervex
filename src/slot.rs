@@ -84,8 +84,36 @@ pub struct SlotGeneration {
     pub sha256: String,
     pub size_bytes: usize,
     pub description: String,
+    /// `Some(n)` for a generation admitted by a check that exercised byte operands of
+    /// at most `n` bytes and a null `HostCtx`; dispatch keeps it inside both
+    /// ([`verified_out_cap`]). `None` for a baseline or a generation staged unverified.
+    pub io_bound: Option<usize>,
     raw_bytes: Option<Vec<u8>>,
     target: GenerationTarget,
+}
+
+/// An input longer than the byte operands the code's verification exercised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputOverBound {
+    pub len: usize,
+    pub bound: usize,
+}
+
+impl fmt::Display for InputOverBound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "input of {} bytes exceeds the {} bytes its verification exercised", self.len, self.bound)
+    }
+}
+
+/// The output capacity code verified for byte operands of at most `bound` bytes may be
+/// given (`out_cap` capped at `bound`); an input longer than `bound` is refused, never
+/// truncated. `None` (unverified code) leaves `out_cap` as it is.
+pub fn verified_out_cap(bound: Option<usize>, in_len: usize, out_cap: usize) -> Result<usize, InputOverBound> {
+    match bound {
+        Some(bound) if in_len > bound => Err(InputOverBound { len: in_len, bound }),
+        Some(bound) => Ok(out_cap.min(bound)),
+        None => Ok(out_cap),
+    }
 }
 
 impl fmt::Debug for SlotGeneration {
@@ -206,6 +234,8 @@ pub enum DispatchError {
     SlotNotFound(String),
     NoEligibleGeneration(String),
     Pal(PalError),
+    /// Refused before execution: see [`verified_out_cap`].
+    InputOverBound(InputOverBound),
     /// The active generation triggered a hardware trap or watchdog timeout and
     /// was immediately atomically rolled back to `rolled_back_to`.
     TrappedAndRolledBack {
@@ -238,6 +268,7 @@ impl fmt::Display for DispatchError {
             DispatchError::SlotNotFound(id) => return write!(f, "slot '{id}' not found"),
             DispatchError::NoEligibleGeneration(id) => return write!(f, "slot '{id}' has no eligible generation"),
             DispatchError::Pal(err) => return write!(f, "PAL dispatch error: {err}"),
+            DispatchError::InputOverBound(err) => return write!(f, "dispatch refused: {err}"),
             DispatchError::TrappedAndRolledBack {
                 slot_id,
                 trapped_generation,
@@ -323,6 +354,7 @@ impl SlotEntry {
             sha256: baseline_digest,
             size_bytes: 0,
             description: baseline_desc,
+            io_bound: None,
             raw_bytes: None,
             target: GenerationTarget::Baseline(baseline_fn),
         });
@@ -434,24 +466,14 @@ impl SlotRegistry {
     }
 
     /// Stage and seal (`W^X`) raw native machine code as a new immutable generation
-    /// for `slot_id`. Does not activate it until [`activate`](Self::activate) is called.
+    /// for `slot_id` (see [`SlotGeneration::io_bound`]). Does not activate it until
+    /// [`activate`](Self::activate) is called.
     pub fn stage(
         &self,
         slot_id: &str,
         code: &[u8],
         description: impl Into<String>,
-    ) -> Result<Arc<SlotGeneration>, SlotError> {
-        self.stage_at(slot_id, 0, code, description)
-    }
-
-    /// Stage and seal (`W^X`) raw native machine code with an optional fixed address
-    /// hint (`hint_addr = 0` for relocatable guarded placement).
-    pub fn stage_at(
-        &self,
-        slot_id: &str,
-        hint_addr: usize,
-        code: &[u8],
-        description: impl Into<String>,
+        io_bound: Option<usize>,
     ) -> Result<Arc<SlotGeneration>, SlotError> {
         if code.is_empty() {
             return Err(SlotError::EmptyCode);
@@ -462,7 +484,7 @@ impl SlotRegistry {
         let desc = description.into();
 
         // W^X lifecycle: allocate RW -> write bytes -> seal RX (+ I-cache invalidate).
-        let mut region = pal::mem::alloc_rw(hint_addr, code.len())?;
+        let mut region = pal::mem::alloc_rw(0, code.len())?;
         pal::mem::write(&mut region, 0, code)?;
         pal::mem::seal_rx(&mut region)?;
 
@@ -478,6 +500,7 @@ impl SlotRegistry {
                 sha256: digest.clone(),
                 size_bytes: code.len(),
                 description: desc.clone(),
+                io_bound,
                 raw_bytes: Some(code.to_vec()),
                 target: GenerationTarget::NativeCode(region),
             });
@@ -561,8 +584,9 @@ impl SlotRegistry {
         slot_id: &str,
         code: &[u8],
         description: impl Into<String>,
+        io_bound: Option<usize>,
     ) -> Result<Arc<SlotGeneration>, SlotError> {
-        let gen = self.stage(slot_id, code, description)?;
+        let gen = self.stage(slot_id, code, description, io_bound)?;
         self.activate(slot_id, gen.id)?;
         Ok(gen)
     }
@@ -644,11 +668,13 @@ impl SlotRegistry {
         // The retained generation stays mapped; no locks are held during trap_run.
         let entry = active_gen.entry_fn().map_err(DispatchError::Pal)?;
 
-        let ctx_ptr: *mut HostCtx = ctx;
         let in_ptr = input.as_ptr();
         let in_len = input.len();
         let out_ptr = out_buf.cast::<u8>();
-        let out_cap = out_buf.len();
+        let out_cap = verified_out_cap(active_gen.io_bound, in_len, out_buf.len())
+            .map_err(DispatchError::InputOverBound)?;
+        // Verified code was checked with x0 = bv64(0), never with a HostCtx.
+        let ctx_ptr: *mut HostCtx = if active_gen.io_bound.is_some() { std::ptr::null_mut() } else { ctx };
 
         // Guest execution must not own Rust resources across longjmp. Hostcall
         // callbacks explicitly suspend recovery until their Rust work is finished.
