@@ -331,3 +331,59 @@ fn supervised_core_resolves_siblings_beside_the_installed_executable() {
         assert!(stdout.contains(&line), "missing `{line}`:\n{stdout}");
     }
 }
+
+#[test]
+fn ephemeral_session_keeps_all_state_in_a_removed_temporary_home() {
+    let tmp = TempDir::new("kervex-ux-ephemeral");
+    let root = tmp.path().canonicalize().unwrap();
+    fs::create_dir(root.join("tmp")).unwrap();
+    let kervex = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_kervex"))
+            .args(args)
+            .current_dir(&root)
+            .env_clear()
+            .env("HOME", &root)
+            .env("PATH", "/usr/bin:/bin")
+            .env("TMPDIR", root.join("tmp"))
+            .env("KERVEX_HOME", root.join("home"))
+            .output_guarded()
+            .unwrap()
+    };
+    let out = kervex(&["--ephemeral", "--once", "/slots"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("slot.copy_bounded"));
+    // Neither the configured home (journal, store, slots, evolutions, Twin state) nor the
+    // working directory was written, and the temporary home is gone.
+    let left: Vec<_> = fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(left, ["tmp"], "persistent state written");
+    assert_eq!(fs::read_dir(root.join("tmp")).unwrap().count(), 0, "temporary home not removed");
+
+    for (args, diagnostic) in [
+        (&["--ephemeral", "--home", "elsewhere", "--once", "/slots"][..], "cannot be combined with --home"),
+        (&["--ephemeral", "--sync-core"], "--sync-core requires the supervisor"),
+        (&["--no-supervisor", "--sync-core"], "--sync-core requires the supervisor"),
+    ] {
+        let out = kervex(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(diagnostic), "{args:?}");
+    }
+}
+
+#[test]
+fn start_forwards_option_values_without_interpreting_them() {
+    let tmp = TempDir::new("kervex-ux-once-value");
+    let root = tmp.path().canonicalize().unwrap();
+    // `--sync-core` is the one-shot instruction, not a launcher flag; with no AI backend
+    // on PATH the instruction is attempted and fails at the backend.
+    let out = Command::new(env!("CARGO_BIN_EXE_kervex"))
+        .args(["--no-supervisor", "--home", root.join("home").to_str().unwrap(), "--once", "--sync-core"])
+        .current_dir(&root)
+        .env_clear()
+        .env("HOME", &root)
+        .env("PATH", "/usr/bin:/bin")
+        .output_guarded()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(!stderr.contains("--sync-core requires") && !stderr.contains("missing value"), "{stderr}");
+}

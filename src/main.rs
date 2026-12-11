@@ -139,13 +139,19 @@ fn argument_error(message: std::fmt::Arguments<'_>) -> ExitCode {
     ExitCode::from(2)
 }
 
+/// A runtime (not usage) failure: exit 1, distinct from usage and gate load errors (2).
+fn runtime_error(message: std::fmt::Arguments<'_>) -> ExitCode {
+    eprintln!("{message}");
+    ExitCode::FAILURE
+}
+
 fn init_cli_core(
     state_dir: &Path,
     backend: Box<dyn kervex::agent::AgentBackend>,
     cleanup_journal: bool,
 ) -> Result<TrustedCore, ExitCode> {
     TrustedCore::with_backend(state_dir, backend).map_err(|err| {
-        let code = argument_error(format_args!("[FAIL] TrustedCore init failed: {err}"));
+        let code = runtime_error(format_args!("[FAIL] TrustedCore init failed: {err}"));
         if cleanup_journal {
             let _ = std::fs::remove_dir_all(state_dir);
         }
@@ -1009,9 +1015,17 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
     code
 }
 
+/// `kervex run` options whose next argument is a value `kervex start` must forward untouched.
+const RUN_VALUE_OPTIONS: &[&str] = &[
+    "--slots-dir", "--user-slots-dir", "--backend", "--store", "--journal", "--work-dir", "--mukoz",
+    "--max-iters", "--once", "--source-dir", "--twin-state", "--evolve-timeout-ms",
+];
+
 fn cmd_start(args: &[String]) -> ExitCode {
     let mut no_supervisor = false;
     let mut sync_core = false;
+    let mut one_shot = false;
+    let mut ephemeral = false;
     let mut home_opt: Option<PathBuf> = None;
     let mut forwarded: Vec<String> = Vec::with_capacity(args.len());
 
@@ -1022,7 +1036,7 @@ fn cmd_start(args: &[String]) -> ExitCode {
                 println!(
                     "USAGE: kervex [start] [--no-supervisor] [--sync-core] [--home <dir>] [--backend <auto|codex|claude|agy>] [--slots-dir <dir>] [--store <dir>] [--journal <dir>] [--work-dir <dir>] [--source-dir <dir>] [--mukoz <bin>] [--ephemeral] [--optimize] [--auto-load] [--once \"<instruction>\"]\n\
                      \n\
-                     By default, `kervex` locates `kervex-supervisor`, initializes Twin Core A/B state under your Kervex home if needed, and starts the interactive App Seed with crash recovery and live core handoffs enabled."
+                     By default, `kervex` locates `kervex-supervisor`, initializes Twin Core A/B state under your Kervex home if needed, and starts the interactive App Seed with crash recovery and live core handoffs enabled. A one-shot (--once) run is supervised without handoff following or crash restarts, so it never runs twice; --ephemeral runs unsupervised in a temporary home."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -1042,41 +1056,37 @@ fn cmd_start(args: &[String]) -> ExitCode {
                     Err(e) => return argument_error(format_args!("Error: {e}")),
                 }
             }
+            flag if RUN_VALUE_OPTIONS.contains(&flag) => {
+                one_shot |= flag == "--once";
+                forwarded.extend(args[i..].iter().take(2).cloned());
+                i += 1;
+            }
             other => {
+                ephemeral |= other == "--ephemeral";
                 forwarded.push(other.to_string());
             }
         }
         i += 1;
     }
+    if sync_core && (no_supervisor || ephemeral) {
+        return argument_error(format_args!("Error: --sync-core requires the supervisor (not --no-supervisor or --ephemeral)"));
+    }
 
     let already_supervised = twin_state_env()
         .is_some_and(|s| !s.trim().is_empty());
 
-    if !no_supervisor && !already_supervised {
+    if !no_supervisor && !ephemeral && !already_supervised {
         if !admit_paths(&[], &[], &[&resolve_home(home_opt.as_deref())]) {
             return ExitCode::from(2);
         }
         if let Some(sup_bin) = find_sibling_or_path_binary("kervex-supervisor") {
-            let self_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("kervex"));
-            let mut cmd = std::process::Command::new(&sup_bin);
-            cmd.arg("start");
-            if let Some(ref home) = home_opt {
-                cmd.arg("--home").arg(home);
-            }
-            if sync_core {
-                cmd.arg("--sync-core");
-            }
-            cmd.arg("--core-bin")
-                .arg(&self_exe)
-                .arg("--")
-                .arg("run")
-                .args(&forwarded);
+            let mut cmd = supervisor_command(&sup_bin, home_opt.as_deref(), sync_core, one_shot, &forwarded);
 
             #[cfg(unix)]
             {
                 use std::os::unix::process::CommandExt;
                 let err = cmd.exec();
-                return argument_error(format_args!("[FAIL] failed to exec {}: {err}", sup_bin.display()));
+                return runtime_error(format_args!("[FAIL] failed to exec {}: {err}", sup_bin.display()));
             }
             #[cfg(not(unix))]
             {
@@ -1086,7 +1096,7 @@ fn cmd_start(args: &[String]) -> ExitCode {
                         _ => ExitCode::FAILURE,
                     },
                     Err(err) => {
-                        argument_error(format_args!("[FAIL] failed to spawn {}: {err}", sup_bin.display()))
+                        runtime_error(format_args!("[FAIL] failed to spawn {}: {err}", sup_bin.display()))
                     }
                 };
             }
@@ -1098,6 +1108,47 @@ fn cmd_start(args: &[String]) -> ExitCode {
     }
 
     cmd_run(&forwarded)
+}
+
+/// The supervised launch of `kervex run <forwarded>`. A one-shot run neither follows a
+/// handoff nor restarts after a crash, either of which would run its command again; a
+/// Core it stages boots (and is promoted or rolled back) on the next launch.
+fn supervisor_command(
+    sup_bin: &Path,
+    home: Option<&Path>,
+    sync_core: bool,
+    one_shot: bool,
+    forwarded: &[String],
+) -> std::process::Command {
+    let self_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("kervex"));
+    let mut cmd = std::process::Command::new(sup_bin);
+    cmd.arg("start");
+    if let Some(home) = home {
+        cmd.arg("--home").arg(home);
+    }
+    if sync_core {
+        cmd.arg("--sync-core");
+    }
+    if one_shot {
+        cmd.args(["--no-follow-handoff", "--no-auto-recover"]);
+    }
+    cmd.arg("--core-bin").arg(&self_exe).arg("--").arg("run").args(forwarded);
+    cmd
+}
+
+#[cfg(test)]
+#[test]
+fn one_shot_supervision_never_reruns_the_command() {
+    let args = |one_shot| -> Vec<String> {
+        supervisor_command(Path::new("sup"), None, false, one_shot, &["--once".into(), "--no-follow-handoff".into()])
+            .get_args().map(|arg| arg.to_string_lossy().into_owned()).collect()
+    };
+    let core_args = |all: &[String]| all.iter().position(|arg| arg == "--").unwrap();
+    let once = args(true);
+    let before_core = &once[..core_args(&once)];
+    assert!(before_core.contains(&"--no-follow-handoff".into()) && before_core.contains(&"--no-auto-recover".into()), "{once:?}");
+    let interactive = args(false);
+    assert!(!interactive[..core_args(&interactive)].iter().any(|arg| arg.starts_with("--no-")), "{interactive:?}");
 }
 
 fn resolve_cli_seed(explicit: Option<&Path>, user: &Path, home_slots: &Path) -> Result<Option<PathBuf>, ExitCode> {
@@ -1402,8 +1453,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut once: Option<String> = None;
     let mut evolve_timeout_ms: u64 = DEFAULT_EVOLVE_TURN_TIMEOUT_MS;
     let mut source_dir_opt: Option<PathBuf> = None;
-    let mut twin_state_dir: Option<PathBuf> = twin_state_env()
-        .map(PathBuf::from);
+    let mut twin_state_dir: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -1486,7 +1536,17 @@ fn cmd_run(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let paths = KervexPaths::from_home(resolve_home(home_opt.as_deref()));
+    if ephemeral && home_opt.is_some() {
+        return argument_error(format_args!("Error: --ephemeral uses a temporary home; it cannot be combined with --home"));
+    }
+    // An ephemeral session is not bound to any supervisor's Twin state.
+    let twin_state_dir = twin_state_dir.or_else(|| (!ephemeral).then(twin_state_env).flatten().map(PathBuf::from));
+    let ephemeral_home = match ephemeral.then(EphemeralHome::create).transpose() {
+        Ok(home) => home,
+        Err(err) => return runtime_error(format_args!("[FAIL] could not create ephemeral home: {err}")),
+    };
+    let home = ephemeral_home.as_ref().map(|home| home.0.clone()).unwrap_or_else(|| resolve_home(home_opt.as_deref()));
+    let paths = KervexPaths::from_home(home);
     let user_dir = user_slots_opt.unwrap_or_else(|| paths.user_slots_dir.clone());
     let slots_dir = match resolve_cli_seed(slots_dir_opt.as_deref(), &user_dir, &paths.user_slots_dir) {
         Ok(seed) => seed,
@@ -1514,27 +1574,8 @@ fn cmd_run(args: &[String]) -> ExitCode {
     };
     let gate = VerificationGate::with_cli(driver);
 
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-
-    let (state_dir, cleanup_journal) = match journal_dir {
-        Some(dir) => (dir, false),
-        None if ephemeral => (
-            env::temp_dir().join(format!("kervex-run-journal-{}-{}", std::process::id(), nonce)),
-            true,
-        ),
-        None => (paths.journal_dir.clone(), false),
-    };
-    let (work_path, cleanup_work) = match work_dir {
-        Some(dir) => (dir, false),
-        None if ephemeral => (
-            env::temp_dir().join(format!("kervex-run-work-{}-{}", std::process::id(), nonce)),
-            true,
-        ),
-        None => (paths.work_dir.clone(), false),
-    };
+    let state_dir = journal_dir.unwrap_or_else(|| paths.journal_dir.clone());
+    let work_path = work_dir.unwrap_or_else(|| paths.work_dir.clone());
     if !admit_paths(&[], &[], &[&state_dir, &work_path]) { return ExitCode::from(2); }
 
     for target in [&work_path, &state_dir, &store] {
@@ -1543,10 +1584,10 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     }
     if let Err(err) = std::fs::create_dir_all(&work_path) {
-        return argument_error(format_args!("[FAIL] could not create work_dir {}: {err}", work_path.display()));
+        return runtime_error(format_args!("[FAIL] could not create work_dir {}: {err}", work_path.display()));
     }
 
-    let core = match init_cli_core(&state_dir, selected.backend, cleanup_journal) {
+    let core = match init_cli_core(&state_dir, selected.backend, false) {
         Ok(c) => c,
         Err(code) => return code,
     };
@@ -1633,14 +1674,27 @@ fn cmd_run(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     };
-
-    if cleanup_journal {
-        let _ = std::fs::remove_dir_all(&state_dir);
-    }
-    if cleanup_work {
-        let _ = std::fs::remove_dir_all(&work_path);
-    }
+    drop(ephemeral_home);
     code
+}
+
+/// A fresh temporary Kervex home (journal, work, mukoz store, user slots, evolutions),
+/// removed with everything in it when dropped.
+struct EphemeralHome(PathBuf);
+
+impl EphemeralHome {
+    fn create() -> std::io::Result<Self> {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = env::temp_dir().join(format!("kervex-ephemeral-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for EphemeralHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn cmd_audit(args: &[String]) -> ExitCode {

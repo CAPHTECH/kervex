@@ -14,7 +14,7 @@ use kervex::pal::TestCommandExt;
 use kervex::journal::sha256_hex;
 use kervex::twin::{
     CoreAttestationSpec, CoreSlot, PreflightPolicy, SuperviseLoopOptions, SuperviseOutcome,
-    TwinError, TwinSupervisor,
+    TwinError, TwinSupervisor, TWIN_HANDOFF_EXIT_CODE,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1006,7 +1006,8 @@ fn trusted_core_init_failure_never_signals_ready() {
         .env("KERVEX_HOME", tmp.path().join("home"))
         .output_guarded()
         .unwrap();
-    assert_eq!(output.status.code(), Some(2));
+    // A runtime init failure exits 1, distinct from usage and gate load errors (2).
+    assert_eq!(output.status.code(), Some(1));
     assert!(
         !ready.exists(),
         "initialization failure must not signal readiness"
@@ -2705,10 +2706,20 @@ fn one_shot_handoff_boots_the_candidate_without_replaying_the_command() {
         "core.sh",
         &format!("#!/bin/sh\n{record}'{supervisor}' stage --state-dir \"$KERVEX_TWIN_STATE\" --candidate '{}' --skip-self-test >&2 || exit 9\nexit 75\n", candidate.display()),
     );
-    let mut sup = TwinSupervisor::init(tmp.path().join("state"), &core, "initial").unwrap();
-    let out = sup
-        .supervise_with_handoff(&["--once".into(), "/evolve-core".into()], 3000, 4)
+    let state = tmp.path().join("state");
+    // The supervision `kervex --once` requests: no handoff following, no crash restarts.
+    let once = Command::new(supervisor)
+        .args(["start", "--state-dir", state.to_str().unwrap(), "--core-bin", core.to_str().unwrap()])
+        .args(["--no-follow-handoff", "--no-auto-recover", "--", "--once", "/evolve-core"])
+        .output_guarded()
         .unwrap();
+    assert_eq!(once.status.code(), Some(TWIN_HANDOFF_EXIT_CODE), "{}", String::from_utf8_lossy(&once.stderr));
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "A\n");
+
+    // The staged candidate boots on the next launch, which runs only its own command.
+    let mut sup = TwinSupervisor::open(&state).unwrap();
+    assert_eq!(sup.status().pending_slot, Some(CoreSlot::B));
+    let out = sup.supervise_launch(&["twin-status".into()], 3000).unwrap();
     let install = std::env::current_exe().unwrap().parent().unwrap().display().to_string();
     assert!(
         matches!(&out, SuperviseOutcome::Promoted { slot: CoreSlot::B, exit_code: 0, stdout, .. }
