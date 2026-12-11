@@ -160,6 +160,7 @@ At `0ddc499`, crash and FallbackFailed recovery relaunched a one-shot run with t
 - One slot, two modules, two possible contents each.
 - mukoz's verdict per set is a trusted constant (`assume`: ACCEPT ⇒ the set is accepted).
 - The composite digest is the content pair, i.e. no hash collisions.
+- Link-file wiring (export offsets, `[imports]`) is not modelled. `mukoz`'s report does not bind it, so L1 is about module contents only (residual in docs/VERIFICATION.md).
 - The host is single-threaded, so no dispatch runs inside a swap.
 
 ## 3. Evolution ledger vs Twin generations — `ledger/ledger_twin.xry`
