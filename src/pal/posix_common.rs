@@ -1242,7 +1242,6 @@ const STEP_MAP: u8 = 1;
 const STEP_SEAL: u8 = 2;
 const STEP_SANDBOX: u8 = 3;
 const STEP_RLIMIT: u8 = 4;
-const STEP_HOSTCALL: u8 = 5;
 const STEP_CLOSE_FDS: u8 = 6;
 const STEP_TRAP_HANDLER: u8 = 7;
 
@@ -1340,9 +1339,9 @@ unsafe fn isolated_child(
     }
 
     raw_write_all(pipe_wr, &[ISOLATED_TAG_ENTERED]);
-    let mut host_ctx = isolated_host_ctx(pipe_wr);
+    // Exactly as verified: x0 = 0, no HostCtx and so no hostcalls.
     let status = sys::abi_call_trampoline(
-        entry, &mut host_ctx, input.as_ptr(), input.len(), out.base_mut(), out_cap,
+        entry, std::ptr::null_mut(), input.as_ptr(), input.len(), out.base_mut(), out_cap,
     );
     let out_len = super::status_output_len(status, out_cap);
     raw_write_all(pipe_wr, &encode_isolated_ok_header(status, out_len as u32));
@@ -1358,39 +1357,6 @@ unsafe fn child_apply_rlimits(cpu_limit_secs: u64) -> bool {
         .chain(sys::WORKER_RLIMITS.iter().copied())
         .all(|(resource, soft, hard)| unsafe { sys::set_rlimit(resource, soft, hard) })
 }
-
-/// The child has no Core hostcall state. Reject an attempted callback explicitly
-/// instead of passing a null context and blaming the resulting SEGV on its code.
-pub(crate) fn isolated_host_ctx(pipe_fd: i32) -> super::HostCtx {
-    use crate::hostcall::HOSTCALL_ABI_VERSION;
-    super::HostCtx {
-        user_data: pipe_fd as usize as *mut c_void,
-        hostcall_table: (&ISOLATED_HOSTCALL_TABLE as *const crate::hostcall::HostcallTable).cast(),
-        flags: u64::from(HOSTCALL_ABI_VERSION),
-    }
-}
-
-unsafe fn reject_isolated_hostcall(data: *mut c_void) -> ! {
-    child_fail(data as usize as i32, STEP_HOSTCALL, 0)
-}
-
-extern "C" fn reject_log(data: *mut c_void, _: u32, _: *const u8, _: usize) -> i64 {
-    unsafe { reject_isolated_hostcall(data) }
-}
-extern "C" fn reject_metric(data: *mut c_void, _: u32, _: i64) -> i64 {
-    unsafe { reject_isolated_hostcall(data) }
-}
-extern "C" fn reject_generation(data: *mut c_void) -> u64 {
-    unsafe { reject_isolated_hostcall(data) }
-}
-
-static ISOLATED_HOSTCALL_TABLE: crate::hostcall::HostcallTable = crate::hostcall::HostcallTable {
-    abi_version: crate::hostcall::HOSTCALL_ABI_VERSION,
-    table_size: std::mem::size_of::<crate::hostcall::HostcallTable>() as u32,
-    log_bytes: reject_log,
-    record_metric: reject_metric,
-    get_generation: reject_generation,
-};
 
 const SIGKILL_POSIX: i32 = 9;
 const WNOHANG_POSIX: i32 = 1;
@@ -1584,8 +1550,7 @@ pub(crate) fn isolated_parent_wait(
 }
 
 /// Before `ISOLATED_TAG_ENTERED` any end (frame, death or deadline, `wstatus ==
-/// None`) is a worker setup error; after it any end is a guest outcome, except
-/// the documented hostcall rejection, which the guest can always provoke anyway.
+/// None`) is a worker setup error; after it any end is a guest outcome.
 fn decode_isolated_result(
     buf: &[u8], wstatus: Option<i32>, effective_out_cap: usize,
 ) -> Result<Result<IsolatedCallOutcome, TrapInfo>, PalError> {
@@ -1617,9 +1582,6 @@ fn decode_isolated_result(
             fault_addr: le_u64(frame, 8) as usize,
             fault_pc: le_u64(frame, 16) as usize,
         })),
-        ISOLATED_TAG_SETUP_ERR if frame[1] == STEP_HOSTCALL => {
-            Err(PalError::InvalidArgument("hostcalls unsupported in isolated worker"))
-        }
         _ => {
             // The guest ended without a result frame (e.g. a Linux SECCOMP_MODE_STRICT
             // SIGKILL) or wrote some other bytes to its result descriptor.
@@ -1755,12 +1717,6 @@ mod isolation_tests {
         assert!(matches!(died, Ok(Err(TrapInfo { kind: TrapKind::Trap, .. }))), "{died:?}");
         let hung = classify_worker(50, |fd| { enter_guest(fd); hang() });
         assert!(matches!(hung, Ok(Err(TrapInfo { kind: TrapKind::Timeout, .. }))), "{hung:?}");
-        // The documented contract: a hostcall attempt is an explicit error without rollback.
-        let hostcall = classify_worker(5_000, |fd| {
-            enter_guest(fd);
-            unsafe { raw_write_all(fd, &encode_isolated_setup_err_header(STEP_HOSTCALL, 0)) };
-        });
-        assert!(matches!(hostcall, Err(PalError::InvalidArgument(_))), "{hostcall:?}");
     }
 
     #[test]

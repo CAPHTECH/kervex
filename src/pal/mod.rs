@@ -717,7 +717,8 @@ pub mod trap {
     ///
     /// `cfg.timeout_ms` must be nonzero. Workers inherit Core memory: this is fault
     /// containment, not confidentiality, and environment removal is not erasure.
-    /// Hostcall attempts are explicitly rejected with an error, without rollback.
+    /// The guest is called with a null `HostCtx`, exactly as verification calls it: the
+    /// worker has no hostcalls, and an attempt is a guest fault like any other.
     /// Seatbelt setup and `clearenv` after multithreaded fork can still deadlock; the
     /// deadline bounds waiting, and such a hang is a setup `PalError::Timeout`.
     pub fn isolated_call(
