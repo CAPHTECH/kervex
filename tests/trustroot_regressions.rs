@@ -249,17 +249,24 @@ fn hostcall_code(index: u32) -> Vec<u8> {
     }
 }
 
+/// The worker calls code exactly as verification did: with a null `HostCtx`.
+/// No hostcall path exists there, so an attempt is a guest fault and rolls back.
 #[test]
-fn isolated_hostcall_attempt_is_explicit_error_without_rollback() {
+fn isolated_hostcall_attempt_is_a_guest_fault_and_rolls_back() {
+    use kervex::core::CoreError;
+    use kervex::slot::DispatchError;
     let f = Fixture::new();
     for index in 0..3 {
         f.core.stage_and_activate("test", &hostcall_code(index), "hostcall").unwrap();
-        let state = f.state();
+        let (active, fallback) = f.state();
         let count = f.core.journal().len();
         let err = f.core.dispatch_isolated("test", &[], 0, &Default::default()).unwrap_err();
-        assert!(err.to_string().contains("hostcall"), "expected explicit unsupported hostcall error: {err}");
-        assert_eq!(f.state(), state);
-        assert_eq!(f.core.journal().len(), count);
+        assert!(matches!(err, CoreError::Dispatch(DispatchError::TrappedAndRolledBack {
+            trapped_generation, rolled_back_to, journal_error: None,
+            trap_info: TrapInfo { kind: TrapKind::Segv | TrapKind::Bus, .. }, ..
+        }) if trapped_generation.0 == active && rolled_back_to.0 == fallback), "{err:?}");
+        assert_eq!(f.state().0, fallback);
+        assert!(f.core.journal().len() > count, "the rollback must be journaled");
     }
 }
 

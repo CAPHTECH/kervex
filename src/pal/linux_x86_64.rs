@@ -49,7 +49,7 @@ const O_RDONLY: i32 = 0;
 const O_DIRECTORY: i32 = 0x1_0000;
 const O_CLOEXEC: i32 = 0x8_0000;
 
-const RLIMIT_CPU: i32 = 0;
+pub(crate) const RLIMIT_CPU: i32 = 0;
 const RLIMIT_FSIZE: i32 = 1;
 const RLIMIT_CORE: i32 = 4;
 const RLIMIT_NOFILE: i32 = 7;
@@ -93,6 +93,9 @@ const SS_DISABLE: i32 = 0x0002;
 //   siginfo_t._sifields._sigfault.si_addr = 16
 //   ucontext_t.uc_mcontext.gregs[REG_RIP (16)] = 40 + 16 * 8 = 168
 const SIGINFO_SI_ADDR_OFFSET: usize = 16;
+pub(crate) const SIGINFO_SI_CODE_OFFSET: usize = 8;
+#[cfg(test)]
+pub(crate) const SIGINFO_SI_PID_OFFSET: usize = 16;
 const UCONTEXT_REG_RIP_OFFSET: usize = 40 + 16 * 8;
 
 type PthreadT = usize;
@@ -170,7 +173,7 @@ extern "C" {
     fn syscall(number: isize, ...) -> isize;
     fn setrlimit(resource: i32, rlp: *const RLimit) -> i32;
     fn clearenv() -> i32;
-    fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+    fn prctl(option: i32, ...) -> i32;
     fn isatty(fd: i32) -> i32;
     fn tcgetattr(fd: i32, termios_p: *mut Termios) -> i32;
     fn tcsetattr(fd: i32, optional_actions: i32, termios_p: *const Termios) -> i32;
@@ -574,6 +577,30 @@ pub(crate) unsafe fn set_handler(sig: i32, handler: usize) -> Option<(usize, boo
         .then_some((old.sa_sigaction, old.sa_flags & SA_SIGINFO != 0))
 }
 
+/// The calling thread's floating-point control state: `MXCSR` (low 32 bits)
+/// and the x87 control word (bits 32..48). Neither `setjmp` nor signal
+/// recovery restores it.
+#[inline(always)]
+pub(crate) fn fp_control() -> u64 {
+    let (mut mxcsr, mut cw) = (0u32, 0u16);
+    unsafe {
+        core::arch::asm!(
+            "stmxcsr [{m}]", "fnstcw [{c}]",
+            m = in(reg) &mut mxcsr, c = in(reg) &mut cw, options(nostack, preserves_flags),
+        );
+    }
+    u64::from(mxcsr) | u64::from(cw) << 32
+}
+
+#[inline(always)]
+pub(crate) unsafe fn set_fp_control(value: u64) {
+    let (mxcsr, cw) = (value as u32, (value >> 32) as u16);
+    core::arch::asm!(
+        "ldmxcsr [{m}]", "fldcw [{c}]",
+        m = in(reg) &mxcsr, c = in(reg) &cw, options(nostack, preserves_flags, readonly),
+    );
+}
+
 /// Install (`Some`) or disable (`None`) the calling thread's alternate signal stack.
 pub(crate) unsafe fn set_alt_stack(stack: Option<(*mut u8, usize)>) -> bool {
     let (sp, size) = stack.unwrap_or((ptr::null_mut(), 0));
@@ -599,6 +626,12 @@ pub(crate) fn signal_to_trap_kind(sig: i32) -> TrapKind {
         SIGUSR2 | SIGALRM | 24 /* SIGXCPU */ => TrapKind::Timeout,
         _ => TrapKind::None,
     }
+}
+
+/// Whether a process or thread sent `sig` (kill, sigqueue, tgkill, ...) rather
+/// than a fault of the interrupted instruction: `si_code <= 0` (`SI_FROMUSER`).
+pub(crate) unsafe fn sent_by_process(_sig: i32, info: *const c_void) -> bool {
+    ptr::read_unaligned((info as *const u8).add(SIGINFO_SI_CODE_OFFSET) as *const i32) <= 0
 }
 
 pub(crate) unsafe fn extract_fault_addr(sig: i32, info: *const c_void) -> usize {
@@ -682,27 +715,12 @@ unsafe fn close_fd_range(first: u32, last: u32) -> bool {
     syscall(436, first as usize, last as usize, 0usize) == 0
 }
 
-pub(crate) unsafe fn child_apply_rlimits(cpu_limit_secs: u64) -> bool {
-    let cpu = RLimit {
-        rlim_cur: cpu_limit_secs.max(1),
-        rlim_max: cpu_limit_secs.max(1),
-    };
-    let fsize = RLimit {
-        rlim_cur: 16 * 1024 * 1024,
-        rlim_max: 16 * 1024 * 1024,
-    };
-    let nofile = RLimit {
-        rlim_cur: 64,
-        rlim_max: 64,
-    };
-    let core = RLimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    setrlimit(RLIMIT_CPU, &cpu) == 0
-        && setrlimit(RLIMIT_FSIZE, &fsize) == 0
-        && setrlimit(RLIMIT_NOFILE, &nofile) == 0
-        && setrlimit(RLIMIT_CORE, &core) == 0
+/// Worker limits besides `RLIMIT_CPU` as `(resource, soft, hard)`.
+pub(crate) const WORKER_RLIMITS: &[(i32, u64, u64)] =
+    &[(RLIMIT_FSIZE, 16 << 20, 16 << 20), (RLIMIT_NOFILE, 64, 64), (RLIMIT_CORE, 0, 0)];
+
+pub(crate) unsafe fn set_rlimit(resource: i32, soft: u64, hard: u64) -> bool {
+    setrlimit(resource, &RLimit { rlim_cur: soft, rlim_max: hard }) == 0
 }
 
 pub(crate) fn isolated_pipe() -> Result<(i32, i32), PalError> {
@@ -725,8 +743,8 @@ pub(crate) unsafe fn child_scrub_env() {
 /// Enter `SECCOMP_MODE_STRICT` (read/write/SYS_exit/rt_sigreturn only);
 /// `Err(errno)` if it was not applied.
 pub(crate) unsafe fn child_enter_sandbox() -> Result<(), i32> {
-    if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
-        && prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT, 0, 0, 0) == 0
+    if prctl(PR_SET_NO_NEW_PRIVS, 1usize, 0usize, 0usize, 0usize) == 0
+        && prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT, 0usize, 0usize, 0usize) == 0
     {
         Ok(())
     } else {

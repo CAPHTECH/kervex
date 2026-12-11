@@ -53,7 +53,7 @@ const O_RDONLY: i32 = 0;
 const O_DIRECTORY: i32 = 0x10_0000;
 const O_CLOEXEC: i32 = 0x100_0000;
 
-const RLIMIT_CPU: i32 = 0;
+pub(crate) const RLIMIT_CPU: i32 = 0;
 const RLIMIT_FSIZE: i32 = 1;
 const RLIMIT_CORE: i32 = 4;
 const PROC_PIDLISTFDS: i32 = 1;
@@ -99,6 +99,8 @@ const SS_DISABLE: i32 = 0x0004;
 //   __darwin_mcontext64.__ss = 16
 //   __darwin_arm_thread_state64.__pc = 256
 const SIGINFO_SI_ADDR_OFFSET: usize = 24;
+pub(crate) const SIGINFO_SI_CODE_OFFSET: usize = 8;
+pub(crate) const SIGINFO_SI_PID_OFFSET: usize = 12;
 const UCONTEXT_MCONTEXT_OFFSET: usize = 48;
 const MCONTEXT_SS_PC_OFFSET: usize = 16 + 256;
 
@@ -682,6 +684,21 @@ pub(crate) unsafe fn set_handler(sig: i32, handler: usize) -> Option<(usize, boo
         .then_some((old.sa_sigaction, old.sa_flags & SA_SIGINFO != 0))
 }
 
+/// The calling thread's floating-point control state (`FPCR`: rounding mode,
+/// flush-to-zero, default NaN, trap enables). Neither `setjmp` nor signal
+/// recovery restores it.
+#[inline(always)]
+pub(crate) fn fp_control() -> u64 {
+    let value: u64;
+    unsafe { core::arch::asm!("mrs {}, fpcr", out(reg) value, options(nomem, nostack, preserves_flags)) };
+    value
+}
+
+#[inline(always)]
+pub(crate) unsafe fn set_fp_control(value: u64) {
+    core::arch::asm!("msr fpcr, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+}
+
 /// Install (`Some`) or disable (`None`) the calling thread's alternate signal stack.
 pub(crate) unsafe fn set_alt_stack(stack: Option<(*mut u8, usize)>) -> bool {
     let (sp, size) = stack.unwrap_or((ptr::null_mut(), 0));
@@ -714,6 +731,19 @@ pub(crate) fn signal_to_trap_kind(sig: i32) -> TrapKind {
         SIGTRAP => TrapKind::Trap,
         SIGUSR2 | SIGALRM | 24 /* SIGXCPU */ => TrapKind::Timeout,
         _ => TrapKind::None,
+    }
+}
+
+/// Whether a process or thread sent `sig` (kill, raise, pthread_kill) rather than
+/// a fault of the interrupted instruction. XNU reports only the sender's pid for
+/// SIGTRAP and a zero code for a sent SIGFPE; it fills a sent SIGILL, SIGBUS or
+/// SIGSEGV with fault codes, so those cannot be told apart and count as faults.
+pub(crate) unsafe fn sent_by_process(sig: i32, info: *const c_void) -> bool {
+    let field = |offset: usize| ptr::read_unaligned((info as *const u8).add(offset) as *const i32);
+    match sig {
+        SIGTRAP => field(SIGINFO_SI_PID_OFFSET) != 0,
+        SIGFPE => field(SIGINFO_SI_CODE_OFFSET) == 0,
+        _ => false,
     }
 }
 
@@ -816,23 +846,12 @@ pub(crate) unsafe fn child_close_fds_except(keep_fd: i32) -> bool {
     }
 }
 
-pub(crate) unsafe fn child_apply_rlimits(cpu_limit_secs: u64) -> bool {
-    let cpu = RLimit {
-        rlim_cur: cpu_limit_secs.max(1),
-        rlim_max: cpu_limit_secs.max(1),
-    };
-    let fsize = RLimit {
-        rlim_cur: 16 * 1024 * 1024,
-        rlim_max: 16 * 1024 * 1024,
-    };
-    let core = RLimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // Note: RLIMIT_AS returns EINVAL on macOS; apply RLIMIT_CPU, RLIMIT_FSIZE, and RLIMIT_CORE.
-    setrlimit(RLIMIT_CPU, &cpu) == 0
-        && setrlimit(RLIMIT_FSIZE, &fsize) == 0
-        && setrlimit(RLIMIT_CORE, &core) == 0
+/// Worker limits besides `RLIMIT_CPU` as `(resource, soft, hard)`.
+/// `RLIMIT_AS` returns EINVAL on macOS.
+pub(crate) const WORKER_RLIMITS: &[(i32, u64, u64)] = &[(RLIMIT_FSIZE, 16 << 20, 16 << 20), (RLIMIT_CORE, 0, 0)];
+
+pub(crate) unsafe fn set_rlimit(resource: i32, soft: u64, hard: u64) -> bool {
+    setrlimit(resource, &RLimit { rlim_cur: soft, rlim_max: hard }) == 0
 }
 
 pub(crate) unsafe fn child_scrub_env() {
