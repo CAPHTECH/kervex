@@ -113,7 +113,7 @@ kind = "return_to_sentinel"
 
 For `linux-x86_64`, the companion `bindings/linux-x86_64/binding.toml` sets `target = "x86_64/raw/sysv-x86_64/none"` and maps the same arguments to `rdi`, `rsi`, `rdx`, `rcx`, and `r8`, with the result in `rax`.
 
-Every `SlotEntryFn` binding in this repository verifies the code with a null `HostCtx`, so Kervex calls an admitted generation the same way: in-process dispatch (`SlotRegistry::dispatch_snapshot`) passes a null `HostCtx` to verified generations, and `LinkedAssembly::call_slot_entry` always does. Only baselines and generations staged without verification receive a live `HostCtx` with hostcalls. Residual: the isolated worker (`pal::trap::isolated_call`, used by `TrustedCore::dispatch_isolated`) passes its own non-null worker context.
+Every `SlotEntryFn` binding in this repository verifies the code with a null `HostCtx`, so Kervex calls an admitted generation the same way: in-process dispatch (`SlotRegistry::dispatch_snapshot`) passes a null `HostCtx` to verified generations, and `LinkedAssembly::call_slot_entry` always does. The isolated worker (`pal::trap::isolated_call`, used by `TrustedCore::dispatch_isolated`) passes a null `HostCtx` too and has no hostcalls. Only baselines and generations staged without verification receive a live `HostCtx` with hostcalls, and only in-process.
 
 #### 3. `suite.toml` (`mukoz.suite/1`)
 
