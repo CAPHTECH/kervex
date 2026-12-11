@@ -356,6 +356,28 @@ pub(crate) fn quoted_edges(raw: &str) -> Option<(char, &str)> {
 }
 
 /// The loop catalog reads a raw double-quoted prefix, not a decoded TOML value.
+/// The double-quoted value of top-level `key` (before the first table header).
+pub(crate) fn parse_toml_top_level_string(content: &str, key: &str) -> Option<String> {
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            break;
+        }
+        if let Some(after_key) = line.strip_prefix(key) {
+            let after_ws = after_key.trim_start();
+            if let Some(after_eq) = after_ws.strip_prefix('=') {
+                if let Some(value) = double_quoted_prefix(after_eq.trim()) {
+                    return Some(value.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn double_quoted_prefix(raw: &str) -> Option<&str> {
     let mut scanner = Scanner {
         text: raw.strip_prefix('"')?,

@@ -23,7 +23,8 @@ use crate::gate::{
 };
 use crate::json::{extract_objects, parse_json, JsonValue};
 use crate::linked::{module_monitor_suite, parse_link_manifest};
-use crate::loop_host::{parse_toml_top_level_string, CatalogSlot};
+use crate::loop_host::CatalogSlot;
+use crate::toml::parse_toml_top_level_string;
 use crate::overlay::{
     copy_slot_dir_exclusive, install_staged_dir, materialize_slot_cow, preferred_suite, SlotOrigin,
 };

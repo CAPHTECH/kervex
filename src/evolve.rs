@@ -177,6 +177,22 @@ KERVEX_CORE_PATCH: {"summary":"prose placeholder fixed","edits":[{"path":"src/ex
     }
 
     #[test]
+    fn protected_modules_do_not_call_editable_catalog_or_extend_code() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let editable = ["loop_host", "extend"].map(|module| format!("crate::{module}"));
+        let offenders: Vec<_> = FORBIDDEN_EXACT_PATHS
+            .iter()
+            .filter(|p| p.ends_with(".rs"))
+            .filter(|p| {
+                // `build.rs` is protected before it exists.
+                std::fs::read_to_string(root.join(p))
+                    .is_ok_and(|source| editable.iter().any(|path| source.contains(path.as_str())))
+            })
+            .collect();
+        assert!(offenders.is_empty(), "trust root depends on editable code: {offenders:?}");
+    }
+
+    #[test]
     fn candidate_cargo_uses_throwaway_runtime_home() {
         let scratch = std::env::temp_dir().join(format!("cargo-env-{}", std::process::id()));
         std::fs::create_dir_all(scratch.join("src")).unwrap();

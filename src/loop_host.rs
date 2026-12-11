@@ -23,13 +23,13 @@ use crate::evolve::{
     validate_editable_path, CoreEvolveConfig, CoreEvolver, DEFAULT_EVOLVE_TURN_TIMEOUT_MS,
 };
 use crate::gate::{
-    parse_suite_metadata, Admission, GateReport, GateRequest, SuiteMetadata, VerificationGate,
+    Admission, GateReport, GateRequest, SuiteMetadata, VerificationGate,
 };
 use crate::journal::{hex_encode, sha256_hex, JournalEvent};
 use crate::linked::{
     default_import_table_addr, module_monitor_suite, parse_link_manifest, LinkedAssembly, LinkedError,
 };
-use crate::overlay::{materialize_slot_cow, SlotOrigin};
+use crate::overlay::{materialize_slot_cow, read_slot_identity, SlotIdentity, SlotOrigin};
 use crate::regression::{capture_trap_regression, edit_suite_regression, RegressionError, TrapRegressionTarget};
 use crate::rewrite::{
     sanitize_untrusted_text, RewriteConfig, RewriteOutcome, SelfRewritingLoop,
@@ -203,49 +203,24 @@ impl SlotCatalog {
     }
 
     /// Read only this slot; identity_dir preserves its logical basename while it is staged.
-    pub(crate) fn read_slot_dir(
+    fn read_slot_dir(
         dir: &Path,
         host_pal_id: &str,
         origin: SlotOrigin,
         identity_dir: &Path,
     ) -> Result<Option<CatalogSlot>, LoopHostError> {
-        let preferred_suite = crate::overlay::preferred_suite(host_pal_id);
-        let candidate = dir.join(preferred_suite);
-        let suite_path = if candidate.is_file() {
-            candidate
-        } else {
-            let fallback = dir.join("suite.toml");
-            if fallback.is_file() {
-                fallback
-            } else {
-                return Ok(None);
-            }
+        let Some(SlotIdentity { suite_path, metadata, contract_text, slot_id }) =
+            read_slot_identity(dir, host_pal_id, identity_dir).map_err(LoopHostError::Catalog)?
+        else {
+            return Ok(None);
         };
-
-        let metadata = parse_suite_metadata(&suite_path).map_err(|e| {
-            LoopHostError::Catalog(format!("failed to parse {}: {e}", suite_path.display()))
-        })?;
-
-        let (contract_id, regression_var, contract_preview) = match metadata.contract.as_deref() {
-            Some(cp) if cp.is_file() => match crate::gate::read_regular_text(cp) {
-                Ok(text) => {
-                    let cid = parse_toml_top_level_string(&text, "id");
-                    let rvar = parse_first_input_var(&text).unwrap_or_else(|| "src".to_string());
-                    let preview = truncate_preview(&text, 600);
-                    (cid, rvar, preview)
-                }
-                Err(_) => (None, "src".to_string(), String::new()),
-            },
-            _ => (None, "src".to_string(), String::new()),
+        let (regression_var, contract_preview) = match contract_text.as_deref() {
+            Some(text) => (
+                parse_first_input_var(text).unwrap_or_else(|| "src".to_string()),
+                truncate_preview(text, 600),
+            ),
+            None => ("src".to_string(), String::new()),
         };
-
-        let slot_id = contract_id.or_else(|| {
-            metadata.suite_id.as_deref().map(|sid| {
-                sid.strip_suffix(".aarch64").or_else(|| sid.strip_suffix(".x86_64")).unwrap_or(sid).to_string()
-            })
-        }).unwrap_or_else(|| {
-            identity_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "slot.unnamed".to_string())
-        });
 
         let (link_modules, import_table_addr, imports_summary) = if let Some(ref lp) = metadata.link_path {
             if lp.is_file() {
@@ -2951,27 +2926,6 @@ fn binding_declares_regions(binding_path: &Path) -> bool {
     })
 }
 
-pub(crate) fn parse_toml_top_level_string(content: &str, key: &str) -> Option<String> {
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') {
-            break;
-        }
-        if let Some(after_key) = line.strip_prefix(key) {
-            let after_ws = after_key.trim_start();
-            if let Some(after_eq) = after_ws.strip_prefix('=') {
-                if let Some(value) = crate::toml::double_quoted_prefix(after_eq.trim()) {
-                    return Some(value.to_owned());
-                }
-            }
-        }
-    }
-    None
-}
-
 fn parse_first_input_var(contract_toml: &str) -> Option<String> {
     let mut in_inputs = false;
     for raw_line in contract_toml.lines() {
@@ -3875,8 +3829,9 @@ mod tests {
 
     #[test]
     fn consolidation_characterizes_loop_metadata_lookup() {
-        assert_eq!(parse_toml_top_level_string("# intro\nid = \"a#b\" # tail\n[inputs]", "id").as_deref(), Some("a#b"));
-        assert_eq!(parse_toml_top_level_string("[inputs]\nid = \"not top level\"", "id"), None);
+        let top_level = crate::toml::parse_toml_top_level_string;
+        assert_eq!(top_level("# intro\nid = \"a#b\" # tail\n[inputs]", "id").as_deref(), Some("a#b"));
+        assert_eq!(top_level("[inputs]\nid = \"not top level\"", "id"), None);
         assert_eq!(parse_first_input_var("[inputs]\n# skip\nbad.key = 1\nname_1 = 2").as_deref(), Some("name_1"));
         assert_eq!(parse_first_input_var("[inputs] # not an exact header\nx = 1"), None);
     }
