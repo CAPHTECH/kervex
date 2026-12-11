@@ -20,6 +20,12 @@ Design constraints for the PAL:
 | **`macos-aarch64`** | `aarch64/raw/apple-arm64/none` | `aarch64/macho/apple-arm64/darwin` *(emulated only in `mukoz` 0.1.0)* | **16 KiB** (`0x4000`) | **>= `0x80_0000_0000`** (`CODE_BASE = 0x80_0010_0000`, above macOS `__PAGEZERO`) | Apple arm64 ABI (`apple-arm64`) |
 | **`linux-x86_64`** | `x86_64/raw/sysv-x86_64/none` | `x86_64/elf/sysv-x86_64/linux` | **4 KiB** (`0x1000`) | Low canonical (`CODE_BASE = 0x100000`; fixed placements `>= 0x10000`) | System V AMD64 ABI (`sysv-x86_64`) |
 
+**`linux-x86_64` kernel requirements:** Kervex has no old-kernel fallback for these; each failure fails closed.
+- `close_range` (Linux >= 5.9): the isolated worker closes inherited descriptors with it; without it every isolated call fails.
+- `MAP_FIXED_NOREPLACE` (Linux >= 4.17): fixed guest placement. An older kernel treats the flag as a hint, so a displaced mapping is rejected by the exact-address check instead of loaded.
+- `renameat2(RENAME_EXCHANGE)` (Linux >= 3.15, on a filesystem that supports it): the overlay's atomic swap.
+- `SECCOMP_MODE_STRICT`: the isolated worker's sandbox. The kernel refuses strict mode (`EINVAL`) to a process that already runs under a seccomp filter, which includes Docker's default seccomp profile, so isolated calls fail there; run such a container with `--security-opt seccomp=unconfined` (or a profile that installs no filter).
+
 > **Critical `macos-aarch64` ABI & Layout Notes (ADR-26 / ADR-27):**
 > 1. **Use `apple-arm64`, not `aapcs64`, for native macOS execution:** Generic `aapcs64` allows routines to use `x18` as a temporary register, whereas Apple platforms reserve `x18` (and the Darwin kernel may zero it asynchronously). `mukoz` refuses to run `aapcs64` routines natively on macOS.
 > 2. **16 KiB Page Granularity:** Apple Silicon macOS uses 16 KiB pages; calling `mprotect` on a 4 KiB-aligned sub-page fails with `EINVAL`. All `pal_mem` allocations and guard pages must be 16 KiB-aligned on `macos-aarch64`.

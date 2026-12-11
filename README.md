@@ -172,7 +172,6 @@ You can also run `cargo run` directly (`kervex` is configured as `default-run`),
 
 ```sh
 # Default build: pure Rust std + minimal OS FFI (no external crates).
-# Live verifier tests need mukoz: set MUKOZ_BIN (mukoz-emu-icicle beside it).
 cargo test --all-targets
 
 # Inspect host PAL target, agent backends, and run live W^X + fault-rollback self-test
@@ -180,6 +179,14 @@ cargo run -- status
 cargo run -- backends
 cargo run -- self-test
 ```
+
+The tests themselves need:
+- `mukoz` and `mukoz-emu-icicle` side by side, with `MUKOZ_BIN` naming `mukoz` and its directory on `PATH` (live verifier tests).
+- `cargo clippy` (evolve and upgrade tests run it on scratch builds).
+- `ssh-keygen`, run by a user with a passwd entry (attestation tests).
+- `/bin/sh`, `mkfifo`, `stty` and `ps`.
+- A non-root user: some tests check that unreadable or unwritable paths are refused.
+- On Linux: the kernel features listed in [Platform Abstraction](docs/PLATFORM_ABSTRACTION.md), no inherited seccomp filter (in Docker, `--security-opt seccomp=unconfined`), and an `RLIMIT_NOFILE` hard limit of at least 4097.
 
 ### Verify, Promote & Self-Rewrite Peripheral Slots with `mukoz`
 
