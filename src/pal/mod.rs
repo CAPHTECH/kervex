@@ -1520,7 +1520,7 @@ mod tests {
             SENT.store(true, Ordering::SeqCst);
         });
         let result = unsafe { trap::trap_run(5_000, || {
-            while !SENT.load(Ordering::SeqCst) {}
+            while !SENT.load(Ordering::SeqCst) { core::hint::spin_loop() }
             let settle = Instant::now();
             while settle.elapsed() < Duration::from_millis(50) {}
             7
