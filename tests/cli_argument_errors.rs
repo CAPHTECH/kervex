@@ -1,11 +1,11 @@
+mod common;
+
 use kervex::pal::TestCommandExt;
 use std::process::{Command, Output};
 
 fn cli(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_kervex"))
+    common::kervex_command(env!("CARGO_BIN_EXE_kervex"))
         .args(args)
-        .env_remove("KERVEX_TWIN_STATE")
-        .env_remove("KERVEX_TWIN_READY_FILE")
         .output_guarded()
         .unwrap()
 }

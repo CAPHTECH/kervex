@@ -17,6 +17,8 @@
 //! 3. `/evolve-core` slash command in `AgentLoopHost` bypasses natural-language routing
 //!    and refuses forbidden immutable-file patches cleanly.
 
+mod common;
+
 use kervex::pal::TestCommandExt;
 use kervex::agent::{
     AgentBackend, AgentError, BackendCapabilities, BackendHealth, BackendKind, SynthesisRequest,
@@ -282,16 +284,7 @@ fn test_2_multiturn_core_evolve_and_twin_pending_promotion() {
     create_synthetic_core_project(&src_dir);
 
     // Build initial v1 synthetic binary and initialize Twin Core Slot A
-    let mut build_v1 = std::process::Command::new("cargo");
-    build_v1
-        .args(["build", "--offline", "--bin", "kervex"])
-        .current_dir(&src_dir);
-    #[cfg(target_os = "macos")]
-    if Path::new("/Library/Developer/CommandLineTools").is_dir() {
-        build_v1.env("DEVELOPER_DIR", "/Library/Developer/CommandLineTools");
-    }
-    assert!(build_v1.status_guarded().expect("build v1").success());
-    let v1_bin = src_dir.join("target/debug/kervex");
+    let v1_bin = common::build_synthetic_kervex(&src_dir);
 
     let sup = TwinSupervisor::init(&twin_dir, &v1_bin, "synthetic v1").expect("init twin A");
     assert_eq!(sup.status().active_slot, CoreSlot::A);

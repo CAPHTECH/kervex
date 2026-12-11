@@ -2,6 +2,8 @@
 //! `kervex doctor`, `kervex --no-supervisor`, `kervex-supervisor start`, and
 //! `kervex::paths` / `TwinSupervisor::open_or_init`).
 
+mod common;
+
 use kervex::pal::TestCommandExt;
 use kervex::paths::{detect_source_dir, resolve_home, resolve_seed_slots_dir, KervexPaths};
 use kervex::twin::TwinSupervisor;
@@ -91,7 +93,7 @@ fn test_zero_config_kervex_delegates_to_supervisor_and_persists() {
     let kervex_bin = PathBuf::from(env!("CARGO_BIN_EXE_kervex"));
     let tmp = TempDir::new("kervex-ux-zero-config");
 
-    let out1 = Command::new(&kervex_bin)
+    let out1 = common::kervex_command(&kervex_bin)
         .args([
             "--home",
             tmp.path().to_str().unwrap(),
@@ -121,7 +123,7 @@ fn test_zero_config_kervex_delegates_to_supervisor_and_persists() {
     );
 
     // Second invocation reuses the same Twin Core home idempotently without error.
-    let out2 = Command::new(&kervex_bin)
+    let out2 = common::kervex_command(&kervex_bin)
         .args([
             "--home",
             tmp.path().to_str().unwrap(),
@@ -144,7 +146,7 @@ fn test_no_supervisor_mode_skips_twin_state() {
     let kervex_bin = PathBuf::from(env!("CARGO_BIN_EXE_kervex"));
     let tmp = TempDir::new("kervex-ux-no-sup");
 
-    let out = Command::new(&kervex_bin)
+    let out = common::kervex_command(&kervex_bin)
         .args([
             "--no-supervisor",
             "--home",
@@ -173,7 +175,7 @@ fn test_supervisor_start_defaults_core_and_state() {
     let sup_bin = PathBuf::from(env!("CARGO_BIN_EXE_kervex-supervisor"));
     let tmp = TempDir::new("kervex-ux-sup-start");
 
-    let out = Command::new(&sup_bin)
+    let out = common::kervex_command(&sup_bin)
         .args([
             "start",
             "--home",
@@ -200,7 +202,7 @@ fn test_kervex_doctor_and_version() {
     let kervex_bin = PathBuf::from(env!("CARGO_BIN_EXE_kervex"));
     let tmp = TempDir::new("kervex-ux-doctor");
 
-    let ver = Command::new(&kervex_bin)
+    let ver = common::kervex_command(&kervex_bin)
         .arg("--version")
         .output_guarded()
         .expect("run kervex --version");
@@ -211,7 +213,7 @@ fn test_kervex_doctor_and_version() {
         "unexpected --version output: {ver_stdout}"
     );
 
-    let doc = Command::new(&kervex_bin)
+    let doc = common::kervex_command(&kervex_bin)
         .args(["doctor", "--home", tmp.path().to_str().unwrap()])
         .output_guarded()
         .expect("run kervex doctor");
@@ -258,7 +260,7 @@ printf '%s\n' '{{"api_version":"mukoz/1","ok":true,"data":{{"passed":true}}}}'
     for from_env in [false, true] {
         fs::write(cwd.join("invoked"), []).unwrap();
         let command = |subcommand: &str| {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_kervex"));
+            let mut cmd = common::kervex_command(env!("CARGO_BIN_EXE_kervex"));
             cmd.arg(subcommand)
                 .current_dir(&cwd)
                 .env("HOME", &cwd)
@@ -309,7 +311,7 @@ fn doctor_reports_an_inadmissible_ledger() {
     }
     fs::create_dir_all(cwd.join("home/evolutions")).unwrap();
     fs::write(cwd.join("home/evolutions/ledger.json"), "{}").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_kervex"))
+    let out = common::kervex_command(env!("CARGO_BIN_EXE_kervex"))
         .args(["doctor", "--home", "home"])
         .current_dir(&cwd)
         .env("HOME", &cwd)
@@ -345,7 +347,7 @@ fn supervised_core_resolves_siblings_beside_the_installed_executable() {
         fs::set_permissions(install.join(name), fs::Permissions::from_mode(0o700)).unwrap();
     }
     // A supervised Core runs a boot copy elsewhere; its supervisor names the installation.
-    let doctor = Command::new(env!("CARGO_BIN_EXE_kervex"))
+    let doctor = common::kervex_command(env!("CARGO_BIN_EXE_kervex"))
         .args(["doctor", "--home", root.join("home").to_str().unwrap()])
         .current_dir(&root)
         .env("HOME", &root)
@@ -428,7 +430,7 @@ fn doctor_fails_without_the_emulator_mukoz_would_start() {
         fs::set_permissions(install.join(name), fs::Permissions::from_mode(0o700)).unwrap();
     }
     let doctor = |mukoz_emu: Option<&str>| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kervex"));
+        let mut cmd = common::kervex_command(env!("CARGO_BIN_EXE_kervex"));
         cmd.args(["doctor", "--home", root.join("home").to_str().unwrap(), "--mukoz"])
             .arg(install.join("mukoz"))
             .current_dir(&root)

@@ -1,11 +1,45 @@
 mod mukoz;
 
-use std::path::PathBuf;
+use kervex::pal::TestCommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 #[allow(dead_code)]
 pub fn find_live_mukoz_bin() -> Option<PathBuf> {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../mukoz/target/release/mukoz");
     mukoz::resolve_live_mukoz_bin([fixture])
+}
+
+/// A `Command` for a Kervex program (`kervex`, `kervex-supervisor` or a slot copy) without
+/// the caller's `KERVEX_*` variables, so its outcome depends only on the ones the test
+/// sets. Ambient ones, such as the uninitialized `KERVEX_TWIN_STATE` a candidate
+/// verification supplies, are dropped.
+#[allow(dead_code)]
+pub fn kervex_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"KERVEX_") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd
+}
+
+/// Build the `kervex` binary of the synthetic Cargo project at `dir` and return its path.
+/// The target dir is pinned under `dir`, so an inherited `CARGO_TARGET_DIR` can neither
+/// relocate the binary nor overwrite the suite's own `CARGO_BIN_EXE_kervex`.
+#[allow(dead_code)]
+pub fn build_synthetic_kervex(dir: &Path) -> PathBuf {
+    let target = dir.join("target");
+    let mut cmd = Command::new("cargo");
+    cmd.args(["build", "--offline", "--bin", "kervex", "--target-dir"]).arg(&target).current_dir(dir);
+    #[cfg(target_os = "macos")]
+    if Path::new("/Library/Developer/CommandLineTools").is_dir() {
+        cmd.env("DEVELOPER_DIR", "/Library/Developer/CommandLineTools");
+    }
+    let st = cmd.status_guarded().expect("cargo build synthetic");
+    assert!(st.success(), "cargo build failed for {}", dir.display());
+    target.join("debug/kervex")
 }
 
 /// The scope a `mukoz check` of a `mukoz.link/1` suite reports for its module set with

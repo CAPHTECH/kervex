@@ -1,3 +1,5 @@
+mod common;
+
 use kervex::pal::TestCommandExt;
 use kervex::agent::codex::{CodexTransport, CodexTransportFactory};
 use kervex::agent::{
@@ -90,11 +92,9 @@ fn auto_selection_retains_the_backend_that_was_probed() {
     for dir in ["earlier", "admitted"] { fs::create_dir(tmp.path().join(dir)).unwrap(); }
     tmp.write_script("admitted/agy", "#!/bin/sh\nprintf '%s\\n' '{\"result\":\"admitted candidate\"}'\n");
     let path = std::env::join_paths([tmp.path().join("earlier"), tmp.path().join("admitted")]).unwrap();
-    let result = Command::new(std::env::current_exe().unwrap())
+    let result = common::kervex_command(std::env::current_exe().unwrap())
         .args(["--exact", "auto_selection_retains_the_backend_that_was_probed"])
         .env("KERVEX_TEST_AUTO_BACKEND", tmp.path()).env("PATH", path)
-        .env_remove("KERVEX_BACKEND").env_remove("KERVEX_CODEX_BIN")
-        .env_remove("KERVEX_CLAUDE_BIN").env_remove("KERVEX_AGY_BIN")
         .output_guarded().unwrap();
     let stdout = String::from_utf8_lossy(&result.stdout);
     assert!(result.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&result.stderr));
