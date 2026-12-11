@@ -124,7 +124,7 @@ impl MukozDriver for AcceptingDriver {
         let sha = kervex::journal::sha256_hex(&bytes);
         let mock = kervex::journal::sha256_hex(b"mock");
         let data_json = format!(
-            r#"{{"run_id":"accepting","assessment":{{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"reasons":[],"limitations":[],"scope":{{"contract":"core.sanitize_bytes","binding":"mock","contract_digest":"{mock}","binding_digest":"{mock}","suite_digest":"{mock}","evaluator":"emulated","target":"{}","artifact":{{"path":"{}","digest":"{sha}","bytes":{}}},"cases_planned":1,"cases_completed":1,"cases_failed":0,"cases_skipped":0}}}},"findings":[]}}"#,
+            r#"{{"run_id":"accepting","assessment":{{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"reasons":[],"limitations":[],"scope":{{"contract":"core.sanitize_bytes","binding":"mock","contract_digest":"{mock}","binding_digest":"{mock}","suite_digest":"{mock}","evaluator":"emulated","target":"{}","artifact":{{"path":"{}","digest":"{sha}","bytes":{}}},"input_summary":{{"input.src":{{"type":"bytes","len_max":64}},"before.dst":{{"type":"bytes","len_max":64}}}},"cases_planned":1,"cases_completed":1,"cases_failed":0,"cases_skipped":0}}}},"findings":[]}}"#,
             pal::target_info().mukoz_routine_target,
             art.display(),
             bytes.len()
@@ -473,4 +473,44 @@ fn live_mukoz_dogfood_slots_verify_both_isas_and_auto_load() {
         1
     );
     assert_eq!(pal::target_info().pal_id, pal::target_info().pal_id);
+}
+
+#[test]
+fn a_linked_hot_swap_needs_a_report_for_the_contract_the_slot_was_admitted_under() {
+    let _guard = DOGFOOD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDirGuard::new("hotswap-foreign-contract");
+    let core = TrustedCore::new(tmp.path().join("journal")).expect("core");
+    let gate = VerificationGate::with_cli(CliMukozDriver::from_env_or_default());
+    let cfg = LoopHostConfig::new(repo_root().join("slots"), tmp.path().join("store"), tmp.path().join("work"));
+    let mut host = AgentLoopHost::new(core, gate, cfg).expect("host");
+    let pipe = host.handle_line("/call pipeline.double_inc 21");
+    assert!(pipe.ok && pipe.output.contains("-> 43"), "{}", pipe.output);
+
+    // The same link file and modules under a contract that promises nothing.
+    let loose = tmp.path().join("loose");
+    copy_dir(&repo_root().join("slots/linked_pipeline"), &loose);
+    let contract = std::fs::read_to_string(loose.join("contract.toml")).unwrap();
+    let vacuous = contract.replace(r#"expr = "result.out == (input.n + input.n + bv64(1))""#, r#"expr = "true""#);
+    assert_ne!(vacuous, contract);
+    std::fs::write(loose.join("contract.toml"), vacuous).unwrap();
+    let suite = format!("suite.{}.toml", std::env::consts::ARCH);
+    let admitted = host
+        .gate()
+        .verify_candidate(&GateRequest::new(repo_root().join("slots/linked_pipeline").join(&suite), tmp.path().join("store")))
+        .expect("verify pipeline");
+    let foreign = host
+        .gate()
+        .verify_candidate(&GateRequest::new(loose.join(&suite), tmp.path().join("store")))
+        .expect("verify the looser contract");
+    assert_eq!(foreign.scope.artifact_digest, admitted.scope.artifact_digest, "same module set");
+    assert_ne!(foreign.scope.contract_digest, admitted.scope.contract_digest);
+
+    let manifest = parse_link_manifest(&repo_root().join(format!("slots/linked_pipeline/link.{}.toml", std::env::consts::ARCH))).unwrap();
+    let transform = std::fs::read(&manifest.modules[1].path).unwrap();
+    let err = host
+        .hot_swap_linked_module("pipeline.double_inc", "transform", &transform, &foreign)
+        .expect_err("a report for another contract must not admit a hot-swap");
+    assert!(err.contains("contract"), "{err}");
+    host.hot_swap_linked_module("pipeline.double_inc", "transform", &transform, &admitted)
+        .expect("the slot's own contract admits it");
 }

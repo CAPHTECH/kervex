@@ -22,9 +22,7 @@ use crate::gate::{
     GateRequest, OptimizeReport, SuiteMetadata, VerificationGate, NONBLOCK,
 };
 use crate::journal::sha256_hex;
-use crate::linked::{
-    parse_link_manifest, DEFAULT_LINUX_IMPORT_TABLE_ADDR, DEFAULT_MACOS_IMPORT_TABLE_ADDR,
-};
+use crate::linked::{parse_link_manifest, DEFAULT_IMPORT_TABLE_ADDR};
 use crate::pal;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -1307,7 +1305,6 @@ impl SelfRewritingLoop {
             append_module_target_section(
                 &mut base_prompt,
                 m,
-                &target_tuple,
                 Some(&specs.metadata),
                 specs.contract.as_deref(),
             );
@@ -1536,7 +1533,7 @@ impl SelfRewritingLoop {
     }
 }
 
-fn resolve_import_table_addr(target_tuple: &str, suite_meta: Option<&SuiteMetadata>) -> u64 {
+fn resolve_import_table_addr(suite_meta: Option<&SuiteMetadata>) -> u64 {
     if let Some(link_path) = suite_meta.and_then(|m| m.link_path.as_deref()) {
         if let Ok(manifest) = parse_link_manifest(link_path) {
             if let Some(addr) = manifest.import_table_addr {
@@ -1544,11 +1541,7 @@ fn resolve_import_table_addr(target_tuple: &str, suite_meta: Option<&SuiteMetada
             }
         }
     }
-    if target_tuple.starts_with("aarch64/") {
-        DEFAULT_MACOS_IMPORT_TABLE_ADDR as u64
-    } else {
-        DEFAULT_LINUX_IMPORT_TABLE_ADDR as u64
-    }
+    DEFAULT_IMPORT_TABLE_ADDR as u64
 }
 
 fn read_prompt_snippet(path: &Path, max_bytes: usize) -> Option<String> {
@@ -1784,11 +1777,10 @@ fn handle_full_denial(
 fn append_module_target_section(
     prompt: &mut String,
     mod_name: &str,
-    target_tuple: &str,
     suite_meta: Option<&SuiteMetadata>,
     root_contract: Option<&Path>,
 ) {
-    let import_addr = resolve_import_table_addr(target_tuple, suite_meta);
+    let import_addr = resolve_import_table_addr(suite_meta);
     prompt.push_str(&format!(
         "\n\n[Multi-Module Target (mukoz.link/1)]\n\
          - Target module to replace via `--module {mod_name}=<file>`: `{mod_name}`.\n\
@@ -1918,20 +1910,14 @@ pub fn build_option_b_prompt(
         }
         if let Some(ref link_path) = meta.link_path {
             if let Ok(manifest) = parse_link_manifest(link_path) {
-                let import_addr = manifest.import_table_addr.unwrap_or_else(|| {
-                    if target_tuple.starts_with("aarch64/") {
-                        DEFAULT_MACOS_IMPORT_TABLE_ADDR as u64
-                    } else {
-                        DEFAULT_LINUX_IMPORT_TABLE_ADDR as u64
-                    }
-                });
+                let import_addr = manifest.import_table_addr.unwrap_or(DEFAULT_IMPORT_TABLE_ADDR as u64);
                 out.push_str("\n[Multi-Module Composition (mukoz.link/1)]\n");
                 out.push_str(
                     "- Multi-Module-First Strategy: reuse existing verified modules via `[imports]` instead of emitting a monolithic binary; synthesize ONLY the targeted small module in raw machine code.\n",
                 );
                 out.push_str(&format!("- Import table address: 0x{import_addr:x}\n"));
                 if target_tuple.starts_with("aarch64/") {
-                    if import_addr == DEFAULT_MACOS_IMPORT_TABLE_ADDR as u64 {
+                    if import_addr == 0x80_000f_0000 {
                         out.push_str(
                             "- AArch64 import call sequence (slot k): `movz x16, #0x80, lsl #32; movk x16, #0xf, lsl #16; ldr x16, [x16, #8*k]; blr x16` (save/restore x30 around BLR).\n",
                         );
@@ -2598,6 +2584,7 @@ mod tests {
                 artifact_digest: "dd".repeat(32),
                 artifact_bytes: 52,
                 modules: Vec::new(),
+                io_bound: 64,
                 cases_planned: 272,
                 cases_completed: 1,
                 cases_failed: 1,

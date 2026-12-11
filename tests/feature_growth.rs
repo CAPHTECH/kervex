@@ -21,7 +21,7 @@ use kervex::loop_host::{
     EDITOR_OP_MOVE_RIGHT,
 };
 use kervex::overlay::SlotOrigin;
-use kervex::pal::{self, HostCtx};
+use kervex::pal;
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -176,6 +176,7 @@ impl MukozDriver for MockShaDriver {
                   \"target\":\"{target}\",\
                   \"artifact\":{{\"path\":\"{path_str}\",\"digest\":\"{sha}\",\"bytes\":{len}}},\
                   \"modules\":[{modules}],\
+                  \"input_summary\":{{\"input.src\":{{\"type\":\"bytes\",\"len_max\":4104}}}},\
                   \"cases_planned\":64,\
                   \"cases_completed\":64,\
                   \"cases_failed\":0,\
@@ -297,9 +298,8 @@ fn offline_tty_line_editor_native_step_matches_rust_across_all_ops() {
     for &(ref chars, cursor, op, arg) in cases {
         let in_buf = encode_line_editor_input(chars, cursor, op, arg);
         let mut out_buf = vec![0xA5u8; 64];
-        let mut ctx = HostCtx::empty();
         let ret = unsafe {
-            assembly.call_slot_entry("main.step", &mut ctx, &in_buf, &mut out_buf, 500)
+            assembly.call_slot_entry("main.step", &in_buf, &mut out_buf, 500)
         }
         .expect("native main.step");
         assert!(ret >= 8, "expected success length, got {ret}");
@@ -313,9 +313,8 @@ fn offline_tty_line_editor_native_step_matches_rust_across_all_ops() {
     // Invalid lengths & insufficient out_cap must return -1 and leave dst untouched.
     for bad in [vec![], vec![1, 0, 0, 0], vec![3, 0, 5, 0, 0, 0, 0, 0, 0x41, 0, 0, 0]] {
         let mut dst = vec![0x5Au8; 32];
-        let mut ctx = HostCtx::empty();
         let ret =
-            unsafe { assembly.call_slot_entry("main.step", &mut ctx, &bad, &mut dst, 500) }
+            unsafe { assembly.call_slot_entry("main.step", &bad, &mut dst, 500) }
                 .expect("bad packet returns cleanly");
         assert_eq!(ret, -1);
         assert!(dst.iter().all(|&b| b == 0x5A));
@@ -323,13 +322,19 @@ fn offline_tty_line_editor_native_step_matches_rust_across_all_ops() {
 
     let valid = encode_line_editor_input(&['あ', 'い'], 1, EDITOR_OP_INSERT, 'X' as u32);
     let mut tiny_dst = vec![0x3Cu8; 16]; // needs 20 bytes
-    let mut ctx = HostCtx::empty();
     let ret = unsafe {
-        assembly.call_slot_entry("main.step", &mut ctx, &valid, &mut tiny_dst, 500)
+        assembly.call_slot_entry("main.step", &valid, &mut tiny_dst, 500)
     }
     .expect("short dst returns cleanly");
     assert_eq!(ret, -1);
     assert!(tiny_dst.iter().all(|&b| b == 0x3C));
+
+    // Beyond the 4104 input bytes the check exercised: refused, never run or truncated.
+    let mut long = encode_line_editor_input(&[], 0, EDITOR_OP_HOME, 0);
+    long.resize(4105, 0);
+    let mut dst = vec![0x7Eu8; 8192];
+    assert!(unsafe { assembly.call_slot_entry("main.step", &long, &mut dst, 500) }.is_err());
+    assert!(dst.iter().all(|&b| b == 0x7E));
 }
 
 #[test]

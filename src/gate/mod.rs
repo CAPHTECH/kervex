@@ -142,7 +142,7 @@ pub struct DriverCheckOutput {
 }
 
 /// Per-module provenance reported under `assessment.scope.modules` for `mukoz.link/1` suites.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModuleScopeInfo {
     pub name: String,
     pub base: String,
@@ -151,7 +151,7 @@ pub struct ModuleScopeInfo {
 }
 
 /// Structured `scope` provenance extracted from a `mukoz check` result.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScopeInfo {
     pub contract_id: String,
     pub binding_id: String,
@@ -164,6 +164,10 @@ pub struct ScopeInfo {
     pub artifact_digest: String,
     pub artifact_bytes: usize,
     pub modules: Vec<ModuleScopeInfo>,
+    /// The longest byte operand the check exercised: the smallest `len_max` over the
+    /// `bytes` operands of `scope.input_summary` (0 if it exercised none). Code this
+    /// report admits is verified only for inputs and outputs of at most this many bytes.
+    pub io_bound: usize,
     pub cases_planned: u64,
     pub cases_completed: u64,
     pub cases_failed: u64,
@@ -1419,6 +1423,18 @@ fn parse_gate_report(output: &DriverCheckOutput) -> Result<GateReport, GateError
             }
         }
     }
+    let io_bound = scope_val
+        .get("input_summary")
+        .and_then(json::JsonValue::as_object)
+        .into_iter()
+        .flat_map(|operands| operands.values())
+        .filter(|operand| operand.get("type").and_then(json::JsonValue::as_str) == Some("bytes"))
+        .map(|operand| {
+            let len_max = operand.get("len_max").and_then(json::JsonValue::as_u64);
+            len_max.and_then(|n| usize::try_from(n).ok()).unwrap_or(0)
+        })
+        .min()
+        .unwrap_or(0);
     let scope = ScopeInfo {
         contract_id: str_field(scope_val, "contract"),
         binding_id: str_field(scope_val, "binding"),
@@ -1438,6 +1454,7 @@ fn parse_gate_report(output: &DriverCheckOutput) -> Result<GateReport, GateError
             .and_then(json::JsonValue::as_u64)
             .unwrap_or(0) as usize,
         modules,
+        io_bound,
         cases_planned: u64_field(scope_val, "cases_planned"),
         cases_completed: u64_field(scope_val, "cases_completed"),
         cases_failed: u64_field(scope_val, "cases_failed"),

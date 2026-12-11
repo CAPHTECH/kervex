@@ -25,10 +25,9 @@ use crate::regression::{capture_trap_regression, RegressionError, TrapRegression
 use crate::slot::{
     DispatchError, GenerationId, SlotError, SlotGeneration, SlotRegistry, SlotStatus,
 };
-use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const ZERO_SHA256: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -118,9 +117,6 @@ pub struct TrustedCore {
     slots: SlotRegistry,
     backend_registry: BackendRegistry,
     agent: Box<dyn AgentBackend>,
-    /// Per promoted `(slot, generation)`: the input bound of the contract it was verified
-    /// against, fixed at promotion (see [`Self::verified_input_bound`]).
-    input_bounds: Mutex<BTreeMap<(String, u64), usize>>,
 }
 
 impl TrustedCore {
@@ -165,7 +161,6 @@ impl TrustedCore {
             slots,
             backend_registry,
             agent,
-            input_bounds: Mutex::default(),
         })
     }
 
@@ -392,18 +387,7 @@ impl TrustedCore {
             "mukoz verified run={} contract={}",
             report.run_id, report.scope.contract_id
         );
-        let input_bound = crate::gate::parse_suite_metadata(&effective_req.suite)
-            .ok()
-            .and_then(|meta| meta.contract)
-            .and_then(|contract| crate::gate::read_regular_text(&contract).ok())
-            .and_then(|text| contract_min_max_len(&text));
-        let generation = self.slots.stage_and_activate(slot_id, &bytes, desc)?;
-        if let Some(bound) = input_bound {
-            self.input_bounds
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert((slot_id.to_string(), generation.id.as_u64()), bound);
-        }
+        let generation = self.slots.stage_and_activate(slot_id, &bytes, desc, Some(report.scope.io_bound))?;
         let status = self.slots.slot_status(slot_id)?;
 
         Ok(PromotionResult {
@@ -515,7 +499,7 @@ impl TrustedCore {
         description: impl Into<String>,
     ) -> Result<Arc<SlotGeneration>, CoreError> {
         self.slots
-            .stage(slot_id, code, description)
+            .stage(slot_id, code, description, None)
             .map_err(CoreError::Slot)
     }
 
@@ -538,7 +522,7 @@ impl TrustedCore {
         description: impl Into<String>,
     ) -> Result<Arc<SlotGeneration>, CoreError> {
         self.slots
-            .stage_and_activate(slot_id, code, description)
+            .stage_and_activate(slot_id, code, description, None)
             .map_err(CoreError::Slot)
     }
 
@@ -627,6 +611,8 @@ impl TrustedCore {
             });
         };
 
+        let out_cap = crate::slot::verified_out_cap(active_gen.io_bound, input.len(), out_cap)
+            .map_err(|e| CoreError::Dispatch(DispatchError::InputOverBound(e)))?;
         let result = pal::trap::isolated_call(code_bytes, input, out_cap, cfg)
             .map_err(|e| CoreError::Slot(SlotError::Pal(e)))?;
 
@@ -697,28 +683,13 @@ impl TrustedCore {
         self.slots.slot_status(slot_id).map_err(CoreError::Slot)
     }
 
-    /// The longest byte operand the contract of `slot_id`'s active generation covered,
-    /// read when [`Self::verify_and_promote_slot`] promoted it. `None` for a generation
-    /// staged without verification or whose contract declares no usable `max_len`.
+    /// The longest byte operand the accepted check that promoted `slot_id`'s active
+    /// generation exercised ([`crate::gate::ScopeInfo::io_bound`], taken from that report
+    /// by [`Self::verify_and_promote_slot`], 0 if it exercised none). `None` for a
+    /// generation staged without verification.
     pub fn verified_input_bound(&self, slot_id: &str) -> Option<usize> {
-        let generation = self.slots.slot_status(slot_id).ok()?.active_generation.as_u64();
-        self.input_bounds
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&(slot_id.to_string(), generation))
-            .copied()
+        self.slots.active_generation(slot_id).ok()?.io_bound
     }
-}
-
-/// The smallest `max_len` any operand of `contract_toml` declares (`None` if absent,
-/// zero, or unparsable): the longest byte operand its verification covered.
-fn contract_min_max_len(contract_toml: &str) -> Option<usize> {
-    crate::toml::toml_leaf_assignments(contract_toml)
-        .ok()?
-        .into_iter()
-        .filter(|a| a.path.last().is_some_and(|key| key == "max_len"))
-        .map(|a| a.value.parse::<usize>().ok().filter(|&n| n > 0))
-        .min()?
 }
 
 fn non_empty(s: &str) -> Option<String> {

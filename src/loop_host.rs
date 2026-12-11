@@ -23,11 +23,11 @@ use crate::evolve::{
     validate_editable_path, CoreEvolveConfig, CoreEvolver, DEFAULT_EVOLVE_TURN_TIMEOUT_MS,
 };
 use crate::gate::{
-    Admission, GateReport, GateRequest, SuiteMetadata, VerificationGate,
+    GateReport, GateRequest, SuiteMetadata, VerificationGate,
 };
 use crate::journal::{hex_encode, sha256_hex, JournalEvent};
 use crate::linked::{
-    default_import_table_addr, module_monitor_suite, parse_link_manifest, LinkedAssembly, LinkedError,
+    module_monitor_suite, parse_link_manifest, LinkedAssembly, LinkedError, DEFAULT_IMPORT_TABLE_ADDR,
 };
 use crate::overlay::{materialize_slot_cow, read_slot_identity, SlotIdentity, SlotOrigin};
 use crate::regression::{capture_trap_regression, edit_suite_regression, RegressionError, TrapRegressionTarget};
@@ -227,7 +227,7 @@ impl SlotCatalog {
                 match parse_link_manifest(lp) {
                     Ok(manifest) => {
                         let mods: Vec<String> = manifest.modules.iter().map(|m| m.name.clone()).collect();
-                        let import_addr = manifest.import_table_addr.or(Some(default_import_table_addr() as u64));
+                        let import_addr = manifest.import_table_addr.or(Some(DEFAULT_IMPORT_TABLE_ADDR as u64));
                         let imps: Vec<String> = manifest.imports.iter().map(|(idx, sym)| format!("slot {idx} -> {sym}")).collect();
                         (mods, import_addr, imps)
                     }
@@ -722,8 +722,8 @@ pub struct AgentLoopHost {
     gate: VerificationGate,
     catalog: SlotCatalog,
     config: LoopHostConfig,
+    /// Admitted linked sets; at most one is mapped ([`Self::mapped_linked`]).
     linked_assemblies: BTreeMap<String, LinkedAssembly>,
-    linked_code_bases: BTreeMap<String, usize>,
     planner_session_id: Option<String>,
     turn_counter: u64,
     last_panic: Option<String>,
@@ -763,7 +763,6 @@ impl AgentLoopHost {
             catalog,
             config,
             linked_assemblies: BTreeMap::new(),
-            linked_code_bases: BTreeMap::new(),
             planner_session_id: None,
             turn_counter: 0,
             last_panic: None,
@@ -811,7 +810,7 @@ impl AgentLoopHost {
     /// `mukoz.link/1` assembly when loaded, falling back safely to [`char_display_width`].
     pub fn resolve_char_display_width(&mut self, ch: char) -> usize {
         let timeout_ms = self.config.dispatch_timeout_ms;
-        if let Some(assembly) = self.linked_assemblies.get("tty.char_width") {
+        if let Ok(assembly) = self.mapped_linked("tty.char_width") {
             match unsafe { assembly.call_u64_1("main.width", ch as u64, timeout_ms) } {
                 Ok(w) if w <= 2 => {
                     if let Some(s) = self.catalog.get_mut("tty.char_width") {
@@ -850,16 +849,15 @@ impl AgentLoopHost {
         let timeout_ms = self.config.dispatch_timeout_ms;
         let clamped_cursor = cursor.min(chars.len());
         if chars.len() <= EDITOR_MAX_LINE_CHARS {
-            if let Some(assembly) = self.linked_assemblies.get("tty.line_editor") {
+            if let Ok(assembly) = self.mapped_linked("tty.line_editor") {
                 let in_buf = encode_line_editor_input(chars, clamped_cursor, op, arg);
-                // Exactly one frame of headroom: with at most EDITOR_MAX_LINE_CHARS chars,
-                // src and dst stay inside the contract's verified max_len (4104 / 4108).
+                // One char of headroom. With at most EDITOR_MAX_LINE_CHARS chars src stays
+                // within the 4104 bytes the check exercised; call_slot_entry caps dst at the
+                // same bound, so an insert into a full line returns -1 and the Rust step runs.
                 let mut out_buf = vec![0u8; 8 + (chars.len() + 1) * 4];
-                let mut host_ctx = crate::pal::HostCtx::empty();
                 let res = unsafe {
                     assembly.call_slot_entry(
                         "main.step",
-                        &mut host_ctx,
                         &in_buf,
                         &mut out_buf,
                         timeout_ms,
@@ -924,10 +922,10 @@ impl AgentLoopHost {
     }
 
     /// Run `pre` through the promoted slot in chunks no longer than the inputs the
-    /// active generation's contract was verified for; `None` when that bound is unknown.
+    /// active generation was verified for; `None` when there is no such (nonzero) bound.
     fn sanitize_via_slot(&mut self, pre: &[u8]) -> Option<Result<String, String>> {
         const SLOT: &str = "core.sanitize_bytes";
-        let chunk_len = self.core.verified_input_bound(SLOT)?;
+        let chunk_len = self.core.verified_input_bound(SLOT).filter(|&n| n > 0)?;
         if pre.len() > self.config.dispatch_out_cap {
             return None;
         }
@@ -957,8 +955,10 @@ impl AgentLoopHost {
 
     /// Live-replace one module of a `mukoz.link/1` slot without disturbing its siblings
     /// (an unloaded slot loads its on-disk siblings with the new module). `report` must
-    /// have accepted exactly the resulting module set; any failure unloads the slot, so
-    /// its next use re-verifies the on-disk set.
+    /// have accepted exactly the resulting module set for this host, against the
+    /// contract and binding the loaded set was admitted under
+    /// ([`LinkedAssembly::hot_swap_module`]); any failure unloads the slot, so its next
+    /// use re-verifies the on-disk set.
     pub fn hot_swap_linked_module(
         &mut self,
         slot_id: &str,
@@ -966,14 +966,13 @@ impl AgentLoopHost {
         new_bytes: &[u8],
         report: &GateReport,
     ) -> Result<(), String> {
-        let digest = &report.scope.artifact_digest;
-        let swapped = if report.admission != Admission::AcceptWithinScope {
-            Err(format!("report admission is {}, not ACCEPT_WITHIN_SCOPE", report.admission))
-        } else if let Some(assembly) = self.linked_assemblies.get_mut(slot_id) {
-            assembly.hot_swap_module(module_name, new_bytes, digest).map(drop).map_err(|e| e.to_string())
+        let swapped = if self.linked_assemblies.contains_key(slot_id) {
+            self.mapped_linked(slot_id).and_then(|assembly| {
+                assembly.hot_swap_module(module_name, new_bytes, report).map(drop).map_err(|e| e.to_string())
+            })
         } else {
             let overrides = BTreeMap::from([(module_name.to_string(), new_bytes.to_vec())]);
-            self.load_linked_assembly(slot_id, &overrides, digest)
+            self.load_linked_assembly(slot_id, &overrides, report)
         };
         if swapped.is_err() {
             self.linked_assemblies.remove(slot_id);
@@ -1767,20 +1766,40 @@ impl AgentLoopHost {
                 .gate
                 .verify_candidate(&GateRequest::new(&slot_info.suite_path, &self.config.store_dir))
                 .map_err(|e| format!("linked slot '{slot_id}' verification denied: {e}"))?;
-            self.load_linked_assembly(slot_id, &BTreeMap::new(), &report.scope.artifact_digest)?;
+            self.load_linked_assembly(slot_id, &BTreeMap::new(), &report)?;
         }
-        self.linked_assemblies
-            .get_mut(slot_id)
-            .ok_or_else(|| format!("linked assembly '{slot_id}' unavailable"))
+        self.mapped_linked(slot_id)
     }
 
-    /// Map the slot's on-disk module set (with `overrides`) only if those exact bytes are
-    /// the set an accepted check reported as `verified_digest`.
+    /// Every linked set is verified at the same module bases (mukoz maps module `i` at
+    /// the ISA's code base + `i` MiB), so at most one is mapped: unmap any other set,
+    /// then map `slot_id`'s admitted set from its retained verified bytes. A set that
+    /// fails to unmap or map is dropped, so its next use re-verifies it.
+    fn mapped_linked(&mut self, slot_id: &str) -> Result<&mut LinkedAssembly, String> {
+        if !self.linked_assemblies.contains_key(slot_id) {
+            return Err(format!("linked assembly '{slot_id}' unavailable"));
+        }
+        self.unmap_linked_except(slot_id);
+        let assembly = self.linked_assemblies.get_mut(slot_id).expect("checked above");
+        if let Err(err) = assembly.ensure_mapped() {
+            self.linked_assemblies.remove(slot_id);
+            return Err(format!("linked assembly '{slot_id}' could not be mapped: {err}"));
+        }
+        Ok(self.linked_assemblies.get_mut(slot_id).expect("just mapped"))
+    }
+
+    fn unmap_linked_except(&mut self, slot_id: &str) {
+        self.linked_assemblies
+            .retain(|id, assembly| id == slot_id || assembly.is_unmapped() || assembly.unmap().is_ok());
+    }
+
+    /// Map the slot's on-disk module set (with `overrides`) only if `report` accepted
+    /// those exact bytes for this host ([`LinkedAssembly::load_verified`]).
     fn load_linked_assembly(
         &mut self,
         slot_id: &str,
         overrides: &BTreeMap<String, Vec<u8>>,
-        verified_digest: &str,
+        report: &GateReport,
     ) -> Result<(), String> {
         let link_path = self
             .catalog
@@ -1789,10 +1808,8 @@ impl AgentLoopHost {
             .ok_or_else(|| format!("slot '{slot_id}' has no link manifest"))?;
         let manifest = parse_link_manifest(&link_path)
             .map_err(|e| format!("failed to parse link manifest '{}': {e}", link_path.display()))?;
-        let next_base = crate::pal::target_info().default_code_base
-            + self.linked_code_bases.len() * 0x0100_0000;
-        let code_base = *self.linked_code_bases.entry(slot_id.to_string()).or_insert(next_base);
-        let assembly = LinkedAssembly::load_verified(&manifest, overrides, verified_digest, code_base)
+        self.unmap_linked_except(slot_id);
+        let assembly = LinkedAssembly::load_verified(&manifest, overrides, report)
             .map_err(|e| format!("failed to load linked assembly '{slot_id}': {e}"))?;
         self.linked_assemblies.insert(slot_id.to_string(), assembly);
         Ok(())
@@ -1821,9 +1838,8 @@ impl AgentLoopHost {
                 }
             };
             let mut out_buf = vec![0u8; out_cap];
-            let mut ctx = crate::pal::HostCtx::empty();
             return match unsafe {
-                assembly.call_slot_entry(&entry_symbol, &mut ctx, input_bytes, &mut out_buf, timeout_ms)
+                assembly.call_slot_entry(&entry_symbol, input_bytes, &mut out_buf, timeout_ms)
             } {
                 Ok(ret) => {
                     if let Some(s) = self.catalog.get_mut(&slot_info.slot_id) {
