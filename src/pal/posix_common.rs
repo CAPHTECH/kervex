@@ -144,11 +144,17 @@ const SIG_IGN: usize = 1;
 
 static TRAP_INIT: Once = Once::new();
 static TRAP_TLS_KEY: AtomicUsize = AtomicUsize::new(0);
-/// Dispositions of `FAULT_SIGNALS` replaced at install: `(handler, SA_SIGINFO)`.
-static PREVIOUS_HANDLER: [AtomicUsize; sys::FAULT_SIGNALS.len()] =
-    [const { AtomicUsize::new(SIG_DFL) }; sys::FAULT_SIGNALS.len()];
-static PREVIOUS_SIGINFO: [AtomicBool; sys::FAULT_SIGNALS.len()] =
-    [const { AtomicBool::new(false) }; sys::FAULT_SIGNALS.len()];
+/// Dispositions of `trap_signals()` replaced at install: `(handler, SA_SIGINFO)`.
+static PREVIOUS_HANDLER: [AtomicUsize; sys::FAULT_SIGNALS.len() + 1] =
+    [const { AtomicUsize::new(SIG_DFL) }; sys::FAULT_SIGNALS.len() + 1];
+static PREVIOUS_SIGINFO: [AtomicBool; sys::FAULT_SIGNALS.len() + 1] =
+    [const { AtomicBool::new(false) }; sys::FAULT_SIGNALS.len() + 1];
+
+/// The fault signals and the watchdog's `SIGUSR2`: Kervex's handler owns each
+/// for the life of the trap runtime.
+fn trap_signals() -> impl Iterator<Item = i32> {
+    sys::FAULT_SIGNALS.into_iter().chain([sys::SIGUSR2])
+}
 
 fn current_trap_frame() -> *mut TrapFrame {
     if !TRAP_INIT.is_completed() {
@@ -202,11 +208,16 @@ unsafe extern "C" fn trap_signal_handler(sig: i32, info: *const c_void, ucontext
     // Target embedding assumption, not a POSIX guarantee: initialized libpthread
     // TLS lookup must be usable in a signal handler. See F8 residual in PAL docs.
     let frame = current_trap_frame();
-    // A guest outcome is only what the guest caused or Kervex's own watchdog
-    // sent. A fault signal another process or thread sent gets its pre-Kervex
-    // disposition, even while a guest runs.
-    let sent = sys::sent_by_process(sig, info);
-    let ours = sig == sys::SIGUSR2 || !sent;
+    // A guest outcome is only what the guest caused, or a timeout once the
+    // frame's deadline has passed (only then does the watchdog send SIGUSR2).
+    // Every other signal gets its pre-Kervex disposition, even while a guest runs.
+    let timeout = sig == sys::SIGUSR2;
+    let sent = timeout || sys::sent_by_process(sig, info);
+    let ours = if timeout {
+        !frame.is_null() && (*frame).deadline.is_some_and(|deadline| Instant::now() >= deadline)
+    } else {
+        !sent
+    };
     if ours
         && !frame.is_null()
         && (*frame).active.compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst).is_ok()
@@ -216,8 +227,9 @@ unsafe extern "C" fn trap_signal_handler(sig: i32, info: *const c_void, ucontext
         (*frame).fault_pc.store(sys::extract_fault_pc(ucontext), Ordering::SeqCst);
         sys::siglongjmp((*frame).jmp_buf.get(), 1);
     }
-    // Late or stray watchdog signal after trap_run disarmed: ignore cleanly.
-    if sig == sys::SIGUSR2 {
+    // A timeout during a hostcall (which checks the deadline on return) or
+    // after the frame disarmed.
+    if timeout && ours {
         return;
     }
     #[cfg(test)]
@@ -225,19 +237,19 @@ unsafe extern "C" fn trap_signal_handler(sig: i32, info: *const c_void, ucontext
     chain_previous_handler(sig, sent, info, ucontext);
 }
 
-/// A fault signal that is no guest outcome belongs to the host: hand it to the
+/// A signal that is no guest outcome belongs to the host: hand it to the
 /// disposition replaced at install (e.g. Rust's stack-overflow reporter). An
 /// ignored signal that was sent stays ignored. A fault under a default or
 /// ignored disposition, and a sent signal under a default one, is re-raised
-/// under `SIG_DFL`, which terminates for every fault signal (an ignored
-/// hardware fault cannot be resumed). Kervex's handler stays installed whatever a chained
+/// under `SIG_DFL`, which terminates for every trap signal (an ignored hardware
+/// fault cannot be resumed). Kervex's handler stays installed whatever a chained
 /// handler does. Rust's resets its own disposition to `SIG_DFL` for a fault
 /// outside a guard page: after a sent signal Kervex's handler is reinstalled,
 /// and a fault ends here under `SIG_DFL`, as it asked, rather than recurring
 /// into Kervex's handler forever.
 unsafe fn chain_previous_handler(sig: i32, sent: bool, info: *const c_void, ucontext: *const c_void) {
     extern "C" { fn raise(sig: i32) -> i32; }
-    let Some(index) = sys::FAULT_SIGNALS.iter().position(|&s| s == sig) else { return };
+    let Some(index) = trap_signals().position(|s| s == sig) else { return };
     let terminate = || {
         sys::set_handler(sig, SIG_DFL);
         raise(sig);
@@ -269,14 +281,12 @@ fn ensure_trap_runtime_initialized() -> Result<(), PalError> {
         TRAP_TLS_KEY.store(key as usize, Ordering::Release);
 
         let handler = trap_signal_handler as *const () as usize;
-        for (index, sig) in sys::FAULT_SIGNALS.into_iter().enumerate() {
+        for (index, sig) in trap_signals().enumerate() {
             let (previous, siginfo) = unsafe { sys::set_handler(sig, handler) }
                 .unwrap_or_else(|| panic!("sigaction install failed for signal {sig}"));
             PREVIOUS_HANDLER[index].store(previous, Ordering::Release);
             PREVIOUS_SIGINFO[index].store(siginfo, Ordering::Release);
         }
-        let usr2 = unsafe { sys::set_handler(sys::SIGUSR2, handler) };
-        assert!(usr2.is_some(), "sigaction install failed for SIGUSR2");
     });
 
     // The current thread must have its 128 KiB sigaltstack installed.
@@ -1805,11 +1815,12 @@ mod isolation_tests {
     fn queued_timeout_is_drained_and_sender_stopped() {
         if !probe_child("pal::posix_common::isolation_tests::queued_timeout_is_drained_and_sender_stopped", |_| None) { return; }
         BEFORE_DRAIN.with(|hook| hook.set(|| {
+            thread::sleep(Duration::from_millis(30)); // past the deadline, as the watchdog sends
             assert_eq!(unsafe { raise(sys::SIGUSR2) }, 0);
             assert!(timeout_pending(), "probe must actually queue SIGUSR2");
         }));
         let caller_mask = block_timeout().unwrap();
-        assert_eq!(unsafe { trap_run(1_000, || 7) }, Ok(7));
+        assert_eq!(unsafe { trap_run(20, || 7) }, Ok(7));
         assert_eq!(WATCHDOG_EXITS.load(Ordering::SeqCst), 1, "sender must actually terminate before return");
         assert!(current_trap_frame().is_null());
         assert!(!timeout_pending(), "teardown must consume reserved signal before the next call can drain it");

@@ -1594,6 +1594,64 @@ mod tests {
         panic!("a host SIGTRAP must terminate");
     }
 
+    #[test]
+    fn only_kervex_watchdog_signal_is_a_guest_timeout() {
+        // Installs a process-wide disposition before the trap runtime: run alone.
+        if !probe_child("pal::tests::only_kervex_watchdog_signal_is_a_guest_timeout", |_| None) {
+            return;
+        }
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+        static CHAINED: AtomicU64 = AtomicU64::new(0);
+        static SENT: AtomicBool = AtomicBool::new(false);
+        extern "C" fn previous(_: i32) {
+            CHAINED.fetch_add(1, Ordering::SeqCst);
+        }
+        extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+            fn kill(pid: i32, sig: i32) -> i32;
+            fn getppid() -> i32;
+            fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+            fn _exit(status: i32) -> !;
+        }
+        unsafe { signal(sys::SIGUSR2, previous as *const () as usize) };
+        let guest = |timeout_ms| unsafe { trap::trap_run(timeout_ms, || {
+            while !SENT.load(Ordering::SeqCst) { core::hint::spin_loop() }
+            let settle = Instant::now();
+            while settle.elapsed() < Duration::from_millis(50) {}
+            7
+        }) };
+        let guest_thread = unsafe { sys::pthread_self() } as usize;
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(unsafe { sys::pthread_kill(guest_thread as _, sys::SIGUSR2) }, 0);
+            SENT.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(guest(5_000), Ok(7), "before the deadline no SIGUSR2 is a timeout");
+        sender.join().unwrap();
+        assert_eq!(CHAINED.load(Ordering::SeqCst), 1, "it gets the disposition it had without Kervex");
+
+        SENT.store(false, Ordering::SeqCst);
+        let sender = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            let pid = unsafe { fork_test_child() };
+            if pid == 0 {
+                unsafe { kill(getppid(), sys::SIGUSR2); _exit(0) }
+            }
+            assert!(pid > 0);
+            assert_eq!(unsafe { waitpid(pid, &mut 0, 0) }, pid);
+            SENT.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(guest(0), Ok(7), "without a deadline no SIGUSR2 is a timeout");
+        sender.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2); // process-directed: any thread
+        while CHAINED.load(Ordering::SeqCst) < 2 && Instant::now() < deadline { std::thread::yield_now() }
+        assert_eq!(CHAINED.load(Ordering::SeqCst), 2, "it gets the disposition it had without Kervex");
+
+        let spin = trapped(unsafe { trap::trap_run::<_, ()>(50, || loop { core::hint::spin_loop() }) });
+        assert_eq!(spin.kind, TrapKind::Timeout, "Kervex's own watchdog signal stays a guest timeout");
+    }
+
     /// Kernel `siginfo` values of faults (which still terminate under a previous
     /// SIG_IGN) and of sent signals (which stay ignored).
     #[test]
