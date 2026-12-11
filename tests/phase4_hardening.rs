@@ -598,12 +598,7 @@ fn offline_multimodule_blame_aware_rewrite_loop() {
 
 #[test]
 fn live_mukoz_linked_pipeline_module_blame_and_repair() {
-    let Some(mukoz_bin) = find_live_mukoz_bin() else {
-        eprintln!(
-            "[skip] live mukoz binary not accessible in this environment; skipping live linked_pipeline test"
-        );
-        return;
-    };
+    let mukoz_bin = find_live_mukoz_bin().expect("live mukoz binary required; set MUKOZ_BIN");
 
     let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let pipe_dir = workspace.join("slots/linked_pipeline");

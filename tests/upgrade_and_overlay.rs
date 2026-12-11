@@ -8,6 +8,8 @@
 //!   with Immutable Boundary Guard enforcement, and CLI subcommands (`upgrade`,
 //!   `evolutions`, `slots`).
 
+mod common;
+
 use kervex::pal::TestCommandExt;
 use kervex::agent::{
     AgentBackend, AgentError, BackendCapabilities, BackendHealth, BackendKind, SynthesisRequest,
@@ -2784,32 +2786,23 @@ impl kervex::gate::MukozDriver for ReviewAcceptDriver {
         &self,
         req: &kervex::gate::DriverCheckRequest,
     ) -> Result<kervex::gate::DriverCheckOutput, kervex::gate::GateError> {
-        let artifact = match (&req.artifact, req.modules.first()) {
-            (Some(artifact), _) => artifact,
-            (None, Some((_, module))) => module,
-            _ => panic!("fixture requires an artifact or explicit module"),
+        // As mukoz reports it: a linked suite checked without `--artifact` covers its whole
+        // module set (with `--module` overrides) under the composite digest.
+        let (path, digest, len, modules) = match common::linked_scope(&req.suite, &req.modules) {
+            Some(scope) if req.artifact.is_none() => {
+                (scope.artifact_path, scope.composite, scope.artifact_bytes, scope.modules_json)
+            }
+            _ => {
+                let artifact = req.artifact.clone().expect("fixture requires an artifact or linked suite");
+                let bytes = std::fs::read(&artifact).unwrap();
+                (artifact, sha256_hex(&bytes), bytes.len(), String::new())
+            }
         };
-        let bytes = std::fs::read(artifact).unwrap();
-        let digest = sha256_hex(&bytes);
         let context_digest = sha256_hex(b"review-scope");
         let target = pal::target_info().mukoz_routine_target;
-        let modules: Vec<_> = req
-            .modules
-            .iter()
-            .map(|(name, path)| {
-                let bytes = std::fs::read(path).unwrap();
-                format!(
-                    r#"{{"name":"{name}","base":"0x8000200000","bytes":{},"digest":"{}"}}"#,
-                    bytes.len(),
-                    sha256_hex(&bytes)
-                )
-            })
-            .collect();
-        let modules = modules.join(",");
         let data_json = format!(
-            r#"{{"run_id":"review-accept","assessment":{{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"reasons":[],"limitations":[],"scope":{{"contract":"review","binding":"review@host","contract_digest":"{context_digest}","binding_digest":"{context_digest}","suite_digest":"{context_digest}","evaluator":"emulated","target":"{target}","artifact":{{"path":"{}","digest":"{digest}","bytes":{}}},"modules":[{modules}],"cases_planned":1,"cases_completed":1,"cases_failed":0,"cases_skipped":0}}}},"findings":[]}}"#,
-            artifact.display(),
-            bytes.len()
+            r#"{{"run_id":"review-accept","assessment":{{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"reasons":[],"limitations":[],"scope":{{"contract":"review","binding":"review@host","contract_digest":"{context_digest}","binding_digest":"{context_digest}","suite_digest":"{context_digest}","evaluator":"emulated","target":"{target}","artifact":{{"path":"{}","digest":"{digest}","bytes":{len}}},"modules":[{modules}],"cases_planned":1,"cases_completed":1,"cases_failed":0,"cases_skipped":0}}}},"findings":[]}}"#,
+            path.display(),
         );
         Ok(kervex::gate::DriverCheckOutput {
             exit_code: Some(0),
