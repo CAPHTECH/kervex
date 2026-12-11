@@ -16,7 +16,7 @@
 
 use crate::json::{extract_objects, parse_json, JsonValue};
 use crate::agent::proc_util::decode_hex as decode_hex_bytes;
-use crate::agent::SynthesisRequest;
+use crate::agent::{BackendKind, SynthesisRequest};
 use crate::audit::{BundleImportRequest, BundleImportVerify};
 use crate::core::{CoreError, TrustedCore};
 use crate::evolve::{
@@ -44,8 +44,6 @@ use std::path::{Path, PathBuf};
 
 /// Default maximum bytes for dispatch output buffers in the Agent Loop Host.
 pub const DEFAULT_DISPATCH_OUT_CAP: usize = 4096;
-/// Interactive REPL prompt (ASCII, so its byte length is its display width).
-const REPL_PROMPT: &str = "kervex> ";
 /// Default per-dispatch watchdog timeout (ms).
 pub const DEFAULT_DISPATCH_TIMEOUT_MS: u64 = 500;
 /// Default per-turn timeout for natural-language planning and `/extend`
@@ -1067,13 +1065,13 @@ impl AgentLoopHost {
         mut reader: R,
         writer: W,
     ) -> std::io::Result<bool> {
-        self.run_repl_input(writer, |_, writer| read_pipe_line(&mut reader, writer))
+        self.run_repl_input(writer, |_, writer, _| read_pipe_line(&mut reader, writer))
     }
 
     fn run_repl_input<W: Write>(
         &mut self,
         mut writer: W,
-        mut read_line: impl FnMut(&mut Self, &mut W) -> std::io::Result<Option<String>>,
+        mut read_line: impl FnMut(&mut Self, &mut W, &str) -> std::io::Result<Option<String>>,
     ) -> std::io::Result<bool> {
         writeln!(
             writer,
@@ -1089,9 +1087,16 @@ impl AgentLoopHost {
         )?;
 
         loop {
-            write!(writer, "{REPL_PROMPT}")?;
+            let kind = self.core.agent().kind();
+            let backend = match &kind {
+                BackendKind::CodexAppServer => "codex",
+                BackendKind::ClaudeCode => "claude",
+                BackendKind::Agy | BackendKind::Custom(_) => kind.as_str(),
+            };
+            let prompt = format!("kervex({backend})> ");
+            write!(writer, "{prompt}")?;
             writer.flush()?;
-            let line = match read_line(self, &mut writer) {
+            let line = match read_line(self, &mut writer, &prompt) {
                 Ok(Some(line)) => line,
                 Ok(None) => return Ok(false),
                 Err(err) if is_recoverable_read_error(&err) => {
@@ -1119,7 +1124,7 @@ impl AgentLoopHost {
     ///
     /// When stdin is a real interactive TTY (`pal::tty::is_stdin_tty()`), enters
     /// non-canonical raw mode (`RawModeGuard::enter_raw_mode()`) during each line
-    /// read and uses [`read_tty_line_from_bytes_with_width`] backed by
+    /// read and uses [`read_tty_line_with_editor`] backed by
     /// [`Self::resolve_char_display_width`] (native `tty.char_width` when loaded,
     /// Rust fallback otherwise) so a single Backspace cleanly deletes one complete
     /// UTF-8 / 2-column CJK character in both memory and terminal display.
@@ -1135,14 +1140,22 @@ impl AgentLoopHost {
         }
 
         let mut reader = stdin.lock();
-        self.run_repl_input(stdout.lock(), |host, writer| {
+        self.run_repl_input(stdout.lock(), |host, writer, prompt| {
             match crate::pal::tty::RawModeGuard::enter_raw_mode() {
                 Ok(Some(_raw_guard)) => {
-                    let layout = TtyLayout {
-                        prompt_cols: REPL_PROMPT.len(),
-                        // Unknown width: lay the line out as one unbounded row.
-                        term_cols: crate::pal::tty::terminal_columns().unwrap_or(usize::MAX),
-                    };
+                    // Unknown width: lay the line out as one unbounded row.
+                    let term_cols = crate::pal::tty::terminal_columns().unwrap_or(usize::MAX);
+                    let prompt_chars: Vec<_> = prompt.chars().collect();
+                    let prompt_end = cursor_cell(
+                        &prompt_chars,
+                        prompt_chars.len(),
+                        TtyLayout { prompt_cols: 0, term_cols },
+                        &mut WidthAdapter(char_display_width),
+                    );
+                    // Start editing on the row where the prompt ends.
+                    settle_line_end(writer, prompt_end)?;
+                    writer.flush()?;
+                    let layout = TtyLayout { prompt_cols: prompt_end.1, term_cols };
                     read_tty_line_with_editor(&mut reader, writer, host, layout)
                 }
                 Ok(None) | Err(_) => read_pipe_line(&mut reader, writer),
@@ -3308,6 +3321,8 @@ pub const EDITOR_OP_END: u8 = 7;
 pub const EDITOR_OP_CLEAR_LINE: u8 = 8;
 /// Line-editor opcode reserved for open-world feature growth (`/extend`): kill from cursor to end.
 pub const EDITOR_OP_KILL_TO_END: u8 = 9;
+/// Line-editor opcode reserved for open-world feature growth (`/extend`): delete the word before the cursor.
+pub const EDITOR_OP_DELETE_WORD_BACKWARD: u8 = 10;
 /// Maximum line length (in Unicode scalar values) sent to `tty.line_editor`; its
 /// contract's `max_len` (src 4104 / dst 4108 bytes) covers frames up to this size.
 pub const EDITOR_MAX_LINE_CHARS: usize = 1024;
@@ -3778,6 +3793,16 @@ pub fn read_tty_line_with_editor<R: Read, W: Write, B: TtyEditBackend>(
             }
             0x0B => {
                 apply_op(&mut chars, &mut cursor, EDITOR_OP_KILL_TO_END, 0, writer, backend)?;
+            }
+            0x17 => {
+                apply_op(
+                    &mut chars,
+                    &mut cursor,
+                    EDITOR_OP_DELETE_WORD_BACKWARD,
+                    0,
+                    writer,
+                    backend,
+                )?;
             }
             0x1B => {
                 if let Some(op) = decode_escape_editor_op(reader, &mut pending)? {

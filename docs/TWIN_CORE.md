@@ -286,7 +286,7 @@ kervex-supervisor launch \
   --max-restarts 3 \
   -- run --slots-dir slots --source-dir . --backend codex
 # Inside REPL:
-#   kervex> /evolve-core <goal>
+#   kervex(codex)> /evolve-core <goal>
 ```
 
 ---

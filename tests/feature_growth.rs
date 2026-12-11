@@ -16,9 +16,9 @@ use kervex::linked::parse_link_manifest;
 use kervex::loop_host::{
     decode_line_editor_output, encode_line_editor_input, parse_loop_action,
     read_tty_line_with_editor, rust_line_editor_step, AgentLoopHost, LoopAction, LoopHostConfig, TtyLayout,
-    EDITOR_OP_BACKSPACE, EDITOR_OP_CLEAR_LINE, EDITOR_OP_DELETE_FORWARD, EDITOR_OP_END,
-    EDITOR_OP_HOME, EDITOR_OP_INSERT, EDITOR_OP_KILL_TO_END, EDITOR_OP_MOVE_LEFT,
-    EDITOR_OP_MOVE_RIGHT,
+    EDITOR_OP_BACKSPACE, EDITOR_OP_CLEAR_LINE, EDITOR_OP_DELETE_FORWARD,
+    EDITOR_OP_DELETE_WORD_BACKWARD, EDITOR_OP_END, EDITOR_OP_HOME, EDITOR_OP_INSERT,
+    EDITOR_OP_KILL_TO_END, EDITOR_OP_MOVE_LEFT, EDITOR_OP_MOVE_RIGHT,
 };
 use kervex::overlay::SlotOrigin;
 use kervex::pal;
@@ -304,6 +304,7 @@ fn offline_tty_line_editor_native_step_matches_rust_across_all_ops() {
         (vec!['あ', 'い', 'う'], 1, EDITOR_OP_END, 0),
         (vec!['あ', 'い', 'う'], 2, EDITOR_OP_CLEAR_LINE, 0),
         (vec!['あ', 'い'], 1, EDITOR_OP_KILL_TO_END, 0),
+        (vec!['a', ' ', 'b'], 3, EDITOR_OP_DELETE_WORD_BACKWARD, 0),
     ];
 
     for &(ref chars, cursor, op, arg) in cases {
@@ -419,6 +420,32 @@ fn offline_thin_io_shell_supports_arrows_midline_cjk_home_end_delete_and_fallbac
             .dispatches,
         0
     );
+
+    // The seed slot successfully returns the input line and cursor for Ctrl-W.
+    let chars: Vec<char> = "one two  rest".chars().collect();
+    let cursor = 9;
+    let slot_id = "tty.line_editor";
+    let dispatches = host.catalog().get(slot_id).unwrap().stats.dispatches;
+    assert_eq!(
+        host.resolve_line_editor_step(&chars, cursor, EDITOR_OP_DELETE_WORD_BACKWARD, 0),
+        (chars, cursor)
+    );
+    assert_eq!(
+        host.catalog().get(slot_id).unwrap().stats.dispatches,
+        dispatches + 1
+    );
+
+    // With no loaded slot, Ctrl-W is the seed's no-op too: only `/extend` adds op 10.
+    let input = b"one two  rest\x1b[D\x1b[D\x1b[D\x1b[D\x17!\r";
+    let mut out = Vec::new();
+    let line = read_tty_line_with_editor(
+        &mut Cursor::new(input),
+        &mut out,
+        &mut fallback_host,
+        TtyLayout::UNWRAPPED,
+    )
+    .expect("ctrl-w");
+    assert_eq!(line.as_deref(), Some("one two  !rest"));
 }
 
 #[test]
