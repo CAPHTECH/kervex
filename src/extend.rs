@@ -888,12 +888,22 @@ pub fn stage_slot_extension(
 
     // mukoz must load every staged suite before synthesis spends a turn on it.
     let store = req.work_dir.join("extend_wellformed_store");
-    let suites: BTreeSet<&Path> = builds
+    // A standalone suite names its committed binary (its own `[artifact]` path); linked
+    // and `[monitors]` suites load theirs from the link manifest or their `[artifact]`.
+    let suites: BTreeMap<&Path, Option<&Path>> = builds
         .iter()
-        .flat_map(|b| std::iter::once(b.suite.as_path()).chain(b.monitor_suite.as_deref()))
+        .flat_map(|b| {
+            let own = b.meta.link_path.is_none().then_some(b.artifact_dest.as_path());
+            std::iter::once((b.suite.as_path(), own))
+                .chain(b.monitor_suite.as_deref().map(|m| (m, None)))
+        })
         .collect();
-    for suite in suites {
-        match req.gate.diagnose_fast(&GateRequest::new(suite, &store).fail_fast(true)) {
+    for (suite, artifact) in suites {
+        let mut check = GateRequest::new(suite, &store).fail_fast(true);
+        if let Some(artifact) = artifact {
+            check = check.artifact(artifact);
+        }
+        match req.gate.diagnose_fast(&check) {
             Ok(_) => {}
             Err(GateError::DriverError { message, .. }) => {
                 return Err(ExtendError::IllFormedProposal(format!(
