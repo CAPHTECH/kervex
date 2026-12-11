@@ -1,7 +1,7 @@
 //! Owned child process groups for every PAL `Command` child (`proc_run`,
 //! `PalChild`) and Agent backends.
 //!
-//! Invariant: a child leads its own process group, the group is signalled only
+//! Invariant: a child leads its own session and process group, the group is signalled only
 //! while the unreaped leader pins its numeric identity, and every reap of the
 //! leader is preceded by SIGKILL to the group. Host SIGINT/SIGTERM/SIGHUP kill
 //! every live group before the host terminates. No descendant outlives its owner
@@ -95,6 +95,7 @@ unsafe extern "C" {
     fn sigaddset(set: *mut SignalSet, signal: i32) -> i32;
     fn pthread_sigmask(how: i32, set: *const SignalSet, old: *mut SignalSet) -> i32;
     fn sigprocmask(how: i32, set: *const SignalSet, old: *mut SignalSet) -> i32;
+    fn setsid() -> i32;
 }
 
 struct GroupRegistry {
@@ -256,8 +257,14 @@ fn install_handlers() -> io::Result<SignalSet> {
             }
         }
         OWNER_PID.store(getpid(), Ordering::SeqCst);
+        // Only where the signal would terminate the host: an inherited
+        // SIG_IGN (nohup, a background job) stays, for the host and its children.
         for signum in TERMINATION_SIGNALS {
-            if sigaction(signum, &action, std::ptr::null_mut()) != 0 {
+            let mut current = SignalAction::DEFAULT;
+            if sigaction(signum, std::ptr::null(), &mut current) != 0
+                || (current.handler == SignalAction::DEFAULT.handler
+                    && sigaction(signum, &action, std::ptr::null_mut()) != 0)
+            {
                 return Err(io::Error::last_os_error());
             }
         }
@@ -283,18 +290,15 @@ impl ProcessGroup {
                     .is_ok()
             })
             .ok_or_else(|| io::Error::other("live child process group registry is full"))?;
-        cmd.process_group(0);
-        let original = signals.original;
+        // A new session is also a new process group, without a controlling
+        // terminal: no descendant can be stopped by the host's terminal
+        // (SIGTTIN/SIGTTOU), which would hang a wait for exit. The child
+        // starts with an empty signal mask (std keeps the spawning thread's).
+        // Exec resets the registry handler; before exec it re-raises under
+        // the default disposition here.
         unsafe {
-            cmd.pre_exec(move || {
-                // Do not run the parent's registry handler in the forked
-                // child, or retain the publisher's temporary signal mask.
-                for signum in TERMINATION_SIGNALS {
-                    if sigaction(signum, &SignalAction::DEFAULT, std::ptr::null_mut()) != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-                if sigprocmask(SIG_SETMASK, &original, std::ptr::null_mut()) != 0 {
+            cmd.pre_exec(|| {
+                if setsid() < 0 || sigprocmask(SIG_SETMASK, &SignalAction::DEFAULT.mask, std::ptr::null_mut()) != 0 {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(())
@@ -502,6 +506,10 @@ mod tests {
         let Ok(mode) = env::var("KERVEX_TEST_SIGNAL_ABI_MODE") else {
             return;
         };
+        // Whatever the test environment ignores: handlers install over SIG_DFL only.
+        for signum in TERMINATION_SIGNALS {
+            assert_eq!(unsafe { sigaction(signum, &SignalAction::DEFAULT, std::ptr::null_mut()) }, 0);
+        }
         drop(SpawnSignals::enter().unwrap());
         unsafe extern "C" {
             fn sigismember(mask: *const SignalSet, sig: i32) -> i32;
@@ -567,6 +575,81 @@ mod tests {
         let mut message = String::new();
         stdout.read_to_string(&mut message).unwrap();
         assert_eq!(message, "still owned");
+    }
+
+    fn run_sh(script: &str) -> crate::pal::ProcResult {
+        crate::pal::proc::proc_run(&crate::pal::ProcSpec::new("/bin/sh").args(["-c", script]).timeout_ms(5_000))
+            .unwrap()
+    }
+
+    #[test]
+    fn termination_signals_the_environment_ignores_stay_ignored() {
+        // Sets a process-wide disposition before the first spawn: run alone.
+        if !crate::pal::probe_child(
+            "pal::process_group::tests::termination_signals_the_environment_ignores_stay_ignored",
+            |_| None,
+        ) {
+            return;
+        }
+        const SIGHUP: i32 = 1;
+        const SIG_IGN: usize = 1;
+        let ignore = SignalAction { handler: SIG_IGN, ..SignalAction::DEFAULT };
+        assert_eq!(unsafe { sigaction(SIGHUP, &ignore, std::ptr::null_mut()) }, 0); // as nohup does
+        let child = run_sh("kill -HUP $$; echo alive");
+        assert_eq!(child.stdout, b"alive\n", "children inherit the ignored disposition: {child:?}");
+        let mut host = SignalAction::DEFAULT;
+        assert_eq!(unsafe { sigaction(SIGHUP, std::ptr::null(), &mut host) }, 0);
+        assert_eq!(host.handler, SIG_IGN, "the host keeps it ignored");
+    }
+
+    #[test]
+    fn children_start_with_an_empty_signal_mask() {
+        #[cfg(target_os = "macos")]
+        const SIGUSR1: i32 = 30;
+        #[cfg(target_os = "linux")]
+        const SIGUSR1: i32 = 10;
+        let (mut blocked, mut original) = (SignalAction::DEFAULT.mask, SignalAction::DEFAULT.mask);
+        unsafe {
+            sigemptyset(&mut blocked);
+            sigaddset(&mut blocked, SIGUSR1);
+            assert_eq!(pthread_sigmask(SIG_BLOCK, &blocked, &mut original), 0);
+        }
+        let child = run_sh("kill -USR1 $$; echo survived");
+        unsafe { pthread_sigmask(SIG_SETMASK, &original, std::ptr::null_mut()) };
+        assert_eq!(child.signal, Some(SIGUSR1), "the spawning thread's mask leaked: {child:?}");
+    }
+
+    #[test]
+    fn children_cannot_be_stopped_by_the_host_terminal() {
+        unsafe extern "C" {
+            fn setsid() -> i32;
+            fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
+        }
+        #[cfg(target_os = "macos")]
+        const TIOCSCTTY: std::ffi::c_ulong = 0x2000_7461;
+        #[cfg(target_os = "linux")]
+        const TIOCSCTTY: std::ffi::c_ulong = 0x540E;
+        // The probe leads a session whose controlling terminal is a pty.
+        if !crate::pal::probe_child("pal::process_group::tests::children_cannot_be_stopped_by_the_host_terminal", |command| {
+            let (master, slave) = crate::pal::open_test_pty().unwrap();
+            command.stdin(slave);
+            unsafe {
+                command.pre_exec(|| {
+                    if setsid() < 0 || ioctl(0, TIOCSCTTY, 0) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            Some(master)
+        }) {
+            return;
+        }
+        let (done, result) = mpsc::channel();
+        thread::spawn(move || done.send(run_sh("read line < /dev/tty")));
+        let child = result.recv_timeout(TEST_TIMEOUT).expect("a child reading the terminal stopped");
+        // Not stopped (and on Darwin, whose waitid reports the stop, not killed).
+        assert!(child.exit_code.is_some_and(|code| code != 0), "children have no controlling terminal: {child:?}");
     }
 
     #[test]
