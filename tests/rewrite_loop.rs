@@ -1490,6 +1490,32 @@ fn no_artifact_feedback_keeps_latest_verdict_in_both_modes() {
     }
 }
 
+/// A non-recoverable HOLD records the iteration that produced it before the loop stops.
+#[test]
+fn non_recoverable_hold_records_its_iteration_in_both_modes() {
+    for module in [false, true] {
+        let tmp = TempDirGuard::new("hold-record");
+        let cfg = test_rewrite_config(tmp.path(), module);
+        std::fs::write(&cfg.suite_path, "# suite\n").unwrap();
+        let core = test_rewrite_core(tmp.path());
+        let agent = ScriptedAgent::new(vec![fixture_response()]);
+        let gate = VerificationGate::from_driver(MockRewriteDriver::new(MockGateMode::NonRecoverableHold));
+        let err = run_test_rewrite(module, &core, &agent, &gate, &cfg).expect_err("HOLD stops");
+        let RewriteError::NonRecoverableHold { history, .. } = &err else {
+            panic!("module={module}: {err:?}");
+        };
+        let [record] = &history[..] else { panic!("module={module}: {history:?}") };
+        assert_eq!(record.iteration, 1);
+        assert_eq!(record.artifact_bytes_len, Some(native_copy_code().len()));
+        assert_eq!(record.artifact_sha256.as_deref(), Some(sha256_hex(&native_copy_code()).as_str()));
+        assert!(
+            matches!(&record.outcome, RewriteIterationOutcome::HoldNonRecoverable { reasons } if reasons == &["ENGINE_NOT_QUALIFIED"]),
+            "{record:?}"
+        );
+        assert_eq!(record.feedback_sent, None, "no further turn receives feedback");
+    }
+}
+
 #[test]
 fn offline_non_recoverable_hold_and_max_iterations_stop_fail_closed() {
     let dir = TempDirGuard::new("offline-hold-max");

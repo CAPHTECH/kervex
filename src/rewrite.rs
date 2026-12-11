@@ -262,6 +262,10 @@ pub enum RewriteIterationOutcome {
     HoldRecoverable {
         reasons: Vec<String>,
     },
+    /// A HOLD that retrying synthesis cannot resolve; it ends the loop.
+    HoldNonRecoverable {
+        reasons: Vec<String>,
+    },
     LoadRejected {
         code: String,
         message: String,
@@ -392,6 +396,9 @@ fn summarize_history(history: &[RewriteIterationRecord]) -> String {
         let label = match &record.outcome {
             RewriteIterationOutcome::Rejected { reasons, .. } => with_reason("REJECT", reasons),
             RewriteIterationOutcome::HoldRecoverable { reasons } => with_reason("HOLD", reasons),
+            RewriteIterationOutcome::HoldNonRecoverable { reasons } => {
+                with_reason("non-recoverable HOLD", reasons)
+            }
             RewriteIterationOutcome::LoadRejected { code, .. } => format!("load error ({code})"),
             RewriteIterationOutcome::InvalidArtifact { reason, .. } => {
                 with_reason("no artifact", std::slice::from_ref(reason))
@@ -429,14 +436,15 @@ pub fn format_iteration_trace(history: &[RewriteIterationRecord]) -> String {
                 counterexample_id,
             } => (
                 "REJECT",
-                reasons
-                    .iter()
-                    .map(|r| ("reason", r.as_str()))
+                reasons.iter().map(|r| ("reason", r.as_str()))
                     .chain(counterexample_id.as_deref().map(|id| ("counterexample", id)))
                     .collect(),
             ),
             RewriteIterationOutcome::HoldRecoverable { reasons } => {
                 ("HOLD", reasons.iter().map(|r| ("reason", r.as_str())).collect())
+            }
+            RewriteIterationOutcome::HoldNonRecoverable { reasons } => {
+                ("non-recoverable HOLD", reasons.iter().map(|r| ("reason", r.as_str())).collect())
             }
             RewriteIterationOutcome::LoadRejected { code, message } => {
                 ("load error", vec![("code", code), ("message", message)])
@@ -1087,89 +1095,19 @@ impl SelfRewritingLoop {
             let fast_req =
                 build_gate_request(&cfg, &candidate_path, &target_tuple, true, fast_timeout);
 
-            match diagnose_with_pins(gate, &fast_req, &mut cfg) {
-                Ok(report) => match report.admission {
-                    Admission::AcceptWithinScope => {
-                        // Passed fast loop — continue to optional optimize + full gate confirmation.
-                    }
-                    Admission::Reject => {
-                        let cx_id = first_counterexample_id(&report);
-                        let diag = cx_id.as_deref().and_then(|id| {
-                            gate.diagnose_counterexample(
-                                id,
-                                &cfg.store_dir,
-                                cfg.shrink_budget,
-                                true,
-                            )
-                            .ok()
-                        });
-                        let feedback = format_report_feedback(&report, diag.as_ref());
-                        history.push(RewriteIterationRecord {
-                            iteration: iter,
-                            session_id: session_id.clone(),
-                            artifact_path: Some(candidate_path),
-                            artifact_bytes_len: Some(raw_bytes.len()),
-                            artifact_sha256: Some(artifact_sha),
-                            outcome: RewriteIterationOutcome::Rejected {
-                                reasons: report.reasons.clone(),
-                                counterexample_id: cx_id,
-                            },
-                            feedback_sent: Some(feedback.clone()),
-                        });
-                        prior_feedback = Some(feedback);
-                        continue;
-                    }
-                    Admission::Hold => {
-                        if is_non_recoverable_hold(&report) {
-                            return Err(RewriteError::NonRecoverableHold {
-                                reasons: report.reasons.clone(),
-                                report: Box::new(report),
-                                history,
-                            });
-                        }
-                        let feedback = format_report_feedback(&report, None);
-                        history.push(RewriteIterationRecord {
-                            iteration: iter,
-                            session_id: session_id.clone(),
-                            artifact_path: Some(candidate_path),
-                            artifact_bytes_len: Some(raw_bytes.len()),
-                            artifact_sha256: Some(artifact_sha),
-                            outcome: RewriteIterationOutcome::HoldRecoverable {
-                                reasons: report.reasons.clone(),
-                            },
-                            feedback_sent: Some(feedback.clone()),
-                        });
-                        prior_feedback = Some(feedback);
-                        continue;
-                    }
-                },
-                Err(gate_err) => {
-                    if let GateError::DriverError {
-                        ref code,
-                        ref message,
-                        ..
-                    } = gate_err
-                    {
-                        if is_recoverable_load_error(code) {
-                            let feedback = format_counterexample_feedback(&gate_err, None);
-                            history.push(RewriteIterationRecord {
-                                iteration: iter,
-                                session_id: session_id.clone(),
-                                artifact_path: Some(candidate_path),
-                                artifact_bytes_len: Some(raw_bytes.len()),
-                                artifact_sha256: Some(artifact_sha),
-                                outcome: RewriteIterationOutcome::LoadRejected {
-                                    code: code.clone(),
-                                    message: message.clone(),
-                                },
-                                feedback_sent: Some(feedback.clone()),
-                            });
-                            prior_feedback = Some(feedback);
-                            continue;
-                        }
-                    }
-                    return Err(RewriteError::Gate(gate_err));
-                }
+            if !handle_gate_verdict(
+                diagnose_with_pins(gate, &fast_req, &mut cfg),
+                gate,
+                &cfg,
+                iter,
+                &session_id,
+                &candidate_path,
+                raw_bytes.len(),
+                &artifact_sha,
+                &mut history,
+                &mut prior_feedback,
+            )? {
+                continue;
             }
 
             check_total_deadline(started, cfg.total_timeout_ms, &history)?;
@@ -1240,54 +1178,24 @@ impl SelfRewritingLoop {
                         history,
                     });
                 }
-                Err(CoreError::Gate(GateError::AdmissionDenied {
-                    admission: Admission::Reject,
-                    report,
-                })) => {
-                    let cx_id = first_counterexample_id(&report);
-                    let diag = cx_id.as_deref().and_then(|id| {
-                        gate.diagnose_counterexample(id, &cfg.store_dir, cfg.shrink_budget, true)
-                            .ok()
-                    });
-                    let feedback = format_report_feedback(&report, diag.as_ref());
-                    history.push(RewriteIterationRecord {
-                        iteration: iter,
-                        session_id: session_id.clone(),
-                        artifact_path: Some(promote_path),
-                        artifact_bytes_len: Some(promote_len),
-                        artifact_sha256: Some(promote_sha),
-                        outcome: RewriteIterationOutcome::Rejected {
-                            reasons: report.reasons.clone(),
-                            counterexample_id: cx_id,
-                        },
-                        feedback_sent: Some(feedback.clone()),
-                    });
-                    prior_feedback = Some(feedback);
-                }
-                Err(CoreError::Gate(GateError::AdmissionDenied {
-                    admission: Admission::Hold,
-                    report,
-                })) => {
-                    if is_non_recoverable_hold(&report) {
-                        return Err(RewriteError::NonRecoverableHold {
-                            reasons: report.reasons.clone(),
-                            report,
-                            history,
-                        });
-                    }
-                    let feedback = format_report_feedback(&report, None);
-                    history.push(RewriteIterationRecord {
-                        iteration: iter,
-                        session_id: session_id.clone(),
-                        artifact_path: Some(promote_path),
-                        artifact_bytes_len: Some(promote_len),
-                        artifact_sha256: Some(promote_sha),
-                        outcome: RewriteIterationOutcome::HoldRecoverable {
-                            reasons: report.reasons.clone(),
-                        },
-                        feedback_sent: Some(feedback.clone()),
-                    });
-                    prior_feedback = Some(feedback);
+                Err(CoreError::Gate(
+                    denial @ GateError::AdmissionDenied {
+                        admission: Admission::Reject | Admission::Hold,
+                        ..
+                    },
+                )) => {
+                    handle_full_denial(
+                        Err(denial),
+                        gate,
+                        &cfg,
+                        iter,
+                        &session_id,
+                        &promote_path,
+                        promote_len,
+                        &promote_sha,
+                        &mut history,
+                        &mut prior_feedback,
+                    )?;
                 }
                 Err(core_err) => {
                     return Err(RewriteError::Core(core_err));
@@ -1425,7 +1333,7 @@ impl SelfRewritingLoop {
             let fast_req =
                 build_gate_request(&cfg, &candidate_path, &target_tuple, true, fast_timeout);
 
-            if !handle_fast_gate_outcome(
+            if !handle_gate_verdict(
                 diagnose_with_pins(gate, &fast_req, &mut cfg),
                 gate,
                 &cfg,
@@ -1450,7 +1358,7 @@ impl SelfRewritingLoop {
                     .fail_fast(true)
                     .timeout_ms(mon_fast_timeout)
                     .expected_target(&target_tuple);
-                if !handle_fast_gate_outcome(
+                if !handle_gate_verdict(
                     gate.diagnose_fast(&mon_req),
                     gate,
                     &cfg,
@@ -1687,7 +1595,7 @@ fn extract_raw_or_retry_feedback(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_fast_gate_outcome(
+fn handle_gate_verdict(
     res: Result<GateReport, GateError>,
     gate: &VerificationGate,
     cfg: &RewriteConfig,
@@ -1725,26 +1633,31 @@ fn handle_fast_gate_outcome(
                 Ok(false)
             }
             Admission::Hold => {
-                if is_non_recoverable_hold(&report) {
-                    return Err(RewriteError::NonRecoverableHold {
-                        reasons: report.reasons.clone(),
-                        report: Box::new(report),
-                        history: std::mem::take(history),
-                    });
-                }
-                let feedback = format_report_feedback(&report, None);
+                // A non-recoverable HOLD ends the loop: record it, but no feedback is sent.
+                let recoverable = !is_non_recoverable_hold(&report);
+                let reasons = report.reasons.clone();
+                let feedback = recoverable.then(|| format_report_feedback(&report, None));
                 history.push(RewriteIterationRecord {
                     iteration: iter,
                     session_id: session_id.clone(),
                     artifact_path: Some(candidate_path.to_path_buf()),
                     artifact_bytes_len: Some(raw_len),
                     artifact_sha256: Some(artifact_sha.to_string()),
-                    outcome: RewriteIterationOutcome::HoldRecoverable {
-                        reasons: report.reasons.clone(),
+                    outcome: if recoverable {
+                        RewriteIterationOutcome::HoldRecoverable { reasons }
+                    } else {
+                        RewriteIterationOutcome::HoldNonRecoverable { reasons }
                     },
-                    feedback_sent: Some(feedback.clone()),
+                    feedback_sent: feedback.clone(),
                 });
-                *prior_feedback = Some(feedback);
+                if !recoverable {
+                    return Err(RewriteError::NonRecoverableHold {
+                        reasons: report.reasons.clone(),
+                        report: Box::new(report),
+                        history: std::mem::take(history),
+                    });
+                }
+                *prior_feedback = feedback;
                 Ok(false)
             }
         },
@@ -1778,6 +1691,8 @@ fn handle_fast_gate_outcome(
     }
 }
 
+/// Like [`handle_gate_verdict`] for a full (admission) check, which reports a non-ACCEPT
+/// verdict as [`GateError::AdmissionDenied`] and fails closed on every other error.
 #[allow(clippy::too_many_arguments)]
 fn handle_full_denial(
     res: Result<GateReport, GateError>,
@@ -1793,57 +1708,18 @@ fn handle_full_denial(
 ) -> Result<bool, RewriteError> {
     match res {
         Ok(_) => Ok(true),
-        Err(GateError::AdmissionDenied {
-            admission: Admission::Reject,
-            report,
-        }) => {
-            let cx_id = first_counterexample_id(&report);
-            let diag = cx_id.as_deref().and_then(|id| {
-                gate.diagnose_counterexample(id, &cfg.store_dir, cfg.shrink_budget, true)
-                    .ok()
-            });
-            let feedback = format_report_feedback(&report, diag.as_ref());
-            history.push(RewriteIterationRecord {
-                iteration: iter,
-                session_id: session_id.clone(),
-                artifact_path: Some(candidate_path.to_path_buf()),
-                artifact_bytes_len: Some(raw_len),
-                artifact_sha256: Some(artifact_sha.to_string()),
-                outcome: RewriteIterationOutcome::Rejected {
-                    reasons: report.reasons.clone(),
-                    counterexample_id: cx_id,
-                },
-                feedback_sent: Some(feedback.clone()),
-            });
-            *prior_feedback = Some(feedback);
-            Ok(false)
-        }
-        Err(GateError::AdmissionDenied {
-            admission: Admission::Hold,
-            report,
-        }) => {
-            if is_non_recoverable_hold(&report) {
-                return Err(RewriteError::NonRecoverableHold {
-                    reasons: report.reasons.clone(),
-                    report,
-                    history: std::mem::take(history),
-                });
-            }
-            let feedback = format_report_feedback(&report, None);
-            history.push(RewriteIterationRecord {
-                iteration: iter,
-                session_id: session_id.clone(),
-                artifact_path: Some(candidate_path.to_path_buf()),
-                artifact_bytes_len: Some(raw_len),
-                artifact_sha256: Some(artifact_sha.to_string()),
-                outcome: RewriteIterationOutcome::HoldRecoverable {
-                    reasons: report.reasons.clone(),
-                },
-                feedback_sent: Some(feedback.clone()),
-            });
-            *prior_feedback = Some(feedback);
-            Ok(false)
-        }
+        Err(GateError::AdmissionDenied { report, .. }) => handle_gate_verdict(
+            Ok(*report),
+            gate,
+            cfg,
+            iter,
+            session_id,
+            candidate_path,
+            raw_len,
+            artifact_sha,
+            history,
+            prior_feedback,
+        ),
         Err(gate_err) => Err(RewriteError::Gate(gate_err)),
     }
 }
@@ -2639,6 +2515,7 @@ mod tests {
         let short = sanitize_untrusted_text("abcdefghij", 4);
         assert_eq!(short, "abcd...[truncated]");
     }
+
 
     #[test]
     fn feedback_and_hold_classification_work() {
