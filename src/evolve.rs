@@ -564,6 +564,22 @@ pub struct CoreEvolveConfig {
 }
 
 impl CoreEvolveConfig {
+    /// The checks that need no backend, Twin state or filesystem access, so a
+    /// caller can reject a malformed request before admitting its environment.
+    pub fn validate_arguments(&self) -> Result<(), EvolveError> {
+        if self.goal.trim().is_empty() {
+            return Err(EvolveError::InvalidConfig(
+                "evolution goal must not be empty".to_string(),
+            ));
+        }
+        if self.max_iterations == 0 {
+            return Err(EvolveError::InvalidConfig(
+                "max_iterations must be >= 1".to_string(),
+            ));
+        }
+        require_source_path(&self.source_dir)
+    }
+
     pub fn new(
         source_dir: impl Into<PathBuf>,
         twin_state_dir: impl Into<PathBuf>,
@@ -682,17 +698,7 @@ impl CoreEvolver {
         cfg: &CoreEvolveConfig,
         ready: impl FnOnce(),
     ) -> Result<CoreEvolveOutcome, EvolveError> {
-        if cfg.goal.trim().is_empty() {
-            return Err(EvolveError::InvalidConfig(
-                "evolution goal must not be empty".to_string(),
-            ));
-        }
-        if cfg.max_iterations == 0 {
-            return Err(EvolveError::InvalidConfig(
-                "max_iterations must be >= 1".to_string(),
-            ));
-        }
-        require_source_path(&cfg.source_dir)?;
+        cfg.validate_arguments()?;
         crate::paths::validate_operation_paths(&[], &[&cfg.source_dir, &cfg.twin_state_dir], &[&cfg.work_dir])
             .map_err(EvolveError::InvalidConfig)?;
         // Fail fast if Twin Core state is not initialized.

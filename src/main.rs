@@ -2461,8 +2461,6 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
         ));
     };
 
-    let Ok(backend) = admit_available_backend(backend_name.as_deref()) else { return ExitCode::from(2); };
-
     let mut cfg = CoreEvolveConfig::new(source_dir, twin_state, work_dir, goal)
         .focus_files(focus_files)
         .max_iterations(max_iters)
@@ -2472,6 +2470,10 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
     if let Some(ref ldir) = ledger_dir {
         cfg = cfg.ledger_dir(ldir);
     }
+    if let Err(err) = cfg.validate_arguments() {
+        return argument_error(format_args!("Error: {err}"));
+    }
+    let Ok(backend) = admit_available_backend(backend_name.as_deref()) else { return ExitCode::from(2); };
 
     match CoreEvolver::evolve_with_ready(backend.as_ref(), &cfg, signal_twin_ready_if_supervised) {
         Ok(outcome) => {

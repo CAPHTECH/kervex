@@ -2302,10 +2302,16 @@ fn invalid_arguments_in_other_cli_families_do_not_signal() {
         (&["--version", "--unknown"], "takes no arguments"),
         (&["help", "--unknown"], "takes no arguments"),
     ];
+    // No AI backend is installed: a usage error must not depend on one.
+    let missing_backend = tmp.path().join("missing-backend");
     for (args, diagnostic) in cases {
         let out = Command::new(env!("CARGO_BIN_EXE_kervex"))
             .current_dir(tmp.path())
             .args(*args)
+            .env_remove("KERVEX_BACKEND")
+            .env("KERVEX_CODEX_BIN", &missing_backend)
+            .env("KERVEX_CLAUDE_BIN", &missing_backend)
+            .env("KERVEX_AGY_BIN", &missing_backend)
             .env("KERVEX_HOME", tmp.path().join("home"))
             .env("KERVEX_TWIN_READY_FILE", &ready)
             .env("KERVEX_TWIN_TOKEN", "test-token")
