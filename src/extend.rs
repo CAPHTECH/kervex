@@ -8,8 +8,9 @@
 //! 2. Monotonically appending new `[[ensures]]` clauses to `contract.toml` and new
 //!    boundary test cases to `suite.*.toml` while strictly preserving existing
 //!    bytes as a prefix (never removing or weakening prior guarantees), then
-//!    requiring `mukoz check` to load every staged contract and suite, so an
-//!    ill-formed or ill-typed proposal goes back to the proposer before synthesis.
+//!    requiring `mukoz check` to load every staged contract and suite and
+//!    `mukoz consistency` to find no certified contradiction in it, so an ill-formed,
+//!    ill-typed or self-contradictory proposal goes back to the proposer before synthesis.
 //! 3. Synthesizing updated raw machine code via the active `AgentBackend` for
 //!    every ISA suite of the slot and running fail-closed `mukoz check --gate`
 //!    verification on each linked assembly (plus its `[monitors]` leaf suite)
@@ -20,8 +21,8 @@
 
 use crate::agent::AgentBackend;
 use crate::gate::{
-    parse_suite_metadata, read_regular_file, read_regular_text, GateError, GateReport, GateRequest,
-    SuiteMetadata, VerificationGate,
+    parse_suite_metadata, read_regular_file, read_regular_text, Consistency, Contradiction,
+    GateError, GateReport, GateRequest, SuiteMetadata, VerificationGate,
 };
 use crate::json::{extract_objects, parse_json, JsonValue};
 use crate::linked::{module_monitor_suite, parse_link_manifest};
@@ -74,8 +75,8 @@ pub enum ExtendError {
     /// The proposing agent declined with `KERVEX_EXTEND_CONFLICT:`: it reports that
     /// the goal contradicts an existing clause. Unverified; it only ever denies.
     ProposalDeclined(String),
-    /// `mukoz` refused to load a staged contract or suite (e.g. `CONTRACT_TYPE_ERROR`);
-    /// raised before synthesis so the proposer can fix it.
+    /// `mukoz` refused to load a staged contract or suite (e.g. `CONTRACT_TYPE_ERROR`) or
+    /// certified that a proposed clause contradicts the contract; before synthesis.
     IllFormedProposal(String),
     /// A pre-synthesis check failed with an error that names nothing the proposal
     /// added (e.g. `EMULATOR_UNAVAILABLE`, a committed binary that fails to load); final.
@@ -777,9 +778,12 @@ pub struct StagedExtension {
 /// Stage `spec` in `work_dir`: copy the slot, plan every ISA build, apply the append-only
 /// edits, then have `mukoz check` load every staged suite (each ISA's suite, which also
 /// loads its `[monitors]` contracts, and each `[monitors]` suite) against the committed
-/// binaries. A load error naming a clause or variable the proposal added is
+/// binaries, and `mukoz consistency` check each such suite's own contract. A load error
+/// naming a clause or variable the proposal added, or a certified contradiction whose
+/// core holds a clause the proposal added to that contract, is
 /// [`ExtendError::IllFormedProposal`]; any other failure is final
-/// ([`ExtendError::NotFromProposal`]). The verdict is ignored.
+/// ([`ExtendError::NotFromProposal`]). The check verdict is ignored, and so are
+/// consistency verdicts other than a contradiction (an `UNDECIDED` reason is printed).
 pub fn stage_slot_extension(
     req: &ExtendRequest<'_>,
     spec: &FeatureExtensionSpec,
@@ -910,15 +914,16 @@ pub fn stage_slot_extension(
     }
     // A standalone suite names its committed binary (its own `[artifact]` path); linked
     // and `[monitors]` suites load theirs from the link manifest or their `[artifact]`.
-    let suites: BTreeMap<&Path, Option<&Path>> = builds
+    // Each suite's contract got the root or the module clauses.
+    let suites: BTreeMap<&Path, (Option<&Path>, &[ContractEnsureSpec])> = builds
         .iter()
         .flat_map(|b| {
             let own = b.meta.link_path.is_none().then_some(b.artifact_dest.as_path());
-            std::iter::once((b.suite.as_path(), own))
-                .chain(b.monitor_suite.as_deref().map(|m| (m, None)))
+            std::iter::once((b.suite.as_path(), (own, spec.root_ensures.as_slice())))
+                .chain(b.monitor_suite.as_deref().map(|m| (m, (None, spec.module_ensures.as_slice()))))
         })
         .collect();
-    for (suite, artifact) in suites {
+    for (suite, (artifact, proposed)) in suites {
         let mut check = GateRequest::new(suite, &store).fail_fast(true);
         if let Some(artifact) = artifact {
             check = check.artifact(artifact);
@@ -940,6 +945,33 @@ pub fn stage_slot_extension(
                 )))
             }
         }
+        let rel = rel_inside(&stage_slot, suite)?;
+        match req.gate.driver().consistency(suite, &store) {
+            Ok(Consistency::Contradiction(c)) => {
+                let is_proposed = |property: &str| {
+                    property.rsplit_once('/').is_some_and(|(_, id)| proposed.iter().any(|e| e.id == id))
+                };
+                let msg = contradiction_message(&rel, &c, is_proposed);
+                return Err(if c.core.iter().any(|claim| is_proposed(&claim.property)) {
+                    ExtendError::IllFormedProposal(msg)
+                } else {
+                    ExtendError::NotFromProposal(msg)
+                });
+            }
+            Ok(Consistency::NoContradictionFound) => {}
+            Ok(Consistency::Undecided(reason)) => eprintln!(
+                "[extend] consistency of '{}' UNDECIDED, nothing certified: {}",
+                rel.display(),
+                sanitize_untrusted_text(&reason, 400)
+            ),
+            Err(e) => {
+                return Err(ExtendError::NotFromProposal(format!(
+                    "mukoz could not check the consistency of staged suite '{}': {}",
+                    rel.display(),
+                    sanitize_untrusted_text(&e.to_string(), 400)
+                )))
+            }
+        }
     }
 
     Ok(StagedExtension {
@@ -952,6 +984,31 @@ pub fn stage_slot_extension(
         added_ensures,
         added_values,
     })
+}
+
+/// A certified contradiction in staged suite `rel`, each core claim marked existing or
+/// proposed, sanitized for the proposer's feedback and the operator's denial.
+fn contradiction_message(rel: &Path, c: &Contradiction, is_proposed: impl Fn(&str) -> bool) -> String {
+    let values: Vec<String> = c.values.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let claims: Vec<String> = c
+        .core
+        .iter()
+        .map(|claim| {
+            let origin = if is_proposed(&claim.property) { "proposed" } else { "existing" };
+            format!("{origin} {} reduces to {}", claim.property, claim.residual)
+        })
+        .collect();
+    sanitize_untrusted_text(
+        &format!(
+            "{}: contradiction certified by mukoz consistency, proof checked by {}: no result satisfies these claims together at case {} ({}): {}",
+            rel.display(),
+            c.checker,
+            c.case_id,
+            values.join(", "),
+            claims.join("; ")
+        ),
+        2000,
+    )
 }
 
 /// Whether a mukoz load diagnostic names an `[[ensures]]` id or suite variable `spec`
