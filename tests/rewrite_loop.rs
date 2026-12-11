@@ -283,6 +283,8 @@ fn make_response(
 enum MockGateMode {
     AcceptOnlySha(String),
     AlwaysReject,
+    /// Like `AlwaysReject`, with counterexample `cex-call<N>` for the N-th check.
+    NumberedReject,
     NonRecoverableHold,
     SpecDrift(&'static str),
     OptimizedDenial(bool),
@@ -350,7 +352,7 @@ impl MukozDriver for MockRewriteDriver {
             MockGateMode::AcceptOnlySha(good_sha) if &sha == good_sha => {
                 (0, "ACCEPT_WITHIN_SCOPE", "[]", "[]", 0)
             }
-            MockGateMode::AcceptOnlySha(_) | MockGateMode::AlwaysReject => (
+            MockGateMode::AcceptOnlySha(_) | MockGateMode::AlwaysReject | MockGateMode::NumberedReject => (
                 11,
                 "REJECT",
                 "[\"ensures mismatch\"]",
@@ -406,6 +408,10 @@ impl MukozDriver for MockRewriteDriver {
             }}",
             bytes.len()
         );
+        let data_json = match self.mode {
+            MockGateMode::NumberedReject => data_json.replace("cex-1", &format!("cex-call{call}")),
+            _ => data_json,
+        };
         if call == 0 && matches!(self.mode, MockGateMode::FirstDenial { drift: None, .. }) {
             kervex::regression::append_suite_regression_raw(&req.suite, "src", "aabb").unwrap();
         }
@@ -1046,9 +1052,11 @@ fn rewrite_pins_first_denial_but_allows_regression_growth_in_both_modes() {
                 let result = run_test_rewrite(module, &core, &agent, &gate, &cfg);
                 assert_eq!(agent.requests().len(), 2);
                 if let Some(field) = drift {
+                    // Raised on iteration 2, so it carries iteration 1's denial.
+                    let err = result.unwrap_err();
+                    assert_eq!(err.history().len(), 1, "{err:?}");
                     assert!(
-                        matches!(result, Err(RewriteError::Gate(GateError::DigestMismatch { field: actual, .. })) if field == actual),
-                        "{result:?}"
+                        matches!(err.into_inner(), RewriteError::Gate(GateError::DigestMismatch { field: actual, .. }) if field == actual)
                     );
                     assert_eq!(checks.load(Ordering::Relaxed), 2);
                     assert_eq!(
@@ -1433,7 +1441,8 @@ fn exhausted_iterations_summarize_every_attempt_not_only_the_last() {
     std::fs::write(&suite_path, "schema = \"mukoz.suite/1\"\n").unwrap();
     let asm = || make_response(Some("s"), "asm", "```asm\nret\n```\n", None);
     let raw = || make_response(Some("s"), "raw", "", Some(vec![0xc0, 0x03, 0x5f, 0xd6]));
-    let agent = ScriptedAgent::new(vec![raw(), asm(), raw()]);
+    let odd = make_response(Some("s"), "KERVEX_ARTIFACT_HEX: abc", "", None);
+    let agent = ScriptedAgent::new(vec![raw(), asm(), raw(), odd]);
     let gate = VerificationGate::from_driver(MockRewriteDriver::new(MockGateMode::AlwaysReject));
     let core = TrustedCore::new(dir.path().join("state")).unwrap();
     core.register_slot("slot.sum").unwrap();
@@ -1444,13 +1453,126 @@ fn exhausted_iterations_summarize_every_attempt_not_only_the_last() {
         dir.path().join("work"),
         "emit raw",
     )
-    .max_iterations(3);
+    .max_iterations(4);
     let err = SelfRewritingLoop::run(&core, &agent, &gate, &cfg).expect_err("all attempts fail");
     let shown = err.to_string();
+    // Distinct no-artifact reasons form distinct groups.
     assert!(
-        shown.contains("3 attempts: 2 REJECT (ensures mismatch), 1 no artifact"),
+        shown.contains(
+            "4 attempts: 2 REJECT (ensures mismatch), 1 no artifact (agent response contained neither"
+        ),
         "{shown}"
     );
+    assert!(
+        shown.ends_with(", 1 no artifact (odd number of hex digits (3) in KERVEX_ARTIFACT_HEX))"),
+        "{shown}"
+    );
+}
+
+/// Until a new verdict replaces it, every follow-up prompt carries the latest verifier
+/// feedback, also after turns that returned no artifact (where it adds the format reminder).
+#[test]
+fn no_artifact_feedback_keeps_latest_verdict_in_both_modes() {
+    for module in [false, true] {
+        let tmp = TempDirGuard::new("verdict-kept");
+        let cfg = test_rewrite_config(tmp.path(), module).max_iterations(4);
+        std::fs::write(&cfg.suite_path, "# suite\n").unwrap();
+        let core = test_rewrite_core(tmp.path());
+        let text = || make_response(Some("s"), "I need more context first.", "", None);
+        let agent = ScriptedAgent::new(vec![fixture_response(), text(), text(), text()]);
+        let gate = VerificationGate::from_driver(MockRewriteDriver::new(MockGateMode::AlwaysReject));
+        let err = run_test_rewrite(module, &core, &agent, &gate, &cfg).expect_err("never accepted");
+        assert!(matches!(err, RewriteError::MaxIterationsExceeded { .. }), "{err:?}");
+
+        let reqs = agent.requests();
+        assert_eq!(reqs.len(), 4);
+        let verdict = reqs[1].prior_feedback.clone().expect("REJECT feedback");
+        assert!(verdict.contains("cex-1") && verdict.contains("ensures.copied"), "{verdict}");
+        for req in &reqs[2..] {
+            let fb = req.prior_feedback.as_deref().expect("no-artifact feedback");
+            assert!(fb.contains("KERVEX_ARTIFACT_HEX"), "module={module}: {fb}");
+            // The latest verdict once, not every earlier feedback.
+            assert_eq!(fb.matches(verdict.as_str()).count(), 1, "module={module}: {fb}");
+            assert_eq!(fb.matches("Previous response was rejected").count(), 1, "{fb}");
+        }
+    }
+}
+
+/// A new verdict replaces the earlier one: after "REJECT A, no artifact, REJECT B, no
+/// artifact" the next prompt carries B's feedback and not A's.
+#[test]
+fn no_artifact_feedback_carries_only_the_newest_verdict_in_both_modes() {
+    for module in [false, true] {
+        let tmp = TempDirGuard::new("newest-verdict");
+        let cfg = test_rewrite_config(tmp.path(), module).max_iterations(5);
+        std::fs::write(&cfg.suite_path, "# suite\n").unwrap();
+        let core = test_rewrite_core(tmp.path());
+        let text = || make_response(Some("s"), "No hex yet.", "", None);
+        let agent = ScriptedAgent::new(vec![
+            fixture_response(),
+            text(),
+            fixture_response(),
+            text(),
+            text(),
+        ]);
+        let gate = VerificationGate::from_driver(MockRewriteDriver::new(MockGateMode::NumberedReject));
+        run_test_rewrite(module, &core, &agent, &gate, &cfg).expect_err("never accepted");
+        let reqs = agent.requests();
+        assert_eq!(reqs.len(), 5);
+        let fb = |i: usize| reqs[i].prior_feedback.clone().unwrap();
+        assert!(fb(2).contains("cex-call0") && fb(3).contains("cex-call1"), "module={module}");
+        let last = fb(4);
+        assert!(last.contains("KERVEX_ARTIFACT_HEX") && last.contains(&fb(3)), "module={module}: {last}");
+        assert!(!last.contains("cex-call0"), "module={module}: {last}");
+    }
+}
+
+/// A non-recoverable HOLD records the iteration that produced it before the loop stops.
+#[test]
+fn non_recoverable_hold_records_its_iteration_in_both_modes() {
+    for module in [false, true] {
+        let tmp = TempDirGuard::new("hold-record");
+        let cfg = test_rewrite_config(tmp.path(), module);
+        std::fs::write(&cfg.suite_path, "# suite\n").unwrap();
+        let core = test_rewrite_core(tmp.path());
+        let agent = ScriptedAgent::new(vec![fixture_response()]);
+        let gate = VerificationGate::from_driver(MockRewriteDriver::new(MockGateMode::NonRecoverableHold));
+        let err = run_test_rewrite(module, &core, &agent, &gate, &cfg).expect_err("HOLD stops");
+        let RewriteError::NonRecoverableHold { history, .. } = &err else {
+            panic!("module={module}: {err:?}");
+        };
+        let [record] = &history[..] else { panic!("module={module}: {history:?}") };
+        assert_eq!(record.iteration, 1);
+        assert_eq!(record.artifact_bytes_len, Some(native_copy_code().len()));
+        assert_eq!(record.artifact_sha256.as_deref(), Some(sha256_hex(&native_copy_code()).as_str()));
+        assert!(
+            matches!(&record.outcome, RewriteIterationOutcome::HoldNonRecoverable { reasons } if reasons == &["ENGINE_NOT_QUALIFIED"]),
+            "{record:?}"
+        );
+        assert_eq!(record.feedback_sent, None, "no further turn receives feedback");
+    }
+}
+
+/// An error raised inside the loop after an iteration keeps that iteration's record,
+/// and its message is unchanged.
+#[test]
+fn in_loop_error_after_an_iteration_keeps_the_history_in_both_modes() {
+    for module in [false, true] {
+        let tmp = TempDirGuard::new("agent-error-history");
+        let cfg = test_rewrite_config(tmp.path(), module).max_iterations(3);
+        std::fs::write(&cfg.suite_path, "# suite\n").unwrap();
+        let core = test_rewrite_core(tmp.path());
+        // Turn 2 has no scripted response: the agent call fails.
+        let agent = ScriptedAgent::new(vec![fixture_response()]);
+        let gate = VerificationGate::from_driver(MockRewriteDriver::new(MockGateMode::AlwaysReject));
+        let err = run_test_rewrite(module, &core, &agent, &gate, &cfg).expect_err("agent fails");
+        assert!(
+            err.to_string().starts_with("synthesis agent error: ") && err.to_string().contains("no scripted responses remaining"),
+            "module={module}: {err}"
+        );
+        assert_eq!(err.history().len(), 1, "module={module}: {err:?}");
+        assert!(matches!(err.history()[0].outcome, RewriteIterationOutcome::Rejected { .. }));
+    }
 }
 
 #[test]

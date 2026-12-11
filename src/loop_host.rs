@@ -32,7 +32,8 @@ use crate::linked::{
 use crate::overlay::{materialize_slot_cow, read_slot_identity, SlotIdentity, SlotOrigin};
 use crate::regression::{capture_trap_regression, edit_suite_regression, RegressionError, TrapRegressionTarget};
 use crate::rewrite::{
-    sanitize_untrusted_text, RewriteConfig, RewriteOutcome, SelfRewritingLoop,
+    format_iteration_trace, sanitize_untrusted_text, RewriteConfig, RewriteIterationRecord,
+    RewriteOutcome, SelfRewritingLoop,
 };
 use crate::slot::{DispatchError, GenerationId};
 use crate::twin::twin_state_env;
@@ -1285,6 +1286,7 @@ impl AgentLoopHost {
                     &err_msg,
                     "",
                     "",
+                    &[],
                 );
                 return LoopTurnReport::err(
                     "planner_error",
@@ -2071,8 +2073,16 @@ impl AgentLoopHost {
         let activated = self
             .pin_live_siblings(slot_id, &target_module, &live_dir, rw_cfg)
             .and_then(|rw_cfg| {
-                SelfRewritingLoop::run_module(self.core.agent(), &self.gate, &rw_cfg)
-                    .map_err(|err| format!("[DENIED] {err}"))
+                SelfRewritingLoop::run_module(self.core.agent(), &self.gate, &rw_cfg).map_err(|err| {
+                    rewrite_failure(
+                        &self.config.work_dir,
+                        "rewrite",
+                        slot_id,
+                        self.core.agent().name(),
+                        format!("[DENIED] {err}"),
+                        err.history(),
+                    )
+                })
             })
             .and_then(|outcome| {
                 self.hot_swap_linked_module(
@@ -2180,17 +2190,18 @@ impl AgentLoopHost {
             if let Some(s) = self.catalog.get_mut(slot_id) {
                 s.stats.last_error = Some(err.to_string());
             }
-            let err_msg = format!("[DENIED] {err}");
-            let trace = write_failure_trace(
+            let history = match &err {
+                crate::extend::ExtendError::Rewrite { error, .. } => error.history(),
+                _ => &[],
+            };
+            rewrite_failure(
                 &self.config.work_dir,
                 "extend.execute",
                 slot_id,
                 self.core.agent().name(),
-                &err_msg,
-                "",
-                "",
-            );
-            format_denied_with_trace(err_msg, "", trace.as_deref())
+                format!("[DENIED] {err}"),
+                history,
+            )
         })?;
         // From here on the extension is on disk; failures only affect the live session.
         // Journal the accepted run that admitted the committed slot before any live
@@ -2324,6 +2335,7 @@ impl AgentLoopHost {
                         &err_msg,
                         &last_resp_summary,
                         &last_resp_raw,
+                        &[],
                     );
                     return LoopTurnReport::err(
                         "extend",
@@ -2378,6 +2390,7 @@ impl AgentLoopHost {
                     &err_msg,
                     &last_resp_summary,
                     &last_resp_raw,
+                    &[],
                 );
                 let excerpt_src = if !last_resp_summary.trim().is_empty() {
                     last_resp_summary.as_str()
@@ -2489,7 +2502,14 @@ impl AgentLoopHost {
                 if let Some(s) = self.catalog.get_mut(slot_id) {
                     s.stats.last_error = Some(err.to_string());
                 }
-                Err(err.to_string())
+                Err(rewrite_failure(
+                    &self.config.work_dir,
+                    "rewrite",
+                    slot_id,
+                    self.core.agent().name(),
+                    err.to_string(),
+                    err.history(),
+                ))
             }
         }
     }
@@ -2888,6 +2908,7 @@ fn parse_extend_spec_from_response(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_failure_trace(
     work_dir: &Path,
     phase: &str,
@@ -2896,6 +2917,7 @@ fn write_failure_trace(
     error: &str,
     summary: &str,
     raw_output: &str,
+    iterations: &[RewriteIterationRecord],
 ) -> Option<PathBuf> {
     std::fs::create_dir_all(work_dir).ok()?;
     let path = work_dir.join("last_failure.log");
@@ -2913,8 +2935,25 @@ fn write_failure_trace(
         body.push_str(&sanitize_untrusted_text(raw_output, 4096));
         body.push('\n');
     }
+    if !iterations.is_empty() {
+        body.push_str("\n[iterations]\n");
+        body.push_str(&format_iteration_trace(iterations));
+    }
     crate::pal::fs::atomic_write(&path, body.as_bytes()).ok()?;
     Some(path)
+}
+
+/// A failed rewrite's message, with its iterations written to the failure trace.
+fn rewrite_failure(
+    work_dir: &Path,
+    phase: &str,
+    slot_id: &str,
+    backend: &str,
+    err_msg: String,
+    iterations: &[RewriteIterationRecord],
+) -> String {
+    let trace = write_failure_trace(work_dir, phase, slot_id, backend, &err_msg, "", "", iterations);
+    format_denied_with_trace(err_msg, "", trace.as_deref())
 }
 
 fn format_denied_with_trace(

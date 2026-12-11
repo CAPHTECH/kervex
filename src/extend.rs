@@ -31,7 +31,7 @@ use crate::overlay::{
 use crate::pal;
 use crate::paths::validate_slot_write;
 use crate::regression::edit_suite_regression;
-use crate::rewrite::{RewriteConfig, SelfRewritingLoop};
+use crate::rewrite::{RewriteConfig, RewriteError, SelfRewritingLoop};
 use crate::toml::{decode_toml_string, is_key_byte, toml_assignments};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -71,7 +71,8 @@ pub enum ExtendError {
     DuplicateEnsureId(String),
     InvalidEnsure(String),
     MonotonicityViolation(String),
-    Rewrite(String),
+    /// The rewrite for one build target failed.
+    Rewrite { target: String, error: RewriteError },
     Overlay(String),
     Io(String),
 }
@@ -91,7 +92,9 @@ impl fmt::Display for ExtendError {
             ExtendError::MonotonicityViolation(msg) => {
                 write!(f, "monotonicity violation: {msg}")
             }
-            ExtendError::Rewrite(msg) => write!(f, "verification/synthesis failed: {msg}"),
+            ExtendError::Rewrite { target, error } => {
+                write!(f, "verification/synthesis failed: {target}: {error}")
+            }
             ExtendError::Overlay(msg) => write!(f, "user layer overlay error: {msg}"),
             ExtendError::Io(msg) => write!(f, "extension I/O error: {msg}"),
         }
@@ -879,7 +882,10 @@ pub fn execute_slot_extension(
             req.max_iterations
         );
         let outcome = SelfRewritingLoop::run_module(req.backend, req.gate, &rw_cfg)
-            .map_err(|e| ExtendError::Rewrite(format!("{}: {e}", build.target)))?;
+            .map_err(|error| ExtendError::Rewrite {
+                target: build.target.clone(),
+                error,
+            })?;
         pal::fs::atomic_write(&build.artifact_dest, &outcome.artifact_bytes)
             .map_err(|e| ExtendError::Io(format!("failed to stage verified binary: {e}")))?;
         modified_rel_paths.push(rel_inside(&stage_slot, &build.artifact_dest)?);
