@@ -10,6 +10,21 @@ pub fn find_live_mukoz_bin() -> Option<PathBuf> {
     mukoz::resolve_live_mukoz_bin([fixture])
 }
 
+/// A `Command` for a program that runs Kervex code (`kervex`, `kervex-supervisor`, a slot
+/// copy, or this test binary re-executed) without the caller's `KERVEX_*` variables, so
+/// its outcome depends only on the ones the test sets. Ambient ones, such as the
+/// uninitialized `KERVEX_TWIN_STATE` a candidate verification supplies, are dropped.
+#[allow(dead_code)]
+pub fn kervex_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"KERVEX_") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd
+}
+
 /// Build the `kervex` binary of the synthetic Cargo project at `dir` and return its path.
 /// The target dir is pinned under `dir`, so an inherited `CARGO_TARGET_DIR` can neither
 /// relocate the binary nor overwrite the suite's own `CARGO_BIN_EXE_kervex`.
