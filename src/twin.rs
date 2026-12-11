@@ -767,8 +767,12 @@ impl TwinSupervisor {
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let content = crate::gate::read_regular_text(&path)?;
-        Ok(content[..crate::journal::complete_lines_end(content.as_bytes())]
+        // Cut a torn final append on bytes: it may end inside a multibyte character.
+        let mut bytes = crate::gate::read_regular_file(&path)?;
+        bytes.truncate(crate::journal::complete_lines_end(&bytes));
+        let content = String::from_utf8(bytes)
+            .map_err(|e| TwinError::Io(format!("{}: {e}", path.display())))?;
+        Ok(content
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())

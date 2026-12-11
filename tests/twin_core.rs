@@ -2750,25 +2750,29 @@ fn one_shot_handoff_boots_the_candidate_without_replaying_the_command() {
 
 #[test]
 fn twin_journal_append_repairs_a_torn_final_line() {
-    let tmp = TempDirGuard::new("twin-torn");
-    let good = make_healthy_core_script(tmp.path(), "good.sh", "good");
-    let state = tmp.path().join("state");
-    let mut sup = TwinSupervisor::init(&state, &good, "initial").unwrap();
-    let before = sup.journal_events().unwrap();
-    use std::io::Write;
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(state.join("twin_journal.jsonl"))
-        .unwrap()
-        .write_all(b"{\"torn\":")
-        .unwrap();
-    // Before any repairing append, readers already ignore the torn final append,
-    // so lineage replay (ledger admission) is not blocked by it.
-    assert_eq!(sup.journal_events().unwrap(), before, "a torn final append is not a record");
-    sup.commit_parents().expect("lineage replay must ignore a torn final append");
-    sup.supervise_launch(&[], 3000).unwrap();
-    let after = sup.journal_events().unwrap();
-    assert_eq!(after[..before.len()], before[..], "complete lines must be kept");
-    assert!(after.len() > before.len());
-    assert!(after.iter().all(|line| !line.contains("torn") && line.ends_with('}')), "{after:?}");
+    // The second tear splits a multibyte UTF-8 character of a description.
+    let multibyte = "{\"torn\":\"日".as_bytes();
+    for (index, torn) in [&b"{\"torn\":"[..], &multibyte[..multibyte.len() - 1]].into_iter().enumerate() {
+        let tmp = TempDirGuard::new(&format!("twin-torn-{index}"));
+        let good = make_healthy_core_script(tmp.path(), "good.sh", "good");
+        let state = tmp.path().join("state");
+        let mut sup = TwinSupervisor::init(&state, &good, "初期").unwrap();
+        let before = sup.journal_events().unwrap();
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(state.join("twin_journal.jsonl"))
+            .unwrap()
+            .write_all(torn)
+            .unwrap();
+        // Before any repairing append, readers already ignore the torn final append,
+        // so lineage replay (ledger admission) is not blocked by it.
+        assert_eq!(sup.journal_events().unwrap(), before, "a torn final append is not a record");
+        sup.commit_parents().expect("lineage replay must ignore a torn final append");
+        sup.supervise_launch(&[], 3000).unwrap();
+        let after = sup.journal_events().unwrap();
+        assert_eq!(after[..before.len()], before[..], "complete lines must be kept");
+        assert!(after.len() > before.len());
+        assert!(after.iter().all(|line| !line.contains("torn") && line.ends_with('}')), "{after:?}");
+    }
 }
