@@ -283,6 +283,8 @@ fn make_response(
 enum MockGateMode {
     AcceptOnlySha(String),
     AlwaysReject,
+    /// Like `AlwaysReject`, with counterexample `cex-call<N>` for the N-th check.
+    NumberedReject,
     NonRecoverableHold,
     SpecDrift(&'static str),
     OptimizedDenial(bool),
@@ -350,7 +352,7 @@ impl MukozDriver for MockRewriteDriver {
             MockGateMode::AcceptOnlySha(good_sha) if &sha == good_sha => {
                 (0, "ACCEPT_WITHIN_SCOPE", "[]", "[]", 0)
             }
-            MockGateMode::AcceptOnlySha(_) | MockGateMode::AlwaysReject => (
+            MockGateMode::AcceptOnlySha(_) | MockGateMode::AlwaysReject | MockGateMode::NumberedReject => (
                 11,
                 "REJECT",
                 "[\"ensures mismatch\"]",
@@ -406,6 +408,10 @@ impl MukozDriver for MockRewriteDriver {
             }}",
             bytes.len()
         );
+        let data_json = match self.mode {
+            MockGateMode::NumberedReject => data_json.replace("cex-1", &format!("cex-call{call}")),
+            _ => data_json,
+        };
         if call == 0 && matches!(self.mode, MockGateMode::FirstDenial { drift: None, .. }) {
             kervex::regression::append_suite_regression_raw(&req.suite, "src", "aabb").unwrap();
         }
@@ -1489,6 +1495,35 @@ fn no_artifact_feedback_keeps_latest_verdict_in_both_modes() {
             assert_eq!(fb.matches(verdict.as_str()).count(), 1, "module={module}: {fb}");
             assert_eq!(fb.matches("Previous response was rejected").count(), 1, "{fb}");
         }
+    }
+}
+
+/// A new verdict replaces the earlier one: after "REJECT A, no artifact, REJECT B, no
+/// artifact" the next prompt carries B's feedback and not A's.
+#[test]
+fn no_artifact_feedback_carries_only_the_newest_verdict_in_both_modes() {
+    for module in [false, true] {
+        let tmp = TempDirGuard::new("newest-verdict");
+        let cfg = test_rewrite_config(tmp.path(), module).max_iterations(5);
+        std::fs::write(&cfg.suite_path, "# suite\n").unwrap();
+        let core = test_rewrite_core(tmp.path());
+        let text = || make_response(Some("s"), "No hex yet.", "", None);
+        let agent = ScriptedAgent::new(vec![
+            fixture_response(),
+            text(),
+            fixture_response(),
+            text(),
+            text(),
+        ]);
+        let gate = VerificationGate::from_driver(MockRewriteDriver::new(MockGateMode::NumberedReject));
+        run_test_rewrite(module, &core, &agent, &gate, &cfg).expect_err("never accepted");
+        let reqs = agent.requests();
+        assert_eq!(reqs.len(), 5);
+        let fb = |i: usize| reqs[i].prior_feedback.clone().unwrap();
+        assert!(fb(2).contains("cex-call0") && fb(3).contains("cex-call1"), "module={module}");
+        let last = fb(4);
+        assert!(last.contains("KERVEX_ARTIFACT_HEX") && last.contains(&fb(3)), "module={module}: {last}");
+        assert!(!last.contains("cex-call0"), "module={module}: {last}");
     }
 }
 
