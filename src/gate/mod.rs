@@ -1407,7 +1407,8 @@ fn require_envelope_version(envelope: &json::JsonValue) -> Result<(), GateError>
 /// Parse a `mukoz check` `data` object. Every field it reads is required with its type
 /// (only a finding's `reason`/`detail`/`blame` and a claim's `counterexamples` are
 /// optional, as `mukoz` omits them): a missing or mistyped field refuses the report
-/// rather than reading as a default that could pass admission.
+/// rather than reading as a default that could pass admission. So is an ACCEPT whose
+/// case counts `mukoz` never reports for one.
 fn parse_gate_report(output: &DriverCheckOutput) -> Result<GateReport, GateError> {
     let data = json::parse_json(&output.data_json, json::GATE_DEPTH)
         .map_err(|e| GateError::Protocol(format!("failed to parse check data JSON: {e}")))?;
@@ -1446,6 +1447,17 @@ fn parse_gate_report(output: &DriverCheckOutput) -> Result<GateReport, GateError
         cases_failed: u64_field(scope_val, "cases_failed")?,
         cases_skipped: u64_field(scope_val, "cases_skipped")?,
     };
+    // mukoz accepts only after running every planned case, at least one, with none failed.
+    if admission == Admission::AcceptWithinScope
+        && (scope.cases_failed != 0
+            || scope.cases_completed == 0
+            || scope.cases_completed != scope.cases_planned)
+    {
+        return Err(GateError::Protocol(format!(
+            "accepted report has inconsistent case counts: {} planned, {} completed, {} failed",
+            scope.cases_planned, scope.cases_completed, scope.cases_failed
+        )));
+    }
 
     let mut findings = Vec::new();
     let mut counterexample_ids = Vec::new();
@@ -1891,6 +1903,12 @@ mod tests {
             ("a module without a digest", [&scope[..], &["modules"]].concat(), Some(json::JsonValue::Array(vec![json::obj([("name", json::JsonValue::String("main".into())), ("base", json::JsonValue::String("0x0".into())), ("bytes", json::JsonValue::Number("8".into()))])]))),
             ("a bit-vector operand without a minimum", [&scope[..], &["input_summary"]].concat(), Some(json::obj([("input.n", json::obj([("type", json::JsonValue::String("bv64".into())), ("max", json::JsonValue::String("0xffff".into()))]))]))),
             ("a negative case count", [&scope[..], &["cases_skipped"]].concat(), number("-1")),
+            // Real mukoz accepts only after running every planned case (at least one)
+            // without a failure; an ACCEPT with other counts is inconsistent.
+            ("an accepted run with a failed case", [&scope[..], &["cases_failed"]].concat(), number("1")),
+            ("an accepted run that completed fewer cases than planned", [&scope[..], &["cases_completed"]].concat(), number("99")),
+            ("an accepted run that completed more cases than planned", [&scope[..], &["cases_completed"]].concat(), number("101")),
+            ("an accepted run that completed no case", [&scope[..], &["cases_completed"]].concat(), number("0")),
         ] {
             malformed.push((what.to_string(), edit_json(&data, &path, value)));
         }
