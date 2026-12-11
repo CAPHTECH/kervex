@@ -12,7 +12,7 @@ use crate::evolve::{validate_editable_path, FileEdit};
 use crate::json::{parse_json, JsonValue, GATE_DEPTH};
 use crate::journal::{now_unix_ms, sha256_hex};
 use crate::pal::fs::atomic_write;
-use crate::twin::{CoreSlotRecord, TwinSupervisor};
+use crate::twin::{CoreSlotRecord, TwinCoreState, TwinSupervisor};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -337,8 +337,8 @@ impl LedgerStore {
         }
         let active = supervisor.as_ref().map(committed_record).transpose()?.cloned();
         let mut state = state;
-        if let Some(active) = &active {
-            state.adopt(active);
+        if let Some(sup) = &supervisor {
+            state.adopt(sup.status());
         }
         Ok(AdmittedLedger { state, twin_dir, active })
     }
@@ -698,23 +698,26 @@ impl LedgerState {
         };
         let sup = TwinSupervisor::open(dir).map_err(twin_error)?;
         let active = committed_record(&sup)?.clone();
-        self.adopt(&active);
+        self.adopt(sup.status());
         Ok(self.snapshot_for(&active))
     }
 
     /// Twin, not the ledger, decides which generation is committed. A bound ledger
     /// gives a generation it did not stage (supervisor `stage`/`--sync-core`, evolve
     /// without a ledger, or a stage interrupted before recording) an unknown baseline
-    /// carrying the newest known entries as `needs_rebase`: evolve refuses it and
-    /// `kervex upgrade` re-establishes the baseline. Later writes persist the view.
-    fn adopt(&mut self, active: &CoreSlotRecord) {
+    /// carrying, as `needs_rebase`, the entries of the standby generation if Twin
+    /// records it as committed (never a rolled-back or uncommitted candidate's): evolve
+    /// refuses it and `kervex upgrade` re-establishes the baseline. Later writes persist
+    /// the view.
+    fn adopt(&mut self, twin: &TwinCoreState) {
+        let active = twin.active_record().expect("validated Twin active record");
         if self.twin_dir.is_none() || self.snapshot_for(active).is_some() {
             return;
         }
-        let entries = self
-            .snapshots
-            .iter()
-            .max_by_key(|s| s.generation)
+        let entries = twin
+            .slot_record(twin.standby_slot())
+            .filter(|standby| standby.committed_at_unix_ms.is_some())
+            .and_then(|standby| self.snapshot_for(standby))
             .map_or_else(Vec::new, |s| s.entries.clone())
             .into_iter()
             .map(|mut entry| {
@@ -1382,6 +1385,23 @@ mod review_tests {
         let ledger = f.store.load_ledger().unwrap();
         assert_eq!(ledger.base_kervex_version, "0.2.0");
         assert_eq!(f.store.load_entry(&entry.id).unwrap().status, EvolutionStatus::Active);
+    }
+
+    #[test]
+    fn adopted_view_never_carries_a_rolled_back_candidates_entries() {
+        let f = Fixture::new("adopt-rolled-back");
+        f.store.prepare_stage(&f.twin).unwrap();
+        let rejected = f.record(&f.stage());
+        TwinSupervisor::open(&f.twin).unwrap().manual_rollback().unwrap();
+        // The next generation, staged outside the ledger, overwrites the rejected record.
+        f.stage();
+        f.commit();
+        let (all, _) = f.store.admit(Some(&f.twin)).unwrap().entries(true).unwrap();
+        assert!(
+            all.iter().all(|entry| entry.id != rejected.id),
+            "a never-committed candidate's entry leaked into the adopted view: {:?}",
+            all.iter().map(|entry| &entry.id).collect::<Vec<_>>()
+        );
     }
 
     #[test]
