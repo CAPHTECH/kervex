@@ -418,7 +418,7 @@ fn test_4_linked_assembly_native_execution_and_live_module_hot_swap() {
         .join(host_link_filename());
     let manifest = parse_link_manifest(&link_path).expect("parse linked_pipeline manifest");
 
-    let mut assembly = common::load_accepted_linked(&manifest, "main.run");
+    let mut assembly = common::load_accepted_linked(&manifest, &common::LINKED_PIPELINE);
 
     let main_sha_before = assembly
         .module_sha256("main")
@@ -436,7 +436,7 @@ fn test_4_linked_assembly_native_execution_and_live_module_hot_swap() {
 
     // Hot-swap needs the report an accepted check gives for the resulting set.
     let verified = |transform: Vec<u8>| {
-        common::accepted_linked_report(&manifest, &BTreeMap::from([("transform".to_string(), transform)]), "main.run")
+        common::accepted_linked_report(&manifest, &BTreeMap::from([("transform".to_string(), transform)]), &common::LINKED_PIPELINE)
     };
     let transform_before = std::fs::read(&manifest.modules[1].path).unwrap();
     assert!(matches!(

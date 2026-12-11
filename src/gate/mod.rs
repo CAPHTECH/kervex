@@ -169,17 +169,17 @@ pub struct ScopeInfo {
     /// `bytes` operands of `scope.input_summary` (0 if it exercised none). Code this
     /// report admits is verified only for inputs and outputs of at most this many bytes.
     pub io_bound: usize,
-    /// The values a lone scalar argument was exercised over: the intersection of the
-    /// `[min, max]` of every bit-vector operand of `scope.input_summary`. `None` when
-    /// it has no operand, a `bytes` or `bool` operand, or the ranges do not meet: the
-    /// report does not say which register an operand is bound to, so only a value
-    /// inside every operand's range was exercised whichever operand it stands for.
+    /// The values a lone scalar argument was exercised over: the `[min, max]` of the
+    /// bit-vector operand of `scope.input_summary` when it is the only operand. `None`
+    /// otherwise: a scalar call supplies one argument, so with any other operand the
+    /// register or memory that operand is bound to would hold a value no case exercised.
     pub scalar_range: Option<RangeInclusive<u64>>,
     /// The one symbol the check entered a linked set through: the `[entry] symbol` of
     /// the suite's binding, which [`VerificationGate::verify_candidate`] reads from the
-    /// suite it checked (`mukoz` does not report it; `binding_digest` covers the binding
-    /// that declares it). Linked dispatch is bound to it; with `None` (a single-artifact
-    /// report, or a binding without a symbol entry) no linked set is mapped.
+    /// suite it checked after `mukoz` returns. `mukoz` does not report it, and Kervex
+    /// cannot compare this read with `binding_digest` (a residual: docs/VERIFICATION.md).
+    /// Linked dispatch is bound to it; with `None` (a single-artifact report, or a
+    /// binding without a symbol entry) no linked set is mapped.
     pub entry_symbol: Option<String>,
     pub cases_planned: u64,
     pub cases_completed: u64,
@@ -1311,7 +1311,8 @@ fn create_new_file(path: &Path) -> io::Result<File> {
 
 /// Write `bytes` as a new file at `path` in a directory an agent can write to. Whatever
 /// entry is there (a link or file the agent left) is unlinked, never followed or written
-/// through; one planted again before the exclusive create fails the write.
+/// through; one planted again before the exclusive create, or one that cannot be
+/// unlinked (a directory), fails the write.
 pub(crate) fn write_new_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     match std::fs::remove_file(path) {
         Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
@@ -1414,8 +1415,9 @@ fn require_envelope_version(envelope: &json::JsonValue) -> Result<(), GateError>
 }
 
 /// Parse a `mukoz check` `data` object. Every field it reads is required with its type
-/// (only a finding's `reason`/`detail`/`blame` and a claim's `counterexamples` are
-/// optional, as `mukoz` omits them): a missing or mistyped field refuses the report
+/// (only a finding's `reason`, `detail`, `blame` and `return_to`, read on the finding,
+/// under `detail` or, for `return_to`, in `detail.violations[]`, and a claim's
+/// `counterexamples` are optional, as `mukoz` omits them): a missing or mistyped field refuses the report
 /// rather than reading as a default that could pass admission. So is an ACCEPT whose
 /// case counts `mukoz` never reports for one.
 fn parse_gate_report(output: &DriverCheckOutput) -> Result<GateReport, GateError> {
@@ -1536,27 +1538,23 @@ fn parse_gate_report(output: &DriverCheckOutput) -> Result<GateReport, GateError
 }
 
 /// `scope.input_summary` as the bounds dispatch keeps inputs inside: the smallest
-/// `len_max` over its `bytes` operands ([`ScopeInfo::io_bound`]), and the range every
-/// bit-vector operand was exercised over ([`ScopeInfo::scalar_range`]).
+/// `len_max` over its `bytes` operands ([`ScopeInfo::io_bound`]), and the range its
+/// only operand, if that is a bit-vector, was exercised over ([`ScopeInfo::scalar_range`]).
 fn parse_input_bounds(
     scope: &json::JsonValue,
 ) -> Result<(usize, Option<RangeInclusive<u64>>), GateError> {
     let operands = field(scope, "input_summary", "an object", json::JsonValue::as_object)?;
     let mut io_bound = None::<usize>;
-    let mut scalar_range = (!operands.is_empty()).then_some(0..=u64::MAX);
+    let mut scalar_range = None;
     for operand in operands.values() {
         match str_field(operand, "type")?.as_str() {
             "bytes" => {
                 let len_max = usize_field(operand, "len_max")?;
                 io_bound = Some(io_bound.map_or(len_max, |bound| bound.min(len_max)));
-                scalar_range = None;
             }
-            "bool" => scalar_range = None,
+            "bool" => {}
             ty if ty.starts_with("bv") => {
-                let (min, max) = (hex_field(operand, "min")?, hex_field(operand, "max")?);
-                scalar_range = scalar_range
-                    .map(|range| *range.start().max(&min)..=*range.end().min(&max))
-                    .filter(|range| !range.is_empty());
+                scalar_range = Some(hex_field(operand, "min")?..=hex_field(operand, "max")?);
             }
             ty => {
                 return Err(GateError::Protocol(format!(
@@ -1565,7 +1563,8 @@ fn parse_input_bounds(
             }
         }
     }
-    Ok((io_bound.unwrap_or(0), scalar_range))
+    // A scalar call supplies one argument; any other operand would be left unchecked.
+    Ok((io_bound.unwrap_or(0), scalar_range.filter(|_| operands.len() == 1)))
 }
 
 /// The value of `obj[key]` as `ty`, or a protocol error naming the field.
@@ -1817,10 +1816,10 @@ mod tests {
         };
         assert_eq!(bounds("{}"), (0, None));
         assert_eq!(bounds(&format!("{{{}}}", bv("input.n", "bv64", "0x0", "0xffff"))), (0, Some(0..=0xffff)));
-        // Unbound to registers, a scalar must lie inside every bit-vector operand's range.
-        let two = |min_a| format!("{{{},{}}}", bv("input.a", "bv64", min_a, "0xffff"), bv("input.b", "bv8", "0x0", "0xff"));
-        assert_eq!(bounds(&two("0x10")), (0, Some(0x10..=0xff)));
-        assert_eq!(bounds(&two("0x100")), (0, None));
+        // `call_u64_1` supplies one argument: with a second operand, a register the check
+        // exercised only inside that operand's range would hold an unchecked value.
+        let two = format!("{{{},{}}}", bv("input.a", "bv64", "0x10", "0xffff"), bv("input.b", "bv8", "0x0", "0xff"));
+        assert_eq!(bounds(&two), (0, None));
         // A bytes or bool operand is not a lone scalar; bytes bound lengths by the shortest.
         let n = bv("input.n", "bv64", "0x0", "0xff");
         assert_eq!(
@@ -1836,8 +1835,12 @@ mod tests {
         let (last, parents) = path.split_last().unwrap();
         let mut cur = &mut root;
         for key in parents {
-            let json::JsonValue::Object(map) = cur else { panic!("{key} is not in an object") };
-            cur = map.get_mut(*key).unwrap();
+            cur = match cur {
+                json::JsonValue::Object(map) => map.get_mut(*key),
+                json::JsonValue::Array(items) => items.get_mut(key.parse::<usize>().unwrap()),
+                _ => None,
+            }
+            .unwrap_or_else(|| panic!("{key} is not in the fixture"));
         }
         let json::JsonValue::Object(map) = cur else { panic!("{last} is not in an object") };
         match value {
@@ -1875,6 +1878,19 @@ mod tests {
             .verify_candidate(&req)
         };
         verify(data.clone()).expect("the well-formed report is admitted");
+        let text = |s: &str| Some(json::JsonValue::String(s.into()));
+        // A REJECT naming a finding, for the finding's own required fields.
+        let finding = json::obj([
+            ("counterexample_id", json::JsonValue::String("cx-1".into())),
+            ("property", json::JsonValue::String("ensures.copied".into())),
+            ("case_id", json::JsonValue::String("case-1".into())),
+        ]);
+        let rejected = edit_json(
+            &edit_json(&data, &["assessment", "admission"], text("REJECT")),
+            &["findings"],
+            Some(json::JsonValue::Array(vec![finding])),
+        );
+        assert!(matches!(verify(rejected.clone()), Err(GateError::AdmissionDenied { .. })));
 
         let scope = ["assessment", "scope"];
         let mut fields: Vec<Vec<&str>> = [
@@ -1900,12 +1916,12 @@ mod tests {
             fields.push([&scope[..], &["input_summary", "input.src", key]].concat());
         }
         let mut malformed = Vec::new();
-        for path in &fields {
-            malformed.push((format!("{path:?} missing"), edit_json(&data, path, None)));
-            malformed.push((format!("{path:?} null"), edit_json(&data, path, Some(json::JsonValue::Null))));
+        let finding_fields = ["counterexample_id", "property", "case_id"].map(|key| vec!["findings", "0", key]);
+        for (base, path) in fields.iter().map(|path| (&data, path)).chain(finding_fields.iter().map(|path| (&rejected, path))) {
+            malformed.push((format!("{path:?} missing"), edit_json(base, path, None)));
+            malformed.push((format!("{path:?} null"), edit_json(base, path, Some(json::JsonValue::Null))));
         }
         let number = |n: &str| Some(json::JsonValue::Number(n.into()));
-        let text = |s: &str| Some(json::JsonValue::String(s.into()));
         for (what, path, value) in [
             ("cases_skipped as a string", [&scope[..], &["cases_skipped"]].concat(), text("0")),
             ("a limitation that is not a string", vec!["assessment", "limitations"], Some(json::JsonValue::Array(vec![json::JsonValue::Number("1".into())]))),

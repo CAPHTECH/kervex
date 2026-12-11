@@ -170,7 +170,7 @@ At `0ddc499`, crash and FallbackFailed recovery relaunched a one-shot run with t
 - src/ledger.rs: `EvolutionStatus` 29-39, `AdmittedLedger::entries` 199-206, `validate_evolve_baseline` 212-223, `prepare_stage` 263-280, `admit` 311-344, `set_status_with_ready` 449-478, `stage_snapshot` 481-552, `write_state` 575-652, `effective_status` 677-683, `selected` 686-693, `adopt` 705-769, `snapshot_for` 771-775.
 - src/twin.rs: `commit_parents` (journal replay) 780-833; `BootCommitted` names the previously active slot (1056, 1069-1074).
 - src/upgrade.rs: 330, 361-372, 382-421, 438-547, 571-630.
-- src/evolve.rs: 700-757, 940-1008.
+- src/evolve.rs: 706-763, 946-1014.
 
 | Property | Result |
 | --- | --- |
@@ -254,7 +254,7 @@ Out of scope: `inspect_user_slot` (overlay.rs:388-469) rewrites the user suite a
 All definitions are QED, over unbounded Nat. `run` uses fuel only to make the recursion structural, and fuel = n always suffices.
 
 **Code-level answers**
-- `chunk_len` is the bound `verify_and_promote_slot` took from the accepted report that promoted the active generation, returned by `verified_input_bound` (core.rs:686-692), stored on the generation as `SlotGeneration::io_bound`. It is `scope.io_bound`, the smallest `len_max` over the `bytes` operands of the report's `scope.input_summary` (`parse_input_bounds`, gate/mod.rs:1541-1569): the longest byte operand `mukoz` actually exercised. A report without `input_summary`, or with a bytes operand without `len_max`, is refused as malformed; a report with no bytes operand gives 0. Nothing is re-read from disk, so a later change to the contract file does not change it.
+- `chunk_len` is the bound `verify_and_promote_slot` took from the accepted report that promoted the active generation, returned by `verified_input_bound` (core.rs:686-692), stored on the generation as `SlotGeneration::io_bound`. It is `scope.io_bound`, the smallest `len_max` over the `bytes` operands of the report's `scope.input_summary` (`parse_input_bounds`, gate/mod.rs:1543-1567): the longest byte operand `mukoz` actually exercised. A report without `input_summary`, or with a bytes operand without `len_max`, is refused as malformed; a report with no bytes operand gives 0. Nothing is re-read from disk, so a later change to the contract file does not change it.
 - `chunk_len = 0` cannot reach `chunks`. `sanitize_via_slot` takes `verified_input_bound(SLOT).filter(|&n| n > 0)?` (loop_host.rs:928): a generation without a bound (staged without verification) or with bound 0 returns `None` (no slot path, fail closed). So `pre.chunks(chunk_len)` (which panics on 0) is unreachable with 0.
 - `&out_buf[..chunk.len()]`-style use is in bounds because each chunk is ≤ chunk_len = `out_buf.len()`.
 - Inputs longer than `dispatch_out_cap` are rejected before chunking (loop_host.rs:929).

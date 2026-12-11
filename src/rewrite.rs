@@ -699,8 +699,8 @@ fn decode_strict_hex(raw: &str, label: &str) -> Result<Vec<u8>, RewriteError> {
 }
 
 /// Sanitizes untrusted strings (subject outputs, counterexample fields, stderr)
-/// before injecting them into agent prompts (`docs/08` §8.6 prompt-injection
-/// hygiene): strips ANSI CSI sequences, escapes control bytes, and truncates
+/// before injecting them into agent prompts (mukoz `docs/08-security.md` §8.6,
+/// prompt-injection hygiene): strips ANSI CSI sequences, escapes control bytes, and truncates
 /// cleanly at a UTF-8 char boundary.
 pub fn sanitize_untrusted_text(input: &str, max_chars: usize) -> String {
     let mut out = String::new();
@@ -1568,6 +1568,7 @@ fn append_spec_contexts(
 }
 
 /// Write a candidate into the work directory, which is the agent's working directory.
+/// An entry there that cannot be replaced ends the rewrite (see [`write_new_file`]).
 fn write_candidate(path: &Path, bytes: &[u8]) -> Result<(), RewriteError> {
     write_new_file(path, bytes).map_err(|e| {
         RewriteError::Io(format!("failed to write candidate {}: {e}", path.display()))
