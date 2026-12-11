@@ -1198,6 +1198,44 @@ mod tests {
         }
     }
 
+    /// Without SME the guest's `smstart` itself is an illegal instruction.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn core_leaves_sme_streaming_mode_after_every_guest_end() {
+        // A failure kills the process with SIGILL: observe it in a probe process.
+        if !probe_child("pal::tests::core_leaves_sme_streaming_mode_after_every_guest_end", |_| None) {
+            return;
+        }
+        let simd = || {
+            let lanes: u64;
+            unsafe { core::arch::asm!("movi v0.16b, #1", "addv b0, v0.16b", "fmov {:w}, s0", out(reg) lanes, out("v0") _) };
+            lanes
+        };
+        const SMSTART: [u8; 4] = 0xd503_477f_u32.to_le_bytes(); // SM and ZA
+        let guest = |tail: [u8; 4]| {
+            let mut region = mem::alloc_rw(0, 64).unwrap();
+            region.write(0, &[SMSTART, tail].concat()).unwrap();
+            region.seal_rx().unwrap();
+            let (mut ctx, mut out) = (HostCtx::empty(), [0u8; 8]);
+            unsafe { trap::trap_run(0, || abi::call_region(&region, &mut ctx, b"", &mut out).map(drop)) }
+        };
+        let ended = [
+            ("normal return", guest(0xd65f_03c0_u32.to_le_bytes()).and_then(|r| r)), // ret
+            ("signal recovery", guest(0_u32.to_le_bytes()).and_then(|r| r)),         // udf #0
+            ("hostcall deadline recovery", unsafe { trap::trap_run(5, || {
+                core::arch::asm!(".inst 0xd503477f");
+                run_hostcall(|| {
+                    std::hint::black_box(simd()); // Core code before any watchdog signal
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                });
+            }) }),
+        ];
+        for (end, result) in ended {
+            assert!(matches!(result, Ok(()) | Err(PalError::Trap(_))), "{end}: {result:?}");
+            assert_eq!(simd(), 16, "{end}: Advanced SIMD in Core code after the guest");
+        }
+    }
+
     #[test]
     fn test_pal_proc_env_isolation_bounds_and_timeout() {
         // Ambient secret should NOT leak to child when not allowlisted.

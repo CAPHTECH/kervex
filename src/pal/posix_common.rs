@@ -205,6 +205,8 @@ thread_local! {
 }
 
 unsafe extern "C" fn trap_signal_handler(sig: i32, info: *const c_void, ucontext: *const c_void) {
+    // XNU delivers signals in the interrupted thread's SME mode; this is Core code.
+    sys::leave_streaming_mode();
     // Target embedding assumption, not a POSIX guarantee: initialized libpthread
     // TLS lookup must be usable in a signal handler. See F8 residual in PAL docs.
     let frame = current_trap_frame();
@@ -280,6 +282,7 @@ fn ensure_trap_runtime_initialized() -> Result<(), PalError> {
         assert_eq!(rc, 0, "pthread_key_create failed");
         TRAP_TLS_KEY.store(key as usize, Ordering::Release);
 
+        sys::leave_streaming_mode(); // detects SME before the handler can need it
         let handler = trap_signal_handler as *const () as usize;
         for (index, sig) in trap_signals().enumerate() {
             let (previous, siginfo) = unsafe { sys::set_handler(sig, handler) }
@@ -482,6 +485,8 @@ pub(crate) fn hostcall<F: FnOnce() -> T, T: Copy>(f: F) -> T {
     unsafe {
         core::arch::asm!("cld", options(nomem, nostack));
     }
+    // A guest calls a non-streaming function, like the Core, outside SME streaming mode.
+    sys::leave_streaming_mode();
     let frame = current_trap_frame();
     if frame.is_null() || !unsafe { (*frame).active.swap(false, Ordering::SeqCst) } {
         return f();

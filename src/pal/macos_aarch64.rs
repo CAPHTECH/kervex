@@ -191,6 +191,7 @@ extern "C" {
     fn syscall(number: i32, ...) -> i32;
     fn getpid() -> i32;
     fn setrlimit(resource: i32, rlp: *const RLimit) -> i32;
+    fn sysctlbyname(name: *const c_char, old: *mut c_void, oldlen: *mut usize, new: *mut c_void, newlen: usize) -> i32;
     fn proc_pidinfo(
         pid: i32,
         flavor: i32,
@@ -662,7 +663,9 @@ pub unsafe fn abi_call_trampoline(
     out_cap: usize,
 ) -> i64 {
     compiler_fence(Ordering::SeqCst);
+    leave_streaming_mode(); // detects SME before the guest can enter streaming mode
     let ret = entry(ctx, in_ptr, in_len, out_ptr, out_cap);
+    leave_streaming_mode();
     compiler_fence(Ordering::SeqCst);
     ret
 }
@@ -697,6 +700,33 @@ pub(crate) fn fp_control() -> u64 {
 #[inline(always)]
 pub(crate) unsafe fn set_fp_control(value: u64) {
     core::arch::asm!("msr fpcr, {}", in(reg) value, options(nomem, nostack, preserves_flags));
+}
+
+/// Leave SME streaming mode and turn ZA off (`smstop`): a guest can enter them
+/// with `smstart`, and Advanced SIMD in Core code is illegal in streaming mode.
+/// XNU keeps them across signal delivery and does not restore them on
+/// `sigreturn`. The first call reads `hw.optional.arm.FEAT_SME` (`smstop` is
+/// undefined without SME); it must come before any guest can enter streaming
+/// mode, and outside a signal handler.
+pub(crate) fn leave_streaming_mode() {
+    static HAS_SME: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let (mut value, mut len) = (0i32, std::mem::size_of::<i32>());
+        let rc = unsafe {
+            sysctlbyname(c"hw.optional.arm.FEAT_SME".as_ptr(), (&raw mut value).cast(), &mut len, ptr::null_mut(), 0)
+        };
+        rc == 0 && value == 1
+    });
+    if *HAS_SME {
+        // Leaving streaming mode zeroes the vector registers.
+        unsafe {
+            core::arch::asm!(
+                ".inst 0xd503467f", clobber_abi("C"),
+                out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+                out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+                options(nomem, nostack),
+            );
+        }
+    }
 }
 
 /// Install (`Some`) or disable (`None`) the calling thread's alternate signal stack.

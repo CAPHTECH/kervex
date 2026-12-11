@@ -601,6 +601,9 @@ pub(crate) unsafe fn set_fp_control(value: u64) {
     );
 }
 
+/// x86-64 has no streaming mode: nothing to leave.
+pub(crate) fn leave_streaming_mode() {}
+
 /// Install (`Some`) or disable (`None`) the calling thread's alternate signal stack.
 pub(crate) unsafe fn set_alt_stack(stack: Option<(*mut u8, usize)>) -> bool {
     let (sp, size) = stack.unwrap_or((ptr::null_mut(), 0));
