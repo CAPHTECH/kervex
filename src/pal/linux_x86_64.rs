@@ -695,6 +695,7 @@ pub(crate) const SANDBOX_MECHANISM: &str = "seccomp_strict";
 
 /// Raw Linux x86-64 `SYS_exit` (60) — required under `SECCOMP_MODE_STRICT` because
 /// glibc `_exit` invokes `exit_group` (231), which strict seccomp kills with SIGKILL.
+/// It ends only the calling thread: a process exit only in a single-threaded forked child.
 #[inline(always)]
 pub(crate) unsafe fn raw_sys_exit(code: usize) -> ! {
     core::arch::asm!(

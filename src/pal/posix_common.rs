@@ -106,9 +106,12 @@ fn probe_child_impl(name: &str, configure: impl FnOnce(&mut Command) -> Option<F
 #[cfg(test)]
 pub(crate) static HOST_FAULT_EXIT: AtomicBool = AtomicBool::new(false);
 
+/// Ends the whole probe process, from whichever thread faulted: `_exit` is
+/// `exit_group` on Linux, where `raw_sys_exit` would end only that thread.
 #[cfg(test)]
 pub(crate) fn exit_on_host_fault_probe() {
-    if HOST_FAULT_EXIT.load(Ordering::Relaxed) { unsafe { sys::raw_sys_exit(120); } }
+    extern "C" { fn _exit(status: i32) -> !; }
+    if HOST_FAULT_EXIT.load(Ordering::Relaxed) { unsafe { _exit(120) } }
 }
 
 /// Storage outlives both the signal recovery point and watchdog. Fields touched

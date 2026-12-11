@@ -532,8 +532,9 @@ mod tests {
     #[test]
     fn genuine_host_fault_is_not_recovered_as_a_guest_fault() {
         if !crate::pal::probe_child_exit("hostcall::tests::genuine_host_fault_is_not_recovered_as_a_guest_fault", 120) { return; }
-        // Test-only exit witness on the genuine Core/default-handler path avoids
-        // OS crash-report files while proving no guest longjmp handles the fault.
+        // Test-only witness: a fault while the frame is disarmed (hostcall Rust) is not a
+        // guest fault, so Kervex's handler does not longjmp. Where it would chain to the
+        // replaced disposition, it ends the whole process with status 120 (no OS crash report).
         crate::pal::HOST_FAULT_EXIT.store(true, std::sync::atomic::Ordering::SeqCst);
         CALLBACK_HOOK.with(|hook| hook.set(|| unsafe {
             #[cfg(target_arch = "aarch64")]
