@@ -35,6 +35,12 @@ pub fn accepted_linked_report(
         scope: kervex::gate::ScopeInfo {
             target: kervex::pal::target_info().mukoz_routine_target.to_string(),
             artifact_digest: kervex::linked::composite_digest(names.zip(shas.iter().map(String::as_str)), manifest.import_table_addr),
+            modules: manifest.modules.iter().zip(&shas).enumerate().map(|(i, (m, sha))| kervex::gate::ModuleScopeInfo {
+                name: m.name.clone(),
+                base: module_base(i),
+                bytes: 0,
+                digest: sha.clone(),
+            }).collect(),
             ..Default::default()
         },
         limitations: Vec::new(),
@@ -52,8 +58,14 @@ pub fn accepted_linked_report(
 #[allow(dead_code)]
 pub fn load_accepted_linked(manifest: &kervex::linked::LinkManifest) -> kervex::linked::LinkedAssembly {
     kervex::linked::LinkedAssembly::load_verified(
-        manifest, &Default::default(), &accepted_linked_report(manifest, &Default::default()), kervex::pal::target_info().default_code_base,
+        manifest, &Default::default(), &accepted_linked_report(manifest, &Default::default()),
     ).expect("load accepted linked assembly")
+}
+
+/// The `scope.modules[].base` mukoz reports for link-order module `i` on this host.
+#[allow(dead_code)]
+pub fn module_base(i: usize) -> String {
+    format!("0x{:x}", kervex::pal::target_info().default_code_base + i * kervex::linked::MODULE_STRIDE)
 }
 
 #[allow(dead_code)]
@@ -77,8 +89,9 @@ pub fn linked_scope(suite: &std::path::Path, overrides: &[(String, PathBuf)]) ->
     );
     let modules_json = set
         .iter()
-        .map(|(name, _, sha, len)| {
-            format!(r#"{{"name":"{name}","base":"0x0","bytes":{len},"digest":"{sha}"}}"#)
+        .enumerate()
+        .map(|(i, (name, _, sha, len))| {
+            format!(r#"{{"name":"{name}","base":"{}","bytes":{len},"digest":"{sha}"}}"#, module_base(i))
         })
         .collect::<Vec<_>>()
         .join(",");

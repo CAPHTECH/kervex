@@ -139,8 +139,8 @@ At `0ddc499`, crash and FallbackFailed recovery relaunched a one-shot run with t
 ## 2. Linked slot admission and hot-swap — `linked/linked_admission.xry`
 
 **Sources**
-- src/loop_host.rs: `hot_swap_linked_module` 962-982, `ensure_linked_assembly` 1760-1775, `load_linked_assembly` 1779-1799, unload at 978-980 and 1676.
-- src/linked.rs: `load_verified` 356-530 (digest check 495-500), `hot_swap_module` 538-590, `entry_addr` 681-682.
+- src/loop_host.rs: `hot_swap_linked_module` 961-980, `ensure_linked_assembly` 1758-1770, `mapped_linked` / `unmap_linked_except` 1772-1795, `load_linked_assembly` 1797-1816, unload at 976-978, 1674, 1784 and 1790-1793.
+- src/linked.rs: `check_verified` 136-170 (admission, host target, module bases, composite digest), `load_verified` 398-557, `unmap` 561-569, `ensure_mapped` 578-587, `hot_swap_module` 595-643, `entry_addr` 734-735.
 - src/gate/mod.rs: `verify_candidate` 902-1000 (ACCEPT only 911-917).
 
 | Property | Result |
@@ -148,7 +148,7 @@ At `0ddc499`, crash and FallbackFailed recovery relaunched a one-shot run with t
 | L1 an executable assembly is always a module set mukoz accepted (ACCEPT_WITHIN_SCOPE) | VERIFIED, infinite-step (k-induction) |
 | L1' every dispatch that ran executed an accepted set; a REJECT/HOLD set never executes | VERIFIED, infinite-step |
 | L2 a failed hot-swap leaves the old verified set or a non-executable assembly | VERIFIED, infinite-step |
-| L3 the host never keeps a failed (non-executable) assembly loaded | VERIFIED, infinite-step |
+| L3 the host never keeps a failed (non-executable) assembly loaded; a parked (deliberately unmapped) one holds an accepted set | VERIFIED, infinite-step |
 
 **Meta**: 2 WARN, all other mutants caught.
 - `gate_run` guard → true: a gate run in the middle of a swap is harmless, because the report is consumed before `free`.
@@ -158,7 +158,8 @@ At `0ddc499`, crash and FallbackFailed recovery relaunched a one-shot run with t
 
 **Abstractions**
 - One slot, two modules, two possible contents each.
-- mukoz's verdict per set is a trusted constant (`assume`: ACCEPT ⇒ the set is accepted).
+- mukoz's verdict per set is a trusted constant (`assume`: ACCEPT ⇒ the set is accepted). "Accepted" means ACCEPT_WITHIN_SCOPE for this host's target with every module at the base the loader maps it at; `check_verified` compares all of these, so a report for another target or other bases is a non-accepting verdict here.
+- Residency: every linked set is verified at the same module bases (`mukoz` maps module `i` at the ISA's code base + `i` MiB and a link file cannot choose another), so the host maps at most one set at a time. `park` / `unpark` model `unmap` / `ensure_mapped` of the slot's retained, already-checked bytes; other slots are not modelled.
 - The composite digest is the content pair, i.e. no hash collisions.
 - Link-file wiring (export offsets, `[imports]`) is not modelled. `mukoz`'s report does not bind it, so L1 is about module contents only (residual in docs/VERIFICATION.md).
 - The host is single-threaded, so no dispatch runs inside a swap.
@@ -255,27 +256,20 @@ All definitions are QED, over unbounded Nat. `run` uses fuel only to make the re
 - The sums never exceed n, so no usize overflow is possible.
 - Observation, not a bug: `out_buf = vec![0u8; chunk_len]` sizes the buffer from the contract's `max_len` rather than `min(chunk_len, pre.len())`. A very large declared `max_len` therefore allocates that much on every call, and an absurd value aborts on allocation failure.
 
-## 6. Proof: linked code-base allocation — `proofs/code_base.xrytt` (loop_host.rs:1791-1794)
+## 6. Proof: linked module placement — `proofs/code_base.xrytt` (linked.rs `load_verified`)
 
 **Theorem.** `code_base_disjoint`: `∀ b i d size k`, with stride S = size + k (so size ≤ S),
 
     b + (i + 1 + d)·S = (b + i·S + size) + (k + d·S)
 
-So the end of assembly i is ≤ the base of every later assembly j > i: the regions never overlap. QED over unbounded Nat.
+So the end of module i is ≤ the base of every later module j > i of the same assembly: modules never overlap. QED over unbounded Nat.
 
 **Code-level answers**
-- **size ≤ 16 MiB is enforced.** The limit comes from the module count, the module size and the stride:
-  - An assembly has 1..=16 modules (`MAX_LINK_MODULES`, linked.rs:19, checked 368-378).
-  - Module k is placed at `code_base + k·MODULE_STRIDE` (1 MiB, linked.rs:21, 470).
-  - Each module is ≤ `MAX_MODULE_BYTES` = 1 MiB on load (453-459) and on hot-swap (555-561).
-  - The span is therefore ≤ 16 MiB = `0x0100_0000`, the stride used at loop_host.rs:1793.
-  - Regions are page-rounded with no guard pages, so adjacent assemblies may touch. They do not overlap.
-- **Bases are stable per slot.** `linked_code_bases` entries are never removed (`entry().or_insert`), so a reloaded slot keeps its base. A fresh slot always gets index `len()`, which no earlier slot holds.
-- **The import table is placed independently.** Its placement is checked against `min_fixed_addr`, page alignment and *this* assembly's code range (linked.rs:383-414), but not against other assemblies' code ranges or other import tables. Shipped manifests use distinct addresses: on x86_64 `slots/tty_char_width` 0xe0000, `slots/tty_line_editor` 0xd0000, and `slots/linked_pipeline` the default 0xf0000; on aarch64 0x80_000e_0000, 0x80_000d_0000 and 0x80_000f_0000. Each lies below its platform's `DEFAULT_CODE_BASE` (0x10_0000 / 0x80_0010_0000), so they cannot overlap any code region. A collision would fail closed: Linux mappings use `MAP_FIXED_NOREPLACE` (pal/linux_x86_64.rs:251, 416) and macOS uses `VM_FLAGS_FIXED`, so `FixedPlacementFailed` is returned rather than clobbering a mapping. Non-overlap with other import tables is a convention, not an invariant.
-- **Overflow (not covered by the Nat proof).** `default_code_base + len * 0x0100_0000` uses unchecked usize `+`/`*`: it panics in debug and wraps in release.
-  - It would need about 2^40 distinct linked slots, so it is unreachable in practice: the user address space is exhausted at about 2^23 slots on a 47-bit Linux VA, and `mmap` then fails closed.
-  - A wrapped base would still be rejected by `AddressBelowMin` or `NOREPLACE`.
-  - Inside `load_verified`, `modules_end` uses `checked_add` (linked.rs:404-406). The per-module `code_base + idx·STRIDE` (linked.rs:470) is unchecked but bounded by that checked end.
+- **Placement is mukoz's.** `mukoz` maps module `i` of a link file at its ISA layout's `code_base + i·MODULE_STRIDE` (0x10_0000 on x86_64, 0x80_0010_0000 on aarch64; a link file cannot choose another base) and reports it as `scope.modules[i].base`. `load_verified` maps module `i` at the host's `default_code_base + i·MODULE_STRIDE`, the same address, and `check_verified` (linked.rs:136-170) refuses a report whose bases, names or order differ. `hot_swap_module` keeps each module's base.
+- **size ≤ S is enforced.** Each module is ≤ `MAX_MODULE_BYTES` = 1 MiB = `MODULE_STRIDE` on load and on hot-swap, and an assembly has 1..=16 modules (`MAX_LINK_MODULES`). Regions are page-rounded with no guard pages, so adjacent modules may touch. They do not overlap.
+- **Across assemblies.** Every linked set is verified at the same bases, so two sets cannot be mapped at once. The loop host maps at most one: `mapped_linked` unmaps every other set before it maps the one it needs from its retained, already-checked bytes (loop_host.rs:1772-1795). The fixed-address mappings fail closed if two ever collided: Linux uses `MAP_FIXED_NOREPLACE` and macOS `VM_FLAGS_FIXED`, so `FixedPlacementFailed` is returned rather than clobbering a mapping. (Before this scheme the host placed the i-th loaded slot at `default_code_base + i·0x0100_0000`, which mukoz never verified.)
+- **The import table** is mapped at the link file's `import_table_addr`, else at `mukoz`'s default `0x000f_0000` on both ISAs (below macOS's 4 GiB `__PAGEZERO`, so such a set is refused there with `ImportTableUnmappable`). It is checked against `min_fixed_addr`, page alignment and this assembly's code range (linked.rs:420-449). Shipped manifests set it explicitly; non-overlap with other sets' tables no longer matters because only one set is mapped.
+- **Overflow (not covered by the Nat proof).** `modules_end` uses `checked_add`; the per-module `code_base + idx·STRIDE` is bounded by it.
 
 ## Documentation vs code inconsistencies
 

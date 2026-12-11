@@ -497,7 +497,6 @@ fn test_5_live_mukoz_verified_linked_pipeline_executes_natively() {
         &manifest,
         &BTreeMap::new(),
         &report,
-        pal::target_info().default_code_base,
     )
     .expect("load verified linked_pipeline natively");
 
@@ -562,20 +561,25 @@ fn run_linked_executes_only_a_module_set_mukoz_accepted() {
     assert!(!String::from_utf8_lossy(&tampered.stdout).contains("Result"));
 }
 
-/// A `mukoz` that runs the real verifier but reports another ISA's target.
-fn wrong_target_mukoz(dir: &Path) -> PathBuf {
+/// A `mukoz` that runs the real verifier but rewrites `from` to `to` in its report.
+fn rewriting_mukoz(dir: &Path, from: &str, to: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let host = pal::target_info().mukoz_routine_target;
-    let other = if host.starts_with("aarch64/") { "x86_64/raw/sysv-x86_64/none" } else { "aarch64/raw/apple-arm64/none" };
     let mukoz = find_live_mukoz_bin().expect("live mukoz binary required; set MUKOZ_BIN");
-    let script = dir.join("mukoz-wrong-target.sh");
+    let script = dir.join("mukoz-rewriting.sh");
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(&script, format!(
-        "#!/bin/sh\n\"{}\" \"$@\" > \"{out}\"\nrc=$?\nsed 's#{host}#{other}#g' \"{out}\"\nexit $rc\n",
+        "#!/bin/sh\n\"{}\" \"$@\" > \"{out}\"\nrc=$?\nsed 's#{from}#{to}#g' \"{out}\"\nexit $rc\n",
         mukoz.display(), out = dir.join("mukoz.out").display(),
     )).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     script
+}
+
+/// A `mukoz` that runs the real verifier but reports another ISA's target.
+fn wrong_target_mukoz(dir: &Path) -> PathBuf {
+    let host = pal::target_info().mukoz_routine_target;
+    let other = if host.starts_with("aarch64/") { "x86_64/raw/sysv-x86_64/none" } else { "aarch64/raw/apple-arm64/none" };
+    rewriting_mukoz(dir, host, other)
 }
 
 #[test]
@@ -612,4 +616,25 @@ fn linked_admission_requires_the_host_target() {
     let transform = std::fs::read(&manifest.modules[1].path).unwrap();
     let swapped = host.hot_swap_linked_module("pipeline.double_inc", "transform", &transform, &report);
     assert!(swapped.is_err(), "a report for another target must not admit a module set");
+}
+
+#[test]
+fn run_linked_maps_modules_only_at_the_bases_mukoz_verified() {
+    use kervex::pal::TestCommandExt;
+    let tmp = TempDirGuard::new("linked-wrong-base");
+    let second = pal::target_info().default_code_base + kervex::linked::MODULE_STRIDE;
+    let mukoz = rewriting_mukoz(
+        &tmp.path().join("bin"),
+        &format!("\"0x{second:x}\""),
+        &format!("\"0x{:x}\"", second + kervex::linked::MODULE_STRIDE),
+    );
+    let suite = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots/linked_pipeline").join(host_suite_filename());
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_kervex"))
+        .args(["run-linked", "--suite", suite.to_str().unwrap(), "--entry", "main.run", "--arg-u64", "21"])
+        .args(["--store", tmp.path().join("store").to_str().unwrap(), "--mukoz", mukoz.to_str().unwrap()])
+        .output_guarded()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&std::fs::read(tmp.path().join("bin/mukoz.out")).unwrap()).contains(&format!("0x{second:x}")));
+    assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("Result"));
 }

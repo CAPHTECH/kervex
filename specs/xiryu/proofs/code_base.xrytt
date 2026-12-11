@@ -1,19 +1,19 @@
-; Linked code-base allocation (src/loop_host.rs:1791-1794), over unbounded Nat.
+; Linked module placement (src/linked.rs `load_verified`), over unbounded Nat.
 ;
-;   code_base(i) = default_code_base + i * 0x0100_0000      (i = linked_code_bases.len()
-;                                                            when slot i was first loaded)
-; Assembly i occupies [code_base(i), code_base(i) + size_i). With the stride written as
+;   base(i) = default_code_base + i * MODULE_STRIDE        (module i in link order: the
+;                                                            layout mukoz verifies at)
+; Module i occupies [base(i), base(i) + size_i). With the stride written as
 ; S = size_i + k (i.e. size_i <= S, witnessed by the slack k), for every j = i + 1 + d > i:
 ;
-;   code_base(j) = (code_base(i) + size_i) + (k + d * S)
+;   base(j) = (base(i) + size_i) + (k + d * S)
 ;
-; so the end of region i is <= the start of region j: regions never overlap.
-; size_i <= S holds in the code because an assembly has at most MAX_LINK_MODULES = 16
-; modules (linked.rs:19, 368-378) of stride MODULE_STRIDE = 1 MiB (linked.rs:21, 470),
-; each at most MAX_MODULE_BYTES = 1 MiB (linked.rs:23, 453-459, 555-561), so the span is
-; <= 16 MiB = 0x0100_0000.
-; NOT covered: machine arithmetic. The Rust computation is usize `+`/`*` without
-; checked_* (overflow panics in debug, wraps in release); see README "Proofs".
+; so the end of module i is <= the start of module j: modules never overlap.
+; size_i <= S holds in the code because each module is at most MAX_MODULE_BYTES = 1 MiB
+; (on load and on hot-swap) and MODULE_STRIDE = 1 MiB (linked.rs:21-23).
+; Across assemblies there is nothing left to prove: every linked set is verified at the
+; same bases, the loader refuses a report whose scope.modules[].base differs from base(i)
+; (check_verified), and the loop host maps at most one set at a time (mapped_linked).
+; NOT covered: machine arithmetic (the Rust computation is usize `+`/`*`); see README "Proofs".
 
 (def add
   (-> Nat Nat Nat)
@@ -70,7 +70,7 @@
             (App add_assoc z (App mul k z) (App mul y z)))))
       x)))
 
-; Non-overlap. b = default_code_base, S = size + k (size <= S), j = i + (d + 1) > i.
+; Non-overlap. b = default_code_base, S = MODULE_STRIDE = size + k (size <= S), j = i + (d + 1) > i.
 (def code_base_disjoint
   (Pi ((b Nat) (i Nat) (d Nat) (size Nat) (k Nat))
     (Eq Nat

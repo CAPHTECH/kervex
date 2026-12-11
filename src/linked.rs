@@ -1,10 +1,13 @@
 //! Runtime `mukoz.link/1` Multi-Module Loader & Per-Module Hot-Swap.
 //!
 //! Maps up to 16 separately compiled/emitted raw machine-code modules into fixed
-//! `W^X` `CodeRegion`s (`code_base + i * 0x10_0000`) connected through a fixed-address
-//! read-only (`PROT_READ`) `DataRegion` import table (`0x80_000f_0000` on `macos-aarch64`,
-//! `0x000f_0000` on `linux-x86_64`), supporting live per-module hot-swapping without
+//! `W^X` `CodeRegion`s at the addresses `mukoz` verified them at (module `i` at the
+//! host's `default_code_base + i * 0x10_0000`) connected through a fixed-address
+//! read-only (`PROT_READ`) `DataRegion` import table (the link file's `import_table_addr`,
+//! else `mukoz`'s default `0x000f_0000`), supporting live per-module hot-swapping without
 //! disturbing sibling modules and hardware fault containment via `pal::trap::trap_run`.
+//! Every linked set is verified at the same module bases, so a host maps at most one
+//! set at a time ([`LinkedAssembly::unmap`] / [`LinkedAssembly::ensure_mapped`]).
 
 use crate::toml::{inline_items, linked_string as parse_toml_string, strip_comment as strip_toml_comment, unsigned_token};
 use std::collections::BTreeMap;
@@ -23,12 +26,10 @@ pub const MODULE_STRIDE: usize = 0x10_0000;
 /// Maximum raw code size per module (1 MiB).
 pub const MAX_MODULE_BYTES: usize = 0x10_0000;
 
-/// Default native-mappable read-only import table address on `macos-aarch64`
-/// (16 KiB aligned, above 4 GiB `__PAGEZERO`, immediately below `CODE_BASE = 0x80_0010_0000`).
-pub const DEFAULT_MACOS_IMPORT_TABLE_ADDR: usize = 0x80_000f_0000;
-/// Default read-only import table address on `linux-x86_64`
-/// (4 KiB aligned, immediately below `CODE_BASE = 0x0010_0000`).
-pub const DEFAULT_LINUX_IMPORT_TABLE_ADDR: usize = 0x000f_0000;
+/// The import table address `mukoz` verifies a link file without `import_table_addr` at,
+/// on every ISA. It is below macOS's 4 GiB `__PAGEZERO`, so such a set cannot be mapped
+/// natively there; macOS link files set `import_table_addr` (e.g. `0x80_000f_0000`).
+pub const DEFAULT_IMPORT_TABLE_ADDR: usize = 0x000f_0000;
 
 /// Module entry declared under `[[modules]]` in a `mukoz.link/1` manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,18 +110,6 @@ impl From<PalError> for LinkedError {
     }
 }
 
-/// Return the default native-mappable import table address for the active host target.
-pub fn default_import_table_addr() -> usize {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        DEFAULT_MACOS_IMPORT_TABLE_ADDR
-    }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        DEFAULT_LINUX_IMPORT_TABLE_ADDR
-    }
-}
-
 /// `mukoz`'s linked `scope.artifact.digest`: SHA-256 over one `name=sha256\n` line per
 /// module in link order, then `import_table=0x..\n` when the link file sets it.
 pub fn composite_digest<'a>(
@@ -144,11 +133,12 @@ pub fn module_monitor_suite(manifest: &LinkManifest, module: &str) -> Option<Pat
         .map(|(_, path)| path.clone())
 }
 
-/// Refuse to map `set` (module names and SHA-256 digests in link order) unless `report`
-/// is an ACCEPT_WITHIN_SCOPE of exactly that set for this host's mukoz target.
+/// Refuse to map `set` (module names, SHA-256 digests and base addresses in link order)
+/// unless `report` is an ACCEPT_WITHIN_SCOPE of exactly that set for this host's mukoz
+/// target, with every module verified at the base it is mapped at.
 fn check_verified<'a>(
     report: &GateReport,
-    set: impl IntoIterator<Item = (&'a str, &'a str)>,
+    set: impl Iterator<Item = (&'a str, &'a str, usize)> + Clone,
     import_table_addr: Option<u64>,
 ) -> Result<(), LinkedError> {
     let host = pal::target_info().mukoz_routine_target;
@@ -158,8 +148,17 @@ fn check_verified<'a>(
             report.admission, report.scope.target
         )));
     }
+    let verified = report.scope.modules.iter().map(|m| (m.name.as_str(), parse_toml_u64(&m.base).ok()));
+    if !verified.eq(set.clone().map(|(name, _, base)| (name, Some(base as u64)))) {
+        let bases = |it: Vec<(&str, String)>| it.iter().map(|(n, b)| format!("{n}@{b}")).collect::<Vec<_>>().join(", ");
+        return Err(LinkedError::Unadmitted(format!(
+            "modules would be mapped at [{}], but were verified at [{}]",
+            bases(set.map(|(n, _, b)| (n, format!("{b:#x}"))).collect()),
+            bases(report.scope.modules.iter().map(|m| (m.name.as_str(), m.base.clone())).collect()),
+        )));
+    }
     let expected = &report.scope.artifact_digest;
-    let actual = composite_digest(set, import_table_addr);
+    let actual = composite_digest(set.map(|(name, sha, _)| (name, sha)), import_table_addr);
     if crate::gate::sha256_matches(expected, &actual) {
         Ok(())
     } else {
@@ -363,20 +362,43 @@ struct LoadedModule {
 pub struct LinkedAssembly {
     import_table: DataRegion,
     import_table_addr: Option<u64>,
+    /// Where the import table is mapped and the `(offset, address)` entries it holds.
+    import_table_base: usize,
+    imports: Vec<(usize, usize)>,
     modules: Vec<LoadedModule>,
+    /// Unmapped by [`Self::unmap`]: remappable from its retained, verified bytes.
+    parked: bool,
+}
+
+/// Map `bytes` at the fixed `base` as sealed `W^X` code.
+fn map_code(base: usize, bytes: &[u8]) -> Result<CodeRegion, LinkedError> {
+    let mut region = CodeRegion::alloc_rw(base, bytes.len())?;
+    region.write(0, bytes)?;
+    region.seal_rx()?;
+    Ok(region)
+}
+
+/// Map the read-only (`PROT_READ`) import table page at `base` holding `entries`.
+fn map_import_table(base: usize, entries: &[(usize, usize)]) -> Result<DataRegion, LinkedError> {
+    let mut table = DataRegion::alloc_rw(base, pal::page_size())?;
+    for &(byte_off, target_addr) in entries {
+        table.write(byte_off, &(target_addr as u64).to_le_bytes())?;
+    }
+    table.seal_ro()?;
+    Ok(table)
 }
 
 impl LinkedAssembly {
-    /// Load `manifest` (with in-memory `module_overrides`) at page-aligned `code_base`
-    /// into fixed `W^X` `CodeRegion`s plus a sealed read-only (`PROT_READ`) `DataRegion`
-    /// import table, mapping executable only if `report` accepted, for this host's target,
-    /// the exact bytes to be mapped (their names, order and import table hash to its
-    /// `scope.artifact.digest`).
+    /// Load `manifest` (with in-memory `module_overrides`) into fixed `W^X` `CodeRegion`s
+    /// (module `i` at the host's `default_code_base + i * MODULE_STRIDE`, the layout
+    /// `mukoz` verifies at) plus a sealed read-only (`PROT_READ`) `DataRegion` import
+    /// table, mapping executable only if `report` accepted, for this host's target, the
+    /// exact bytes to be mapped at those bases (their names, order and import table hash
+    /// to its `scope.artifact.digest`; its `scope.modules[].base` equal the mapped bases).
     pub fn load_verified(
         manifest: &LinkManifest,
         module_overrides: &BTreeMap<String, Vec<u8>>,
         report: &GateReport,
-        code_base: usize,
     ) -> Result<Self, LinkedError> {
         if manifest.schema != "mukoz.link/1" {
             return Err(LinkedError::InvalidManifest(format!(
@@ -398,27 +420,23 @@ impl LinkedAssembly {
 
         let target = pal::target_info();
         let page_size = target.page_size;
+        let code_base = target.default_code_base;
 
-        let import_table_addr = match manifest.import_table_addr {
-            Some(raw) => {
-                let addr = usize::try_from(raw).map_err(|_| {
-                    LinkedError::InvalidManifest(format!("import_table_addr {raw:#x} overflows usize"))
-                })?;
-                if addr < target.min_fixed_addr {
-                    return Err(LinkedError::ImportTableUnmappable {
-                        addr,
-                        min_addr: target.min_fixed_addr,
-                    });
-                }
-                if !addr.is_multiple_of(page_size) {
-                    return Err(LinkedError::InvalidManifest(format!(
-                        "import_table_addr {addr:#x} is not aligned to host page size {page_size:#x}"
-                    )));
-                }
-                addr
-            }
-            None => default_import_table_addr(),
-        };
+        let raw = manifest.import_table_addr.unwrap_or(DEFAULT_IMPORT_TABLE_ADDR as u64);
+        let import_table_addr = usize::try_from(raw).map_err(|_| {
+            LinkedError::InvalidManifest(format!("import_table_addr {raw:#x} overflows usize"))
+        })?;
+        if import_table_addr < target.min_fixed_addr {
+            return Err(LinkedError::ImportTableUnmappable {
+                addr: import_table_addr,
+                min_addr: target.min_fixed_addr,
+            });
+        }
+        if !import_table_addr.is_multiple_of(page_size) {
+            return Err(LinkedError::InvalidManifest(format!(
+                "import_table_addr {import_table_addr:#x} is not aligned to host page size {page_size:#x}"
+            )));
+        }
 
         let modules_end = code_base
             .checked_add(manifest.modules.len() * MODULE_STRIDE)
@@ -512,37 +530,60 @@ impl LinkedAssembly {
         }
 
         let digests: Vec<String> = staged_inputs.iter().map(|(_, _, bytes)| sha256_hex(bytes)).collect();
-        let names = staged_inputs.iter().map(|(spec, _, _)| spec.name.as_str());
-        check_verified(report, names.zip(digests.iter().map(String::as_str)), manifest.import_table_addr)?;
+        let set = staged_inputs.iter().zip(&digests).map(|((spec, base, _), sha)| (spec.name.as_str(), sha.as_str(), *base));
+        check_verified(report, set, manifest.import_table_addr)?;
 
         // Map & seal every module into fixed W^X CodeRegions.
         let mut loaded_modules = Vec::with_capacity(staged_inputs.len());
         for ((spec, base_addr, bytes), sha256) in staged_inputs.into_iter().zip(digests) {
-            let mut region = CodeRegion::alloc_rw(base_addr, bytes.len())?;
-            region.write(0, &bytes)?;
-            region.seal_rx()?;
             loaded_modules.push(LoadedModule {
                 name: spec.name.clone(),
                 base_addr,
                 exports: spec.exports.clone(),
                 sha256,
+                region: map_code(base_addr, &bytes)?,
                 bytes,
-                region,
             });
         }
 
-        // Map, populate, and seal read-only (PROT_READ) import table DataRegion.
-        let mut import_table = DataRegion::alloc_rw(import_table_addr, page_size)?;
-        for (byte_off, target_addr) in resolved_imports {
-            import_table.write(byte_off, &(target_addr as u64).to_le_bytes())?;
-        }
-        import_table.seal_ro()?;
-
         Ok(Self {
-            import_table,
+            import_table: map_import_table(import_table_addr, &resolved_imports)?,
             import_table_addr: manifest.import_table_addr,
+            import_table_base: import_table_addr,
+            imports: resolved_imports,
             modules: loaded_modules,
+            parked: false,
         })
+    }
+
+    /// Unmap every module and the import table, keeping the verified bytes so that
+    /// [`Self::ensure_mapped`] can map the same set at the same addresses again.
+    pub fn unmap(&mut self) -> Result<(), LinkedError> {
+        self.ensure_executable()?;
+        self.parked = true;
+        for module in &mut self.modules {
+            module.region.free()?;
+        }
+        Ok(self.import_table.free()?)
+    }
+
+    /// Whether [`Self::unmap`] unmapped this set and [`Self::ensure_mapped`] has not yet
+    /// mapped it again.
+    pub fn is_unmapped(&self) -> bool {
+        self.parked
+    }
+
+    /// Map an [`Self::unmap`]ped set again (no-op while mapped). On error the assembly is
+    /// unusable and must be dropped.
+    pub fn ensure_mapped(&mut self) -> Result<(), LinkedError> {
+        if self.parked {
+            for module in &mut self.modules {
+                module.region = map_code(module.base_addr, &module.bytes)?;
+            }
+            self.import_table = map_import_table(self.import_table_base, &self.imports)?;
+            self.parked = false;
+        }
+        self.ensure_executable()
     }
 
     /// Replace ONLY `module_name`'s `W^X` region at its fixed address. Import addresses
@@ -587,7 +628,7 @@ impl LinkedAssembly {
 
         let sha = sha256_hex(new_bytes);
         let live = self.modules.iter().enumerate().map(|(idx, m)| {
-            (m.name.as_str(), if idx == mod_idx { sha.as_str() } else { m.sha256.as_str() })
+            (m.name.as_str(), if idx == mod_idx { sha.as_str() } else { m.sha256.as_str() }, m.base_addr)
         });
         check_verified(report, live, self.import_table_addr)?;
 
@@ -595,18 +636,14 @@ impl LinkedAssembly {
 
         // Free old mapping at `base_addr` before re-mapping at the same fixed address.
         self.modules[mod_idx].region.free()?;
-
-        let mut region = CodeRegion::alloc_rw(base_addr, new_bytes.len())?;
-        region.write(0, new_bytes)?;
-        region.seal_rx()?;
-        self.modules[mod_idx].region = region;
+        self.modules[mod_idx].region = map_code(base_addr, new_bytes)?;
         self.modules[mod_idx].sha256 = sha.clone();
         self.modules[mod_idx].bytes = new_bytes.to_vec();
         Ok(sha)
     }
 
     fn ensure_executable(&self) -> Result<(), LinkedError> {
-        if self.modules.iter().all(|m| m.region.is_executable()) {
+        if !self.parked && self.modules.iter().all(|m| m.region.is_executable()) {
             Ok(())
         } else {
             Err(LinkedError::Pal(PalError::NotExecutable))
@@ -690,7 +727,7 @@ impl LinkedAssembly {
     }
 
     pub fn import_table_addr(&self) -> usize {
-        self.import_table.base_addr()
+        self.import_table_base
     }
 
     /// Resolve a `"module.symbol"` qualified name to its sealed executable address.
@@ -788,6 +825,12 @@ mod tests {
             scope: crate::gate::ScopeInfo {
                 target: pal::target_info().mukoz_routine_target.to_string(),
                 artifact_digest: composite_digest(set.iter().map(|(n, s)| (n.as_str(), s.as_str())), import_table_addr),
+                modules: set.iter().enumerate().map(|(i, (name, digest))| crate::gate::ModuleScopeInfo {
+                    name: name.clone(),
+                    base: format!("0x{:x}", pal::target_info().default_code_base + i * MODULE_STRIDE),
+                    bytes: 0,
+                    digest: digest.clone(),
+                }).collect(),
                 ..Default::default()
             },
             limitations: Vec::new(),
@@ -811,7 +854,7 @@ mod tests {
     }
 
     fn load_accepted(manifest: &LinkManifest, overrides: &BTreeMap<String, Vec<u8>>) -> Result<LinkedAssembly, LinkedError> {
-        LinkedAssembly::load_verified(manifest, overrides, &report_for(manifest, overrides), pal::target_info().default_code_base)
+        LinkedAssembly::load_verified(manifest, overrides, &report_for(manifest, overrides))
     }
 
     /// The report an accepted check gives for the live set with `module` replaced.
@@ -821,6 +864,12 @@ mod tests {
         }).collect();
         accepted(&set, assembly.import_table_addr)
     }
+
+    /// The import table address `native_main_double_inc` calls through.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    const NATIVE_FIXTURE_IMPORT_TABLE: usize = 0x80_000f_0000;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    const NATIVE_FIXTURE_IMPORT_TABLE: usize = 0x000f_0000;
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn native_main_double_inc() -> Vec<u8> {
@@ -924,7 +973,6 @@ mod tests {
             .join(format!("slots/linked_pipeline/link.{}.toml", std::env::consts::ARCH))).unwrap();
         let none = BTreeMap::new();
         let accepted_set = report_for(&manifest, &none);
-        let base = pal::target_info().default_code_base;
 
         // Any other set (a different module, order, or import table) maps nothing.
         let set: Vec<(String, String)> = manifest.modules.iter()
@@ -932,11 +980,11 @@ mod tests {
         let reversed: Vec<_> = set.iter().map(|(n, _)| n.clone()).zip(set.iter().rev().map(|(_, s)| s.clone())).collect();
         for wrong in [accepted(&reversed, manifest.import_table_addr), accepted(&set, None)] {
             assert!(matches!(
-                LinkedAssembly::load_verified(&manifest, &none, &wrong, base),
+                LinkedAssembly::load_verified(&manifest, &none, &wrong),
                 Err(LinkedError::Unverified { .. })
             ));
         }
-        let assembly = LinkedAssembly::load_verified(&manifest, &none, &accepted_set, base)
+        let assembly = LinkedAssembly::load_verified(&manifest, &none, &accepted_set)
             .expect("accepted set loads");
         assert_eq!(unsafe { assembly.call_u64_1("main.run", 21, 500) }.unwrap(), 43);
         drop(assembly);
@@ -944,10 +992,10 @@ mod tests {
         // An in-memory override maps only under the report for the set containing it.
         let overrides = BTreeMap::from([("transform".to_string(), native_transform_x3())]);
         assert!(matches!(
-            LinkedAssembly::load_verified(&manifest, &overrides, &accepted_set, base),
+            LinkedAssembly::load_verified(&manifest, &overrides, &accepted_set),
             Err(LinkedError::Unverified { .. })
         ));
-        let assembly = LinkedAssembly::load_verified(&manifest, &overrides, &report_for(&manifest, &overrides), base)
+        let assembly = LinkedAssembly::load_verified(&manifest, &overrides, &report_for(&manifest, &overrides))
             .expect("verified override loads");
         assert_eq!(unsafe { assembly.call_u64_1("main.run", 21, 500) }.unwrap(), 64);
     }
@@ -958,14 +1006,13 @@ mod tests {
         let manifest = parse_link_manifest(&PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join(format!("slots/linked_pipeline/link.{}.toml", std::env::consts::ARCH))).unwrap();
         let none = BTreeMap::new();
-        let base = pal::target_info().default_code_base;
         let mut other_target = report_for(&manifest, &none);
         other_target.scope.target = "riscv64/raw/none/none".into();
         let mut hold = report_for(&manifest, &none);
         hold.admission = Admission::Hold;
         for wrong in [&other_target, &hold] {
             assert!(matches!(
-                LinkedAssembly::load_verified(&manifest, &none, wrong, base),
+                LinkedAssembly::load_verified(&manifest, &none, wrong),
                 Err(LinkedError::Unadmitted(_))
             ));
         }
@@ -978,6 +1025,73 @@ mod tests {
             Err(LinkedError::Unadmitted(_))
         ));
         assert_eq!(unsafe { assembly.call_u64_1("main.run", 21, 500) }.unwrap(), 43, "the old set stays mapped");
+    }
+
+    #[test]
+    fn modules_map_only_at_the_bases_mukoz_verified() {
+        let _guard = LINKED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let manifest = parse_link_manifest(&PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("slots/linked_pipeline/link.{}.toml", std::env::consts::ARCH))).unwrap();
+        let none = BTreeMap::new();
+        let mut moved = report_for(&manifest, &none);
+        moved.scope.modules[1].base = format!("0x{:x}", pal::target_info().default_code_base + 2 * MODULE_STRIDE);
+        let mut missing = report_for(&manifest, &none);
+        missing.scope.modules.pop();
+        for wrong in [&moved, &missing] {
+            assert!(matches!(LinkedAssembly::load_verified(&manifest, &none, wrong), Err(LinkedError::Unadmitted(_))));
+        }
+        let mut assembly = load_accepted(&manifest, &none).unwrap();
+        let mut swap = report_with(&assembly, "transform", &native_transform_x3());
+        swap.scope.modules[1].base = moved.scope.modules[1].base.clone();
+        assert!(matches!(assembly.hot_swap_module("transform", &native_transform_x3(), &swap), Err(LinkedError::Unadmitted(_))));
+        for (i, m) in manifest.modules.iter().enumerate() {
+            assert_eq!(assembly.module_base_addr(&m.name), Some(pal::target_info().default_code_base + i * MODULE_STRIDE));
+        }
+    }
+
+    #[test]
+    fn an_unmapped_set_frees_its_addresses_and_maps_again_unchanged() {
+        let _guard = LINKED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let manifest = parse_link_manifest(&PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("slots/linked_pipeline/link.{}.toml", std::env::consts::ARCH))).unwrap();
+        let none = BTreeMap::new();
+        let mut first = load_accepted(&manifest, &none).unwrap();
+        assert!(matches!(load_accepted(&manifest, &none), Err(LinkedError::Pal(PalError::FixedPlacementFailed { .. }))));
+        first.unmap().unwrap();
+        assert!(first.is_unmapped());
+        assert!(matches!(unsafe { first.call_u64_1("main.run", 21, 100) }, Err(LinkedError::Pal(PalError::NotExecutable))));
+        let mut swap_while_unmapped = report_with(&first, "transform", &native_transform_x3());
+        assert!(first.hot_swap_module("transform", &native_transform_x3(), &swap_while_unmapped).is_err());
+
+        // Another set verified at the same bases can be mapped meanwhile; the first cannot.
+        let overrides = BTreeMap::from([("transform".to_string(), native_transform_x3())]);
+        let second = load_accepted(&manifest, &overrides).unwrap();
+        assert_eq!(unsafe { second.call_u64_1("main.run", 21, 500) }.unwrap(), 64);
+        assert!(first.ensure_mapped().is_err());
+        drop(second);
+        drop(first);
+
+        let mut first = load_accepted(&manifest, &none).unwrap();
+        first.unmap().unwrap();
+        first.ensure_mapped().unwrap();
+        assert!(!first.is_unmapped());
+        assert_eq!(unsafe { first.call_u64_1("main.run", 21, 500) }.unwrap(), 43);
+        swap_while_unmapped = report_with(&first, "transform", &native_transform_x3());
+        first.hot_swap_module("transform", &native_transform_x3(), &swap_while_unmapped).unwrap();
+        assert_eq!(unsafe { first.call_u64_1("main.run", 21, 500) }.unwrap(), 64);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn a_link_file_without_import_table_addr_is_refused_where_mukoz_default_is_unmappable() {
+        let _guard = LINKED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut manifest = parse_link_manifest(&PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("slots/linked_pipeline/link.aarch64.toml")).unwrap();
+        manifest.import_table_addr = None;
+        assert!(matches!(
+            load_accepted(&manifest, &BTreeMap::new()),
+            Err(LinkedError::ImportTableUnmappable { addr: DEFAULT_IMPORT_TABLE_ADDR, .. })
+        ));
     }
 
     #[test]
@@ -997,6 +1111,7 @@ mod tests {
         assert!(matches!(unsafe { assembly.call_slot_entry("main.run", std::ptr::null_mut(), &[], &mut [], 100) }, Err(LinkedError::Pal(PalError::NotExecutable))));
         let digest = report_with(&assembly, "transform", &native_transform_x2());
         assert!(assembly.hot_swap_module("transform", &native_transform_x2(), &digest).is_err(), "unusable assembly cannot be revived");
+        assert!(assembly.ensure_mapped().is_err() && assembly.unmap().is_err(), "nor remapped");
     }
 
     #[test]
@@ -1013,7 +1128,7 @@ mod tests {
 
         let manifest = LinkManifest {
             schema: "mukoz.link/1".to_string(),
-            import_table_addr: Some(default_import_table_addr() as u64),
+            import_table_addr: Some(NATIVE_FIXTURE_IMPORT_TABLE as u64),
             modules: vec![
                 LinkModuleSpec {
                     name: "main".to_string(),
@@ -1036,7 +1151,7 @@ mod tests {
 
         let mut assembly =
             load_accepted(&manifest, &overrides).expect("load linked assembly");
-        assert_eq!(assembly.import_table_addr(), default_import_table_addr());
+        assert_eq!(assembly.import_table_addr(), NATIVE_FIXTURE_IMPORT_TABLE);
         let imports_before = assembly.import_table.as_slice().to_vec();
         assert!(matches!(load_accepted(&manifest, &overrides), Err(LinkedError::Pal(PalError::FixedPlacementFailed { .. }))));
 
