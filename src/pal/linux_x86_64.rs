@@ -811,10 +811,13 @@ mod isolation_tests {
         for fd in fds { assert_eq!(unsafe { fcntl(fd, 1) } & 1, 1, "pipe2 must set CLOEXEC atomically"); }
         let mut limit = RLimit { rlim_cur: 0, rlim_max: 0 };
         assert_eq!(unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) }, 0);
-        // The soft limit is often 1024: the child raises its own, within the hard limit,
-        // so the closed descriptor always lies far above the pipe.
-        let high = limit.rlim_max.saturating_sub(1).min(8192) as i32;
-        assert!(high >= 4096, "RLIMIT_NOFILE hard limit {} leaves no high descriptor", limit.rlim_max);
+        // The soft limit is often 1024: the child raises its own, within the hard limit
+        // (often 4096), so the closed descriptor lies above every one this process holds.
+        let high = (limit.rlim_max.min(8192) - 1) as i32;
+        let held = std::fs::read_dir("/proc/self/fd").unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
+            .max().unwrap();
+        assert!(high > held, "RLIMIT_NOFILE hard limit {} leaves no descriptor above {held}", limit.rlim_max);
         let pid = unsafe { super::super::fork_test_child() };
         assert!(pid >= 0);
         if pid == 0 {
