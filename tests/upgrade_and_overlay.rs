@@ -1946,7 +1946,7 @@ fn import_cannot_replace_populated_twin_storage_or_an_ancestor() {
     let before = tree_bytes(&twin);
     assert!(
         before.contains_key(Path::new("slots/core-a"))
-            && before.contains_key(Path::new("slots/core-b"))
+            && before.contains_key(Path::new("slots/core-b-2"))
     );
     for (root, name) in [
         (&twin, "twin_journal.jsonl"),

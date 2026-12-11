@@ -709,7 +709,9 @@ impl LedgerState {
     /// snapshot in the committed lineage replayed from the Twin journal, never those of
     /// a rolled-back or uncommitted candidate: evolve refuses it and `kervex upgrade`
     /// re-establishes the baseline. Both committed slot records are adopted, so a later
-    /// write persists their views before it prunes the ancestors they derive from.
+    /// write persists their views before it prunes the ancestors they derive from. A
+    /// record whose lineage the journal does not prove is never adopted: admission fails
+    /// only when it is the active record; an unproven standby stays without a view.
     fn adopt(&mut self, sup: &TwinSupervisor) -> Result<(), LedgerError> {
         let twin = sup.status();
         let missing: Vec<CoreSlotRecord> = [&twin.slot_a, &twin.slot_b]
@@ -721,37 +723,46 @@ impl LedgerState {
         if self.twin_dir.is_none() || missing.is_empty() {
             return Ok(());
         }
-        let parents = sup.commit_parents().map_err(twin_error)?;
+        // An unreadable journal proves no lineage; it matters only to an active record.
+        let parents = match sup.commit_parents() {
+            Ok(parents) => parents,
+            Err(_) if missing.iter().all(|r| r.slot != twin.active_slot) => return Ok(()),
+            Err(err) => return Err(twin_error(err)),
+        };
         for record in missing {
             let mut child = (record.generation, record.sha256.clone());
             let entries = loop {
                 let parent = match parents.get(&child) {
-                    Some(None) => break Vec::new(),
+                    Some(None) => break Ok(Vec::new()),
                     Some(Some(parent)) if parent.0 < child.0 => parent.clone(),
-                    _ => return Err(LedgerError::Parse(format!(
-                        "Twin journal does not record a consistent commit of generation {}; cannot adopt it",
-                        child.0
-                    ))),
+                    _ => break Err(child.0),
                 };
                 if let Some(s) = self.snapshots.iter().find(|s| s.generation == parent.0 && s.sha256 == parent.1) {
-                    break s.entries.clone();
+                    break Ok(s.entries.clone());
                 }
                 child = parent;
-            }
-            .into_iter()
-            .map(|mut entry| {
-                if entry.status == EvolutionStatus::Active {
-                    entry.status = EvolutionStatus::NeedsRebase;
-                }
-                entry
-            })
-            .collect();
+            };
+            let entries = match entries {
+                Ok(entries) => entries,
+                Err(_) if record.slot != twin.active_slot => continue,
+                Err(generation) => return Err(LedgerError::Parse(format!(
+                    "Twin journal does not record a consistent commit of generation {generation}; cannot adopt it"
+                ))),
+            };
             self.snapshots.push(LedgerSnapshot {
                 generation: record.generation,
                 sha256: record.sha256,
                 base_kervex_version: UNKNOWN_BASELINE.to_string(),
                 base_source_fingerprint: UNKNOWN_BASELINE.to_string(),
-                entries,
+                entries: entries
+                    .into_iter()
+                    .map(|mut entry| {
+                        if entry.status == EvolutionStatus::Active {
+                            entry.status = EvolutionStatus::NeedsRebase;
+                        }
+                        entry
+                    })
+                    .collect(),
             });
         }
         Ok(())
@@ -1486,6 +1497,39 @@ mod review_tests {
         f.commit();
         std::fs::remove_file(f.twin.join("twin_journal.jsonl")).unwrap();
         let refused = f.store.admit(Some(&f.twin)).err().expect("adoption needs the commit lineage");
+        assert!(refused.to_string().contains("Twin journal"), "{refused}");
+    }
+
+    #[test]
+    fn an_unproven_committed_standby_stays_unadopted_until_it_is_active() {
+        let f = Fixture::new("adopt-unproven-standby");
+        f.store.prepare_stage(&f.twin).unwrap();
+        let entry = f.record(&f.stage());
+        f.commit();
+        f.stage();
+        f.commit();
+        // A crash between commit_ready's state save and its BootCommitted append.
+        let journal = f.twin.join("twin_journal.jsonl");
+        let mut lines: Vec<String> = std::fs::read_to_string(&journal).unwrap().lines().map(|l| format!("{l}\n")).collect();
+        let last = lines.iter().rposition(|line| line.contains("\"BootCommitted\"")).unwrap();
+        lines.remove(last);
+        std::fs::write(&journal, lines.concat()).unwrap();
+        TwinSupervisor::open(&f.twin).unwrap().manual_rollback().unwrap();
+        // The active generation has its own snapshot, so the ledger stays admissible.
+        assert_eq!(adopted_view(&f), vec![(entry.id.clone(), EvolutionStatus::Active)]);
+        assert_eq!(f.store.load_ledger().unwrap().base_kervex_version, "0.1.0");
+        // Nor does a journal that cannot be read at all block it.
+        let saved = f.root.join("journal.saved");
+        std::fs::rename(&journal, &saved).unwrap();
+        std::fs::create_dir(&journal).unwrap();
+        assert!(TwinSupervisor::open(&f.twin).unwrap().commit_parents().is_err());
+        f.store.set_status(&entry.id, EvolutionStatus::Disabled).unwrap();
+        assert_eq!(f.store.list_entries().unwrap()[0].status, EvolutionStatus::Disabled);
+        std::fs::remove_dir(&journal).unwrap();
+        std::fs::rename(&saved, &journal).unwrap();
+        // Rolled forward again, the unproven generation is active: admission fails closed.
+        TwinSupervisor::open(&f.twin).unwrap().manual_rollback().unwrap();
+        let refused = f.store.list_entries().expect_err("an unproven active generation is never adopted");
         assert!(refused.to_string().contains("Twin journal"), "{refused}");
     }
 

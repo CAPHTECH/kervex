@@ -300,6 +300,31 @@ printf '%s\n' '{{"api_version":"mukoz/1","ok":true,"data":{{"passed":true}}}}'
 }
 
 #[test]
+fn doctor_reports_an_inadmissible_ledger() {
+    let tmp = TempDir::new("kervex-ux-doctor-ledger");
+    let cwd = tmp.path().canonicalize().unwrap();
+    for (name, body) in [("mukoz-emu-icicle", "#!/bin/sh\nexit 0\n"), ("mukoz", "#!/bin/sh\nexit 0\n")] {
+        fs::write(cwd.join(name), body).unwrap();
+        fs::set_permissions(cwd.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::create_dir_all(cwd.join("home/evolutions")).unwrap();
+    fs::write(cwd.join("home/evolutions/ledger.json"), "{}").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_kervex"))
+        .args(["doctor", "--home", "home"])
+        .current_dir(&cwd)
+        .env("HOME", &cwd)
+        .env("MUKOZ_BIN", cwd.join("mukoz"))
+        .env_remove("MUKOZ_EMU")
+        .output_guarded()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !out.status.success() && stdout.contains("[FAIL] Evolutions:") && stdout.contains("invalid ledger schema"),
+        "an unreadable ledger must not look like an empty one:\n{stdout}"
+    );
+}
+
+#[test]
 fn mukoz_bare_selection_matches_doctor() {
     assert_mukoz_selection("fixture-mukoz", "path-bin", "path");
 }

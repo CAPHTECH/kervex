@@ -1209,16 +1209,7 @@ fn doctor_with_hooks(args: &[String], ready: impl FnOnce(), start_report: impl F
     start_report();
     let source_dir = detect_source_dir(source_opt.as_deref());
     let slot_count = |dir: &Path| SlotCatalog::discover(dir, target.pal_id).map(|c| c.len()).unwrap_or(0);
-    let evo_counts = LedgerStore::open_or_create(&paths.evolutions_dir)
-        .and_then(|s| s.list_entries())
-        .map(|entries| {
-            let active = entries
-                .iter()
-                .filter(|e| e.status == EvolutionStatus::Active)
-                .count();
-            (active, entries.len())
-        })
-        .unwrap_or((0, 0));
+    let evo_entries = LedgerStore::open_or_create(&paths.evolutions_dir).and_then(|s| s.list_entries());
 
     let sup_bin = find_sibling_or_path_binary("kervex-supervisor");
     let emulator = mukoz_res.as_ref().ok().map(|mukoz| mukoz_emulator(mukoz));
@@ -1254,12 +1245,15 @@ fn doctor_with_hooks(args: &[String], ready: impl FnOnce(), start_report: impl F
         paths.user_slots_dir.display(),
         slot_count(&paths.user_slots_dir)
     );
-    println!(
-        "  [OK] Evolutions: {} ({} active / {} total)",
-        paths.evolutions_dir.display(),
-        evo_counts.0,
-        evo_counts.1
-    );
+    match &evo_entries {
+        Ok(entries) => println!(
+            "  [OK] Evolutions: {} ({} active / {} total)",
+            paths.evolutions_dir.display(),
+            entries.iter().filter(|e| e.status == EvolutionStatus::Active).count(),
+            entries.len()
+        ),
+        Err(err) => println!("  [FAIL] Evolutions: {}: {err}", paths.evolutions_dir.display()),
+    }
     match TwinSupervisor::open(&paths.twin_dir) {
         Ok(sup) => {
             let st = sup.status();
@@ -1342,7 +1336,7 @@ fn doctor_with_hooks(args: &[String], ready: impl FnOnce(), start_report: impl F
         }
     }
 
-    if mukoz_ok {
+    if mukoz_ok && evo_entries.is_ok() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
