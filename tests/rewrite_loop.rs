@@ -1453,6 +1453,35 @@ fn exhausted_iterations_summarize_every_attempt_not_only_the_last() {
     );
 }
 
+/// Until a new verdict replaces it, every follow-up prompt carries the latest verifier
+/// feedback, also after turns that returned no artifact (where it adds the format reminder).
+#[test]
+fn no_artifact_feedback_keeps_latest_verdict_in_both_modes() {
+    for module in [false, true] {
+        let tmp = TempDirGuard::new("verdict-kept");
+        let cfg = test_rewrite_config(tmp.path(), module).max_iterations(4);
+        std::fs::write(&cfg.suite_path, "# suite\n").unwrap();
+        let core = test_rewrite_core(tmp.path());
+        let text = || make_response(Some("s"), "I need more context first.", "", None);
+        let agent = ScriptedAgent::new(vec![fixture_response(), text(), text(), text()]);
+        let gate = VerificationGate::from_driver(MockRewriteDriver::new(MockGateMode::AlwaysReject));
+        let err = run_test_rewrite(module, &core, &agent, &gate, &cfg).expect_err("never accepted");
+        assert!(matches!(err, RewriteError::MaxIterationsExceeded { .. }), "{err:?}");
+
+        let reqs = agent.requests();
+        assert_eq!(reqs.len(), 4);
+        let verdict = reqs[1].prior_feedback.clone().expect("REJECT feedback");
+        assert!(verdict.contains("cex-1") && verdict.contains("ensures.copied"), "{verdict}");
+        for req in &reqs[2..] {
+            let fb = req.prior_feedback.as_deref().expect("no-artifact feedback");
+            assert!(fb.contains("KERVEX_ARTIFACT_HEX"), "module={module}: {fb}");
+            // The latest verdict once, not every earlier feedback.
+            assert_eq!(fb.matches(verdict.as_str()).count(), 1, "module={module}: {fb}");
+            assert_eq!(fb.matches("Previous response was rejected").count(), 1, "{fb}");
+        }
+    }
+}
+
 #[test]
 fn offline_non_recoverable_hold_and_max_iterations_stop_fail_closed() {
     let dir = TempDirGuard::new("offline-hold-max");

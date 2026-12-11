@@ -1588,12 +1588,22 @@ fn extract_raw_or_retry_feedback(
         Err(RewriteError::InvalidRawArtifact(reason))
             if resp.artifact_path.is_none() && resp.artifact_bytes.is_none() =>
         {
-            let feedback = format!(
+            let mut feedback = format!(
                 "Previous response was rejected (Option B): {reason}\n\
                  Do NOT ask questions, do NOT emit assembly source or explanations without machine-code hex.\n\
                  Synthesize the complete raw machine-code bytes and output ONLY:\n\
                  KERVEX_ARTIFACT_HEX: <lowercase_hex_bytes>"
             );
+            // The latest verdict's feedback stays in force until a new verdict replaces it.
+            let latest_verdict = history
+                .iter()
+                .rev()
+                .find(|r| !matches!(r.outcome, RewriteIterationOutcome::InvalidArtifact { .. }))
+                .and_then(|r| r.feedback_sent.as_deref());
+            if let Some(verdict) = latest_verdict {
+                feedback.push_str("\n\nThe latest verification verdict still applies:\n");
+                feedback.push_str(verdict);
+            }
             history.push(RewriteIterationRecord {
                 iteration: iter,
                 session_id: session_id.clone(),
