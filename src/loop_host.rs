@@ -2179,6 +2179,22 @@ impl AgentLoopHost {
             format_denied_with_trace(err_msg, "", trace.as_deref())
         })?;
         // From here on the extension is on disk; failures only affect the live session.
+        // Journal the accepted run that admitted the committed slot before any live
+        // activation is attempted (activation journals itself only when it happens).
+        let _ = self.core.record_verification(
+            slot_id,
+            &outcome.artifact_sha256,
+            outcome.gate_report.admission.as_str(),
+            &outcome.gate_report.run_id,
+            format!(
+                "slot extension committed to {} (+{} ensures, +{} suite values, module={:?}, {} iteration(s))",
+                outcome.user_slot_dir.display(),
+                outcome.added_ensures,
+                outcome.added_suite_values,
+                outcome.module_name,
+                outcome.iterations_used
+            ),
+        );
         let not_live = |e: String| {
             format!(
                 "[COMMITTED, NOT LIVE] extension committed to {} but live activation failed: {e}",
@@ -2212,20 +2228,6 @@ impl AgentLoopHost {
                 .verify_and_promote_slot(slot_id, &self.gate, &prom_req)
                 .map_err(|e| not_live(format!("promotion failed: {e}")))?;
         }
-
-        let _ = self.core.record_verification(
-            slot_id,
-            &outcome.artifact_sha256,
-            outcome.gate_report.admission.as_str(),
-            &outcome.gate_report.run_id,
-            format!(
-                "slot extended (+{} ensures, +{} suite values, module={:?}, {} iteration(s))",
-                outcome.added_ensures,
-                outcome.added_suite_values,
-                outcome.module_name,
-                outcome.iterations_used
-            ),
-        );
 
         if let Some(s) = self.catalog.get_mut(slot_id) {
             s.stats.rewrites += 1;

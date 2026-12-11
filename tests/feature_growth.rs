@@ -102,7 +102,11 @@ fn cursor_v2_hexes_host_first() -> [&'static str; 2] {
     }
 }
 
-struct MockShaDriver;
+/// Accepts every check, except that it fails checks of suites under `fail_under`.
+#[derive(Default)]
+struct MockShaDriver {
+    fail_under: Option<PathBuf>,
+}
 
 impl MukozDriver for MockShaDriver {
     fn name(&self) -> &str {
@@ -118,6 +122,9 @@ impl MukozDriver for MockShaDriver {
     }
 
     fn check(&self, req: &DriverCheckRequest) -> Result<DriverCheckOutput, GateError> {
+        if self.fail_under.as_ref().is_some_and(|dir| req.suite.starts_with(dir)) {
+            return Err(GateError::Protocol(format!("mock outage for {}", req.suite.display())));
+        }
         let meta = parse_suite_metadata(&req.suite).ok();
         let link_art = meta
             .as_ref()
@@ -330,7 +337,7 @@ fn offline_thin_io_shell_supports_arrows_midline_cjk_home_end_delete_and_fallbac
     let dir = TempDirGuard::new("thin-shell-arrows");
     let slots_dir = repo_root().join("slots");
     let core = TrustedCore::new(dir.path().join("state")).expect("core");
-    let gate = VerificationGate::from_driver(MockShaDriver);
+    let gate = VerificationGate::from_driver(MockShaDriver::default());
     let cfg = LoopHostConfig::new(&slots_dir, dir.path().join("store"), dir.path().join("work"))
         .auto_load(true);
     let mut host = AgentLoopHost::new(core, gate, cfg).expect("init host");
@@ -376,7 +383,7 @@ fn offline_thin_io_shell_supports_arrows_midline_cjk_home_end_delete_and_fallbac
     // 3. Safe Rust fallback works identically when auto_load is false (unloaded slot).
     let dir2 = TempDirGuard::new("thin-shell-fallback");
     let core2 = TrustedCore::new(dir2.path().join("state")).expect("core2");
-    let gate2 = VerificationGate::from_driver(MockShaDriver);
+    let gate2 = VerificationGate::from_driver(MockShaDriver::default());
     let cfg2 = LoopHostConfig::new(&slots_dir, dir2.path().join("store"), dir2.path().join("work"));
     let mut fallback_host = AgentLoopHost::new(core2, gate2, cfg2).expect("fallback host");
     let mut fallback_in = "日本語".as_bytes().to_vec();
@@ -507,7 +514,7 @@ kind = \"must_return\"\n";
             Box::new(ScriptedExtendBackend::new(Vec::new())),
         )
         .unwrap(),
-        VerificationGate::from_driver(MockShaDriver),
+        VerificationGate::from_driver(MockShaDriver::default()),
         LoopHostConfig::new(repo_root().join("slots"), dir.path().join("store"), dir.path().join("work")),
     )
     .expect("init host for prompt check");
@@ -534,7 +541,7 @@ fn offline_extend_rejects_proposals_it_cannot_apply_as_requested() {
     let core = TrustedCore::with_backend(dir.path().join("state"), Box::new(backend)).unwrap();
     let mut host = AgentLoopHost::new(
         core,
-        VerificationGate::from_driver(MockShaDriver),
+        VerificationGate::from_driver(MockShaDriver::default()),
         LoopHostConfig::new(&user_slots_dir, dir.path().join("store"), dir.path().join("work"))
             .with_seed_slots(Some(repo_root().join("slots")))
             .user_slots_dir(&user_slots_dir),
@@ -810,6 +817,23 @@ impl AgentBackend for RecordingExtendBackend {
     }
 }
 
+/// The seed `copy_bounded` binaries for every ISA, host ISA first.
+fn copy_bounded_hexes_host_first() -> [String; 2] {
+    let hex = |isa_dir: &str| -> String {
+        std::fs::read(repo_root().join(format!("slots/copy_bounded/bindings/{isa_dir}/copy_bounded.bin")))
+            .unwrap()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let [aarch64, x86_64] = [hex("macos-aarch64"), hex("linux-x86_64")];
+    if cfg!(target_arch = "aarch64") {
+        [aarch64, x86_64]
+    } else {
+        [x86_64, aarch64]
+    }
+}
+
 #[test]
 fn offline_extend_retries_malformed_proposal_and_records_failure_trace() {
     let dir = TempDirGuard::new("extend-retry-trace");
@@ -818,18 +842,7 @@ fn offline_extend_retries_malformed_proposal_and_records_failure_trace() {
     std::fs::create_dir_all(&user_ok).unwrap();
 
     // Case A: proposal fails turn 1 with `{...}` placeholder, recovers on turn 2 with prior_feedback.
-    let to_hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
-    let aarch64_bytes =
-        std::fs::read(repo_root().join("slots/copy_bounded/bindings/macos-aarch64/copy_bounded.bin"))
-            .unwrap();
-    let x86_64_bytes =
-        std::fs::read(repo_root().join("slots/copy_bounded/bindings/linux-x86_64/copy_bounded.bin"))
-            .unwrap();
-    let (host_hex, other_hex) = if cfg!(target_arch = "aarch64") {
-        (to_hex(&aarch64_bytes), to_hex(&x86_64_bytes))
-    } else {
-        (to_hex(&x86_64_bytes), to_hex(&aarch64_bytes))
-    };
+    let [host_hex, other_hex] = copy_bounded_hexes_host_first();
     let valid_spec = r#"KERVEX_EXTEND: {"ensures":[{"id":"retry_prop","expr":"true"}],"suite_values":{"src":["4142"]}}"#.to_string();
     let seen_a = Arc::new(Mutex::new(Vec::new()));
     let backend_a = RecordingExtendBackend {
@@ -844,7 +857,7 @@ fn offline_extend_retries_malformed_proposal_and_records_failure_trace() {
     let core_a = TrustedCore::with_backend(dir.path().join("state_ok"), Box::new(backend_a)).unwrap();
     let mut host_a = AgentLoopHost::new(
         core_a,
-        VerificationGate::from_driver(MockShaDriver),
+        VerificationGate::from_driver(MockShaDriver::default()),
         LoopHostConfig::new(&user_ok, dir.path().join("store_ok"), &work_ok)
             .with_seed_slots(Some(repo_root().join("slots")))
             .user_slots_dir(&user_ok),
@@ -864,8 +877,8 @@ fn offline_extend_retries_malformed_proposal_and_records_failure_trace() {
             _ => None,
         })
         .collect();
-    // Promotion's own record plus the extension's, both carrying the gate's run_id.
-    assert_eq!(verified_runs, ["mock-feature-growth"; 2], "journal the real run_id once activated");
+    // The extension's commit record plus promotion's own, both carrying the gate's run_id.
+    assert_eq!(verified_runs, ["mock-feature-growth"; 2], "journal the real run_id");
     let reqs_a = seen_a.lock().unwrap();
     assert_eq!(reqs_a.len(), 4);
     assert_eq!(reqs_a[1].session_id.as_deref(), Some("sess_retry_1"));
@@ -894,7 +907,7 @@ fn offline_extend_retries_malformed_proposal_and_records_failure_trace() {
     let core_b = TrustedCore::with_backend(dir.path().join("state_fail"), Box::new(backend_b)).unwrap();
     let mut host_b = AgentLoopHost::new(
         core_b,
-        VerificationGate::from_driver(MockShaDriver),
+        VerificationGate::from_driver(MockShaDriver::default()),
         LoopHostConfig::new(&user_fail, dir.path().join("store_fail"), &work_fail)
             .with_seed_slots(Some(repo_root().join("slots")))
             .user_slots_dir(&user_fail),
@@ -914,6 +927,57 @@ fn offline_extend_retries_malformed_proposal_and_records_failure_trace() {
         .expect("last_failure.log must be written");
     assert!(trace_body.contains("phase: extend.propose"), "{trace_body}");
     assert!(trace_body.contains("KERVEX_EXTEND: {bad3}"), "{trace_body}");
+}
+
+/// A slot change committed to disk keeps the journal record of the accepted run that
+/// admitted it even when live activation fails, and nothing claims it went live.
+#[test]
+fn offline_extend_committed_but_not_live_still_journals_the_accepted_run() {
+    let dir = TempDirGuard::new("extend-not-live");
+    let user_slots_dir = dir.path().join("user_slots");
+    std::fs::create_dir_all(&user_slots_dir).unwrap();
+    let [host_hex, other_hex] = copy_bounded_hexes_host_first();
+    let backend = ScriptedExtendBackend::new(vec![
+        r#"KERVEX_EXTEND: {"ensures":[{"id":"commit_prop","expr":"true"}],"suite_values":{"src":["4142"]}}"#
+            .to_string(),
+        format!("KERVEX_ARTIFACT_HEX: {host_hex}"),
+        format!("KERVEX_ARTIFACT_HEX: {other_hex}"),
+    ]);
+    let core = TrustedCore::with_backend(dir.path().join("state"), Box::new(backend)).unwrap();
+    // The staged checks pass; promotion of the committed User Layer slot cannot be verified.
+    let driver = MockShaDriver { fail_under: Some(user_slots_dir.clone()) };
+    let mut host = AgentLoopHost::new(
+        core,
+        VerificationGate::from_driver(driver),
+        LoopHostConfig::new(&user_slots_dir, dir.path().join("store"), dir.path().join("work"))
+            .with_seed_slots(Some(repo_root().join("slots")))
+            .user_slots_dir(&user_slots_dir),
+    )
+    .expect("init host");
+
+    let rep = host.handle_line("/extend slot.copy_bounded add commit_prop");
+    assert!(!rep.ok);
+    assert!(rep.output.contains("[COMMITTED, NOT LIVE]"), "{}", rep.output);
+    assert!(user_slots_dir.join("copy_bounded").is_dir(), "extension must be committed");
+
+    let records = host.core().journal().records();
+    let accepted: Vec<&String> = records
+        .iter()
+        .filter_map(|r| match &r.event {
+            JournalEvent::VerificationRecorded { slot_id, admission, notes, .. }
+                if slot_id == "slot.copy_bounded" && admission == "ACCEPT_WITHIN_SCOPE" =>
+            {
+                Some(notes)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(accepted.len(), 1, "exactly the admitting run is journaled: {accepted:?}");
+    assert!(accepted[0].contains("committed"), "{}", accepted[0]);
+    assert!(
+        !records.iter().any(|r| matches!(&r.event, JournalEvent::SlotActivated { slot_id, .. } if slot_id == "slot.copy_bounded")),
+        "the journal must not claim a live activation that did not happen"
+    );
 }
 
 #[test]
