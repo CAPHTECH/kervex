@@ -1,4 +1,4 @@
-; Linked code-base allocation (src/loop_host.rs:1818-1821), over unbounded Nat.
+; Linked code-base allocation (src/loop_host.rs:1793-1796), over unbounded Nat.
 ;
 ;   code_base(i) = default_code_base + i * 0x0100_0000      (i = linked_code_bases.len()
 ;                                                            when slot i was first loaded)
@@ -9,8 +9,8 @@
 ;
 ; so the end of region i is <= the start of region j: regions never overlap.
 ; size_i <= S holds in the code because an assembly has at most MAX_LINK_MODULES = 16
-; modules (linked.rs:19, 390-400) of stride MODULE_STRIDE = 1 MiB (linked.rs:21, 492),
-; each at most MAX_MODULE_BYTES = 1 MiB (linked.rs:23, 475-481, 575-579), so the span is
+; modules (linked.rs:19, 368-378) of stride MODULE_STRIDE = 1 MiB (linked.rs:21, 470),
+; each at most MAX_MODULE_BYTES = 1 MiB (linked.rs:23, 453-459, 555-561), so the span is
 ; <= 16 MiB = 0x0100_0000.
 ; NOT covered: machine arithmetic. The Rust computation is usize `+`/`*` without
 ; checked_* (overflow panics in debug, wraps in release); see README "Proofs".

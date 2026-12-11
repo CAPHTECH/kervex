@@ -337,8 +337,8 @@ impl LedgerStore {
         }
         let active = supervisor.as_ref().map(committed_record).transpose()?.cloned();
         let mut state = state;
-        if let Some(active) = &active {
-            state.adopt(active);
+        if let Some(sup) = &supervisor {
+            state.adopt(sup)?;
         }
         Ok(AdmittedLedger { state, twin_dir, active })
     }
@@ -698,24 +698,46 @@ impl LedgerState {
         };
         let sup = TwinSupervisor::open(dir).map_err(twin_error)?;
         let active = committed_record(&sup)?.clone();
-        self.adopt(&active);
+        self.adopt(&sup)?;
         Ok(self.snapshot_for(&active))
     }
 
     /// Twin, not the ledger, decides which generation is committed. A bound ledger
-    /// gives a generation it did not stage (supervisor `stage`/`--sync-core`, evolve
-    /// without a ledger, or a stage interrupted before recording) an unknown baseline
-    /// carrying the newest known entries as `needs_rebase`: evolve refuses it and
-    /// `kervex upgrade` re-establishes the baseline. Later writes persist the view.
-    fn adopt(&mut self, active: &CoreSlotRecord) {
-        if self.twin_dir.is_none() || self.snapshot_for(active).is_some() {
-            return;
+    /// gives a committed generation it did not stage (supervisor `stage`/`--sync-core`,
+    /// evolve without a ledger, or a stage interrupted before recording) an unknown
+    /// baseline carrying, as `needs_rebase`, the entries of its nearest ancestor with a
+    /// snapshot in the committed lineage replayed from the Twin journal, never those of
+    /// a rolled-back or uncommitted candidate: evolve refuses it and `kervex upgrade`
+    /// re-establishes the baseline. Both committed slot records are adopted, so a later
+    /// write persists their views before it prunes the ancestors they derive from.
+    fn adopt(&mut self, sup: &TwinSupervisor) -> Result<(), LedgerError> {
+        let twin = sup.status();
+        let missing: Vec<CoreSlotRecord> = [&twin.slot_a, &twin.slot_b]
+            .into_iter()
+            .flatten()
+            .filter(|r| r.committed_at_unix_ms.is_some() && self.snapshot_for(r).is_none())
+            .cloned()
+            .collect();
+        if self.twin_dir.is_none() || missing.is_empty() {
+            return Ok(());
         }
-        let entries = self
-            .snapshots
-            .iter()
-            .max_by_key(|s| s.generation)
-            .map_or_else(Vec::new, |s| s.entries.clone())
+        let parents = sup.commit_parents().map_err(twin_error)?;
+        for record in missing {
+            let mut child = (record.generation, record.sha256.clone());
+            let entries = loop {
+                let parent = match parents.get(&child) {
+                    Some(None) => break Vec::new(),
+                    Some(Some(parent)) if parent.0 < child.0 => parent.clone(),
+                    _ => return Err(LedgerError::Parse(format!(
+                        "Twin journal does not record a consistent commit of generation {}; cannot adopt it",
+                        child.0
+                    ))),
+                };
+                if let Some(s) = self.snapshots.iter().find(|s| s.generation == parent.0 && s.sha256 == parent.1) {
+                    break s.entries.clone();
+                }
+                child = parent;
+            }
             .into_iter()
             .map(|mut entry| {
                 if entry.status == EvolutionStatus::Active {
@@ -724,13 +746,15 @@ impl LedgerState {
                 entry
             })
             .collect();
-        self.snapshots.push(LedgerSnapshot {
-            generation: active.generation,
-            sha256: active.sha256.clone(),
-            base_kervex_version: UNKNOWN_BASELINE.to_string(),
-            base_source_fingerprint: UNKNOWN_BASELINE.to_string(),
-            entries,
-        });
+            self.snapshots.push(LedgerSnapshot {
+                generation: record.generation,
+                sha256: record.sha256,
+                base_kervex_version: UNKNOWN_BASELINE.to_string(),
+                base_source_fingerprint: UNKNOWN_BASELINE.to_string(),
+                entries,
+            });
+        }
+        Ok(())
     }
 
     fn snapshot_for(&self, active: &CoreSlotRecord) -> Option<&LedgerSnapshot> {
@@ -1382,6 +1406,87 @@ mod review_tests {
         let ledger = f.store.load_ledger().unwrap();
         assert_eq!(ledger.base_kervex_version, "0.2.0");
         assert_eq!(f.store.load_entry(&entry.id).unwrap().status, EvolutionStatus::Active);
+    }
+
+    #[test]
+    fn adopted_view_never_carries_a_rolled_back_candidates_entries() {
+        let f = Fixture::new("adopt-rolled-back");
+        f.store.prepare_stage(&f.twin).unwrap();
+        let rejected = f.record(&f.stage());
+        TwinSupervisor::open(&f.twin).unwrap().manual_rollback().unwrap();
+        // The next generation, staged outside the ledger, overwrites the rejected record.
+        f.stage();
+        f.commit();
+        let (all, _) = f.store.admit(Some(&f.twin)).unwrap().entries(true).unwrap();
+        assert!(
+            all.iter().all(|entry| entry.id != rejected.id),
+            "a never-committed candidate's entry leaked into the adopted view: {:?}",
+            all.iter().map(|entry| &entry.id).collect::<Vec<_>>()
+        );
+    }
+
+    fn adopted_view(f: &Fixture) -> Vec<(String, EvolutionStatus)> {
+        let (all, _) = f.store.admit(Some(&f.twin)).unwrap().entries(true).unwrap();
+        all.into_iter().map(|entry| (entry.id, entry.status)).collect()
+    }
+
+    #[test]
+    fn consecutive_commits_outside_the_ledger_keep_the_ancestors_entries() {
+        let f = Fixture::new("adopt-chain");
+        f.store.prepare_stage(&f.twin).unwrap();
+        let entry = f.record(&f.stage());
+        f.commit();
+        for _ in 0..2 {
+            f.stage();
+            f.commit();
+        }
+        assert_eq!(adopted_view(&f), vec![(entry.id, EvolutionStatus::NeedsRebase)]);
+    }
+
+    #[test]
+    fn adopted_view_follows_a_manual_rollback() {
+        let f = Fixture::new("adopt-after-rollback");
+        f.store.prepare_stage(&f.twin).unwrap();
+        let kept = f.record(&f.stage());
+        f.commit();
+        let rolled_back = f.record(&f.stage());
+        f.commit();
+        TwinSupervisor::open(&f.twin).unwrap().manual_rollback().unwrap();
+        for _ in 0..2 {
+            f.stage();
+            f.commit();
+        }
+        let view = adopted_view(&f);
+        assert_eq!(view, vec![(kept.id, EvolutionStatus::NeedsRebase)], "not {}", rolled_back.id);
+    }
+
+    #[test]
+    fn a_ledger_write_never_prunes_the_lineage_of_a_committed_standby() {
+        let f = Fixture::new("adopt-pruned-lineage");
+        f.store.prepare_stage(&f.twin).unwrap();
+        let entry = f.record(&f.stage());
+        f.commit();
+        for _ in 0..2 {
+            f.stage();
+            f.commit();
+        }
+        // A write while the newest generation is active prunes the overwritten ancestor.
+        f.store.set_status(&entry.id, EvolutionStatus::Active).unwrap();
+        TwinSupervisor::open(&f.twin).unwrap().manual_rollback().unwrap();
+        f.stage();
+        f.commit();
+        assert_eq!(adopted_view(&f), vec![(entry.id, EvolutionStatus::NeedsRebase)]);
+    }
+
+    #[test]
+    fn adoption_without_journal_lineage_fails_closed() {
+        let f = Fixture::new("adopt-no-journal");
+        f.store.prepare_stage(&f.twin).unwrap();
+        f.stage();
+        f.commit();
+        std::fs::remove_file(f.twin.join("twin_journal.jsonl")).unwrap();
+        let refused = f.store.admit(Some(&f.twin)).err().expect("adoption needs the commit lineage");
+        assert!(refused.to_string().contains("Twin journal"), "{refused}");
     }
 
     #[test]

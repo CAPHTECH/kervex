@@ -3,7 +3,7 @@
 # checked (`done` is absorbing); since every start state satisfying the invariants is
 # covered, "every invocation reaches readiness" rules out brick loops across restarts.
 init pc==off and ex==none and h==0 and r==0 and not cr_a and not cr_b
-init not restart and not fb and not cur_pend and once_runs==0 and not once_after_ho
+init not restart and not fb and not cur_pend and once_runs==0
 init not env_ops and not env_term
 init (active==a -> rec_a==committed) and (active==b -> rec_b==committed)
 init not ((pending==a and active==a) or (pending==b and active==b))

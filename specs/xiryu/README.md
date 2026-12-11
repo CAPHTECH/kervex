@@ -1,9 +1,9 @@
 # xiryu (犀龍) models of Kervex's core state machines
 
 Formal models of four Kervex state machines and two arithmetic proofs, checked with
-`xiryu` 0.3.2 (SAT + DRAT/LRAT kernel, CaDiCaL) and `xiryu-tt`. All models were derived
-from the code at commit `0ddc499`; every state variable, action and guard carries a
-`file:line` comment in the spec.
+`xiryu` 0.3.2 (SAT + DRAT/LRAT kernel, CaDiCaL) and `xiryu-tt`. The models were resynced
+to the code at commit `0dc1029` plus the L-1 fix (journal-lineage adoption in
+src/ledger.rs and `TwinSupervisor::commit_parents` in src/twin.rs); every state variable, action and guard carries a `file:line` comment in the spec.
 
 Results are proofs **about the models**. A model is an abstraction of the code. Each
 section below lists what was abstracted away. VERIFIED here never means "the Rust code is
@@ -12,27 +12,28 @@ correct". It means "the code, as modelled, satisfies the property".
 ## Re-run
 
 ```sh
-specs/xiryu/check.sh        # everything; 1.5 min on the last run, up to ~6 min cold (twin_terminates.xry took 288 s once)
+specs/xiryu/check.sh        # everything; 67 s on the last run (twin_terminates.xry dominates and has taken up to ~5 min)
 ```
+
+Prerequisites: `xiryu` 0.3.2 or later on `PATH`, and CaDiCaL (`cadical` on `PATH` or `$XIRYU_CADICAL`).
 
 Each item can also be run by hand from its directory:
 
 | Item | Command (run in the item's directory) |
 | --- | --- |
 | Twin safety | `xiryu check twin_safety.xry` / `xiryu meta --depth 12 twin_safety.xry` |
-| Twin no-brick (code) | `xiryu check twin_no_brick.xry` (expected VIOLATION) |
-| Twin no-brick (assumed) | `xiryu check twin_no_brick_crash_only.xry` / `xiryu meta --depth 12 twin_no_brick_crash_only.xry` |
+| Twin no-brick (assumption CRASH_ONLY) | `xiryu check twin_no_brick_crash_only.xry` / `xiryu meta --depth 12 twin_no_brick_crash_only.xry` |
+| Twin no-brick without CRASH_ONLY | `xiryu check twin_no_brick.xry` (expected VIOLATION, limitation T-1) |
 | Twin termination | `xiryu check twin_terminates.xry` |
-| Twin `--once` replay | `xiryu check twin_once_replay.xry` (expected VIOLATION) |
 | Linked | `xiryu check linked_admission.xry` / `xiryu meta --depth 8 linked_admission.xry` / `xiryu structure --checks determinism,coverage,scc linked_admission.xry` |
-| Ledger | `xiryu check ledger_twin.xry` / `xiryu meta --depth 10 ledger_twin.xry` |
+| Ledger | `xiryu check ledger_twin.xry` / `xiryu meta --depth 10 ledger_twin.xry` / `xiryu structure --checks coverage,scc ledger_twin.xry` |
 | Overlay | `xiryu check overlay_publish.xry` / `xiryu meta --depth 10 overlay_publish.xry` |
 | Proofs | `xiryu prove chunking.xrytt` / `xiryu prove code_base.xrytt` |
 
 `check.sh` exits nonzero if any `check` result differs from the expected one, if any
 proof is not `VERIFIED (ALL THEOREMS QED)`, or if the set of surviving `meta` mutants
-differs from the documented set below. Only two specs expect VIOLATION. Both are
-intentional counterexample demonstrations: T-1 and T-2.
+differs from the documented set below. Only `twin_no_brick.xry` expects VIOLATION. It
+documents limitation T-1 and shows that assumption CRASH_ONLY is needed.
 
 ## Latest results (verbatim)
 
@@ -43,13 +44,12 @@ twin/twin_safety.xry                     expected VERIFIED   got VERIFIED   [xir
 twin/twin_no_brick_crash_only.xry        expected VERIFIED   got VERIFIED   [xiryu] Detail: INFINITE-STEP VERIFIED (complete LTL, steps=24)
 twin/twin_terminates.xry                 expected VERIFIED   got VERIFIED   [xiryu] Detail: INFINITE-STEP VERIFIED (complete LTL, steps=32)
 twin/twin_no_brick.xry                   expected VIOLATION  got VIOLATION
-twin/twin_once_replay.xry                expected VIOLATION  got VIOLATION
-twin/twin_safety.xry                     meta base=VERIFIED caught=26 survivors=[core_exit_crash core_exit_handoff core_exit_other core_exit_term core_exit_zero dec_handoff_follow exit_sup judge_active judge_pending_rollback launch_active rec_restart start ]
-twin/twin_no_brick_crash_only.xry        meta base=VERIFIED caught=39 survivors=[boot_ready ]
+twin/twin_safety.xry                     meta base=VERIFIED caught=30 survivors=[core_exit_crash core_exit_handoff core_exit_other core_exit_term core_exit_zero exit_sup judge_active start ]
+twin/twin_no_brick_crash_only.xry        meta base=VERIFIED caught=40 survivors=[boot_ready ]
 linked/linked_admission.xry              expected VERIFIED   got VERIFIED   [xiryu] Detail: INFINITE-STEP VERIFIED (k-Induction)
 linked/linked_admission.xry              meta base=VERIFIED caught=11 survivors=[gate_run hs_unload ]
 ledger/ledger_twin.xry                   expected VERIFIED   got VERIFIED   [xiryu] Detail: INFINITE-STEP VERIFIED (k-Induction)
-ledger/ledger_twin.xry                   meta base=VERIFIED caught=17 survivors=[select_off_a select_off_b select_on_a select_on_b tw_commit_a tw_commit_b tw_discard ]
+ledger/ledger_twin.xry                   meta base=VERIFIED caught=21 survivors=[tw_commit_a tw_commit_b tw_discard ]
 overlay/overlay_publish.xry              expected VERIFIED   got VERIFIED   [xiryu] Detail: INFINITE-STEP VERIFIED (k-Induction)
 overlay/overlay_publish.xry              meta base=VERIFIED caught=8 survivors=[]
 proofs/chunking.xrytt                    VERIFIED (ALL THEOREMS QED) (14 QED)
@@ -57,14 +57,12 @@ proofs/code_base.xrytt                   VERIFIED (ALL THEOREMS QED) (8 QED)
 check.sh: all results as expected
 ```
 
-Verbatim lines of the two intentional counterexamples:
+Verbatim lines of the intentional counterexample:
 
 ```text
 $ xiryu check twin_no_brick.xry
 [xiryu] Result: VIOLATION
-  ---> Step 24 equals Step 5: Steps 5..23 repeat forever (Liveness violated)
-$ xiryu check twin_once_replay.xry   # mode bmc, steps 16
-[xiryu] Result: VIOLATION
+  [LOOP START] Step 5: active==a, pending==none, rec_a==committed, rec_b==committed, ok_a, ok_b, good_b, vch_a, vch_b, ord_early, pc==done, cur==a, ex==handoff, ...
 ```
 
 Linked structure:
@@ -80,14 +78,14 @@ Linked structure:
 
 **Files**
 - `twin_model.xry` holds the shared transition system.
-- `twin_init.xry` is `TwinSupervisor::init` (twin.rs:659-716).
+- `twin_init.xry` is `TwinSupervisor::init` (twin.rs:660-717).
 - `twin_live_init.xry` gives the liveness start states.
 - The property files are listed in the table below.
 
 **Sources**
-- src/twin.rs: `stage_candidate` 783-937, `commit_ready` 980-1011, `supervise_launch_inner` 1013-1100, `supervise_loop` 1118-1212, `recover_after_runtime_crash` 1214-1286, `manual_rollback` 1321-1371, `rollback_and_launch_active` 1373-1421, `run_monitored_child_at_spawn` 1433-1610, `is_crash` 1655-1666, `load_twin_state` admission 2019-2055.
-- src/bin/kervex-supervisor.rs: `start` defaults 97-100, 162; `--sync-core` 173-207; `launch` 444-509.
-- src/main.rs: readiness 58-65, 131-133, and `cmd_run` after `AgentLoopHost::new`.
+- src/twin.rs: `stage_candidate` 837-991, `commit_ready` 1034-1065, `supervise_launch_inner` 1067-1154, `supervise_loop` 1172-1261, `recover_after_runtime_crash` 1263-1335, `manual_rollback` 1370-1420, `rollback_and_launch_active` 1422-1470, `run_monitored_child_at_spawn` 1482-1659, `is_crash` 1704-1715, `load_twin_state` admission 2068-2104.
+- src/bin/kervex-supervisor.rs: `start` defaults 97-100, 162; `--no-follow-handoff` / `--no-auto-recover` 128-129; `--sync-core` 173-207; `launch` 444-509.
+- src/main.rs: readiness 58-66 and 131-133; one-shot supervisor flags in `supervisor_command` 1109-1130; `cmd_run` signals readiness after `AgentLoopHost::new` (1623-1625).
 
 | Property | Spec | Result |
 | --- | --- | --- |
@@ -95,18 +93,19 @@ Linked structure:
 | S2 pending ≠ active, and a pending record is never committed | twin_safety | VERIFIED, infinite-step |
 | S3 a candidate that never signalled readiness is never committed, so never active (`vch_*` = installed by `init` or observed ready) | twin_safety | VERIFIED, infinite-step |
 | S4 a termination-signal exit never changes the active slot | twin_safety | VERIFIED, infinite-step |
-| S5 a Core that reached readiness runs digest-verified bytes (twin.rs:1444) | twin_safety | VERIFIED, infinite-step |
-| S6 the `--once` command never runs after a followed handoff | twin_safety | VERIFIED, infinite-step |
-| S7 decision consistency (only crash/FallbackFailed/DigestMismatch recover; budgets respected) | twin_safety | VERIFIED, infinite-step |
-| L1 no brick loop: with a committed, healthy, intact slot, every supervisor invocation reaches readiness | twin_no_brick | **VIOLATION** (real gap T-1) |
-| L1' the same, assuming an unhealthy Core never exits with an ordinary nonzero code before readiness | twin_no_brick_crash_only | VERIFIED, complete LTL, steps=24 |
-| L2 handoffs and restarts are bounded: every invocation terminates (fairness: a running Core eventually exits) | twin_terminates | VERIFIED, complete LTL, steps=32 |
-| P `--once` command runs twice in one invocation | twin_once_replay | VIOLATION, bounded BMC (reachability probe, observation T-2) |
+| S5 a Core that reached readiness runs digest-verified bytes (twin.rs:1493) | twin_safety | VERIFIED, infinite-step |
+| S6 a one-shot run (`kervex --once`) neither follows a handoff nor auto-recovers | twin_safety | VERIFIED, infinite-step |
+| S7 decision consistency (only crash/FallbackFailed/DigestMismatch recover; with recovery and handoff following on, budgets are used up before the loop ends) | twin_safety | VERIFIED, infinite-step |
+| S8 a one-shot command runs at most once per supervisor invocation (former probe T-2) | twin_safety | VERIFIED, infinite-step |
+| L1 no brick loop: with a committed, healthy, intact slot, every default invocation reaches readiness | twin_no_brick | VIOLATION (limitation T-1, by design) |
+| L1' the same under assumption CRASH_ONLY | twin_no_brick_crash_only | VERIFIED, complete LTL, steps=24 |
+| L2 handoffs and restarts are bounded: every invocation, one-shot or not, terminates (fairness: a running Core eventually exits) | twin_terminates | VERIFIED, complete LTL, steps=32 |
 
-**Meta.** `twin_safety`: 26 mutants caught, 12 WARN. Every WARN loosens a control-flow guard to `true`: start, exit_sup, launch_active, judge_pending_rollback, judge_active, core_exit_zero, core_exit_handoff, core_exit_other, core_exit_crash, core_exit_term, dec_handoff_follow, rec_restart. Such a mutant only adds behaviour that the safety invariants do not forbid. The liveness spec `twin_no_brick_crash_only` catches all 12 (39 caught). Its only survivor is `boot_ready` → `true`, which only adds readiness and is caught by `twin_safety`. Every mutant is therefore caught by at least one spec.
+**Meta.** `twin_safety`: 30 mutants caught, 8 WARN. Every WARN loosens a control-flow guard to `true`: start, exit_sup, judge_active, core_exit_zero, core_exit_handoff, core_exit_other, core_exit_crash, core_exit_term. Such a mutant only adds behaviour that the safety invariants do not forbid. The liveness spec `twin_no_brick_crash_only` catches all 8 (40 caught). Its only survivor is `boot_ready` → `true`, which only adds readiness and is caught by `twin_safety`. Every mutant is therefore caught by at least one spec. Deleting `assume not once` from `twin_no_brick_crash_only` is caught too, so the one-shot scope is needed.
 
 **Abstractions and assumptions**
 - Budgets are max_handoffs = max_restarts = 2 (code default 4 / 3). The loop structure is unchanged.
+- `once` is a one-shot run as `kervex --once` starts it: `--no-follow-handoff --no-auto-recover` (main.rs:1125-1127). Starting `kervex-supervisor start -- run --once ...` by hand with the default flags is not a one-shot run in this model. It follows handoffs and recovers with the same arguments, so its command can run again (the `supervise_loop` doc, twin.rs:1161-1162, asks such callers to disable both).
 - Binaries are reduced to two ghost bits:
   - `ok_*`: the bytes match the recorded sha256;
   - `good_*`: the binary always becomes ready and never crashes.
@@ -116,51 +115,32 @@ Linked structure:
   - or, when `ord_early`, exit with another nonzero code such as 1, 2 or 75.
   `env_term` enables TERM/KILL/INT/HUP. The boot watchdog and bad readiness token (FallbackFailed) are merged into `boot_ffail`.
 - Readiness and commit are one atomic step. A crash between `commit_ready` writing state and the Core continuing is not modelled.
-- Operator actions happen only while no supervisor runs. While a supervisor runs, they are refused by the execution lease (twin.rs:882-892, 1123, 1321+). Covered operator actions: `stage`, `rollback` (discard/flip) and on-disk tampering. A Core staging its own successor while running is modelled (`core_stage_*`).
-- The liveness specs check one supervisor invocation from *every* persisted state that satisfies S1-S3, with operator actions disabled. Because the start state is arbitrary, "every invocation reaches readiness" rules out a brick loop across restarts.
+- Operator actions happen only while no supervisor runs. While a supervisor runs, they are refused by the execution lease (twin.rs:936-946, 1177, 1370+). Covered operator actions: `stage`, `rollback` (discard/flip) and on-disk tampering. A Core staging its own successor while running is modelled (`core_stage_*`).
+- The liveness specs check one supervisor invocation from *every* persisted state that satisfies S1-S3, with operator actions disabled. Because the start state is arbitrary, "every invocation reaches readiness" rules out a brick loop across restarts. The no-brick specs cover default invocations only (`assume not once`).
 
-### Counterexample T-1 (real code): an ordinary nonzero exit before readiness is never recovered
+### T-1 (limitation by design): an ordinary nonzero exit of the committed active Core before readiness is not recovered
 
-The trace from `twin_no_brick.xry` runs as follows:
+`twin_no_brick.xry` shows the limitation:
 - Both slots are committed. Active A is unhealthy; B is healthy and intact.
-- A boots and exits 75 before readiness (`ord_early`).
-- `pending == none`, so the handoff is not followed and the invocation ends at `done` without ever reaching readiness.
-- The state is unchanged, so every later invocation repeats this.
+- A boots and exits 75 (or 1, 2, ...) before readiness (`ord_early`).
+- `pending == none`, so no handoff is followed. `is_crash` is false (twin.rs:1704-1715), so the loop returns at twin.rs:1232 without recovery. The invocation ends without readiness.
+- The state is unchanged, so every later invocation repeats this until the operator acts.
 
-The same happens with exit 1. Code path:
-1. An `AgentLoopHost` initialisation failure exits 1 before `signal_twin_ready` (src/main.rs `cmd_run`; readiness is signalled only after `AgentLoopHost::new` succeeds).
-2. `run_monitored_child_at_spawn` returns `Ok(ready=false, exit_code=1)`. Only a *successful* exit without readiness becomes `FallbackFailed` (twin.rs:1597-1602).
-3. The active branch wraps it as `ActiveRan{exit_code: 1}` (twin.rs:1089-1098).
-4. In `supervise_loop`, `is_crash(1)` is false (twin.rs:1655-1666), so the loop returns at twin.rs:1183 without `recover_after_runtime_crash`.
+Code path for exit 1: `AgentLoopHost` initialisation fails before `signal_twin_ready_if_supervised` (main.rs:1684-1687). `run_monitored_child_at_spawn` returns `Ok(ready=false, exit_code=1)`; only a *successful* exit without readiness becomes `FallbackFailed` (twin.rs:1646-1651). The active branch wraps it as `ActiveRan{exit_code: 1}` (twin.rs:1143-1152).
 
-The committed, healthy standby is never tried, and every supervisor start repeats this. (A SIGKILL from the OOM killer before readiness behaves the same way, by design, see twin.rs:1653-1654.)
+**Decision.** This is intended. A generation is committed only after a real run reached readiness, so an ordinary nonzero exit of the committed active Core before readiness most likely comes from the environment or the arguments. An automatic, durable rollback would downgrade a healthy generation. Termination signals are treated the same way. Recovery is operator-driven: `kervex-supervisor rollback` flips to the verified committed standby. The liveness property is therefore proved under the named assumption **CRASH_ONLY** (`init not ord_early` in `twin_no_brick_crash_only.xry`): before readiness, a Core whose generation is broken only crashes, hangs, writes a bad token or exits 0. `twin_no_brick.xry` stays as the counterexample showing that the assumption is needed. README.md and docs/TWIN_CORE.md state the limitation and the remedy.
 
-How B becomes the unhealthy active slot naturally:
-- It is promoted on readiness, which can come from the `twin-status` probe after a `--once` handoff (twin.rs:1164-1166, main.rs:131-133).
-- It then fails initialisation on a later start, for example because of a config or state mismatch.
+**Related path (reported, unchanged): exit 0 without readiness.** It is `FallbackFailed` (twin.rs:1646-1651) and enters recovery, which may durably flip to the committed standby (twin.rs:1278-1313). A Kervex Core signals readiness before every successful exit (main.rs:131-133, 1623-1625) but ignores a failed token write (`let _ = atomic_write(...)`, main.rs:58-66). A healthy generation that cannot write its token, for example because the disk is full, therefore exits 0 without readiness and is rolled back durably for a reason outside the binary. The boot watchdog on a slow host behaves the same way. docs/TWIN_CORE.md already notes that a missing token cannot tell the supervisor whether the child could not write it. This is the opposite trade-off to T-1, but no model result depends on it, and it was not changed.
 
-Suggested regression test:
-1. Stage and promote slot B (ready).
-2. Make B's binary exit 1 without signalling readiness on its next boot, keeping A committed with a matching digest.
-3. Run `supervise_loop` with `auto_recover: true`.
-4. Expect a rollback to A and a launch of A. The current behaviour is `ActiveRan{exit_code: 1}` with `active_slot == B`.
+### T-2 (resolved): crash recovery replayed `--once`
 
-The twin.rs:1109-1110 doc comment lists only crash, exit101 and watchdog as recovery triggers. It is therefore consistent with the code, but not with the "no brick loop" goal.
-
-### Observation T-2 (design question): crash recovery replays `--once`
-
-A followed handoff replaces `--once` arguments with the `twin-status` probe (twin.rs:1164-1166). Crash and FallbackFailed recovery relaunch with the *same* arguments (twin.rs:1172-1180, 1185-1209). `twin_once_replay.xry` reaches `once_runs == 2`:
-- the Core becomes ready and runs the one-shot command;
-- it crashes;
-- it is restarted and runs the command again.
-
-Whether a non-idempotent `--once` command may run twice is a product decision. Suggested test: a `--once` Core that panics (exit 101) after readiness, under `supervise_loop` with auto_recover. Assert how often the command ran.
+At `0ddc499`, crash and FallbackFailed recovery relaunched a one-shot run with the same arguments, so a command could run twice (`once_runs == 2` was reachable in `twin_once_replay.xry`, bmc 16). Since `0eb1631`, `kervex --once` starts the supervisor with `--no-follow-handoff --no-auto-recover`, and the `twin-status` handoff probe was removed. The probe now gives `VERIFIED UP TO 16 STEPS (BMC)` and has become property S8 of `twin_safety.xry` (infinite-step), with S6 stating that one-shot runs neither follow a handoff nor recover.
 
 ## 2. Linked slot admission and hot-swap — `linked/linked_admission.xry`
 
 **Sources**
-- src/loop_host.rs: `hot_swap_linked_module` 989-1009, `ensure_linked_assembly` 1787-1802, `load_linked_assembly` 1806-1826, unload at 1005-1007 and 1703.
-- src/linked.rs: `load` 378-554 (digest check 517-524), `hot_swap_module` 562-614, `entry_addr` 705-706.
+- src/loop_host.rs: `hot_swap_linked_module` 964-984, `ensure_linked_assembly` 1762-1777, `load_linked_assembly` 1781-1801, unload at 980-982 and 1678.
+- src/linked.rs: `load_verified` 356-530 (digest check 495-500), `hot_swap_module` 538-590, `entry_addr` 681-682.
 - src/gate/mod.rs: `verify_candidate` 902-1000 (ACCEPT only 911-917).
 
 | Property | Result |
@@ -185,9 +165,10 @@ Whether a non-idempotent `--once` command may run twice is a product decision. S
 ## 3. Evolution ledger vs Twin generations — `ledger/ledger_twin.xry`
 
 **Sources**
-- src/ledger.rs: `EvolutionStatus` 29-39, `AdmittedLedger::entries` 199-206, `validate_evolve_baseline` 212-223, `prepare_stage` 263-280, `admit` 311-344, `set_status_with_ready` 449-478, `stage_snapshot` 481-552, `write_state` 575-652, `effective_status` 677-683, `selected` 686-693, `adopt` 710-734, `snapshot_for` 736-740.
+- src/ledger.rs: `EvolutionStatus` 29-39, `AdmittedLedger::entries` 199-206, `validate_evolve_baseline` 212-223, `prepare_stage` 263-280, `admit` 311-344, `set_status_with_ready` 449-478, `stage_snapshot` 481-552, `write_state` 575-652, `effective_status` 677-683, `selected` 686-693, `adopt` 705-758, `snapshot_for` 760-764.
+- src/twin.rs: `commit_parents` (journal replay) 779-830; `BootCommitted` names the previously active slot (1045, 1058-1063).
 - src/upgrade.rs: 330, 361-372, 382-421, 438-547, 571-630.
-- src/evolve.rs: 678-735, 922-990.
+- src/evolve.rs: 694-751, 938-1006.
 
 | Property | Result |
 | --- | --- |
@@ -196,28 +177,47 @@ Whether a non-idempotent `--once` command may run twice is a product decision. S
 | P3 a NeedsRebase entry becomes Active again only through `kervex upgrade` | VERIFIED, infinite-step |
 | P4 evolve never builds on an adopted (unknown-baseline) view | VERIFIED, infinite-step |
 | P5 an unused ("") baseline carries no entries | VERIFIED, infinite-step |
+| P6 an adopted view carries exactly the entries of the nearest ancestor with a snapshot in the committed lineage (Active → NeedsRebase): none lost, none added (L-1) | VERIFIED, infinite-step |
+| P7 only committed generations have a lineage (no entries from uncommitted candidates), and a committed record without its own snapshot never loses its ancestor snapshot to pruning | VERIFIED, infinite-step |
 
-**Meta**: 7 WARN.
-- `tw_commit_a/b` and `tw_discard` guards → true: the Twin guards are proved by the Twin model, and here they do not affect ledger properties.
-- `select_on/off_*` guards → true: selection changes only the selection map.
+**Meta**: 21 mutants caught, 3 WARN: `tw_commit_a/b` and `tw_discard` guards → true. The Twin guards are proved by the Twin model, and here they do not affect ledger properties. The `select_on/off_*` guard mutants, which survived before, are now caught by P7.
 
-**Structure**: 5948 reachable states, 0 deadlocks, one trap SCC (the bound-ledger operating region; `bound` never reverts).
+**Structure** (`--checks coverage,scc`): `Result: PASS`, 6058 reachable states, 0 deadlocks, one trap SCC (the bound-ledger operating region; `bound` never reverts).
 
 **Abstractions**
 - One tracked entry `e`.
-- Snapshots of overwritten records are not tracked. They only feed `adopt`, whose resulting status for `e` is over-approximated as any non-Active status.
+- Snapshot contents of overwritten records are not tracked. Instead each slot's committed record carries its lineage view: `inh_*` is e's status in the nearest ancestor snapshot, set at commit from the parent, which is the record active at that time. `dep_*` / `orph_*` / `lost_*` say whether that snapshot belongs to the other slot's record, to an overwritten record, or was pruned by `write_state` (ledger.rs:579-584). The journal replay is abstracted to "the parent is the active record at commit", which `commit_parents` checks against the replayed rollbacks. A journal that lacks the lineage makes admission fail, which is not modelled.
+- Committed snapshots are immutable (only pending records are staged into, and adopted views are written once), so reading the parent's snapshot at commit equals reading it at adoption.
 - Entries created by an AI rebase are modelled as Active or Absorbed.
 
-**Observation L-1** (design question, not a confirmed bug). `adopt` copies entries from the snapshot with the highest *generation* (ledger.rs:714-718). After `write_state`, that can be the snapshot of a staged candidate that was rolled back and is still recorded in the standby slot. Its entries then appear as `needs_rebase` in the view of the adopted generation even though that generation never contained them. The doc comment at ledger.rs:706-709 says "newest known entries". It does not say "entries of the generation this one was built from". Suggested test:
-1. Stage g(n+1) via the ledger, then roll it back.
-2. Stage g(n+2) with `kervex-supervisor stage` and commit it.
-3. Check that the adopted view does not contain entries added only in g(n+1).
+**L-1 (bug, fixed).** `adopt` used to copy entries from the snapshot with the highest *generation*. That could be the snapshot of a candidate staged through the ledger and then rolled back, whose record was later overwritten by a generation staged outside the ledger. Its entries then appeared as `needs_rebase` in a generation that never contained them, and `kervex upgrade` would select them for replay.
+
+Invariant now kept: a generation adopted outside the ledger takes its entries, as `needs_rebase`, from the snapshot of its nearest ancestor in the actual active lineage that has one. That ancestor is the generation active just before it was committed, recursing through ancestors that were themselves committed outside the ledger. It never takes entries from an uncommitted generation, and it never drops entries while an ancestor snapshot exists.
+- **Lineage.** `TwinSupervisor::commit_parents` (twin.rs:779-830) replays the journal in order:
+  - `Initialized` starts a root.
+  - `BootCommitted` takes the committed record of `previous_slot` as the parent.
+  - `ManualRollback` / `RuntimeCrashRolledBack` move the active slot.
+  - A commit that does not follow the replayed active slot, or a rollback to a generation that was not committed, is an error.
+- **Identity.** Generations are matched on generation *and* sha256. `next_generation` is the max over both records + 1, so generation numbers are not reused within one Twin state; a re-initialised state restarts at 1, and the digest keeps them apart.
+- **Fail closed.** If the journal is unreadable, is missing or lacks the commit of a generation on the walk, admission fails with `Twin journal does not record a consistent commit of generation N`. It does not fall back.
+- **Both committed records are adopted** at every admission (ledger.rs:705-758). Otherwise a write while the newest generation is active prunes an ancestor snapshot that a committed standby still derives from, and a later rollback plus outside commit would lose the entries.
+
+Regression tests in `ledger::review_tests`:
+- `adopted_view_never_carries_a_rolled_back_candidates_entries`: failed on the original code (`["evo-0001"]` leaked).
+- `consecutive_commits_outside_the_ledger_keep_the_ancestors_entries`: failed on the first, standby-only fix (`left: []`).
+- `adopted_view_follows_a_manual_rollback`: failed on the standby-only fix (`left: []`); the original max-generation code would also carry the rolled-back generation's entry.
+- `a_ledger_write_never_prunes_the_lineage_of_a_committed_standby`: failed when only the active record was adopted (`left: []`).
+- `adoption_without_journal_lineage_fails_closed`.
+
+Model check of the earlier variants. P6/P7 hold for the fixed model. Copies of the spec run as `mode bmc`, `steps 10` give `VIOLATION`:
+- with adoption from the committed standby only (P6: an `active` lineage entry adopted as `absent`);
+- with adoption of the active record only (P7: a committed standby's ancestor snapshot pruned).
 
 ## 4. Overlay install crash-safety — `overlay/overlay_publish.xry`
 
 **Sources**
-- src/overlay.rs: `install_staged_dir` 547-555, `publish_dir` 564-578, `sync_tree` 580-590, `exchange_paths` 593-622, CoW 177-247.
-- Callers: audit.rs:731-817, extend.rs:686-724.
+- src/overlay.rs: `install_staged_dir` 585-588, `publish_dir` 597-611, `sync_tree` 613-623, `exchange_paths` 626-655, CoW 177-247.
+- Callers: audit.rs:731-801, extend.rs:687-724.
 - Discovery skips dot-directories: loop_host.rs:186-193.
 
 | Property | Result |
@@ -236,9 +236,9 @@ Whether a non-idempotent `--once` command may run twice is a product decision. S
 - A crash before the parent fsync persists either the pre-rename or the post-rename namespace, never a mix.
 - "Never mixed" rests on that atomicity: the model has no per-file states inside a published tree.
 
-Out of scope: `inspect_user_slot` (loop_host.rs:349-432) rewrites the user suite and the origin JSON in two separate atomic writes. A crash between them leaves them inconsistent until the next sync, which appears to self-heal; this was not modelled.
+Out of scope: `inspect_user_slot` (overlay.rs:388-469) rewrites the user suite and the origin JSON in two separate atomic writes. A crash between them leaves them inconsistent until the next sync, which appears to self-heal; this was not modelled.
 
-## 5. Proof: sanitizer chunking — `proofs/chunking.xrytt` (loop_host.rs:950-966)
+## 5. Proof: sanitizer chunking — `proofs/chunking.xrytt` (loop_host.rs:925-941)
 
 **Theorems**
 - `chunks_sum`: `∀ c' f r, r ≤ f → run (S c') f r = r`, and `chunks_sum_n`: `∀ c' n, run (S c') n n = n`. With chunk_len ≥ 1, the chunk lengths sum to n.
@@ -247,13 +247,13 @@ Out of scope: `inspect_user_slot` (loop_host.rs:349-432) rewrites the user suite
 All definitions are QED, over unbounded Nat. `run` uses fuel only to make the recursion structural, and fuel = n always suffices.
 
 **Code-level answers**
-- `chunk_len = 0` cannot occur. `contract_min_max_len` (loop_host.rs:3004-3011) maps every `max_len` to `parse::<usize>().ok().filter(|&n| n > 0)` and takes `.min()?` over `Option`. Because `None < Some`, a single zero, unparsable or missing `max_len` yields `None`, and `sanitize_via_slot` returns `None` (no slot path, fail closed). So `pre.chunks(chunk_len)` (which panics on 0) is unreachable with 0.
+- `chunk_len = 0` cannot occur. `contract_min_max_len` (loop_host.rs:2958-2965) maps every `max_len` to `parse::<usize>().ok().filter(|&n| n > 0)` and takes `.min()?` over `Option`. Because `None < Some`, a single zero, unparsable or missing `max_len` yields `None`, and `sanitize_via_slot` returns `None` (no slot path, fail closed). So `pre.chunks(chunk_len)` (which panics on 0) is unreachable with 0.
 - `&out_buf[..chunk.len()]`-style use is in bounds because each chunk is ≤ chunk_len = `out_buf.len()`.
-- Inputs longer than `dispatch_out_cap` are rejected first (loop_host.rs:956).
+- Inputs longer than `dispatch_out_cap` are rejected first (loop_host.rs:931).
 - The sums never exceed n, so no usize overflow is possible.
 - Observation, not a bug: `out_buf = vec![0u8; chunk_len]` sizes the buffer from the contract's `max_len` rather than `min(chunk_len, pre.len())`. A very large declared `max_len` therefore allocates that much on every call, and an absurd value aborts on allocation failure.
 
-## 6. Proof: linked code-base allocation — `proofs/code_base.xrytt` (loop_host.rs:1818-1821)
+## 6. Proof: linked code-base allocation — `proofs/code_base.xrytt` (loop_host.rs:1793-1796)
 
 **Theorem.** `code_base_disjoint`: `∀ b i d size k`, with stride S = size + k (so size ≤ S),
 
@@ -263,20 +263,21 @@ So the end of assembly i is ≤ the base of every later assembly j > i: the regi
 
 **Code-level answers**
 - **size ≤ 16 MiB is enforced.** The limit comes from the module count, the module size and the stride:
-  - An assembly has 1..=16 modules (`MAX_LINK_MODULES`, linked.rs:19, checked 390-400).
-  - Module k is placed at `code_base + k·MODULE_STRIDE` (1 MiB, linked.rs:21, 492).
-  - Each module is ≤ `MAX_MODULE_BYTES` = 1 MiB on load (475-481) and on hot-swap (575-579).
-  - The span is therefore ≤ 16 MiB = `0x0100_0000`, the stride used at loop_host.rs:1820.
+  - An assembly has 1..=16 modules (`MAX_LINK_MODULES`, linked.rs:19, checked 368-378).
+  - Module k is placed at `code_base + k·MODULE_STRIDE` (1 MiB, linked.rs:21, 470).
+  - Each module is ≤ `MAX_MODULE_BYTES` = 1 MiB on load (453-459) and on hot-swap (555-561).
+  - The span is therefore ≤ 16 MiB = `0x0100_0000`, the stride used at loop_host.rs:1795.
   - Regions are page-rounded with no guard pages, so adjacent assemblies may touch. They do not overlap.
 - **Bases are stable per slot.** `linked_code_bases` entries are never removed (`entry().or_insert`), so a reloaded slot keeps its base. A fresh slot always gets index `len()`, which no earlier slot holds.
-- **The import table is placed independently.** Its placement is checked against `min_fixed_addr`, page alignment and *this* assembly's code range (linked.rs:405-436), but not against other assemblies' code ranges or other import tables. Shipped manifests use distinct addresses: on x86_64 `slots/tty_char_width` 0xe0000, `slots/tty_line_editor` 0xd0000, and `slots/linked_pipeline` the default 0xf0000; on aarch64 0x80_000e_0000, 0x80_000d_0000 and 0x80_000f_0000. Each lies below its platform's `DEFAULT_CODE_BASE` (0x10_0000 / 0x80_0010_0000), so they cannot overlap any code region. A collision would fail closed: Linux mappings use `MAP_FIXED_NOREPLACE` (pal/linux_x86_64.rs:251, 416) and macOS uses `VM_FLAGS_FIXED`, so `FixedPlacementFailed` is returned rather than clobbering a mapping. Non-overlap with other import tables is a convention, not an invariant.
+- **The import table is placed independently.** Its placement is checked against `min_fixed_addr`, page alignment and *this* assembly's code range (linked.rs:383-414), but not against other assemblies' code ranges or other import tables. Shipped manifests use distinct addresses: on x86_64 `slots/tty_char_width` 0xe0000, `slots/tty_line_editor` 0xd0000, and `slots/linked_pipeline` the default 0xf0000; on aarch64 0x80_000e_0000, 0x80_000d_0000 and 0x80_000f_0000. Each lies below its platform's `DEFAULT_CODE_BASE` (0x10_0000 / 0x80_0010_0000), so they cannot overlap any code region. A collision would fail closed: Linux mappings use `MAP_FIXED_NOREPLACE` (pal/linux_x86_64.rs:251, 416) and macOS uses `VM_FLAGS_FIXED`, so `FixedPlacementFailed` is returned rather than clobbering a mapping. Non-overlap with other import tables is a convention, not an invariant.
 - **Overflow (not covered by the Nat proof).** `default_code_base + len * 0x0100_0000` uses unchecked usize `+`/`*`: it panics in debug and wraps in release.
   - It would need about 2^40 distinct linked slots, so it is unreachable in practice: the user address space is exhausted at about 2^23 slots on a 47-bit Linux VA, and `mmap` then fails closed.
   - A wrapped base would still be rejected by `AddressBelowMin` or `NOREPLACE`.
-  - Inside `load`, `modules_end` uses `checked_add` (linked.rs:426-428). The per-module `code_base + idx·STRIDE` (linked.rs:492) is unchecked but bounded by that checked end.
+  - Inside `load_verified`, `modules_end` uses `checked_add` (linked.rs:404-406). The per-module `code_base + idx·STRIDE` (linked.rs:470) is unchecked but bounded by that checked end.
 
 ## Documentation vs code inconsistencies
 
-- twin.rs:1105-1110: the `supervise_loop` doc matches the code (it lists only crash, exit101 and watchdog as recovery triggers).
-- README.md:81 ("a broken candidate Core can never brick Kervex") and docs/ROADMAP.md:96 hold for a candidate that fails *before its first readiness*. They do not hold for a Core that signalled readiness once (it is committed then), for example only through the `twin-status` probe after a `--once` handoff, and later exits with an ordinary nonzero code before readiness on every start. Every start then ends with that exit code and the committed standby is never tried (T-1).
-- ledger.rs:706-709 ("newest known entries"): see L-1. The code takes the highest generation, which may be a rolled-back candidate.
+- None open. Fixed with these results:
+  - README.md and docs/TWIN_CORE.md did not say that an ordinary nonzero exit of the committed active Core *before readiness* is not recovered. They now state it, its rationale (T-1) and the `kervex-supervisor rollback` remedy.
+  - ledger.rs `adopt` ("newest known entries"), docs/TWIN_CORE.md and README.md described the pre-L-1 behaviour. They now describe adoption from the nearest snapshotted ancestor in the journal lineage.
+- Earlier citation errors found while resyncing: README section 4 placed `inspect_user_slot` in loop_host.rs (it is in overlay.rs), and two model citations pointed next to the cited code (the hot-swap size check in code_base.xrytt, the bundle copy range in overlay_publish.xry). All three are corrected.
