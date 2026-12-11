@@ -1240,6 +1240,10 @@ pub fn append_sync(journal_path: &Path, data: &[u8]) -> Result<(), PalError> {
 pub(crate) const ISOLATED_TAG_OK: u8 = 1;
 pub(crate) const ISOLATED_TAG_TRAP: u8 = 2;
 pub(crate) const ISOLATED_TAG_SETUP_ERR: u8 = 3;
+/// Written by the trusted worker right before guest entry. Bytes before it come
+/// only from setup; from it on, every outcome (including bytes the guest writes
+/// to its result descriptor) is the guest's.
+const ISOLATED_TAG_ENTERED: u8 = 4;
 pub(crate) const ISOLATED_HEADER_LEN: usize = 24;
 
 // Setup-error steps carried in a SETUP_ERR frame.
@@ -1250,7 +1254,6 @@ const STEP_RLIMIT: u8 = 4;
 const STEP_HOSTCALL: u8 = 5;
 const STEP_CLOSE_FDS: u8 = 6;
 const STEP_TRAP_HANDLER: u8 = 7;
-const STEP_SETUP_FAULT: u8 = 8;
 
 pub(crate) fn isolated_call(
     code_bytes: &[u8],
@@ -1283,17 +1286,12 @@ pub(crate) fn isolated_call(
 }
 
 static ISOLATED_CHILD_PIPE_FD: AtomicI32 = AtomicI32::new(-1);
-static ISOLATED_GUEST_ENTERED: AtomicBool = AtomicBool::new(false);
 
-/// Only a fault after guest entry is a guest TRAP; an earlier one is a worker
-/// setup error and must never roll back a healthy generation.
+/// The parent classifies this frame by `ISOLATED_TAG_ENTERED`: without the
+/// marker it is a worker setup fault and never rolls back a healthy generation.
 unsafe extern "C" fn isolated_child_trap_handler(sig: i32, info: *const c_void, ucontext: *const c_void) {
-    let hdr = if ISOLATED_GUEST_ENTERED.load(Ordering::Acquire) {
-        let kind = sys::signal_to_trap_kind(sig);
-        encode_isolated_trap_header(kind, sys::extract_fault_addr(sig, info), sys::extract_fault_pc(ucontext))
-    } else {
-        encode_isolated_setup_err_header(STEP_SETUP_FAULT, sig)
-    };
+    let kind = sys::signal_to_trap_kind(sig);
+    let hdr = encode_isolated_trap_header(kind, sys::extract_fault_addr(sig, info), sys::extract_fault_pc(ucontext));
     raw_write_all(ISOLATED_CHILD_PIPE_FD.load(Ordering::Acquire), &hdr);
     sys::raw_sys_exit(0)
 }
@@ -1350,7 +1348,7 @@ unsafe fn isolated_child(
         child_fail(pipe_wr, STEP_SANDBOX, errno);
     }
 
-    ISOLATED_GUEST_ENTERED.store(true, Ordering::Release);
+    raw_write_all(pipe_wr, &[ISOLATED_TAG_ENTERED]);
     let mut host_ctx = isolated_host_ctx(pipe_wr);
     let status = sys::abi_call_trampoline(
         entry, &mut host_ctx, input.as_ptr(), input.len(), out.base_mut(), out_cap,
@@ -1510,7 +1508,7 @@ pub(crate) fn isolated_parent_wait(
     };
     set_nonblocking(pipe_rd)?;
 
-    let max_frame = ISOLATED_HEADER_LEN.saturating_add(effective_out_cap);
+    let max_frame = (1 + ISOLATED_HEADER_LEN).saturating_add(effective_out_cap);
     let mut buf = Vec::with_capacity(ISOLATED_HEADER_LEN.min(max_frame));
     let deadline = if cfg.timeout_ms > 0 {
         Some(Instant::now() + Duration::from_millis(cfg.timeout_ms))
@@ -1559,14 +1557,13 @@ pub(crate) fn isolated_parent_wait(
         }
     }
 
-    drop(child.pipe.take());
     if timed_out {
-        return Ok(Err(TrapInfo {
-            kind: TrapKind::Timeout,
-            fault_addr: 0,
-            fault_pc: 0,
-        }));
+        // Classify by everything written by the deadline, notably the marker;
+        // the guard then closes the pipe and kills and reaps the child.
+        drain_fd_bounded(pipe_rd, &mut buf, max_frame, &mut truncated)?;
+        return decode_isolated_result(&buf, None, effective_out_cap);
     }
+    drop(child.pipe.take());
 
     // Bound reaping even if a guest closes its result descriptor then loops.
     let reap_deadline = Instant::now() + Duration::from_millis(200);
@@ -1583,48 +1580,29 @@ pub(crate) fn isolated_parent_wait(
         std::thread::sleep(Duration::from_millis(2));
     };
 
-    decode_isolated_result(&buf, wstatus, effective_out_cap)
+    decode_isolated_result(&buf, Some(wstatus), effective_out_cap)
 }
 
+/// Before `ISOLATED_TAG_ENTERED` any end (frame, death or deadline, `wstatus ==
+/// None`) is a worker setup error; after it any end is a guest outcome, except
+/// the documented hostcall rejection, which the guest can always provoke anyway.
 fn decode_isolated_result(
-    buf: &[u8], wstatus: i32, effective_out_cap: usize,
+    buf: &[u8], wstatus: Option<i32>, effective_out_cap: usize,
 ) -> Result<Result<IsolatedCallOutcome, TrapInfo>, PalError> {
-    if buf.len() < ISOLATED_HEADER_LEN {
-        // Child was killed by kernel before writing a frame (e.g., Linux SECCOMP_MODE_STRICT
-        // SIGKILL on forbidden syscall, or hardware signal before handler completed).
-        let term_sig = wstatus & 0x7f;
-        let kind = if term_sig != 0 && term_sig != 0x7f {
-            sys::signal_to_trap_kind(term_sig)
-        } else {
-            TrapKind::Trap
-        };
-        let mapped_kind = if kind == TrapKind::None {
-            TrapKind::Trap
-        } else {
-            kind
-        };
-        return Ok(Err(TrapInfo {
-            kind: mapped_kind,
-            fault_addr: 0,
-            fault_pc: 0,
-        }));
-    }
-
-    let tag = buf[0];
+    let Some((&ISOLATED_TAG_ENTERED, frame)) = buf.split_first() else {
+        return Err(isolated_setup_error(buf, wstatus));
+    };
+    let Some(wstatus) = wstatus else {
+        return Ok(Err(TrapInfo { kind: TrapKind::Timeout, fault_addr: 0, fault_pc: 0 }));
+    };
+    let tag = if frame.len() < ISOLATED_HEADER_LEN { 0 } else { frame[0] };
     match tag {
         ISOLATED_TAG_OK => {
-            let out_len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
-            let status = i64::from_le_bytes([
-                buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
-            ]);
-            let avail = buf.len() - ISOLATED_HEADER_LEN;
-            let take = out_len.min(avail).min(effective_out_cap);
-            let output = buf[ISOLATED_HEADER_LEN..ISOLATED_HEADER_LEN + take].to_vec();
-
+            let take = (le_u32(frame, 4) as usize).min(frame.len() - ISOLATED_HEADER_LEN).min(effective_out_cap);
             Ok(Ok(IsolatedCallOutcome {
-                status,
-                output,
-                // The worker writes OK only after every control was applied.
+                status: le_u64(frame, 8) as i64,
+                output: frame[ISOLATED_HEADER_LEN..ISOLATED_HEADER_LEN + take].to_vec(),
+                // The worker enters the guest only after every control was applied.
                 isolation: IsolationStatus {
                     worker_process: true,
                     sandbox_mechanism: sys::SANDBOX_MECHANISM,
@@ -1634,43 +1612,62 @@ fn decode_isolated_result(
                 },
             }))
         }
-        ISOLATED_TAG_TRAP => {
-            let kind = TrapKind::from_u32(u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]));
-            let fault_addr = u64::from_le_bytes([
-                buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
-            ]) as usize;
-            let fault_pc = u64::from_le_bytes([
-                buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23],
-            ]) as usize;
-            Ok(Err(TrapInfo {
-                kind,
-                fault_addr,
-                fault_pc,
-            }))
+        ISOLATED_TAG_TRAP => Ok(Err(TrapInfo {
+            kind: TrapKind::from_u32(le_u32(frame, 4)),
+            fault_addr: le_u64(frame, 8) as usize,
+            fault_pc: le_u64(frame, 16) as usize,
+        })),
+        ISOLATED_TAG_SETUP_ERR if frame[1] == STEP_HOSTCALL => {
+            Err(PalError::InvalidArgument("hostcalls unsupported in isolated worker"))
         }
-        ISOLATED_TAG_SETUP_ERR => {
-            let step = buf[1];
-            let errno = i32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
-            let op = match step {
-                STEP_HOSTCALL => {
-                    return Err(PalError::InvalidArgument("hostcalls unsupported in isolated worker"))
-                }
-                STEP_SETUP_FAULT => {
-                    return Err(PalError::Io(format!("isolated worker setup faulted (signal {errno})")))
-                }
-                STEP_MAP => "isolated_mmap",
-                STEP_SEAL => "isolated_seal_rx",
-                STEP_SANDBOX => "isolated_sandbox_init",
-                STEP_RLIMIT => "isolated_rlimit",
-                STEP_CLOSE_FDS => "isolated_close_fds",
-                STEP_TRAP_HANDLER => "isolated_trap_handler",
-                _ => "isolated_setup",
+        _ => {
+            // The guest ended without a result frame (e.g. a Linux SECCOMP_MODE_STRICT
+            // SIGKILL) or wrote some other bytes to its result descriptor.
+            let kind = match wstatus & 0x7f {
+                0 | 0x7f => TrapKind::None,
+                sig => sys::signal_to_trap_kind(sig),
             };
-            Err(PalError::OsError { op, errno })
+            let kind = if kind == TrapKind::None { TrapKind::Trap } else { kind };
+            Ok(Err(TrapInfo { kind, fault_addr: 0, fault_pc: 0 }))
         }
-        _ => Err(PalError::Io(format!(
-            "isolated worker returned unknown wire tag {tag}"
-        ))),
+    }
+}
+
+fn le_u32(frame: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(frame[at..at + 4].try_into().expect("4-byte field"))
+}
+
+fn le_u64(frame: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(frame[at..at + 8].try_into().expect("8-byte field"))
+}
+
+/// Bytes before guest entry come only from the trusted worker.
+fn isolated_setup_error(buf: &[u8], wstatus: Option<i32>) -> PalError {
+    if buf.len() >= ISOLATED_HEADER_LEN {
+        let word = le_u32(buf, 4);
+        match buf[0] {
+            ISOLATED_TAG_TRAP => {
+                let kind = TrapKind::from_u32(word).as_str();
+                return PalError::Io(format!("isolated worker setup faulted ({kind})"));
+            }
+            ISOLATED_TAG_SETUP_ERR => {
+                let op = match buf[1] {
+                    STEP_MAP => "isolated_mmap",
+                    STEP_SEAL => "isolated_seal_rx",
+                    STEP_SANDBOX => "isolated_sandbox_init",
+                    STEP_RLIMIT => "isolated_rlimit",
+                    STEP_CLOSE_FDS => "isolated_close_fds",
+                    STEP_TRAP_HANDLER => "isolated_trap_handler",
+                    _ => "isolated_setup",
+                };
+                return PalError::OsError { op, errno: word as i32 };
+            }
+            _ => {}
+        }
+    }
+    match wstatus {
+        None => PalError::Timeout,
+        Some(status) => PalError::Io(format!("isolated worker ended before guest entry (wait status {status:#x})")),
     }
 }
 
@@ -1678,7 +1675,7 @@ fn decode_isolated_result(
 mod isolation_tests {
     use super::*;
     use std::os::fd::IntoRawFd;
-    extern "C" { fn pause() -> i32; }
+    extern "C" { fn pause() -> i32; fn raise(sig: i32) -> i32; }
 
     #[test]
     fn isolated_parent_read_error_cleans_up_child_and_pipe() {
@@ -1707,24 +1704,63 @@ mod isolation_tests {
 
     #[test]
     fn isolated_sigxcpu_is_timeout() {
-        let result = decode_isolated_result(&[], 24, 0).unwrap().unwrap_err();
+        let result = decode_isolated_result(&[ISOLATED_TAG_ENTERED], Some(24), 0).unwrap().unwrap_err();
         assert_eq!(result.kind, TrapKind::Timeout, "production empty-frame decoder must map SIGXCPU");
     }
 
-    #[test]
-    fn isolated_fault_before_guest_entry_is_setup_error_not_trap() {
+    /// Fork a stand-in worker running `child` and classify what it wrote with
+    /// the production parent.
+    fn classify_worker(timeout_ms: u64, child: impl FnOnce(i32)) -> Result<Result<IsolatedCallOutcome, TrapInfo>, PalError> {
         let (pipe_rd, pipe_wr) = sys::isolated_pipe().unwrap();
         let pid = unsafe { fork_test_child() };
         assert!(pid >= 0);
         if pid == 0 {
-            unsafe {
-                ISOLATED_CHILD_PIPE_FD.store(pipe_wr, Ordering::Release);
-                isolated_child_trap_handler(sys::FAULT_SIGNALS[0], std::ptr::null(), std::ptr::null());
-            }
+            child(pipe_wr);
+            unsafe { sys::raw_sys_exit(0) }
         }
         unsafe { close(pipe_wr) };
-        let result = isolated_parent_wait(pid, pipe_rd, 0, &IsolatedCallConfig::default());
+        isolated_parent_wait(pid, pipe_rd, 0, &IsolatedCallConfig { timeout_ms, ..IsolatedCallConfig::default() })
+    }
+
+    fn enter_guest(fd: i32) { unsafe { raw_write_all(fd, &[ISOLATED_TAG_ENTERED]) } }
+    fn hang() { loop { unsafe { pause(); } } }
+    fn die() { unsafe { raise(SIGKILL_POSIX); } }
+
+    #[test]
+    fn isolated_fault_before_guest_entry_is_setup_error_not_trap() {
+        let result = classify_worker(5_000, |fd| unsafe {
+            ISOLATED_CHILD_PIPE_FD.store(fd, Ordering::Release);
+            isolated_child_trap_handler(sys::FAULT_SIGNALS[0], std::ptr::null(), std::ptr::null());
+        });
         assert!(matches!(result, Err(PalError::Io(ref m)) if m.contains("setup faulted")), "{result:?}");
+    }
+
+    #[test]
+    fn isolated_setup_death_or_hang_before_guest_entry_is_not_a_guest_outcome() {
+        let hung = classify_worker(50, |_| hang());
+        assert!(matches!(hung, Err(PalError::Timeout)), "{hung:?}");
+        for died in [classify_worker(5_000, |_| ()), classify_worker(5_000, |_| die())] {
+            assert!(matches!(died, Err(PalError::Io(ref m)) if m.contains("before guest entry")), "{died:?}");
+        }
+    }
+
+    #[test]
+    fn isolated_outcomes_after_guest_entry_are_guest_outcomes() {
+        let forged = classify_worker(5_000, |fd| {
+            enter_guest(fd);
+            unsafe { raw_write_all(fd, &encode_isolated_setup_err_header(STEP_SANDBOX, 1)) };
+        });
+        assert!(matches!(forged, Ok(Err(TrapInfo { kind: TrapKind::Trap, .. }))), "forged setup error: {forged:?}");
+        let died = classify_worker(5_000, |fd| { enter_guest(fd); die() });
+        assert!(matches!(died, Ok(Err(TrapInfo { kind: TrapKind::Trap, .. }))), "{died:?}");
+        let hung = classify_worker(50, |fd| { enter_guest(fd); hang() });
+        assert!(matches!(hung, Ok(Err(TrapInfo { kind: TrapKind::Timeout, .. }))), "{hung:?}");
+        // The documented contract: a hostcall attempt is an explicit error without rollback.
+        let hostcall = classify_worker(5_000, |fd| {
+            enter_guest(fd);
+            unsafe { raw_write_all(fd, &encode_isolated_setup_err_header(STEP_HOSTCALL, 0)) };
+        });
+        assert!(matches!(hostcall, Err(PalError::InvalidArgument(_))), "{hostcall:?}");
     }
 
     #[test]
@@ -1736,7 +1772,6 @@ mod isolation_tests {
     #[test]
     fn queued_timeout_is_drained_and_sender_stopped() {
         if !probe_child("pal::posix_common::isolation_tests::queued_timeout_is_drained_and_sender_stopped", |_| None) { return; }
-        extern "C" { fn raise(signal: i32) -> i32; }
         BEFORE_DRAIN.with(|hook| hook.set(|| {
             assert_eq!(unsafe { raise(sys::SIGUSR2) }, 0);
             assert!(timeout_pending(), "probe must actually queue SIGUSR2");
