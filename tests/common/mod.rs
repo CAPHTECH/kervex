@@ -34,6 +34,8 @@ pub fn accepted_linked_report(
         release_authorized: false,
         scope: kervex::gate::ScopeInfo {
             target: kervex::pal::target_info().mukoz_routine_target.to_string(),
+            contract_digest: kervex::journal::sha256_hex(b"contract"),
+            binding_digest: kervex::journal::sha256_hex(b"binding"),
             artifact_digest: kervex::linked::composite_digest(names.zip(shas.iter().map(String::as_str)), manifest.import_table_addr),
             modules: manifest.modules.iter().zip(&shas).enumerate().map(|(i, (m, sha))| kervex::gate::ModuleScopeInfo {
                 name: m.name.clone(),

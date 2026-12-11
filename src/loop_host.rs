@@ -956,8 +956,10 @@ impl AgentLoopHost {
 
     /// Live-replace one module of a `mukoz.link/1` slot without disturbing its siblings
     /// (an unloaded slot loads its on-disk siblings with the new module). `report` must
-    /// have accepted exactly the resulting module set; any failure unloads the slot, so
-    /// its next use re-verifies the on-disk set.
+    /// have accepted exactly the resulting module set for this host, against the
+    /// contract and binding the loaded set was admitted under
+    /// ([`LinkedAssembly::hot_swap_module`]); any failure unloads the slot, so its next
+    /// use re-verifies the on-disk set.
     pub fn hot_swap_linked_module(
         &mut self,
         slot_id: &str,

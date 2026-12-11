@@ -368,6 +368,9 @@ pub struct LinkedAssembly {
     modules: Vec<LoadedModule>,
     /// Unmapped by [`Self::unmap`]: remappable from its retained, verified bytes.
     parked: bool,
+    /// `scope.{contract,binding}_digest` of the report that admitted the set: a hot-swap
+    /// must be verified against the same contract and binding.
+    spec_digests: (String, String),
 }
 
 /// Map `bytes` at the fixed `base` as sealed `W^X` code.
@@ -553,6 +556,7 @@ impl LinkedAssembly {
             imports: resolved_imports,
             modules: loaded_modules,
             parked: false,
+            spec_digests: (report.scope.contract_digest.clone(), report.scope.binding_digest.clone()),
         })
     }
 
@@ -588,7 +592,8 @@ impl LinkedAssembly {
 
     /// Replace ONLY `module_name`'s `W^X` region at its fixed address. Import addresses
     /// remain unchanged. `report` must accept the resulting module set (live siblings
-    /// plus `new_bytes`) as [`Self::load_verified`] requires.
+    /// plus `new_bytes`) as [`Self::load_verified`] requires, against the contract and
+    /// binding of the report that loaded the set.
     /// A destructive mapping failure permanently disables the assembly.
     ///
     /// Returns the new module's lowercase SHA-256 hex digest.
@@ -626,6 +631,15 @@ impl LinkedAssembly {
             }
         }
 
+        let (contract, binding) = &self.spec_digests;
+        if !crate::gate::sha256_matches(&report.scope.contract_digest, contract)
+            || !crate::gate::sha256_matches(&report.scope.binding_digest, binding)
+        {
+            return Err(LinkedError::Unadmitted(format!(
+                "report verified contract {} / binding {}, but this set was admitted under contract {contract} / binding {binding}",
+                report.scope.contract_digest, report.scope.binding_digest
+            )));
+        }
         let sha = sha256_hex(new_bytes);
         let live = self.modules.iter().enumerate().map(|(idx, m)| {
             (m.name.as_str(), if idx == mod_idx { sha.as_str() } else { m.sha256.as_str() }, m.base_addr)
@@ -824,6 +838,8 @@ mod tests {
             release_authorized: false,
             scope: crate::gate::ScopeInfo {
                 target: pal::target_info().mukoz_routine_target.to_string(),
+                contract_digest: sha256_hex(b"contract"),
+                binding_digest: sha256_hex(b"binding"),
                 artifact_digest: composite_digest(set.iter().map(|(n, s)| (n.as_str(), s.as_str())), import_table_addr),
                 modules: set.iter().enumerate().map(|(i, (name, digest))| crate::gate::ModuleScopeInfo {
                     name: name.clone(),
@@ -1001,7 +1017,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_accept_for_the_host_target_admits_a_module_set() {
+    fn only_an_accept_for_the_host_target_and_admitted_contract_admits_a_module_set() {
         let _guard = LINKED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let manifest = parse_link_manifest(&PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join(format!("slots/linked_pipeline/link.{}.toml", std::env::consts::ARCH))).unwrap();
@@ -1024,6 +1040,16 @@ mod tests {
             assembly.hot_swap_module("transform", &native_transform_x3(), &swap),
             Err(LinkedError::Unadmitted(_))
         ));
+        let mut other_contract = report_with(&assembly, "transform", &native_transform_x3());
+        other_contract.scope.contract_digest = sha256_hex(b"another contract");
+        let mut other_binding = report_with(&assembly, "transform", &native_transform_x3());
+        other_binding.scope.binding_digest = sha256_hex(b"another binding");
+        for wrong in [&other_contract, &other_binding] {
+            assert!(matches!(
+                assembly.hot_swap_module("transform", &native_transform_x3(), wrong),
+                Err(LinkedError::Unadmitted(_))
+            ));
+        }
         assert_eq!(unsafe { assembly.call_u64_1("main.run", 21, 500) }.unwrap(), 43, "the old set stays mapped");
     }
 

@@ -158,7 +158,7 @@ At `0ddc499`, crash and FallbackFailed recovery relaunched a one-shot run with t
 
 **Abstractions**
 - One slot, two modules, two possible contents each.
-- mukoz's verdict per set is a trusted constant (`assume`: ACCEPT ⇒ the set is accepted). "Accepted" means ACCEPT_WITHIN_SCOPE for this host's target with every module at the base the loader maps it at; `check_verified` compares all of these, so a report for another target or other bases is a non-accepting verdict here.
+- mukoz's verdict per set is a trusted constant (`assume`: ACCEPT ⇒ the set is accepted). "Accepted" means ACCEPT_WITHIN_SCOPE for this host's target with every module at the base the loader maps it at; `check_verified` compares all of these, so a report for another target or other bases is a non-accepting verdict here. A hot-swap report must also carry the contract and binding digests of the report that loaded the set (`hot_swap_module`); a report for another contract is likewise non-accepting.
 - Residency: every linked set is verified at the same module bases (`mukoz` maps module `i` at the ISA's code base + `i` MiB and a link file cannot choose another), so the host maps at most one set at a time. `park` / `unpark` model `unmap` / `ensure_mapped` of the slot's retained, already-checked bytes; other slots are not modelled.
 - The composite digest is the content pair, i.e. no hash collisions.
 - Link-file wiring (export offsets, `[imports]`) is not modelled. `mukoz`'s report does not bind it, so L1 is about module contents only (residual in docs/VERIFICATION.md).
