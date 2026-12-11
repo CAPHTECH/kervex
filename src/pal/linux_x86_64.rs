@@ -173,7 +173,7 @@ extern "C" {
     fn syscall(number: isize, ...) -> isize;
     fn setrlimit(resource: i32, rlp: *const RLimit) -> i32;
     fn clearenv() -> i32;
-    fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+    fn prctl(option: i32, ...) -> i32;
     fn isatty(fd: i32) -> i32;
     fn tcgetattr(fd: i32, termios_p: *mut Termios) -> i32;
     fn tcsetattr(fd: i32, optional_actions: i32, termios_p: *const Termios) -> i32;
@@ -743,8 +743,8 @@ pub(crate) unsafe fn child_scrub_env() {
 /// Enter `SECCOMP_MODE_STRICT` (read/write/SYS_exit/rt_sigreturn only);
 /// `Err(errno)` if it was not applied.
 pub(crate) unsafe fn child_enter_sandbox() -> Result<(), i32> {
-    if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
-        && prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT, 0, 0, 0) == 0
+    if prctl(PR_SET_NO_NEW_PRIVS, 1usize, 0usize, 0usize, 0usize) == 0
+        && prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT, 0usize, 0usize, 0usize) == 0
     {
         Ok(())
     } else {
