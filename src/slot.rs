@@ -682,8 +682,10 @@ impl SlotRegistry {
         Ok(generation)
     }
 
-    /// Atomically roll back `slot_id` following a hardware trap or watchdog timeout
-    /// caught in an external OS-isolated worker (`pal::trap::isolated_call`), logging
+    /// Atomically roll back `slot_id` following a guest trap or watchdog timeout that
+    /// happened outside in-process slot dispatch: only `TrustedCore::dispatch_isolated`
+    /// reports one, from its `pal::trap::isolated_call` worker. Production dispatch runs
+    /// in-process under `pal::trap::trap_run` and recovers its traps directly. Logs
     /// the fault and an actual eligible rollback, if any. Stale/disabled outcomes
     /// are explicit errors, not fictional rollback events or successful switches.
     pub fn rollback_on_external_trap(
