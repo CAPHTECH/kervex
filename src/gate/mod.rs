@@ -142,7 +142,7 @@ pub struct DriverCheckOutput {
 }
 
 /// Per-module provenance reported under `assessment.scope.modules` for `mukoz.link/1` suites.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModuleScopeInfo {
     pub name: String,
     pub base: String,
@@ -151,7 +151,7 @@ pub struct ModuleScopeInfo {
 }
 
 /// Structured `scope` provenance extracted from a `mukoz check` result.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScopeInfo {
     pub contract_id: String,
     pub binding_id: String,

@@ -18,16 +18,41 @@ pub struct LinkedScope {
     pub modules_json: String,
 }
 
-/// Load `manifest` under the composite digest an accepted check of its on-disk modules reports.
+/// The report an accepted check of `manifest`'s set (on-disk modules, or `overrides`) gives on this host.
 #[allow(dead_code)]
-pub fn load_accepted_linked(manifest: &kervex::linked::LinkManifest) -> kervex::linked::LinkedAssembly {
+pub fn accepted_linked_report(
+    manifest: &kervex::linked::LinkManifest,
+    overrides: &std::collections::BTreeMap<String, Vec<u8>>,
+) -> kervex::gate::GateReport {
     let shas: Vec<String> = manifest.modules.iter()
-        .map(|m| kervex::journal::sha256_hex(&std::fs::read(&m.path).unwrap()))
+        .map(|m| kervex::journal::sha256_hex(&overrides.get(&m.name).cloned().unwrap_or_else(|| std::fs::read(&m.path).unwrap())))
         .collect();
     let names = manifest.modules.iter().map(|m| m.name.as_str());
-    let digest = kervex::linked::composite_digest(names.zip(shas.iter().map(String::as_str)), manifest.import_table_addr);
+    kervex::gate::GateReport {
+        run_id: String::new(),
+        admission: kervex::gate::Admission::AcceptWithinScope,
+        release_authorized: false,
+        scope: kervex::gate::ScopeInfo {
+            target: kervex::pal::target_info().mukoz_routine_target.to_string(),
+            artifact_digest: kervex::linked::composite_digest(names.zip(shas.iter().map(String::as_str)), manifest.import_table_addr),
+            ..Default::default()
+        },
+        limitations: Vec::new(),
+        reasons: Vec::new(),
+        counterexample_ids: Vec::new(),
+        findings: Vec::new(),
+        disk_artifact_sha256: None,
+        attestation: None,
+        raw_data_json: String::new(),
+        raw_output: String::new(),
+    }
+}
+
+/// Load `manifest`'s on-disk modules under the report an accepted check of them gives.
+#[allow(dead_code)]
+pub fn load_accepted_linked(manifest: &kervex::linked::LinkManifest) -> kervex::linked::LinkedAssembly {
     kervex::linked::LinkedAssembly::load_verified(
-        manifest, &Default::default(), &digest, kervex::pal::target_info().default_code_base,
+        manifest, &Default::default(), &accepted_linked_report(manifest, &Default::default()), kervex::pal::target_info().default_code_base,
     ).expect("load accepted linked assembly")
 }
 

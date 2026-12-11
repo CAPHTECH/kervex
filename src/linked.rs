@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::gate::{Admission, GateReport};
 use crate::journal::sha256_hex;
 use crate::pal::mem::{CodeRegion, DataRegion};
 use crate::pal::{self, HostCtx, PalError, SlotEntryFn, TrapInfo};
@@ -69,6 +70,8 @@ pub enum LinkedError {
     Trapped(TrapInfo),
     /// The module set does not hash to the digest of an accepted verification report.
     Unverified { expected: String, actual: String },
+    /// The report did not accept the module set for this host.
+    Unadmitted(String),
 }
 
 impl fmt::Display for LinkedError {
@@ -93,6 +96,7 @@ impl fmt::Display for LinkedError {
                 f,
                 "linked module set digest {actual} does not match verified digest {expected}"
             ),
+            LinkedError::Unadmitted(msg) => write!(f, "linked module set not admitted on this host: {msg}"),
         }
     }
 }
@@ -140,11 +144,26 @@ pub fn module_monitor_suite(manifest: &LinkManifest, module: &str) -> Option<Pat
         .map(|(_, path)| path.clone())
 }
 
-fn check_verified(verified_digest: &str, actual: String) -> Result<(), LinkedError> {
-    if crate::gate::sha256_matches(verified_digest, &actual) {
+/// Refuse to map `set` (module names and SHA-256 digests in link order) unless `report`
+/// is an ACCEPT_WITHIN_SCOPE of exactly that set for this host's mukoz target.
+fn check_verified<'a>(
+    report: &GateReport,
+    set: impl IntoIterator<Item = (&'a str, &'a str)>,
+    import_table_addr: Option<u64>,
+) -> Result<(), LinkedError> {
+    let host = pal::target_info().mukoz_routine_target;
+    if report.admission != Admission::AcceptWithinScope || report.scope.target != host {
+        return Err(LinkedError::Unadmitted(format!(
+            "report is {} for target `{}`, not ACCEPT_WITHIN_SCOPE for `{host}`",
+            report.admission, report.scope.target
+        )));
+    }
+    let expected = &report.scope.artifact_digest;
+    let actual = composite_digest(set, import_table_addr);
+    if crate::gate::sha256_matches(expected, &actual) {
         Ok(())
     } else {
-        Err(LinkedError::Unverified { expected: verified_digest.to_owned(), actual })
+        Err(LinkedError::Unverified { expected: expected.clone(), actual })
     }
 }
 
@@ -350,13 +369,13 @@ pub struct LinkedAssembly {
 impl LinkedAssembly {
     /// Load `manifest` (with in-memory `module_overrides`) at page-aligned `code_base`
     /// into fixed `W^X` `CodeRegion`s plus a sealed read-only (`PROT_READ`) `DataRegion`
-    /// import table, mapping executable only if the exact bytes to be mapped hash (with
-    /// names, order and import table) to `verified_digest`, the `scope.artifact.digest`
-    /// of an accepted `mukoz check` of this module set.
+    /// import table, mapping executable only if `report` accepted, for this host's target,
+    /// the exact bytes to be mapped (their names, order and import table hash to its
+    /// `scope.artifact.digest`).
     pub fn load_verified(
         manifest: &LinkManifest,
         module_overrides: &BTreeMap<String, Vec<u8>>,
-        verified_digest: &str,
+        report: &GateReport,
         code_base: usize,
     ) -> Result<Self, LinkedError> {
         if manifest.schema != "mukoz.link/1" {
@@ -494,10 +513,7 @@ impl LinkedAssembly {
 
         let digests: Vec<String> = staged_inputs.iter().map(|(_, _, bytes)| sha256_hex(bytes)).collect();
         let names = staged_inputs.iter().map(|(spec, _, _)| spec.name.as_str());
-        check_verified(
-            verified_digest,
-            composite_digest(names.zip(digests.iter().map(String::as_str)), manifest.import_table_addr),
-        )?;
+        check_verified(report, names.zip(digests.iter().map(String::as_str)), manifest.import_table_addr)?;
 
         // Map & seal every module into fixed W^X CodeRegions.
         let mut loaded_modules = Vec::with_capacity(staged_inputs.len());
@@ -530,8 +546,8 @@ impl LinkedAssembly {
     }
 
     /// Replace ONLY `module_name`'s `W^X` region at its fixed address. Import addresses
-    /// remain unchanged. The resulting module set (live siblings plus `new_bytes`) must
-    /// hash to `verified_digest`, the `scope.artifact.digest` of an accepted check.
+    /// remain unchanged. `report` must accept the resulting module set (live siblings
+    /// plus `new_bytes`) as [`Self::load_verified`] requires.
     /// A destructive mapping failure permanently disables the assembly.
     ///
     /// Returns the new module's lowercase SHA-256 hex digest.
@@ -539,7 +555,7 @@ impl LinkedAssembly {
         &mut self,
         module_name: &str,
         new_bytes: &[u8],
-        verified_digest: &str,
+        report: &GateReport,
     ) -> Result<String, LinkedError> {
         self.ensure_executable()?;
         let mod_idx = self
@@ -573,7 +589,7 @@ impl LinkedAssembly {
         let live = self.modules.iter().enumerate().map(|(idx, m)| {
             (m.name.as_str(), if idx == mod_idx { sha.as_str() } else { m.sha256.as_str() })
         });
-        check_verified(verified_digest, composite_digest(live, self.import_table_addr))?;
+        check_verified(report, live, self.import_table_addr)?;
 
         let base_addr = self.modules[mod_idx].base_addr;
 
@@ -763,25 +779,47 @@ mod tests {
     // Serialize fixed-address tests so parallel test threads do not collide on fixed VAs.
     static LINKED_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    /// Load the set `manifest` (with `overrides`) describes under the digest an accepted
-    /// check of exactly those bytes would report.
-    fn load_accepted(manifest: &LinkManifest, overrides: &BTreeMap<String, Vec<u8>>) -> Result<LinkedAssembly, LinkedError> {
-        let shas: Vec<String> = manifest.modules.iter().map(|m| match overrides.get(&m.name) {
-            Some(bytes) => sha256_hex(bytes),
-            None => sha256_hex(&std::fs::read(&m.path).unwrap()),
-        }).collect();
-        let names = manifest.modules.iter().map(|m| m.name.as_str());
-        let digest = composite_digest(names.zip(shas.iter().map(String::as_str)), manifest.import_table_addr);
-        LinkedAssembly::load_verified(manifest, overrides, &digest, pal::target_info().default_code_base)
+    /// A report accepting, for this host, the module set `set` (names and digests in link order).
+    fn accepted(set: &[(String, String)], import_table_addr: Option<u64>) -> GateReport {
+        GateReport {
+            run_id: String::new(),
+            admission: Admission::AcceptWithinScope,
+            release_authorized: false,
+            scope: crate::gate::ScopeInfo {
+                target: pal::target_info().mukoz_routine_target.to_string(),
+                artifact_digest: composite_digest(set.iter().map(|(n, s)| (n.as_str(), s.as_str())), import_table_addr),
+                ..Default::default()
+            },
+            limitations: Vec::new(),
+            reasons: Vec::new(),
+            counterexample_ids: Vec::new(),
+            findings: Vec::new(),
+            disk_artifact_sha256: None,
+            attestation: None,
+            raw_data_json: String::new(),
+            raw_output: String::new(),
+        }
     }
 
-    /// Digest an accepted check would report for the live set with `module` replaced.
-    fn digest_with(assembly: &LinkedAssembly, module: &str, bytes: &[u8]) -> String {
-        let sha = sha256_hex(bytes);
-        let set = assembly.modules.iter().map(|m| {
-            (m.name.as_str(), if m.name == module { sha.as_str() } else { m.sha256.as_str() })
-        });
-        composite_digest(set, assembly.import_table_addr)
+    /// The report an accepted check of the set `manifest` describes (with `overrides`) gives.
+    fn report_for(manifest: &LinkManifest, overrides: &BTreeMap<String, Vec<u8>>) -> GateReport {
+        let set: Vec<(String, String)> = manifest.modules.iter().map(|m| (m.name.clone(), match overrides.get(&m.name) {
+            Some(bytes) => sha256_hex(bytes),
+            None => sha256_hex(&std::fs::read(&m.path).unwrap()),
+        })).collect();
+        accepted(&set, manifest.import_table_addr)
+    }
+
+    fn load_accepted(manifest: &LinkManifest, overrides: &BTreeMap<String, Vec<u8>>) -> Result<LinkedAssembly, LinkedError> {
+        LinkedAssembly::load_verified(manifest, overrides, &report_for(manifest, overrides), pal::target_info().default_code_base)
+    }
+
+    /// The report an accepted check gives for the live set with `module` replaced.
+    fn report_with(assembly: &LinkedAssembly, module: &str, bytes: &[u8]) -> GateReport {
+        let set: Vec<(String, String)> = assembly.modules.iter().map(|m| {
+            (m.name.clone(), if m.name == module { sha256_hex(bytes) } else { m.sha256.clone() })
+        }).collect();
+        accepted(&set, assembly.import_table_addr)
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -884,37 +922,62 @@ mod tests {
         let _guard = LINKED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let manifest = parse_link_manifest(&PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join(format!("slots/linked_pipeline/link.{}.toml", std::env::consts::ARCH))).unwrap();
-        let sha = |m: &LinkModuleSpec| sha256_hex(&std::fs::read(&m.path).unwrap());
-        let shas: Vec<String> = manifest.modules.iter().map(sha).collect();
-        let names = manifest.modules.iter().map(|m| m.name.as_str());
-        let accepted = composite_digest(names.clone().zip(shas.iter().map(String::as_str)), manifest.import_table_addr);
+        let none = BTreeMap::new();
+        let accepted_set = report_for(&manifest, &none);
         let base = pal::target_info().default_code_base;
 
         // Any other set (a different module, order, or import table) maps nothing.
-        let tampered = composite_digest(names.clone().zip(shas.iter().rev().map(String::as_str)), manifest.import_table_addr);
-        let no_table = composite_digest(names.zip(shas.iter().map(String::as_str)), None);
-        for wrong in [tampered, no_table] {
+        let set: Vec<(String, String)> = manifest.modules.iter()
+            .map(|m| (m.name.clone(), sha256_hex(&std::fs::read(&m.path).unwrap()))).collect();
+        let reversed: Vec<_> = set.iter().map(|(n, _)| n.clone()).zip(set.iter().rev().map(|(_, s)| s.clone())).collect();
+        for wrong in [accepted(&reversed, manifest.import_table_addr), accepted(&set, None)] {
             assert!(matches!(
-                LinkedAssembly::load_verified(&manifest, &BTreeMap::new(), &wrong, base),
+                LinkedAssembly::load_verified(&manifest, &none, &wrong, base),
                 Err(LinkedError::Unverified { .. })
             ));
         }
-        let assembly = LinkedAssembly::load_verified(&manifest, &BTreeMap::new(), &accepted, base)
+        let assembly = LinkedAssembly::load_verified(&manifest, &none, &accepted_set, base)
             .expect("accepted set loads");
         assert_eq!(unsafe { assembly.call_u64_1("main.run", 21, 500) }.unwrap(), 43);
         drop(assembly);
 
-        // An in-memory override maps only under the digest of the set containing it.
+        // An in-memory override maps only under the report for the set containing it.
         let overrides = BTreeMap::from([("transform".to_string(), native_transform_x3())]);
-        let x3 = sha256_hex(&native_transform_x3());
-        let with_x3 = composite_digest([("main", shas[0].as_str()), ("transform", x3.as_str())], manifest.import_table_addr);
         assert!(matches!(
-            LinkedAssembly::load_verified(&manifest, &overrides, &accepted, base),
+            LinkedAssembly::load_verified(&manifest, &overrides, &accepted_set, base),
             Err(LinkedError::Unverified { .. })
         ));
-        let assembly = LinkedAssembly::load_verified(&manifest, &overrides, &with_x3, base)
+        let assembly = LinkedAssembly::load_verified(&manifest, &overrides, &report_for(&manifest, &overrides), base)
             .expect("verified override loads");
         assert_eq!(unsafe { assembly.call_u64_1("main.run", 21, 500) }.unwrap(), 64);
+    }
+
+    #[test]
+    fn only_an_accept_for_the_host_target_admits_a_module_set() {
+        let _guard = LINKED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let manifest = parse_link_manifest(&PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("slots/linked_pipeline/link.{}.toml", std::env::consts::ARCH))).unwrap();
+        let none = BTreeMap::new();
+        let base = pal::target_info().default_code_base;
+        let mut other_target = report_for(&manifest, &none);
+        other_target.scope.target = "riscv64/raw/none/none".into();
+        let mut hold = report_for(&manifest, &none);
+        hold.admission = Admission::Hold;
+        for wrong in [&other_target, &hold] {
+            assert!(matches!(
+                LinkedAssembly::load_verified(&manifest, &none, wrong, base),
+                Err(LinkedError::Unadmitted(_))
+            ));
+        }
+
+        let mut assembly = load_accepted(&manifest, &none).unwrap();
+        let mut swap = report_with(&assembly, "transform", &native_transform_x3());
+        swap.scope.target = other_target.scope.target.clone();
+        assert!(matches!(
+            assembly.hot_swap_module("transform", &native_transform_x3(), &swap),
+            Err(LinkedError::Unadmitted(_))
+        ));
+        assert_eq!(unsafe { assembly.call_u64_1("main.run", 21, 500) }.unwrap(), 43, "the old set stays mapped");
     }
 
     #[test]
@@ -927,12 +990,12 @@ mod tests {
         // Occupy the second page: old single-page mapping fits, replacement cannot.
         let _obstacle = CodeRegion::alloc_rw(base + pal::page_size(), pal::page_size()).unwrap();
         let bytes = vec![0; pal::page_size() + 1];
-        let digest = digest_with(&assembly, "transform", &bytes);
+        let digest = report_with(&assembly, "transform", &bytes);
         assert!(assembly.hot_swap_module("transform", &bytes, &digest).is_err());
         assert!(matches!(assembly.entry_addr("main.run"), Err(LinkedError::Pal(PalError::NotExecutable))));
         assert!(matches!(unsafe { assembly.call_u64_1("main.run", 1, 100) }, Err(LinkedError::Pal(PalError::NotExecutable))));
         assert!(matches!(unsafe { assembly.call_slot_entry("main.run", std::ptr::null_mut(), &[], &mut [], 100) }, Err(LinkedError::Pal(PalError::NotExecutable))));
-        let digest = digest_with(&assembly, "transform", &native_transform_x2());
+        let digest = report_with(&assembly, "transform", &native_transform_x2());
         assert!(assembly.hot_swap_module("transform", &native_transform_x2(), &digest).is_err(), "unusable assembly cannot be revived");
     }
 
@@ -986,7 +1049,7 @@ mod tests {
         assert_eq!(r1, 41);
 
         // 2. A replacement whose resulting set was not verified is refused before any remap.
-        let unverified = digest_with(&assembly, "transform", &native_transform_x2());
+        let unverified = report_with(&assembly, "transform", &native_transform_x2());
         assert!(matches!(
             assembly.hot_swap_module("transform", &native_transform_x3(), &unverified),
             Err(LinkedError::Unverified { .. })
@@ -995,7 +1058,7 @@ mod tests {
         assert_eq!(unsafe { assembly.call_u64_1("main.run", 20, 500) }.unwrap(), 41);
 
         // 3. Live per-module hot-swap ONLY `transform` (2*n -> 3*n), leaving `main` untouched!
-        let digest = digest_with(&assembly, "transform", &native_transform_x3());
+        let digest = report_with(&assembly, "transform", &native_transform_x3());
         let xform_sha_v2 = assembly
             .hot_swap_module("transform", &native_transform_x3(), &digest)
             .expect("hot_swap_module transform v2");
@@ -1010,7 +1073,7 @@ mod tests {
         assert_eq!(r2, 61);
 
         // 4. Hot-swap a faulting `transform` (`udf #0` / `ud2`) -> contained cleanly via pal_trap!
-        let digest = digest_with(&assembly, "transform", &native_transform_ill());
+        let digest = report_with(&assembly, "transform", &native_transform_ill());
         assembly
             .hot_swap_module("transform", &native_transform_ill(), &digest)
             .expect("hot_swap_module fault");
@@ -1025,7 +1088,7 @@ mod tests {
         ));
 
         // 5. Recover by hot-swapping back to valid v2 -> executes cleanly again!
-        let digest = digest_with(&assembly, "transform", &native_transform_x3());
+        let digest = report_with(&assembly, "transform", &native_transform_x3());
         assembly
             .hot_swap_module("transform", &native_transform_x3(), &digest)
             .expect("hot_swap_module recover");

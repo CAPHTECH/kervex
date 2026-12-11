@@ -2341,7 +2341,7 @@ fn cmd_run_linked(args: &[String]) -> ExitCode {
         }
     };
     let code_base = pal::target_info().default_code_base;
-    let assembly = match LinkedAssembly::load_verified(&manifest, &overrides, &report.scope.artifact_digest, code_base) {
+    let assembly = match LinkedAssembly::load_verified(&manifest, &overrides, &report, code_base) {
         Ok(a) => a,
         Err(err) => {
             eprintln!("[FAIL] Failed to load linked assembly: {err}");

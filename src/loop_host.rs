@@ -23,7 +23,7 @@ use crate::evolve::{
     validate_editable_path, CoreEvolveConfig, CoreEvolver, DEFAULT_EVOLVE_TURN_TIMEOUT_MS,
 };
 use crate::gate::{
-    Admission, GateReport, GateRequest, SuiteMetadata, VerificationGate,
+    GateReport, GateRequest, SuiteMetadata, VerificationGate,
 };
 use crate::journal::{hex_encode, sha256_hex, JournalEvent};
 use crate::linked::{
@@ -966,14 +966,11 @@ impl AgentLoopHost {
         new_bytes: &[u8],
         report: &GateReport,
     ) -> Result<(), String> {
-        let digest = &report.scope.artifact_digest;
-        let swapped = if report.admission != Admission::AcceptWithinScope {
-            Err(format!("report admission is {}, not ACCEPT_WITHIN_SCOPE", report.admission))
-        } else if let Some(assembly) = self.linked_assemblies.get_mut(slot_id) {
-            assembly.hot_swap_module(module_name, new_bytes, digest).map(drop).map_err(|e| e.to_string())
+        let swapped = if let Some(assembly) = self.linked_assemblies.get_mut(slot_id) {
+            assembly.hot_swap_module(module_name, new_bytes, report).map(drop).map_err(|e| e.to_string())
         } else {
             let overrides = BTreeMap::from([(module_name.to_string(), new_bytes.to_vec())]);
-            self.load_linked_assembly(slot_id, &overrides, digest)
+            self.load_linked_assembly(slot_id, &overrides, report)
         };
         if swapped.is_err() {
             self.linked_assemblies.remove(slot_id);
@@ -1767,20 +1764,20 @@ impl AgentLoopHost {
                 .gate
                 .verify_candidate(&GateRequest::new(&slot_info.suite_path, &self.config.store_dir))
                 .map_err(|e| format!("linked slot '{slot_id}' verification denied: {e}"))?;
-            self.load_linked_assembly(slot_id, &BTreeMap::new(), &report.scope.artifact_digest)?;
+            self.load_linked_assembly(slot_id, &BTreeMap::new(), &report)?;
         }
         self.linked_assemblies
             .get_mut(slot_id)
             .ok_or_else(|| format!("linked assembly '{slot_id}' unavailable"))
     }
 
-    /// Map the slot's on-disk module set (with `overrides`) only if those exact bytes are
-    /// the set an accepted check reported as `verified_digest`.
+    /// Map the slot's on-disk module set (with `overrides`) only if `report` accepted
+    /// those exact bytes for this host ([`LinkedAssembly::load_verified`]).
     fn load_linked_assembly(
         &mut self,
         slot_id: &str,
         overrides: &BTreeMap<String, Vec<u8>>,
-        verified_digest: &str,
+        report: &GateReport,
     ) -> Result<(), String> {
         let link_path = self
             .catalog
@@ -1792,7 +1789,7 @@ impl AgentLoopHost {
         let next_base = crate::pal::target_info().default_code_base
             + self.linked_code_bases.len() * 0x0100_0000;
         let code_base = *self.linked_code_bases.entry(slot_id.to_string()).or_insert(next_base);
-        let assembly = LinkedAssembly::load_verified(&manifest, overrides, verified_digest, code_base)
+        let assembly = LinkedAssembly::load_verified(&manifest, overrides, report, code_base)
             .map_err(|e| format!("failed to load linked assembly '{slot_id}': {e}"))?;
         self.linked_assemblies.insert(slot_id.to_string(), assembly);
         Ok(())
