@@ -336,7 +336,7 @@ cargo run --bin kervex -- run-linked \
   --store /tmp/kervex-mukoz-store
 ```
 
-`run-linked` reads the link manifest named by the suite; each `--module <name>=<file>` override is passed to `mukoz check` as `--module` and must belong to the manifest. The module set is mapped only through `LinkedAssembly::load_verified` against the accepted composite digest, `--entry` must be the suite binding's `[entry] symbol` (the only export the check entered through; `main.run` for `linked_pipeline`), and `--arg-u64` runs only if it lies inside the range the accepting check exercised for the suite's bit-vector inputs (`scope.input_summary`; `0x0..=0xffff` for `linked_pipeline`). `--store` defaults to `.mukoz` (as for `gate-check`). `import-bundle --slots-dir` names an existing seed directory; the bundle is installed into `<home>/slots` (or `--user-slots-dir`).
+`run-linked` reads the link manifest named by the suite; each `--module <name>=<file>` override is passed to `mukoz check` as `--module` and must belong to the manifest. The module set is mapped only through `LinkedAssembly::load_verified` against the accepted composite digest, `--entry` must be the suite binding's `[entry] symbol` (the only export the check entered through; `main.run` for `linked_pipeline`), and `--arg-u64` runs only if the suite has a single input, a bit-vector, and the value lies inside the range the accepting check exercised for it (`scope.input_summary`; `0x0..=0xffff` for `linked_pipeline`). `--store` defaults to `.mukoz` (as for `gate-check`). `import-bundle --slots-dir` names an existing seed directory; the bundle is installed into `<home>/slots` (or `--user-slots-dir`).
 
 ### Upstream Upgrades & Growth Isolation (`upgrade`, `evolutions`, `slots`)
 
