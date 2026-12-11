@@ -190,7 +190,12 @@ unsafe extern "C" fn trap_signal_handler(sig: i32, info: *const c_void, ucontext
     // Target embedding assumption, not a POSIX guarantee: initialized libpthread
     // TLS lookup must be usable in a signal handler. See F8 residual in PAL docs.
     let frame = current_trap_frame();
-    if !frame.is_null()
+    // A guest outcome is only what the guest caused or Kervex's own watchdog
+    // sent. A fault signal another process or thread sent gets its pre-Kervex
+    // disposition, even while a guest runs.
+    let guest_caused = sig == sys::SIGUSR2 || !sys::sent_by_process(sig, info);
+    if guest_caused
+        && !frame.is_null()
         && (*frame).active.compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst).is_ok()
     {
         (*frame).trap_kind.store(sys::signal_to_trap_kind(sig) as u32, Ordering::SeqCst);

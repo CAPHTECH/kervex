@@ -1489,6 +1489,50 @@ mod tests {
         assert_eq!(trap.kind, TrapKind::Trap, "guest faults must still be contained");
     }
 
+    #[test]
+    fn signals_sent_during_a_guest_are_not_guest_outcomes() {
+        // Installs process-wide dispositions before the trap runtime: run alone.
+        if !probe_child("pal::tests::signals_sent_during_a_guest_are_not_guest_outcomes", |_| None) {
+            return;
+        }
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+        static CHAINED: AtomicU64 = AtomicU64::new(0);
+        static SENT: AtomicBool = AtomicBool::new(false);
+        extern "C" fn previous(_: i32) {
+            CHAINED.fetch_add(1, Ordering::SeqCst);
+        }
+        extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        const SIGTRAP: i32 = 5;
+        const SIGFPE: i32 = 8;
+        unsafe {
+            signal(SIGTRAP, previous as *const () as usize);
+            signal(SIGFPE, 1); // SIG_IGN
+        }
+        let guest_thread = unsafe { sys::pthread_self() } as usize;
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            for sig in [SIGTRAP, SIGFPE] {
+                assert_eq!(unsafe { sys::pthread_kill(guest_thread as _, sig) }, 0);
+            }
+            SENT.store(true, Ordering::SeqCst);
+        });
+        let result = unsafe { trap::trap_run(5_000, || {
+            while !SENT.load(Ordering::SeqCst) {}
+            let settle = Instant::now();
+            while settle.elapsed() < Duration::from_millis(50) {}
+            7
+        }) };
+        sender.join().unwrap();
+        assert_eq!(result, Ok(7), "a signal another thread sent is not a guest fault");
+        assert_eq!(CHAINED.load(Ordering::SeqCst), 1, "it gets the disposition it had without Kervex");
+        // Kervex's own watchdog signal stays a guest timeout.
+        let spin = trapped(unsafe { trap::trap_run::<_, ()>(50, || loop { core::hint::spin_loop() }) });
+        assert_eq!(spin.kind, TrapKind::Timeout);
+    }
+
     /// Kernel `siginfo` values of faults (which still terminate under a previous
     /// SIG_IGN) and of sent signals (which stay ignored).
     #[test]
