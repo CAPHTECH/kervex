@@ -140,8 +140,8 @@ At `0ddc499`, crash and FallbackFailed recovery relaunched a one-shot run with t
 
 **Sources**
 - src/loop_host.rs: `hot_swap_linked_module` 962-981, `ensure_linked_assembly` 1759-1772, `mapped_linked` / `unmap_linked_except` 1774-1794, `load_linked_assembly` 1798-1816, unload at 977-979, 1675, 1785 and 1791-1794.
-- src/linked.rs: `check_verified` 140-171 (admission, host target, module bases, composite digest), `load_verified` 407-568, `unmap` 570-579, `ensure_mapped` 587-598, `hot_swap_module` 600-665 (contract/binding pin 641-650), `entry_addr` 758-759.
-- src/gate/mod.rs: `verify_candidate` 906-1004 (ACCEPT only 915-921).
+- src/linked.rs: `check_verified` 158-188 (admission, host target, module bases, composite digest, entry symbol), `load_verified` 429-592, `unmap` 596-603, `ensure_mapped` 613-622, `hot_swap_module` 631-691 (contract/binding pin 665-673), `entry_addr` 789-809.
+- src/gate/mod.rs: `verify_candidate` 919-1097 (ACCEPT only 928-934).
 
 | Property | Result |
 | --- | --- |
@@ -254,7 +254,7 @@ Out of scope: `inspect_user_slot` (overlay.rs:388-469) rewrites the user suite a
 All definitions are QED, over unbounded Nat. `run` uses fuel only to make the recursion structural, and fuel = n always suffices.
 
 **Code-level answers**
-- `chunk_len` is the bound `verify_and_promote_slot` took from the accepted report that promoted the active generation, returned by `verified_input_bound` (core.rs:686-692), stored on the generation as `SlotGeneration::io_bound`. It is `scope.io_bound`, the smallest `len_max` over the `bytes` operands of the report's `scope.input_summary` (gate/mod.rs:1426-1437): the longest byte operand `mukoz` actually exercised. A bytes operand without `len_max`, or a report with no bytes operand, gives 0. Nothing is re-read from disk, so a later change to the contract file does not change it.
+- `chunk_len` is the bound `verify_and_promote_slot` took from the accepted report that promoted the active generation, returned by `verified_input_bound` (core.rs:686-692), stored on the generation as `SlotGeneration::io_bound`. It is `scope.io_bound`, the smallest `len_max` over the `bytes` operands of the report's `scope.input_summary` (`parse_input_bounds`, gate/mod.rs:1541-1569): the longest byte operand `mukoz` actually exercised. A report without `input_summary`, or with a bytes operand without `len_max`, is refused as malformed; a report with no bytes operand gives 0. Nothing is re-read from disk, so a later change to the contract file does not change it.
 - `chunk_len = 0` cannot reach `chunks`. `sanitize_via_slot` takes `verified_input_bound(SLOT).filter(|&n| n > 0)?` (loop_host.rs:928): a generation without a bound (staged without verification) or with bound 0 returns `None` (no slot path, fail closed). So `pre.chunks(chunk_len)` (which panics on 0) is unreachable with 0.
 - `&out_buf[..chunk.len()]`-style use is in bounds because each chunk is ≤ chunk_len = `out_buf.len()`.
 - Inputs longer than `dispatch_out_cap` are rejected before chunking (loop_host.rs:929).
@@ -270,10 +270,10 @@ All definitions are QED, over unbounded Nat. `run` uses fuel only to make the re
 So the end of module i is ≤ the base of every later module j > i of the same assembly: modules never overlap. QED over unbounded Nat.
 
 **Code-level answers**
-- **Placement is mukoz's.** `mukoz` maps module `i` of a link file at its ISA layout's `code_base + i·MODULE_STRIDE` (0x10_0000 on x86_64, 0x80_0010_0000 on aarch64; a link file cannot choose another base) and reports it as `scope.modules[i].base`. `load_verified` maps module `i` at the host's `default_code_base + i·MODULE_STRIDE`, the same address, and `check_verified` (linked.rs:140-171) refuses a report whose bases, names or order differ. `hot_swap_module` keeps each module's base.
+- **Placement is mukoz's.** `mukoz` maps module `i` of a link file at its ISA layout's `code_base + i·MODULE_STRIDE` (0x10_0000 on x86_64, 0x80_0010_0000 on aarch64; a link file cannot choose another base) and reports it as `scope.modules[i].base`. `load_verified` maps module `i` at the host's `default_code_base + i·MODULE_STRIDE`, the same address, and `check_verified` (linked.rs:158-188) refuses a report whose bases, names or order differ. `hot_swap_module` keeps each module's base.
 - **size ≤ S is enforced.** Each module is ≤ `MAX_MODULE_BYTES` = 1 MiB = `MODULE_STRIDE` on load and on hot-swap, and an assembly has 1..=16 modules (`MAX_LINK_MODULES`). Regions are page-rounded with no guard pages, so adjacent modules may touch. They do not overlap.
 - **Across assemblies.** Every linked set is verified at the same bases, so two sets cannot be mapped at once. The loop host maps at most one: `mapped_linked` unmaps every other set before it maps the one it needs from its retained, already-checked bytes (loop_host.rs:1774-1794). The fixed-address mappings fail closed if two ever collided: Linux uses `MAP_FIXED_NOREPLACE` and macOS `VM_FLAGS_FIXED`, so `FixedPlacementFailed` is returned rather than clobbering a mapping. (Before this scheme the host placed the i-th loaded slot at `default_code_base + i·0x0100_0000`, which mukoz never verified.)
-- **The import table** is mapped at the link file's `import_table_addr`, else at `mukoz`'s default `0x000f_0000` on both ISAs (below macOS's 4 GiB `__PAGEZERO`, so such a set is refused there with `ImportTableUnmappable`). It is checked against `min_fixed_addr`, page alignment and this assembly's code range (linked.rs:433-461). Shipped manifests set it explicitly; non-overlap with other sets' tables no longer matters because only one set is mapped.
+- **The import table** is mapped at the link file's `import_table_addr`, else at `mukoz`'s default `0x000f_0000` on both ISAs (below macOS's 4 GiB `__PAGEZERO`, so such a set is refused there with `ImportTableUnmappable`). It is checked against `min_fixed_addr`, page alignment and this assembly's code range (linked.rs:455-483). Shipped manifests set it explicitly; non-overlap with other sets' tables no longer matters because only one set is mapped.
 - **Overflow (not covered by the Nat proof).** `modules_end` uses `checked_add`; the per-module `code_base + idx·STRIDE` is bounded by it.
 
 ## Documentation vs code inconsistencies
