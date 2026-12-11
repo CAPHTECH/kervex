@@ -139,13 +139,19 @@ fn argument_error(message: std::fmt::Arguments<'_>) -> ExitCode {
     ExitCode::from(2)
 }
 
+/// A runtime (not usage) failure: exit 1, distinct from usage and gate load errors (2).
+fn runtime_error(message: std::fmt::Arguments<'_>) -> ExitCode {
+    eprintln!("{message}");
+    ExitCode::FAILURE
+}
+
 fn init_cli_core(
     state_dir: &Path,
     backend: Box<dyn kervex::agent::AgentBackend>,
     cleanup_journal: bool,
 ) -> Result<TrustedCore, ExitCode> {
     TrustedCore::with_backend(state_dir, backend).map_err(|err| {
-        let code = argument_error(format_args!("[FAIL] TrustedCore init failed: {err}"));
+        let code = runtime_error(format_args!("[FAIL] TrustedCore init failed: {err}"));
         if cleanup_journal {
             let _ = std::fs::remove_dir_all(state_dir);
         }
@@ -735,7 +741,7 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
     let mut suite: Option<PathBuf> = None;
     let mut contract: Option<PathBuf> = None;
     let mut binding: Option<PathBuf> = None;
-    let mut backend = "codex".to_string();
+    let mut backend: Option<String> = None;
     let mut store = PathBuf::from(".mukoz");
     let mut journal_dir: Option<PathBuf> = None;
     let mut work_dir: Option<PathBuf> = None;
@@ -767,7 +773,7 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
                 Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--backend" => match next_backend(args, &mut i) {
-                Ok(v) => backend = v,
+                Ok(v) => backend = Some(v),
                 Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--store" => match next_cli_path(args, &mut i, "--store") {
@@ -810,7 +816,7 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
             },
             "-h" | "--help" => {
                 println!(
-                    "USAGE: kervex rewrite --slot <id> --suite <suite.toml> [--module <name>] [--policy <file>] [--contract <file>] [--binding <file>] [--backend codex|claude|agy] [--store <dir>] [--journal <dir>] [--work-dir <dir>] [--mukoz <bin>] [--max-iters N] [--optimize] [--prompt \"...\"]"
+                    "USAGE: kervex rewrite --slot <id> --suite <suite.toml> [--module <name>] [--policy <file>] [--contract <file>] [--binding <file>] [--backend auto|codex|claude|agy] [--store <dir>] [--journal <dir>] [--work-dir <dir>] [--mukoz <bin>] [--max-iters N] [--optimize] [--prompt \"...\"]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -876,14 +882,7 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
     let files: Vec<_> = std::iter::once(suite_path.as_path()).chain(policy.as_deref()).collect();
     if !admit_paths(&files, &[], &[&store, &state_dir, &work_path]) { return ExitCode::from(2); }
     let Ok(gate) = admit_cli_gate(mukoz_bin.as_deref()) else { return ExitCode::from(2); };
-    let agent = match BackendRegistry::new().create_by_name(&backend) {
-        Ok(agent) => agent,
-        Err(err) => { return argument_error(format_args!("Error: {err}")); }
-    };
-    let health = agent.probe();
-    if !health.available {
-        return argument_error(format_args!("Error: {}", health.detail));
-    }
+    let Ok(agent) = admit_available_backend(backend.as_deref()) else { return ExitCode::from(2); };
     let core = match init_cli_core(&state_dir, agent, cleanup_journal) {
         Ok(c) => c,
         Err(code) => return code,
@@ -1009,9 +1008,17 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
     code
 }
 
+/// `kervex run` options whose next argument is a value `kervex start` must forward untouched.
+const RUN_VALUE_OPTIONS: &[&str] = &[
+    "--slots-dir", "--user-slots-dir", "--backend", "--store", "--journal", "--work-dir", "--mukoz",
+    "--max-iters", "--once", "--source-dir", "--twin-state", "--evolve-timeout-ms",
+];
+
 fn cmd_start(args: &[String]) -> ExitCode {
     let mut no_supervisor = false;
     let mut sync_core = false;
+    let mut one_shot = false;
+    let mut ephemeral = false;
     let mut home_opt: Option<PathBuf> = None;
     let mut forwarded: Vec<String> = Vec::with_capacity(args.len());
 
@@ -1022,7 +1029,7 @@ fn cmd_start(args: &[String]) -> ExitCode {
                 println!(
                     "USAGE: kervex [start] [--no-supervisor] [--sync-core] [--home <dir>] [--backend <auto|codex|claude|agy>] [--slots-dir <dir>] [--store <dir>] [--journal <dir>] [--work-dir <dir>] [--source-dir <dir>] [--mukoz <bin>] [--ephemeral] [--optimize] [--auto-load] [--once \"<instruction>\"]\n\
                      \n\
-                     By default, `kervex` locates `kervex-supervisor`, initializes Twin Core A/B state under your Kervex home if needed, and starts the interactive App Seed with crash recovery and live core handoffs enabled."
+                     By default, `kervex` locates `kervex-supervisor`, initializes Twin Core A/B state under your Kervex home if needed, and starts the interactive App Seed with crash recovery and live core handoffs enabled. A one-shot (--once) run is supervised without handoff following or crash restarts, so it never runs twice; --ephemeral runs unsupervised in a temporary home."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -1042,41 +1049,37 @@ fn cmd_start(args: &[String]) -> ExitCode {
                     Err(e) => return argument_error(format_args!("Error: {e}")),
                 }
             }
+            flag if RUN_VALUE_OPTIONS.contains(&flag) => {
+                one_shot |= flag == "--once";
+                forwarded.extend(args[i..].iter().take(2).cloned());
+                i += 1;
+            }
             other => {
+                ephemeral |= other == "--ephemeral";
                 forwarded.push(other.to_string());
             }
         }
         i += 1;
     }
+    if sync_core && (no_supervisor || ephemeral) {
+        return argument_error(format_args!("Error: --sync-core requires the supervisor (not --no-supervisor or --ephemeral)"));
+    }
 
     let already_supervised = twin_state_env()
         .is_some_and(|s| !s.trim().is_empty());
 
-    if !no_supervisor && !already_supervised {
+    if !no_supervisor && !ephemeral && !already_supervised {
         if !admit_paths(&[], &[], &[&resolve_home(home_opt.as_deref())]) {
             return ExitCode::from(2);
         }
         if let Some(sup_bin) = find_sibling_or_path_binary("kervex-supervisor") {
-            let self_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("kervex"));
-            let mut cmd = std::process::Command::new(&sup_bin);
-            cmd.arg("start");
-            if let Some(ref home) = home_opt {
-                cmd.arg("--home").arg(home);
-            }
-            if sync_core {
-                cmd.arg("--sync-core");
-            }
-            cmd.arg("--core-bin")
-                .arg(&self_exe)
-                .arg("--")
-                .arg("run")
-                .args(&forwarded);
+            let mut cmd = supervisor_command(&sup_bin, home_opt.as_deref(), sync_core, one_shot, &forwarded);
 
             #[cfg(unix)]
             {
                 use std::os::unix::process::CommandExt;
                 let err = cmd.exec();
-                return argument_error(format_args!("[FAIL] failed to exec {}: {err}", sup_bin.display()));
+                return runtime_error(format_args!("[FAIL] failed to exec {}: {err}", sup_bin.display()));
             }
             #[cfg(not(unix))]
             {
@@ -1086,7 +1089,7 @@ fn cmd_start(args: &[String]) -> ExitCode {
                         _ => ExitCode::FAILURE,
                     },
                     Err(err) => {
-                        argument_error(format_args!("[FAIL] failed to spawn {}: {err}", sup_bin.display()))
+                        runtime_error(format_args!("[FAIL] failed to spawn {}: {err}", sup_bin.display()))
                     }
                 };
             }
@@ -1098,6 +1101,47 @@ fn cmd_start(args: &[String]) -> ExitCode {
     }
 
     cmd_run(&forwarded)
+}
+
+/// The supervised launch of `kervex run <forwarded>`. A one-shot run neither follows a
+/// handoff nor restarts after a crash, either of which would run its command again; a
+/// Core it stages boots (and is promoted or rolled back) on the next launch.
+fn supervisor_command(
+    sup_bin: &Path,
+    home: Option<&Path>,
+    sync_core: bool,
+    one_shot: bool,
+    forwarded: &[String],
+) -> std::process::Command {
+    let self_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("kervex"));
+    let mut cmd = std::process::Command::new(sup_bin);
+    cmd.arg("start");
+    if let Some(home) = home {
+        cmd.arg("--home").arg(home);
+    }
+    if sync_core {
+        cmd.arg("--sync-core");
+    }
+    if one_shot {
+        cmd.args(["--no-follow-handoff", "--no-auto-recover"]);
+    }
+    cmd.arg("--core-bin").arg(&self_exe).arg("--").arg("run").args(forwarded);
+    cmd
+}
+
+#[cfg(test)]
+#[test]
+fn one_shot_supervision_never_reruns_the_command() {
+    let args = |one_shot| -> Vec<String> {
+        supervisor_command(Path::new("sup"), None, false, one_shot, &["--once".into(), "--no-follow-handoff".into()])
+            .get_args().map(|arg| arg.to_string_lossy().into_owned()).collect()
+    };
+    let core_args = |all: &[String]| all.iter().position(|arg| arg == "--").unwrap();
+    let once = args(true);
+    let before_core = &once[..core_args(&once)];
+    assert!(before_core.contains(&"--no-follow-handoff".into()) && before_core.contains(&"--no-auto-recover".into()), "{once:?}");
+    let interactive = args(false);
+    assert!(!interactive[..core_args(&interactive)].iter().any(|arg| arg.starts_with("--no-")), "{interactive:?}");
 }
 
 fn resolve_cli_seed(explicit: Option<&Path>, user: &Path, home_slots: &Path) -> Result<Option<PathBuf>, ExitCode> {
@@ -1164,16 +1208,7 @@ fn doctor_with_hooks(args: &[String], ready: impl FnOnce(), start_report: impl F
     }
     start_report();
     let source_dir = detect_source_dir(source_opt.as_deref());
-    let user_slot_count = SlotCatalog::discover(&paths.user_slots_dir, target.pal_id)
-        .map(|c| c.len())
-        .unwrap_or(0);
-    let slot_count = SlotCatalog::discover_layered(
-        slots_dir.as_deref(),
-        Some(&paths.user_slots_dir),
-        target.pal_id,
-    )
-    .map(|c| c.len())
-    .unwrap_or(0);
+    let slot_count = |dir: &Path| SlotCatalog::discover(dir, target.pal_id).map(|c| c.len()).unwrap_or(0);
     let evo_counts = LedgerStore::open_or_create(&paths.evolutions_dir)
         .and_then(|s| s.list_entries())
         .map(|entries| {
@@ -1186,7 +1221,8 @@ fn doctor_with_hooks(args: &[String], ready: impl FnOnce(), start_report: impl F
         .unwrap_or((0, 0));
 
     let sup_bin = find_sibling_or_path_binary("kervex-supervisor");
-    let mukoz_ok = mukoz_res.is_ok();
+    let emulator = mukoz_res.as_ref().ok().map(|mukoz| mukoz_emulator(mukoz));
+    let mukoz_ok = matches!(emulator, Some(Some(_)));
 
     let registry = BackendRegistry::new();
     let selected_backend = auto_detect_backend(None);
@@ -1204,9 +1240,9 @@ fn doctor_with_hooks(args: &[String], ready: impl FnOnce(), start_report: impl F
     println!("  [OK] Home:       {}", paths.home.display());
     if let Some(ref slots_dir) = slots_dir {
         println!(
-            "  [OK] Slots:      {} ({} compatible slot(s))",
+            "  [OK] Seed Slots: {} ({} compatible seed slot(s))",
             slots_dir.display(),
-            slot_count
+            slot_count(slots_dir)
         );
     } else {
         println!(
@@ -1216,7 +1252,7 @@ fn doctor_with_hooks(args: &[String], ready: impl FnOnce(), start_report: impl F
     println!(
         "  [OK] User Slots: {} ({} user/CoW slot(s))",
         paths.user_slots_dir.display(),
-        user_slot_count
+        slot_count(&paths.user_slots_dir)
     );
     println!(
         "  [OK] Evolutions: {} ({} active / {} total)",
@@ -1254,10 +1290,17 @@ fn doctor_with_hooks(args: &[String], ready: impl FnOnce(), start_report: impl F
     println!("Verification Gate (mukoz):");
     match mukoz_res {
         Ok(ref path) => println!("  [OK] mukoz: {}", path.display()),
-        Err(ref err) => {
-            println!("  [FAIL] mukoz not found: {err}");
-            println!("         Install CAPHTECH/mukoz (`cargo install --git https://github.com/CAPHTECH/mukoz`) or set `MUKOZ_BIN=/path/to/mukoz`.");
-        }
+        Err(ref err) => println!("  [FAIL] mukoz not found: {err}"),
+    }
+    match emulator {
+        Some(Some(ref path)) => println!("  [OK] {MUKOZ_EMULATOR}: {}", path.display()),
+        Some(None) => println!(
+            "  [FAIL] {MUKOZ_EMULATOR} not found ($MUKOZ_EMU, beside mukoz, or on PATH); every check fails with EMULATOR_UNAVAILABLE"
+        ),
+        None => {}
+    }
+    if !mukoz_ok {
+        println!("         Build CAPHTECH/mukoz as in the Kervex README (Prerequisites): `cargo build --release` in a mukoz checkout builds `mukoz` and `{MUKOZ_EMULATOR}` side by side; then set `MUKOZ_BIN=/path/to/mukoz` or put it on PATH.");
     }
 
     println!("AI Growth Drivers:");
@@ -1306,12 +1349,32 @@ fn doctor_with_hooks(args: &[String], ready: impl FnOnce(), start_report: impl F
     }
 }
 
+const MUKOZ_EMULATOR: &str = "mukoz-emu-icicle";
+
+/// The emulator `mukoz` would start: `$MUKOZ_EMU`, else `mukoz-emu-icicle` beside the
+/// (symlink-resolved) `mukoz`, else on PATH.
+fn mukoz_emulator(mukoz: &Path) -> Option<PathBuf> {
+    if let Some(emu) = env::var_os("MUKOZ_EMU") {
+        return kervex::paths::resolve_executable(Path::new(&emu));
+    }
+    std::fs::canonicalize(mukoz).ok()
+        .and_then(|mukoz| kervex::paths::resolve_executable(&mukoz.with_file_name(MUKOZ_EMULATOR)))
+        .or_else(|| kervex::paths::resolve_executable(Path::new(MUKOZ_EMULATOR)))
+}
+
 #[cfg(test)]
 #[test]
 fn doctor_emits_readiness_before_report_scans() {
+    let install = env::temp_dir().join(format!("kervex-doctor-ready-{}", std::process::id()));
+    std::fs::create_dir_all(&install).unwrap();
+    for name in ["mukoz", MUKOZ_EMULATOR] {
+        std::fs::copy("/usr/bin/false", install.join(name)).unwrap();
+    }
+    let mukoz = install.join("mukoz").display().to_string();
     let ready = std::cell::Cell::new(false);
-    let code = doctor_with_hooks(&["--mukoz".into(), "/usr/bin/false".into()],
+    let code = doctor_with_hooks(&["--mukoz".into(), mukoz],
         || ready.set(true), || assert!(ready.get(), "doctor scans began before readiness"));
+    std::fs::remove_dir_all(&install).unwrap();
     assert_eq!(code, ExitCode::SUCCESS);
 }
 
@@ -1402,8 +1465,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut once: Option<String> = None;
     let mut evolve_timeout_ms: u64 = DEFAULT_EVOLVE_TURN_TIMEOUT_MS;
     let mut source_dir_opt: Option<PathBuf> = None;
-    let mut twin_state_dir: Option<PathBuf> = twin_state_env()
-        .map(PathBuf::from);
+    let mut twin_state_dir: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -1486,7 +1548,17 @@ fn cmd_run(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let paths = KervexPaths::from_home(resolve_home(home_opt.as_deref()));
+    if ephemeral && home_opt.is_some() {
+        return argument_error(format_args!("Error: --ephemeral uses a temporary home; it cannot be combined with --home"));
+    }
+    // An ephemeral session is not bound to any supervisor's Twin state.
+    let twin_state_dir = twin_state_dir.or_else(|| (!ephemeral).then(twin_state_env).flatten().map(PathBuf::from));
+    let ephemeral_home = match ephemeral.then(EphemeralHome::create).transpose() {
+        Ok(home) => home,
+        Err(err) => return runtime_error(format_args!("[FAIL] could not create ephemeral home: {err}")),
+    };
+    let home = ephemeral_home.as_ref().map(|home| home.0.clone()).unwrap_or_else(|| resolve_home(home_opt.as_deref()));
+    let paths = KervexPaths::from_home(home);
     let user_dir = user_slots_opt.unwrap_or_else(|| paths.user_slots_dir.clone());
     let slots_dir = match resolve_cli_seed(slots_dir_opt.as_deref(), &user_dir, &paths.user_slots_dir) {
         Ok(seed) => seed,
@@ -1514,27 +1586,8 @@ fn cmd_run(args: &[String]) -> ExitCode {
     };
     let gate = VerificationGate::with_cli(driver);
 
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-
-    let (state_dir, cleanup_journal) = match journal_dir {
-        Some(dir) => (dir, false),
-        None if ephemeral => (
-            env::temp_dir().join(format!("kervex-run-journal-{}-{}", std::process::id(), nonce)),
-            true,
-        ),
-        None => (paths.journal_dir.clone(), false),
-    };
-    let (work_path, cleanup_work) = match work_dir {
-        Some(dir) => (dir, false),
-        None if ephemeral => (
-            env::temp_dir().join(format!("kervex-run-work-{}-{}", std::process::id(), nonce)),
-            true,
-        ),
-        None => (paths.work_dir.clone(), false),
-    };
+    let state_dir = journal_dir.unwrap_or_else(|| paths.journal_dir.clone());
+    let work_path = work_dir.unwrap_or_else(|| paths.work_dir.clone());
     if !admit_paths(&[], &[], &[&state_dir, &work_path]) { return ExitCode::from(2); }
 
     for target in [&work_path, &state_dir, &store] {
@@ -1543,10 +1596,10 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     }
     if let Err(err) = std::fs::create_dir_all(&work_path) {
-        return argument_error(format_args!("[FAIL] could not create work_dir {}: {err}", work_path.display()));
+        return runtime_error(format_args!("[FAIL] could not create work_dir {}: {err}", work_path.display()));
     }
 
-    let core = match init_cli_core(&state_dir, selected.backend, cleanup_journal) {
+    let core = match init_cli_core(&state_dir, selected.backend, false) {
         Ok(c) => c,
         Err(code) => return code,
     };
@@ -1633,14 +1686,27 @@ fn cmd_run(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     };
-
-    if cleanup_journal {
-        let _ = std::fs::remove_dir_all(&state_dir);
-    }
-    if cleanup_work {
-        let _ = std::fs::remove_dir_all(&work_path);
-    }
+    drop(ephemeral_home);
     code
+}
+
+/// A fresh temporary Kervex home (journal, work, mukoz store, user slots, evolutions),
+/// removed with everything in it when dropped.
+struct EphemeralHome(PathBuf);
+
+impl EphemeralHome {
+    fn create() -> std::io::Result<Self> {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = env::temp_dir().join(format!("kervex-ephemeral-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for EphemeralHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn cmd_audit(args: &[String]) -> ExitCode {
@@ -2151,7 +2217,9 @@ fn require_link_module(manifest: &LinkManifest, name: &str) -> Result<(), String
 }
 
 fn cmd_run_linked(args: &[String]) -> ExitCode {
-    let mut link_path: Option<PathBuf> = None;
+    let mut suite_path: Option<PathBuf> = None;
+    let mut store = PathBuf::from(".mukoz");
+    let mut mukoz_bin: Option<PathBuf> = None;
     let mut entry: Option<String> = None;
     let mut arg_u64: Option<u64> = None;
     let mut module_override_paths: Vec<(String, PathBuf)> = Vec::new();
@@ -2160,8 +2228,16 @@ fn cmd_run_linked(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--link" => match next_cli_path(args, &mut i, "--link") {
-                Ok(v) => link_path = Some(PathBuf::from(v)),
+            "--suite" => match next_cli_path(args, &mut i, "--suite") {
+                Ok(v) => suite_path = Some(PathBuf::from(v)),
+                Err(e) => return argument_error(format_args!("Error: {e}")),
+            },
+            "--store" => match next_cli_path(args, &mut i, "--store") {
+                Ok(v) => store = PathBuf::from(v),
+                Err(e) => return argument_error(format_args!("Error: {e}")),
+            },
+            "--mukoz" => match next_cli_path(args, &mut i, "--mukoz") {
+                Ok(v) => mukoz_bin = Some(PathBuf::from(v)),
                 Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--entry" => match next_arg(args, &mut i, "--entry") {
@@ -2198,7 +2274,7 @@ fn cmd_run_linked(args: &[String]) -> ExitCode {
             },
             "-h" | "--help" => {
                 println!(
-                    "USAGE: kervex run-linked --link <link.toml> --entry <module.symbol> --arg-u64 <n> [--module <name>=<file>]... [--timeout-ms <ms>]"
+                    "USAGE: kervex run-linked --suite <suite.toml> --entry <module.symbol> --arg-u64 <n> [--module <name>=<file>]... [--store <dir>] [--mukoz <bin>] [--timeout-ms <ms>]\nThe suite's link manifest, with any --module overrides, is verified by mukoz and mapped only as the accepted module set."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -2209,10 +2285,18 @@ fn cmd_run_linked(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let (Some(link_path), Some(entry), Some(arg_u64)) = (link_path, entry, arg_u64) else {
-        return argument_error(format_args!("Error: --link <link.toml>, --entry <module.symbol>, and --arg-u64 <n> are required"));
+    let (Some(suite_path), Some(entry), Some(arg_u64)) = (suite_path, entry, arg_u64) else {
+        return argument_error(format_args!("Error: --suite <suite.toml>, --entry <module.symbol>, and --arg-u64 <n> are required"));
     };
 
+    let link_path = match parse_suite_metadata(&suite_path).map(|meta| meta.link_path) {
+        Ok(Some(link)) => link,
+        Ok(None) => return argument_error(format_args!("Error: --suite must name a linked (mukoz.link/1) suite")),
+        Err(err) => {
+            eprintln!("[FAIL] Failed to parse suite '{}': {err}", suite_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
     let manifest = match parse_link_manifest(&link_path) {
         Ok(m) => m,
         Err(err) => {
@@ -2243,7 +2327,21 @@ fn cmd_run_linked(args: &[String]) -> ExitCode {
         }
     }
 
-    let assembly = match LinkedAssembly::load_from_manifest(&manifest, &overrides) {
+    let mut req = GateRequest::new(suite_path, store);
+    for (name, path) in module_override_paths {
+        req = req.module(name, path);
+    }
+    if !admit_gate_paths(&mut req) { return ExitCode::from(2); }
+    let Ok(gate) = admit_cli_gate(mukoz_bin.as_deref()) else { return ExitCode::from(2); };
+    let report = match gate.verify_candidate(&req) {
+        Ok(report) => report,
+        Err(err) => {
+            eprintln!("[DENIED] {err}");
+            return exit_code_for_gate_error(&err);
+        }
+    };
+    let code_base = pal::target_info().default_code_base;
+    let assembly = match LinkedAssembly::load_verified(&manifest, &overrides, &report.scope.artifact_digest, code_base) {
         Ok(a) => a,
         Err(err) => {
             eprintln!("[FAIL] Failed to load linked assembly: {err}");
@@ -2290,7 +2388,7 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
         .map(PathBuf::from);
     let mut work_dir: Option<PathBuf> = None;
     let mut ledger_dir: Option<PathBuf> = None;
-    let mut backend_name = "codex".to_string();
+    let mut backend_name: Option<String> = None;
     let mut focus_files: Vec<PathBuf> = Vec::new();
     let mut max_iters: usize = 3;
     let mut evolve_timeout_ms: u64 = DEFAULT_EVOLVE_TURN_TIMEOUT_MS;
@@ -2318,7 +2416,7 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
                 Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--backend" => match next_backend(args, &mut i) {
-                Ok(v) => backend_name = v,
+                Ok(v) => backend_name = Some(v),
                 Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--file" => match next_cli_path(args, &mut i, "--file") {
@@ -2351,7 +2449,7 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
             },
             "-h" | "--help" => {
                 println!(
-                    "USAGE: kervex evolve-core --source-dir <dir> --twin-state <dir> --work-dir <dir> [--ledger <dir>] [--backend codex|claude|agy] [--file <rel_path>]... [--max-iters N] [--evolve-timeout-ms <ms>] [--debug-build] [--skip-clippy] --goal \"<text>\""
+                    "USAGE: kervex evolve-core --source-dir <dir> --twin-state <dir> --work-dir <dir> [--ledger <dir>] [--backend auto|codex|claude|agy] [--file <rel_path>]... [--max-iters N] [--evolve-timeout-ms <ms>] [--debug-build] [--skip-clippy] --goal \"<text>\""
                 );
                 return ExitCode::SUCCESS;
             }
@@ -2370,15 +2468,7 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
         ));
     };
 
-    let registry = BackendRegistry::new();
-    let backend = match registry.create_by_name(&backend_name) {
-        Ok(b) => b,
-        Err(err) => return argument_error(format_args!("[FAIL] invalid backend '{backend_name}': {err}")),
-    };
-    let health = backend.probe();
-    if !health.available {
-        return argument_error(format_args!("Error: {}", health.detail));
-    }
+    let Ok(backend) = admit_available_backend(backend_name.as_deref()) else { return ExitCode::from(2); };
 
     let mut cfg = CoreEvolveConfig::new(source_dir, twin_state, work_dir, goal)
         .focus_files(focus_files)
@@ -2607,6 +2697,17 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
 
 fn admit_backend(explicit: Option<&str>) -> Result<kervex::paths::SelectedBackend, ()> {
     auto_detect_backend(explicit).map_err(|err| eprintln!("[FAIL] invalid backend: {err}"))
+}
+
+/// The backend the REPL would select (`--backend`, `KERVEX_BACKEND`, then auto-detection),
+/// for commands that cannot run without it.
+fn admit_available_backend(explicit: Option<&str>) -> Result<Box<dyn kervex::agent::AgentBackend>, ()> {
+    let selected = admit_backend(explicit)?;
+    if !selected.available {
+        eprintln!("Error: backend '{}' unavailable: {}", selected.name, selected.backend.probe().detail);
+        return Err(());
+    }
+    Ok(selected.backend)
 }
 
 fn cmd_evolutions(args: &[String]) -> ExitCode {

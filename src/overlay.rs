@@ -5,7 +5,7 @@
 //! imported bundles, or runtime-captured regression test cases in `suite.toml`.
 
 use crate::json::{parse_json, JsonValue, GATE_DEPTH};
-use crate::gate::parse_suite_metadata;
+use crate::gate::{parse_suite_metadata, SuiteMetadata};
 use crate::journal::{now_unix_ms, sha256_hex};
 use crate::pal::fs::atomic_write;
 use crate::regression::{append_suite_regression_raw, edit_suite_regression, extract_suite_var_values};
@@ -261,15 +261,9 @@ fn validate_cow_destination(seed: &Path, dest: &Path) -> Result<(), String> {
         ));
     }
     let identity = |dir: &Path| -> Result<String, String> {
-        crate::loop_host::SlotCatalog::read_slot_dir(
-            dir,
-            crate::pal::target_info().pal_id,
-            SlotOrigin::User,
-            seed,
-        )
-        .map_err(|e| e.to_string())?
-        .map(|slot| slot.slot_id)
-        .ok_or_else(|| format!("slot identity missing in '{}'", dir.display()))
+        read_slot_identity(dir, crate::pal::target_info().pal_id, seed)?
+            .map(|identity| identity.slot_id)
+            .ok_or_else(|| format!("slot identity missing in '{}'", dir.display()))
     };
     if identity(seed)? != identity(dest)? {
         return Err(format!(
@@ -278,6 +272,51 @@ fn validate_cow_destination(seed: &Path, dest: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// A slot directory's host suite, its metadata and contract text, and the slot ID the
+/// catalog and Copy-on-Write checks key on.
+pub(crate) struct SlotIdentity {
+    pub suite_path: PathBuf,
+    pub metadata: SuiteMetadata,
+    pub contract_text: Option<String>,
+    pub slot_id: String,
+}
+
+/// Read `dir`'s host suite (`suite.<isa>.toml`, else `suite.toml`; `None` without one).
+/// The slot ID is the contract's top-level `id`, else the suite `id` without its ISA
+/// suffix, else the name of `identity_dir`.
+pub(crate) fn read_slot_identity(
+    dir: &Path,
+    host_pal_id: &str,
+    identity_dir: &Path,
+) -> Result<Option<SlotIdentity>, String> {
+    let Some(suite_path) = [preferred_suite(host_pal_id), "suite.toml"]
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find(|path| path.is_file())
+    else {
+        return Ok(None);
+    };
+    let metadata = parse_suite_metadata(&suite_path)
+        .map_err(|e| format!("failed to parse {}: {e}", suite_path.display()))?;
+    let contract_text = metadata
+        .contract
+        .as_deref()
+        .filter(|path| path.is_file())
+        .and_then(|path| crate::gate::read_regular_text(path).ok());
+    let slot_id = contract_text
+        .as_deref()
+        .and_then(|text| crate::toml::parse_toml_top_level_string(text, "id"))
+        .or_else(|| {
+            metadata.suite_id.as_deref().map(|sid| {
+                sid.strip_suffix(".aarch64").or_else(|| sid.strip_suffix(".x86_64")).unwrap_or(sid).to_string()
+            })
+        })
+        .unwrap_or_else(|| {
+            identity_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "slot.unnamed".to_string())
+        });
+    Ok(Some(SlotIdentity { suite_path, metadata, contract_text, slot_id }))
 }
 
 pub fn preferred_suite(host_pal_id: &str) -> &'static str {
@@ -543,13 +582,7 @@ fn compute_missing_regressions(
 }
 
 /// Publish the fully built `staging` directory at `target` (see [`publish_dir`]).
-/// `_backup` is unused: replacement is a single atomic exchange, never a park-and-move.
-pub(crate) fn install_staged_dir(
-    staging: &Path,
-    target: &Path,
-    _backup: &Path,
-    replace: bool,
-) -> Result<(), String> {
+pub(crate) fn install_staged_dir(staging: &Path, target: &Path, replace: bool) -> Result<(), String> {
     publish_dir(staging, target, replace)
         .map_err(|e| format!("failed to install slot into '{}': {e}", target.display()))
 }
@@ -738,18 +771,18 @@ mod tests {
         let root = std::env::temp_dir().join(format!("kervex-install-swap-{}", std::process::id()));
         let target = root.join("slot");
         let staging = root.join(".kervex-import-slot");
-        let backup = root.join(".kervex-import-bak-slot");
         std::fs::create_dir_all(&target).unwrap();
         std::fs::create_dir_all(&staging).unwrap();
         std::fs::write(target.join("old"), "old").unwrap();
         std::fs::write(staging.join("new"), "new").unwrap();
-        install_staged_dir(&staging, &target, &backup, true).unwrap();
+        install_staged_dir(&staging, &target, true).unwrap();
         assert_eq!(std::fs::read_to_string(target.join("new")).unwrap(), "new");
         assert!(!target.join("old").exists());
-        assert!(!staging.exists() && !backup.exists());
+        let left: Vec<_> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["slot"], "no staging or backup tree remains");
         // A missing target is never created by a replacing install.
         std::fs::create_dir_all(&staging).unwrap();
-        assert!(install_staged_dir(&staging, &root.join("missing"), &backup, true).is_err());
+        assert!(install_staged_dir(&staging, &root.join("missing"), true).is_err());
         assert!(staging.is_dir() && !root.join("missing").exists());
         std::fs::remove_dir_all(root).unwrap();
     }

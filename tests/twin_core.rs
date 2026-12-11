@@ -14,7 +14,7 @@ use kervex::pal::TestCommandExt;
 use kervex::journal::sha256_hex;
 use kervex::twin::{
     CoreAttestationSpec, CoreSlot, PreflightPolicy, SuperviseLoopOptions, SuperviseOutcome,
-    TwinError, TwinSupervisor,
+    TwinError, TwinSupervisor, TWIN_HANDOFF_EXIT_CODE,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -604,6 +604,8 @@ fn test_9_interactive_mode_promotes_and_forwards_stdin() {
             "--follow-handoff",
             "--",
             "run",
+            "--home",
+            tmp.path().join("home").to_str().unwrap(),
             "--slots-dir",
             "slots",
         ])
@@ -1006,7 +1008,8 @@ fn trusted_core_init_failure_never_signals_ready() {
         .env("KERVEX_HOME", tmp.path().join("home"))
         .output_guarded()
         .unwrap();
-    assert_eq!(output.status.code(), Some(2));
+    // A runtime init failure exits 1, distinct from usage and gate load errors (2).
+    assert_eq!(output.status.code(), Some(1));
     assert!(
         !ready.exists(),
         "initialization failure must not signal readiness"
@@ -1614,8 +1617,8 @@ fn fifo_inputs_fail_before_readiness_without_hanging() {
     kervex::journal::AuditJournal::open(&journal).unwrap();
     let module = tmp.path().join("module.bin");
     assert!(Command::new("/usr/bin/mkfifo").args([fifo_state.join("twin_state.json"), module.clone()]).status_guarded().unwrap().success());
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("slots/linked_pipeline")
-        .join(format!("link.{}.toml", std::env::consts::ARCH));
+    let suite = Path::new(env!("CARGO_MANIFEST_DIR")).join("slots/linked_pipeline")
+        .join(format!("suite.{}.toml", std::env::consts::ARCH));
     let module = format!("transform={}", module.display());
     let core = Path::new(env!("CARGO_BIN_EXE_kervex"));
     let state = tmp.path().join("supervised");
@@ -1625,7 +1628,7 @@ fn fifo_inputs_fail_before_readiness_without_hanging() {
     let ready = tmp.path().join("ready");
     for args in [
         vec!["audit", "--journal", journal.to_str().unwrap(), "--twin-state", fifo_state.to_str().unwrap()],
-        vec!["run-linked", "--link", manifest.to_str().unwrap(), "--entry", "main.run", "--arg-u64", "20", "--module", &module],
+        vec!["run-linked", "--suite", suite.to_str().unwrap(), "--entry", "main.run", "--arg-u64", "20", "--module", &module],
     ] {
         let args: Vec<_> = args.into_iter().map(str::to_owned).collect();
         let result = proc_run(&ProcSpec::new(core).args(args.clone()).timeout_ms(2_000)
@@ -1832,7 +1835,7 @@ fn unused_verification_options_and_unknown_modules_are_not_admitted() {
     let store = store.to_str().unwrap();
     let audit = ["audit", "--journal", journal];
     let import = ["import-bundle", "--bundle", bundle.to_str().unwrap(), "--user-slots-dir", destination.to_str().unwrap()];
-    let run = ["run-linked", "--link", link_path.to_str().unwrap(), "--entry", "main.run", "--arg-u64", "20"];
+    let run = ["run-linked", "--suite", linked_suite.to_str().unwrap(), "--entry", "main.run", "--arg-u64", "20"];
     let rewrite = ["rewrite", "--slot", "slot.fixture", "--suite", linked_suite.to_str().unwrap(), "--backend", "codex", "--max-iters", "1"];
     let gate = ["gate-check", "--suite", linked_suite.to_str().unwrap(), "--mukoz", "/usr/bin/false", "--fail-fast"];
     let digest = "a".repeat(64);
@@ -2034,7 +2037,7 @@ fn every_cli_path_option_rejects_explicit_empty_before_ready() {
         ("export-bundle", &["--suite", "--artifact", "--journal", "--out"]),
         ("verify-bundle", &["--bundle"]),
         ("import-bundle", &["--bundle", "--slots-dir", "--home", "--user-slots-dir", "--name", "--store", "--mukoz"]),
-        ("run-linked", &["--link"]),
+        ("run-linked", &["--suite", "--store", "--mukoz"]),
         ("evolve-core", &["--source-dir", "--twin-state", "--work-dir", "--ledger", "--file"]),
         ("upgrade", &["--home", "--twin-state", "--ledger", "--work-dir", "--new-bin", "--new-source", "--seed-slots", "--user-slots"]),
         ("evolutions", &["--home", "--ledger"]),
@@ -2232,7 +2235,7 @@ fn invalid_arguments_in_other_cli_families_do_not_signal() {
             "unsafe target slot directory name",
         ),
         (
-            &["run-linked", "--link", "link.toml", "--module", "bad"],
+            &["run-linked", "--suite", "suite.toml", "--module", "bad"],
             "--module expects",
         ),
         (
@@ -2705,10 +2708,20 @@ fn one_shot_handoff_boots_the_candidate_without_replaying_the_command() {
         "core.sh",
         &format!("#!/bin/sh\n{record}'{supervisor}' stage --state-dir \"$KERVEX_TWIN_STATE\" --candidate '{}' --skip-self-test >&2 || exit 9\nexit 75\n", candidate.display()),
     );
-    let mut sup = TwinSupervisor::init(tmp.path().join("state"), &core, "initial").unwrap();
-    let out = sup
-        .supervise_with_handoff(&["--once".into(), "/evolve-core".into()], 3000, 4)
+    let state = tmp.path().join("state");
+    // The supervision `kervex --once` requests: no handoff following, no crash restarts.
+    let once = Command::new(supervisor)
+        .args(["start", "--state-dir", state.to_str().unwrap(), "--core-bin", core.to_str().unwrap()])
+        .args(["--no-follow-handoff", "--no-auto-recover", "--", "--once", "/evolve-core"])
+        .output_guarded()
         .unwrap();
+    assert_eq!(once.status.code(), Some(TWIN_HANDOFF_EXIT_CODE), "{}", String::from_utf8_lossy(&once.stderr));
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "A\n");
+
+    // The staged candidate boots on the next launch, which runs only its own command.
+    let mut sup = TwinSupervisor::open(&state).unwrap();
+    assert_eq!(sup.status().pending_slot, Some(CoreSlot::B));
+    let out = sup.supervise_launch(&["twin-status".into()], 3000).unwrap();
     let install = std::env::current_exe().unwrap().parent().unwrap().display().to_string();
     assert!(
         matches!(&out, SuperviseOutcome::Promoted { slot: CoreSlot::B, exit_code: 0, stdout, .. }

@@ -348,38 +348,16 @@ pub struct LinkedAssembly {
 }
 
 impl LinkedAssembly {
-    /// Load and seal all modules declared in `manifest` (with optional in-memory byte
-    /// overrides in `module_overrides`) into fixed `W^X` `CodeRegion`s plus a sealed
-    /// read-only (`PROT_READ`) `DataRegion` import table.
-    ///
-    /// No verification binds these bytes; the Agent Loop Host loads only through
-    /// [`Self::load_verified`].
-    pub fn load_from_manifest(
-        manifest: &LinkManifest,
-        module_overrides: &BTreeMap<String, Vec<u8>>,
-    ) -> Result<Self, LinkedError> {
-        let target = pal::target_info();
-        Self::load(manifest, module_overrides, target.default_code_base, None)
-    }
-
-    /// Load `manifest` (with in-memory `module_overrides`) at page-aligned `code_base`,
-    /// mapping executable only if the exact bytes to be mapped hash (with names, order
-    /// and import table) to `verified_digest`, the `scope.artifact.digest` of an
-    /// accepted `mukoz check` of this module set.
+    /// Load `manifest` (with in-memory `module_overrides`) at page-aligned `code_base`
+    /// into fixed `W^X` `CodeRegion`s plus a sealed read-only (`PROT_READ`) `DataRegion`
+    /// import table, mapping executable only if the exact bytes to be mapped hash (with
+    /// names, order and import table) to `verified_digest`, the `scope.artifact.digest`
+    /// of an accepted `mukoz check` of this module set.
     pub fn load_verified(
         manifest: &LinkManifest,
         module_overrides: &BTreeMap<String, Vec<u8>>,
         verified_digest: &str,
         code_base: usize,
-    ) -> Result<Self, LinkedError> {
-        Self::load(manifest, module_overrides, code_base, Some(verified_digest))
-    }
-
-    fn load(
-        manifest: &LinkManifest,
-        module_overrides: &BTreeMap<String, Vec<u8>>,
-        code_base: usize,
-        verified_digest: Option<&str>,
     ) -> Result<Self, LinkedError> {
         if manifest.schema != "mukoz.link/1" {
             return Err(LinkedError::InvalidManifest(format!(
@@ -515,13 +493,11 @@ impl LinkedAssembly {
         }
 
         let digests: Vec<String> = staged_inputs.iter().map(|(_, _, bytes)| sha256_hex(bytes)).collect();
-        if let Some(expected) = verified_digest {
-            let names = staged_inputs.iter().map(|(spec, _, _)| spec.name.as_str());
-            check_verified(
-                expected,
-                composite_digest(names.zip(digests.iter().map(String::as_str)), manifest.import_table_addr),
-            )?;
-        }
+        let names = staged_inputs.iter().map(|(spec, _, _)| spec.name.as_str());
+        check_verified(
+            verified_digest,
+            composite_digest(names.zip(digests.iter().map(String::as_str)), manifest.import_table_addr),
+        )?;
 
         // Map & seal every module into fixed W^X CodeRegions.
         let mut loaded_modules = Vec::with_capacity(staged_inputs.len());
@@ -787,6 +763,18 @@ mod tests {
     // Serialize fixed-address tests so parallel test threads do not collide on fixed VAs.
     static LINKED_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    /// Load the set `manifest` (with `overrides`) describes under the digest an accepted
+    /// check of exactly those bytes would report.
+    fn load_accepted(manifest: &LinkManifest, overrides: &BTreeMap<String, Vec<u8>>) -> Result<LinkedAssembly, LinkedError> {
+        let shas: Vec<String> = manifest.modules.iter().map(|m| match overrides.get(&m.name) {
+            Some(bytes) => sha256_hex(bytes),
+            None => sha256_hex(&std::fs::read(&m.path).unwrap()),
+        }).collect();
+        let names = manifest.modules.iter().map(|m| m.name.as_str());
+        let digest = composite_digest(names.zip(shas.iter().map(String::as_str)), manifest.import_table_addr);
+        LinkedAssembly::load_verified(manifest, overrides, &digest, pal::target_info().default_code_base)
+    }
+
     /// Digest an accepted check would report for the live set with `module` replaced.
     fn digest_with(assembly: &LinkedAssembly, module: &str, bytes: &[u8]) -> String {
         let sha = sha256_hex(bytes);
@@ -934,7 +922,7 @@ mod tests {
         let _guard = LINKED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let manifest = parse_link_manifest(&PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join(format!("slots/linked_pipeline/link.{}.toml", std::env::consts::ARCH))).unwrap();
-        let mut assembly = LinkedAssembly::load_from_manifest(&manifest, &BTreeMap::new()).unwrap();
+        let mut assembly = load_accepted(&manifest, &BTreeMap::new()).unwrap();
         let base = assembly.module_base_addr("transform").unwrap();
         // Occupy the second page: old single-page mapping fits, replacement cannot.
         let _obstacle = CodeRegion::alloc_rw(base + pal::page_size(), pal::page_size()).unwrap();
@@ -984,10 +972,10 @@ mod tests {
         overrides.insert("transform".to_string(), native_transform_x2());
 
         let mut assembly =
-            LinkedAssembly::load_from_manifest(&manifest, &overrides).expect("load linked assembly");
+            load_accepted(&manifest, &overrides).expect("load linked assembly");
         assert_eq!(assembly.import_table_addr(), default_import_table_addr());
         let imports_before = assembly.import_table.as_slice().to_vec();
-        assert!(matches!(LinkedAssembly::load_from_manifest(&manifest, &overrides), Err(LinkedError::Pal(PalError::FixedPlacementFailed { .. }))));
+        assert!(matches!(load_accepted(&manifest, &overrides), Err(LinkedError::Pal(PalError::FixedPlacementFailed { .. }))));
 
         let main_sha_before = assembly.module_sha256("main").unwrap().to_string();
         let xform_sha_v1 = assembly.module_sha256("transform").unwrap().to_string();
@@ -1063,7 +1051,7 @@ mod tests {
         let mut overrides = BTreeMap::new();
         overrides.insert("main".to_string(), native_transform_x2());
 
-        let err = match LinkedAssembly::load_from_manifest(&manifest, &overrides) {
+        let err = match load_accepted(&manifest, &overrides) {
             Ok(_) => panic!("low import table address must fail on macOS"),
             Err(e) => e,
         };

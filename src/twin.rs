@@ -69,9 +69,6 @@ pub const TWIN_HANDOFF_EXIT_CODE: i32 = 75;
 pub const DEFAULT_MAX_HANDOFFS: usize = 4;
 /// Default cap on consecutive post-boot crash recoveries in [`TwinSupervisor::supervise_loop`].
 pub const DEFAULT_MAX_RESTARTS: usize = 3;
-/// Core arguments that boot a handed-off candidate to readiness without work. A
-/// one-shot command (`--once`) already ran in the Core that requested the handoff.
-const HANDOFF_PROBE_ARGS: &[&str] = &["twin-status"];
 
 const STATE_FILENAME: &str = "twin_state.json";
 const JOURNAL_FILENAME: &str = "twin_journal.jsonl";
@@ -1104,8 +1101,8 @@ impl TwinSupervisor {
     ///
     /// - Clean exit (`0`) or exhausted handoff/restart budgets always terminate cleanly
     ///   (never infinite-loops).
-    /// - A followed handoff relaunches with the same arguments, except that a one-shot
-    ///   (`--once`) command is not replayed: the candidate boots with `twin-status`.
+    /// - A followed handoff relaunches with the same arguments, so callers running a
+    ///   one-shot command disable `follow_handoff` (and `auto_recover`) to run it once.
     /// - On fault-signal death, exit101 (Rust panic), or active startup watchdog failure when
     ///   `opts.auto_recover` is enabled and `restarts < opts.max_restarts`:
     ///   - If the standby slot (`active.other()`) has a previously committed
@@ -1125,8 +1122,6 @@ impl TwinSupervisor {
         let mut restarts = 0usize;
         let mut crashed_slots = [false; 2];
         let mut restart = None;
-        let probe: Vec<String> = HANDOFF_PROBE_ARGS.iter().map(|arg| arg.to_string()).collect();
-        let mut args = args;
 
         loop {
             match self.supervise_launch_inner(
@@ -1161,9 +1156,6 @@ impl TwinSupervisor {
                         {
                             handoffs += 1;
                             crashed_slots = [false, false];
-                            if args.iter().any(|arg| arg == "--once") {
-                                args = &probe;
-                            }
                             continue;
                         }
                         return Ok(outcome);

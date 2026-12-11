@@ -104,9 +104,10 @@ mukoz check slots/linked_pipeline/suite.aarch64.toml \
   --module main=slots/linked_pipeline/bindings/macos-aarch64/mut_bad_caller.bin \
   --store "$STORE" --gate
 
-# Execute the exact verified macOS AArch64 assembly natively via Kervex (returns 2*21 + 1 = 43):
+# Verify, then execute exactly the accepted macOS AArch64 module set natively via Kervex (returns 2*21 + 1 = 43):
 cargo run --bin kervex -- run-linked \
-  --link slots/linked_pipeline/link.aarch64.toml \
+  --suite slots/linked_pipeline/suite.aarch64.toml \
   --entry main.run \
-  --arg-u64 21
+  --arg-u64 21 \
+  --store "$STORE"
 ```

@@ -2,6 +2,7 @@ mod mukoz;
 
 use std::path::PathBuf;
 
+#[allow(dead_code)]
 pub fn find_live_mukoz_bin() -> Option<PathBuf> {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../mukoz/target/release/mukoz");
     mukoz::resolve_live_mukoz_bin([fixture])
@@ -15,6 +16,19 @@ pub struct LinkedScope {
     pub artifact_bytes: usize,
     pub composite: String,
     pub modules_json: String,
+}
+
+/// Load `manifest` under the composite digest an accepted check of its on-disk modules reports.
+#[allow(dead_code)]
+pub fn load_accepted_linked(manifest: &kervex::linked::LinkManifest) -> kervex::linked::LinkedAssembly {
+    let shas: Vec<String> = manifest.modules.iter()
+        .map(|m| kervex::journal::sha256_hex(&std::fs::read(&m.path).unwrap()))
+        .collect();
+    let names = manifest.modules.iter().map(|m| m.name.as_str());
+    let digest = kervex::linked::composite_digest(names.zip(shas.iter().map(String::as_str)), manifest.import_table_addr);
+    kervex::linked::LinkedAssembly::load_verified(
+        manifest, &Default::default(), &digest, kervex::pal::target_info().default_code_base,
+    ).expect("load accepted linked assembly")
 }
 
 #[allow(dead_code)]
