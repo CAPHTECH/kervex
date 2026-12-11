@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
+use std::ops::RangeInclusive;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -168,6 +169,12 @@ pub struct ScopeInfo {
     /// `bytes` operands of `scope.input_summary` (0 if it exercised none). Code this
     /// report admits is verified only for inputs and outputs of at most this many bytes.
     pub io_bound: usize,
+    /// The values a lone scalar argument was exercised over: the intersection of the
+    /// `[min, max]` of every bit-vector operand of `scope.input_summary`. `None` when
+    /// it has no operand, a `bytes` or `bool` operand, or the ranges do not meet: the
+    /// report does not say which register an operand is bound to, so only a value
+    /// inside every operand's range was exercised whichever operand it stands for.
+    pub scalar_range: Option<RangeInclusive<u64>>,
     pub cases_planned: u64,
     pub cases_completed: u64,
     pub cases_failed: u64,
@@ -1402,7 +1409,7 @@ fn parse_gate_report(output: &DriverCheckOutput) -> Result<GateReport, GateError
             })
         })
         .collect::<Result<_, GateError>>()?;
-    let io_bound = parse_io_bound(scope_val)?;
+    let (io_bound, scalar_range) = parse_input_bounds(scope_val)?;
     let scope = ScopeInfo {
         contract_id: str_field(scope_val, "contract")?,
         binding_id: str_field(scope_val, "binding")?,
@@ -1416,6 +1423,7 @@ fn parse_gate_report(output: &DriverCheckOutput) -> Result<GateReport, GateError
         artifact_bytes: usize_field(artifact, "bytes")?,
         modules,
         io_bound,
+        scalar_range,
         cases_planned: u64_field(scope_val, "cases_planned")?,
         cases_completed: u64_field(scope_val, "cases_completed")?,
         cases_failed: u64_field(scope_val, "cases_failed")?,
@@ -1488,21 +1496,28 @@ fn parse_gate_report(output: &DriverCheckOutput) -> Result<GateReport, GateError
     })
 }
 
-/// `scope.input_summary` as the bound dispatch keeps inputs inside: the smallest
-/// `len_max` over its `bytes` operands ([`ScopeInfo::io_bound`]).
-fn parse_io_bound(scope: &json::JsonValue) -> Result<usize, GateError> {
+/// `scope.input_summary` as the bounds dispatch keeps inputs inside: the smallest
+/// `len_max` over its `bytes` operands ([`ScopeInfo::io_bound`]), and the range every
+/// bit-vector operand was exercised over ([`ScopeInfo::scalar_range`]).
+fn parse_input_bounds(
+    scope: &json::JsonValue,
+) -> Result<(usize, Option<RangeInclusive<u64>>), GateError> {
     let operands = field(scope, "input_summary", "an object", json::JsonValue::as_object)?;
     let mut io_bound = None::<usize>;
+    let mut scalar_range = (!operands.is_empty()).then_some(0..=u64::MAX);
     for operand in operands.values() {
         match str_field(operand, "type")?.as_str() {
             "bytes" => {
                 let len_max = usize_field(operand, "len_max")?;
                 io_bound = Some(io_bound.map_or(len_max, |bound| bound.min(len_max)));
+                scalar_range = None;
             }
-            "bool" => {}
+            "bool" => scalar_range = None,
             ty if ty.starts_with("bv") => {
-                hex_field(operand, "min")?;
-                hex_field(operand, "max")?;
+                let (min, max) = (hex_field(operand, "min")?, hex_field(operand, "max")?);
+                scalar_range = scalar_range
+                    .map(|range| *range.start().max(&min)..=*range.end().min(&max))
+                    .filter(|range| !range.is_empty());
             }
             ty => {
                 return Err(GateError::Protocol(format!(
@@ -1511,7 +1526,7 @@ fn parse_io_bound(scope: &json::JsonValue) -> Result<usize, GateError> {
             }
         }
     }
-    Ok(io_bound.unwrap_or(0))
+    Ok((io_bound.unwrap_or(0), scalar_range))
 }
 
 /// The value of `obj[key]` as `ty`, or a protocol error naming the field.
@@ -1750,6 +1765,30 @@ mod tests {
         assert!(digest_err.report().is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn input_summary_bounds_byte_lengths_and_lone_scalars() {
+        let bounds = |summary: &str| {
+            let scope = format!(r#"{{"input_summary":{summary}}}"#);
+            parse_input_bounds(&json::parse_json(&scope, json::GATE_DEPTH).unwrap()).unwrap()
+        };
+        let bv = |name: &str, ty: &str, min: &str, max: &str| {
+            format!(r#""{name}":{{"type":"{ty}","min":"{min}","max":"{max}"}}"#)
+        };
+        assert_eq!(bounds("{}"), (0, None));
+        assert_eq!(bounds(&format!("{{{}}}", bv("input.n", "bv64", "0x0", "0xffff"))), (0, Some(0..=0xffff)));
+        // Unbound to registers, a scalar must lie inside every bit-vector operand's range.
+        let two = |min_a| format!("{{{},{}}}", bv("input.a", "bv64", min_a, "0xffff"), bv("input.b", "bv8", "0x0", "0xff"));
+        assert_eq!(bounds(&two("0x10")), (0, Some(0x10..=0xff)));
+        assert_eq!(bounds(&two("0x100")), (0, None));
+        // A bytes or bool operand is not a lone scalar; bytes bound lengths by the shortest.
+        let n = bv("input.n", "bv64", "0x0", "0xff");
+        assert_eq!(
+            bounds(&format!(r#"{{{n},"input.src":{{"type":"bytes","len_max":64}},"before.dst":{{"type":"bytes","len_max":32}}}}"#)),
+            (32, None)
+        );
+        assert_eq!(bounds(&format!(r#"{{{n},"input.f":{{"type":"bool","true":1,"false":1}}}}"#)), (0, None));
     }
 
     /// A copy of the JSON `data` with the field at `path` removed (`None`) or replaced.

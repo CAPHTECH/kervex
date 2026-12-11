@@ -12,6 +12,7 @@
 use crate::toml::{inline_items, linked_string as parse_toml_string, strip_comment as strip_toml_comment, unsigned_token};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use crate::gate::{Admission, GateReport};
@@ -76,6 +77,9 @@ pub enum LinkedError {
     Unadmitted(String),
     /// Refused before execution: see [`crate::slot::verified_out_cap`].
     InputOverBound(InputOverBound),
+    /// Refused before execution: the scalar argument lies outside
+    /// [`crate::gate::ScopeInfo::scalar_range`] of the admitting report.
+    ScalarOutOfRange { arg: u64, range: Option<RangeInclusive<u64>> },
 }
 
 impl fmt::Display for LinkedError {
@@ -102,6 +106,16 @@ impl fmt::Display for LinkedError {
             ),
             LinkedError::Unadmitted(msg) => write!(f, "linked module set not admitted on this host: {msg}"),
             LinkedError::InputOverBound(err) => write!(f, "linked dispatch refused: {err}"),
+            LinkedError::ScalarOutOfRange { arg, range: Some(range) } => write!(
+                f,
+                "linked dispatch refused: argument {arg:#x} is outside {:#x}..={:#x}, the range its verification exercised",
+                range.start(),
+                range.end()
+            ),
+            LinkedError::ScalarOutOfRange { arg, range: None } => write!(
+                f,
+                "linked dispatch refused: argument {arg:#x}, but its verification exercised no lone bit-vector operand"
+            ),
         }
     }
 }
@@ -377,6 +391,8 @@ pub struct LinkedAssembly {
     spec_digests: (String, String),
     /// `scope.io_bound` of the report that admitted the live set (see [`Self::call_slot_entry`]).
     io_bound: usize,
+    /// `scope.scalar_range` of the report that admitted the live set (see [`Self::call_u64_1`]).
+    scalar_range: Option<RangeInclusive<u64>>,
 }
 
 /// Map `bytes` at the fixed `base` as sealed `W^X` code.
@@ -564,6 +580,7 @@ impl LinkedAssembly {
             parked: false,
             spec_digests: (report.scope.contract_digest.clone(), report.scope.binding_digest.clone()),
             io_bound: report.scope.io_bound,
+            scalar_range: report.scope.scalar_range.clone(),
         })
     }
 
@@ -661,6 +678,7 @@ impl LinkedAssembly {
         self.modules[mod_idx].sha256 = sha.clone();
         self.modules[mod_idx].bytes = new_bytes.to_vec();
         self.io_bound = report.scope.io_bound;
+        self.scalar_range = report.scope.scalar_range.clone();
         Ok(sha)
     }
 
@@ -673,7 +691,8 @@ impl LinkedAssembly {
     }
 
     /// Invoke a `bv64 -> bv64` entry symbol (`unsafe extern "C" fn(u64) -> u64`) under
-    /// `pal::trap::trap_run` hardware fault & timeout containment.
+    /// `pal::trap::trap_run` hardware fault & timeout containment, only with an `arg0`
+    /// inside the range the admitting check exercised (`scope.scalar_range`).
     ///
     /// # Safety
     /// The symbol and any imported code must implement the specified scalar ABI
@@ -689,6 +708,9 @@ impl LinkedAssembly {
         arg0: u64,
         timeout_ms: u64,
     ) -> Result<u64, LinkedError> {
+        if !self.scalar_range.as_ref().is_some_and(|range| range.contains(&arg0)) {
+            return Err(LinkedError::ScalarOutOfRange { arg: arg0, range: self.scalar_range.clone() });
+        }
         let addr = self.entry_addr(entry_symbol)?;
         let entry: unsafe extern "C" fn(u64) -> u64 =
             unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(u64) -> u64>(addr) };
@@ -858,6 +880,7 @@ mod tests {
                     digest: digest.clone(),
                 }).collect(),
                 io_bound: 64,
+                scalar_range: Some(0..=0xffff),
                 ..Default::default()
             },
             limitations: Vec::new(),
@@ -1259,6 +1282,20 @@ mod tests {
         let r2 = unsafe { assembly.call_u64_1("main.run", 20, 500) }
             .expect("call main.run v2");
         assert_eq!(r2, 61);
+
+        // A scalar outside the range the admitting check exercised is refused unrun, and a
+        // hot-swap adopts its own report's range (here: none exercised, so nothing runs).
+        assert!(matches!(
+            unsafe { assembly.call_u64_1("main.run", 0x1_0000, 500) },
+            Err(LinkedError::ScalarOutOfRange { arg: 0x1_0000, range: Some(r) }) if r == (0..=0xffff)
+        ));
+        let mut unexercised = report_with(&assembly, "transform", &native_transform_x3());
+        unexercised.scope.scalar_range = None;
+        assembly.hot_swap_module("transform", &native_transform_x3(), &unexercised).unwrap();
+        assert!(matches!(
+            unsafe { assembly.call_u64_1("main.run", 20, 500) },
+            Err(LinkedError::ScalarOutOfRange { arg: 20, range: None })
+        ));
 
         // 4. Hot-swap a faulting `transform` (`udf #0` / `ud2`) -> contained cleanly via pal_trap!
         let digest = report_with(&assembly, "transform", &native_transform_ill());

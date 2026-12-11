@@ -2585,6 +2585,7 @@ mod tests {
                 artifact_bytes: 52,
                 modules: Vec::new(),
                 io_bound: 64,
+                scalar_range: None,
                 cases_planned: 272,
                 cases_completed: 1,
                 cases_failed: 1,

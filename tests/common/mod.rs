@@ -43,8 +43,10 @@ pub fn accepted_linked_report(
                 bytes: 0,
                 digest: sha.clone(),
             }).collect(),
-            // As mukoz reports for tty.line_editor (input.src len_max).
+            // As mukoz reports for tty.line_editor (input.src len_max) and for
+            // tty.char_width (input.cp 0x0..=0x10ffff, which covers linked_pipeline's 0x0..=0xffff).
             io_bound: 4104,
+            scalar_range: Some(0..=0x10ffff),
             ..Default::default()
         },
         limitations: Vec::new(),

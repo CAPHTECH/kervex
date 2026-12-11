@@ -285,6 +285,17 @@ fn test_2_tty_char_width_and_linked_pipeline_coexist_and_hotswap_live_repl() {
     assert!(cw.ok, "tty.char_width failed: {}", cw.output);
     assert!(cw.output.contains("-> 2"));
 
+    // A scalar outside what the accepting check exercised (`n <= 0xffff`,
+    // `cp <= 0x10ffff`) is refused before it reaches the code.
+    for (call, result) in [
+        ("/call pipeline.double_inc 65536", "-> 131073"),
+        ("/call tty.char_width 0x110000", "-> "),
+    ] {
+        let refused = host.handle_line(call);
+        assert!(!refused.ok && !refused.output.contains(result), "{call}: {}", refused.output);
+        assert!(refused.output.contains("exercised"), "{call}: {}", refused.output);
+    }
+
     // Drive the live REPL reader using `host.resolve_char_display_width`:
     // Typing "あい" then Backspace (`0x7f`) then Return must erase 2 columns (`\x08 \x08\x08 \x08`).
     let mut out1 = Vec::new();
