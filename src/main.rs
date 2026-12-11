@@ -741,7 +741,7 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
     let mut suite: Option<PathBuf> = None;
     let mut contract: Option<PathBuf> = None;
     let mut binding: Option<PathBuf> = None;
-    let mut backend = "codex".to_string();
+    let mut backend: Option<String> = None;
     let mut store = PathBuf::from(".mukoz");
     let mut journal_dir: Option<PathBuf> = None;
     let mut work_dir: Option<PathBuf> = None;
@@ -773,7 +773,7 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
                 Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--backend" => match next_backend(args, &mut i) {
-                Ok(v) => backend = v,
+                Ok(v) => backend = Some(v),
                 Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--store" => match next_cli_path(args, &mut i, "--store") {
@@ -816,7 +816,7 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
             },
             "-h" | "--help" => {
                 println!(
-                    "USAGE: kervex rewrite --slot <id> --suite <suite.toml> [--module <name>] [--policy <file>] [--contract <file>] [--binding <file>] [--backend codex|claude|agy] [--store <dir>] [--journal <dir>] [--work-dir <dir>] [--mukoz <bin>] [--max-iters N] [--optimize] [--prompt \"...\"]"
+                    "USAGE: kervex rewrite --slot <id> --suite <suite.toml> [--module <name>] [--policy <file>] [--contract <file>] [--binding <file>] [--backend auto|codex|claude|agy] [--store <dir>] [--journal <dir>] [--work-dir <dir>] [--mukoz <bin>] [--max-iters N] [--optimize] [--prompt \"...\"]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -882,14 +882,7 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
     let files: Vec<_> = std::iter::once(suite_path.as_path()).chain(policy.as_deref()).collect();
     if !admit_paths(&files, &[], &[&store, &state_dir, &work_path]) { return ExitCode::from(2); }
     let Ok(gate) = admit_cli_gate(mukoz_bin.as_deref()) else { return ExitCode::from(2); };
-    let agent = match BackendRegistry::new().create_by_name(&backend) {
-        Ok(agent) => agent,
-        Err(err) => { return argument_error(format_args!("Error: {err}")); }
-    };
-    let health = agent.probe();
-    if !health.available {
-        return argument_error(format_args!("Error: {}", health.detail));
-    }
+    let Ok(agent) = admit_available_backend(backend.as_deref()) else { return ExitCode::from(2); };
     let core = match init_cli_core(&state_dir, agent, cleanup_journal) {
         Ok(c) => c,
         Err(code) => return code,
@@ -2395,7 +2388,7 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
         .map(PathBuf::from);
     let mut work_dir: Option<PathBuf> = None;
     let mut ledger_dir: Option<PathBuf> = None;
-    let mut backend_name = "codex".to_string();
+    let mut backend_name: Option<String> = None;
     let mut focus_files: Vec<PathBuf> = Vec::new();
     let mut max_iters: usize = 3;
     let mut evolve_timeout_ms: u64 = DEFAULT_EVOLVE_TURN_TIMEOUT_MS;
@@ -2423,7 +2416,7 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
                 Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--backend" => match next_backend(args, &mut i) {
-                Ok(v) => backend_name = v,
+                Ok(v) => backend_name = Some(v),
                 Err(e) => return argument_error(format_args!("Error: {e}")),
             },
             "--file" => match next_cli_path(args, &mut i, "--file") {
@@ -2456,7 +2449,7 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
             },
             "-h" | "--help" => {
                 println!(
-                    "USAGE: kervex evolve-core --source-dir <dir> --twin-state <dir> --work-dir <dir> [--ledger <dir>] [--backend codex|claude|agy] [--file <rel_path>]... [--max-iters N] [--evolve-timeout-ms <ms>] [--debug-build] [--skip-clippy] --goal \"<text>\""
+                    "USAGE: kervex evolve-core --source-dir <dir> --twin-state <dir> --work-dir <dir> [--ledger <dir>] [--backend auto|codex|claude|agy] [--file <rel_path>]... [--max-iters N] [--evolve-timeout-ms <ms>] [--debug-build] [--skip-clippy] --goal \"<text>\""
                 );
                 return ExitCode::SUCCESS;
             }
@@ -2475,15 +2468,7 @@ fn cmd_evolve_core(args: &[String]) -> ExitCode {
         ));
     };
 
-    let registry = BackendRegistry::new();
-    let backend = match registry.create_by_name(&backend_name) {
-        Ok(b) => b,
-        Err(err) => return argument_error(format_args!("[FAIL] invalid backend '{backend_name}': {err}")),
-    };
-    let health = backend.probe();
-    if !health.available {
-        return argument_error(format_args!("Error: {}", health.detail));
-    }
+    let Ok(backend) = admit_available_backend(backend_name.as_deref()) else { return ExitCode::from(2); };
 
     let mut cfg = CoreEvolveConfig::new(source_dir, twin_state, work_dir, goal)
         .focus_files(focus_files)
@@ -2712,6 +2697,17 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
 
 fn admit_backend(explicit: Option<&str>) -> Result<kervex::paths::SelectedBackend, ()> {
     auto_detect_backend(explicit).map_err(|err| eprintln!("[FAIL] invalid backend: {err}"))
+}
+
+/// The backend the REPL would select (`--backend`, `KERVEX_BACKEND`, then auto-detection),
+/// for commands that cannot run without it.
+fn admit_available_backend(explicit: Option<&str>) -> Result<Box<dyn kervex::agent::AgentBackend>, ()> {
+    let selected = admit_backend(explicit)?;
+    if !selected.available {
+        eprintln!("Error: backend '{}' unavailable: {}", selected.name, selected.backend.probe().detail);
+        return Err(());
+    }
+    Ok(selected.backend)
 }
 
 fn cmd_evolutions(args: &[String]) -> ExitCode {
