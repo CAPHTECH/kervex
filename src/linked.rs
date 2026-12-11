@@ -1044,7 +1044,10 @@ mod tests {
         let set: Vec<(String, String)> = manifest.modules.iter()
             .map(|m| (m.name.clone(), sha256_hex(&std::fs::read(&m.path).unwrap()))).collect();
         let reversed: Vec<_> = set.iter().map(|(n, _)| n.clone()).zip(set.iter().rev().map(|(_, s)| s.clone())).collect();
-        for wrong in [accepted(&reversed, manifest.import_table_addr), accepted(&set, None)] {
+        // Another import table on every ISA: the declaration toggled, and another address.
+        let toggled = manifest.import_table_addr.xor(Some(DEFAULT_IMPORT_TABLE_ADDR as u64));
+        let moved = manifest.import_table_addr.unwrap_or(DEFAULT_IMPORT_TABLE_ADDR as u64) + pal::target_info().page_size as u64;
+        for wrong in [accepted(&reversed, manifest.import_table_addr), accepted(&set, toggled), accepted(&set, Some(moved))] {
             assert!(matches!(
                 LinkedAssembly::load_verified(&manifest, &none, &wrong),
                 Err(LinkedError::Unverified { .. })
