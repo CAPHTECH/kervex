@@ -1046,9 +1046,11 @@ fn rewrite_pins_first_denial_but_allows_regression_growth_in_both_modes() {
                 let result = run_test_rewrite(module, &core, &agent, &gate, &cfg);
                 assert_eq!(agent.requests().len(), 2);
                 if let Some(field) = drift {
+                    // Raised on iteration 2, so it carries iteration 1's denial.
+                    let err = result.unwrap_err();
+                    assert_eq!(err.history().len(), 1, "{err:?}");
                     assert!(
-                        matches!(result, Err(RewriteError::Gate(GateError::DigestMismatch { field: actual, .. })) if field == actual),
-                        "{result:?}"
+                        matches!(err.into_inner(), RewriteError::Gate(GateError::DigestMismatch { field: actual, .. }) if field == actual)
                     );
                     assert_eq!(checks.load(Ordering::Relaxed), 2);
                     assert_eq!(
@@ -1513,6 +1515,28 @@ fn non_recoverable_hold_records_its_iteration_in_both_modes() {
             "{record:?}"
         );
         assert_eq!(record.feedback_sent, None, "no further turn receives feedback");
+    }
+}
+
+/// An error raised inside the loop after an iteration keeps that iteration's record,
+/// and its message is unchanged.
+#[test]
+fn in_loop_error_after_an_iteration_keeps_the_history_in_both_modes() {
+    for module in [false, true] {
+        let tmp = TempDirGuard::new("agent-error-history");
+        let cfg = test_rewrite_config(tmp.path(), module).max_iterations(3);
+        std::fs::write(&cfg.suite_path, "# suite\n").unwrap();
+        let core = test_rewrite_core(tmp.path());
+        // Turn 2 has no scripted response: the agent call fails.
+        let agent = ScriptedAgent::new(vec![fixture_response()]);
+        let gate = VerificationGate::from_driver(MockRewriteDriver::new(MockGateMode::AlwaysReject));
+        let err = run_test_rewrite(module, &core, &agent, &gate, &cfg).expect_err("agent fails");
+        assert!(
+            err.to_string().starts_with("synthesis agent error: ") && err.to_string().contains("no scripted responses remaining"),
+            "module={module}: {err}"
+        );
+        assert_eq!(err.history().len(), 1, "module={module}: {err:?}");
+        assert!(matches!(err.history()[0].outcome, RewriteIterationOutcome::Rejected { .. }));
     }
 }
 

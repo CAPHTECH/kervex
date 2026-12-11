@@ -913,7 +913,7 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
 
     signal_twin_ready_if_supervised();
     let code = if let Some(ref m) = module_name {
-        match SelfRewritingLoop::run_module(core.agent(), &gate, &cfg) {
+        match SelfRewritingLoop::run_module(core.agent(), &gate, &cfg).map_err(RewriteError::into_inner) {
             Ok(outcome) => {
                 let _ = core.record_verification(
                     &slot_id,
@@ -955,7 +955,7 @@ fn cmd_rewrite(args: &[String]) -> ExitCode {
             }
         }
     } else {
-        match SelfRewritingLoop::run_with_core_agent(&core, &gate, &cfg) {
+        match SelfRewritingLoop::run_with_core_agent(&core, &gate, &cfg).map_err(RewriteError::into_inner) {
             Ok(RewriteOutcome::Promoted {
                 promotion,
                 iterations_used,

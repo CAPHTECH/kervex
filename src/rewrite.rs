@@ -344,6 +344,12 @@ pub enum RewriteError {
         max_iterations: usize,
         history: Vec<RewriteIterationRecord>,
     },
+    /// An error raised inside the loop after at least one iteration, with the iterations'
+    /// records. Displays as `source`.
+    AfterIterations {
+        source: Box<RewriteError>,
+        history: Vec<RewriteIterationRecord>,
+    },
 }
 
 impl fmt::Display for RewriteError {
@@ -379,6 +385,7 @@ impl fmt::Display for RewriteError {
                 history.len(),
                 summarize_history(history)
             ),
+            RewriteError::AfterIterations { source, .. } => write!(f, "{source}"),
         }
     }
 }
@@ -420,8 +427,29 @@ impl RewriteError {
         match self {
             RewriteError::Timeout { history, .. }
             | RewriteError::NonRecoverableHold { history, .. }
-            | RewriteError::MaxIterationsExceeded { history, .. } => history,
+            | RewriteError::MaxIterationsExceeded { history, .. }
+            | RewriteError::AfterIterations { history, .. } => history,
             _ => &[],
+        }
+    }
+
+    /// The error itself, without the iterations an [`RewriteError::AfterIterations`] adds.
+    pub fn into_inner(self) -> RewriteError {
+        match self {
+            RewriteError::AfterIterations { source, .. } => *source,
+            err => err,
+        }
+    }
+
+    /// Attach `history` to an error raised inside the loop that does not carry it yet.
+    fn after_iterations(self, history: Vec<RewriteIterationRecord>) -> RewriteError {
+        if history.is_empty() || !self.history().is_empty() {
+            self
+        } else {
+            RewriteError::AfterIterations {
+                source: Box::new(self),
+                history,
+            }
         }
     }
 }
@@ -994,6 +1022,18 @@ impl SelfRewritingLoop {
         gate: &VerificationGate,
         cfg: &RewriteConfig,
     ) -> Result<RewriteOutcome, RewriteError> {
+        let mut history = Vec::new();
+        Self::run_iterations(core, backend, gate, cfg, &mut history)
+            .map_err(|err| err.after_iterations(history))
+    }
+
+    fn run_iterations(
+        core: &TrustedCore,
+        backend: &dyn AgentBackend,
+        gate: &VerificationGate,
+        cfg: &RewriteConfig,
+        history: &mut Vec<RewriteIterationRecord>,
+    ) -> Result<RewriteOutcome, RewriteError> {
         if cfg.slot_id.trim().is_empty() {
             return Err(RewriteError::InvalidConfig(
                 "slot_id must not be empty".to_string(),
@@ -1039,10 +1079,9 @@ impl SelfRewritingLoop {
         let started = Instant::now();
         let mut session_id: Option<String> = None;
         let mut prior_feedback: Option<String> = None;
-        let mut history: Vec<RewriteIterationRecord> = Vec::new();
 
         for iter in 1..=cfg.max_iterations {
-            check_total_deadline(started, cfg.total_timeout_ms, &history)?;
+            check_total_deadline(started, cfg.total_timeout_ms, history)?;
 
             let remaining_ms = remaining_budget_ms(started, cfg.total_timeout_ms);
             let turn_timeout = cfg.per_turn_timeout_ms.min(remaining_ms).max(1);
@@ -1074,7 +1113,7 @@ impl SelfRewritingLoop {
                 &root,
                 iter,
                 &session_id,
-                &mut history,
+                history,
                 &mut prior_feedback,
             )? {
                 Some(b) => b,
@@ -1085,7 +1124,7 @@ impl SelfRewritingLoop {
             let candidate_path = cfg.work_dir.join(format!("iter_{iter}.bin"));
             write_candidate(&candidate_path, &raw_bytes)?;
 
-            check_total_deadline(started, cfg.total_timeout_ms, &history)?;
+            check_total_deadline(started, cfg.total_timeout_ms, history)?;
 
             // Stage 3a: Fast iterative check (`--fail-fast`).
             let fast_timeout = cfg
@@ -1104,13 +1143,13 @@ impl SelfRewritingLoop {
                 &candidate_path,
                 raw_bytes.len(),
                 &artifact_sha,
-                &mut history,
+                history,
                 &mut prior_feedback,
             )? {
                 continue;
             }
 
-            check_total_deadline(started, cfg.total_timeout_ms, &history)?;
+            check_total_deadline(started, cfg.total_timeout_ms, history)?;
 
             // Stage 3b: Optional `mukoz optimize` deletion search.
             let mut promote_path = candidate_path.clone();
@@ -1143,7 +1182,7 @@ impl SelfRewritingLoop {
                 }
             }
 
-            check_total_deadline(started, cfg.total_timeout_ms, &history)?;
+            check_total_deadline(started, cfg.total_timeout_ms, history)?;
 
             // Stage 3c + 4: Full confirmation gate (NO `--fail-fast`) & atomic W^X promotion.
             let full_timeout = cfg
@@ -1175,7 +1214,7 @@ impl SelfRewritingLoop {
                         session_id,
                         artifact_path: promote_path,
                         optimized: optimized_report,
-                        history,
+                        history: std::mem::take(history),
                     });
                 }
                 Err(CoreError::Gate(
@@ -1193,7 +1232,7 @@ impl SelfRewritingLoop {
                         &promote_path,
                         promote_len,
                         &promote_sha,
-                        &mut history,
+                        history,
                         &mut prior_feedback,
                     )?;
                 }
@@ -1205,7 +1244,7 @@ impl SelfRewritingLoop {
 
         Err(RewriteError::MaxIterationsExceeded {
             max_iterations: cfg.max_iterations,
-            history,
+            history: std::mem::take(history),
         })
     }
 
@@ -1225,6 +1264,17 @@ impl SelfRewritingLoop {
         backend: &dyn AgentBackend,
         gate: &VerificationGate,
         cfg: &RewriteConfig,
+    ) -> Result<ModuleRewriteOutcome, RewriteError> {
+        let mut history = Vec::new();
+        Self::run_module_iterations(backend, gate, cfg, &mut history)
+            .map_err(|err| err.after_iterations(history))
+    }
+
+    fn run_module_iterations(
+        backend: &dyn AgentBackend,
+        gate: &VerificationGate,
+        cfg: &RewriteConfig,
+        history: &mut Vec<RewriteIterationRecord>,
     ) -> Result<ModuleRewriteOutcome, RewriteError> {
         if cfg.enable_optimize {
             return Err(RewriteError::InvalidConfig(
@@ -1278,10 +1328,9 @@ impl SelfRewritingLoop {
         let started = Instant::now();
         let mut session_id: Option<String> = None;
         let mut prior_feedback: Option<String> = None;
-        let mut history: Vec<RewriteIterationRecord> = Vec::new();
 
         for iter in 1..=cfg.max_iterations {
-            check_total_deadline(started, cfg.total_timeout_ms, &history)?;
+            check_total_deadline(started, cfg.total_timeout_ms, history)?;
 
             let remaining_ms = remaining_budget_ms(started, cfg.total_timeout_ms);
             let turn_timeout = cfg.per_turn_timeout_ms.min(remaining_ms).max(1);
@@ -1313,7 +1362,7 @@ impl SelfRewritingLoop {
                 &root,
                 iter,
                 &session_id,
-                &mut history,
+                history,
                 &mut prior_feedback,
             )? {
                 Some(b) => b,
@@ -1323,7 +1372,7 @@ impl SelfRewritingLoop {
             let candidate_path = cfg.work_dir.join(format!("iter_{iter}.bin"));
             write_candidate(&candidate_path, &raw_bytes)?;
 
-            check_total_deadline(started, cfg.total_timeout_ms, &history)?;
+            check_total_deadline(started, cfg.total_timeout_ms, history)?;
 
             // Stage 3a: Fast iterative check (`--fail-fast` + `--module <name>=<file>`).
             let fast_timeout = cfg
@@ -1342,7 +1391,7 @@ impl SelfRewritingLoop {
                 &candidate_path,
                 raw_bytes.len(),
                 &artifact_sha,
-                &mut history,
+                history,
                 &mut prior_feedback,
             )? {
                 continue;
@@ -1367,14 +1416,14 @@ impl SelfRewritingLoop {
                     &candidate_path,
                     raw_bytes.len(),
                     &artifact_sha,
-                    &mut history,
+                    history,
                     &mut prior_feedback,
                 )? {
                     continue;
                 }
             }
 
-            check_total_deadline(started, cfg.total_timeout_ms, &history)?;
+            check_total_deadline(started, cfg.total_timeout_ms, history)?;
 
             // Stage 3c: Full confirmation gate WITHOUT `--fail-fast`.
             let full_timeout = cfg
@@ -1438,7 +1487,7 @@ impl SelfRewritingLoop {
                             &candidate_path,
                             raw_bytes.len(),
                             &artifact_sha,
-                            &mut history,
+                            history,
                             &mut prior_feedback,
                         )? {
                             continue;
@@ -1466,7 +1515,7 @@ impl SelfRewritingLoop {
                         gate_report: report,
                         iterations_used: iter,
                         session_id,
-                        history,
+                        history: std::mem::take(history),
                     });
                 }
                 err_res => {
@@ -1479,7 +1528,7 @@ impl SelfRewritingLoop {
                         &candidate_path,
                         raw_bytes.len(),
                         &artifact_sha,
-                        &mut history,
+                        history,
                         &mut prior_feedback,
                     )?;
                 }
@@ -1488,7 +1537,7 @@ impl SelfRewritingLoop {
 
         Err(RewriteError::MaxIterationsExceeded {
             max_iterations: cfg.max_iterations,
-            history,
+            history: std::mem::take(history),
         })
     }
 }

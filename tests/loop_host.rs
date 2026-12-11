@@ -573,6 +573,29 @@ fn offline_failed_rewrite_trace_records_every_iteration() {
     }
 }
 
+/// An agent error on iteration 2 still leaves iteration 1 in the trace.
+#[test]
+fn offline_rewrite_agent_error_trace_keeps_earlier_iterations() {
+    for line in [
+        "/rewrite slot.copy_bounded fix it",
+        "/rewrite pipeline.double_inc --module transform fix it",
+    ] {
+        let dir = TempDirGuard::new("rewrite-agent-error-trace");
+        let slots_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("slots");
+        let work_dir = dir.path().join("work");
+        let agent = ScriptedAgent::new(vec![mock_resp(None, "candidate", Some(vec![0xc0, 0x03, 0x5f, 0xd6]))]);
+        let core = TrustedCore::with_backend(dir.path().join("state"), Box::new(agent)).unwrap();
+        let gate = VerificationGate::from_driver(MockShaDriver::accepting(vec![]));
+        let cfg = LoopHostConfig::new(&slots_dir, dir.path().join("store"), &work_dir).max_iterations(2);
+        let mut host = AgentLoopHost::new(core, gate, cfg).unwrap();
+
+        let report = host.handle_line(line);
+        assert!(report.output.contains("synthesis agent error"), "{line}: {}", report.output);
+        let trace = failure_trace(&report.output, &work_dir);
+        assert!(trace.contains("iter 1: REJECT") && trace.contains("  counterexample: cex-loop-1"), "{line}:\n{trace}");
+    }
+}
+
 #[test]
 fn offline_failed_auto_heal_writes_rewrite_trace() {
     let dir = TempDirGuard::new("auto-heal-trace");
