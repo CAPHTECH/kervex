@@ -6,7 +6,10 @@
 mod common;
 
 use kervex::core::TrustedCore;
-use kervex::gate::{CliMukozDriver, GateRequest, VerificationGate};
+use kervex::gate::{
+    CliMukozDriver, DriverCheckOutput, DriverCheckRequest, GateError, GateRequest, MukozDriver,
+    VerificationGate,
+};
 use kervex::linked::parse_link_manifest;
 use kervex::loop_host::{
     char_display_width, read_tty_line_from_bytes_with_width, AgentLoopHost, LoopHostConfig,
@@ -101,6 +104,71 @@ fn host_sigill_code() -> Vec<u8> {
     vec![0x0F, 0x0B]
 }
 
+/// Accepts every candidate: the tests using it exercise dispatch of verified (promoted)
+/// generations, not mukoz itself.
+struct AcceptingDriver;
+
+impl MukozDriver for AcceptingDriver {
+    fn name(&self) -> &str {
+        "accepting-driver"
+    }
+    fn platform_probe(&self, _store: &Path) -> Result<String, GateError> {
+        Ok("{}".to_string())
+    }
+    fn platform_qualify(&self, isa: &str, _store: &Path) -> Result<String, GateError> {
+        Ok(format!("{{\"isa\":\"{isa}\",\"passed\":true}}"))
+    }
+    fn check(&self, req: &DriverCheckRequest) -> Result<DriverCheckOutput, GateError> {
+        let art = req.artifact.as_ref().expect("candidate artifact");
+        let bytes = std::fs::read(art).unwrap();
+        let sha = kervex::journal::sha256_hex(&bytes);
+        let mock = kervex::journal::sha256_hex(b"mock");
+        let data_json = format!(
+            r#"{{"run_id":"accepting","assessment":{{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"reasons":[],"limitations":[],"scope":{{"contract":"core.sanitize_bytes","binding":"mock","contract_digest":"{mock}","binding_digest":"{mock}","suite_digest":"{mock}","evaluator":"emulated","target":"{}","artifact":{{"path":"{}","digest":"{sha}","bytes":{}}},"cases_planned":1,"cases_completed":1,"cases_failed":0,"cases_skipped":0}}}},"findings":[]}}"#,
+            pal::target_info().mukoz_routine_target,
+            art.display(),
+            bytes.len()
+        );
+        Ok(DriverCheckOutput { exit_code: Some(0), raw_stdout: data_json.clone(), data_json })
+    }
+    fn show(&self, id: &str, _disasm: bool, _store: &Path) -> Result<String, GateError> {
+        Ok(format!("{{\"id\":\"{id}\"}}"))
+    }
+    fn shrink(&self, id: &str, _budget: Option<usize>, _store: &Path) -> Result<String, GateError> {
+        Ok(format!("{{\"id\":\"{id}\"}}"))
+    }
+    fn replay(&self, id: &str, _artifact: Option<&Path>, _store: &Path) -> Result<String, GateError> {
+        Ok(format!("{{\"id\":\"{id}\"}}"))
+    }
+    fn sfi_check(&self, _artifact: &Path, _profile: Option<&str>) -> Result<String, GateError> {
+        Ok("{\"allowed\":true}".to_string())
+    }
+}
+
+/// Promote `code` as a verified generation of `core.sanitize_bytes` through the host's gate.
+fn promote_sanitize(host: &AgentLoopHost, dir: &Path, code: &[u8]) {
+    let art = dir.join(format!("candidate-{}.bin", TEST_SEQ.fetch_add(1, Ordering::Relaxed)));
+    std::fs::write(&art, code).unwrap();
+    let suite = &host.catalog().get("core.sanitize_bytes").unwrap().suite_path;
+    let req = GateRequest::new(suite, &host.config().store_dir).artifact(&art);
+    host.core()
+        .verify_and_promote_slot("core.sanitize_bytes", host.gate(), &req)
+        .expect("promote sanitize_bytes candidate");
+}
+
+fn copy_dir(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let to = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &to);
+        } else {
+            std::fs::copy(entry.path(), &to).unwrap();
+        }
+    }
+}
+
 /// Stand-in that holds the contract's input bound: returns `src_len` when it is at most
 /// 64 (the verified `max_len`) and -1 otherwise, leaving `dst` untouched.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -123,13 +191,11 @@ fn host_bounded_len_code() -> Vec<u8> {
 fn sanitize_slot_never_receives_inputs_beyond_its_verified_max_len() {
     let _guard = DOGFOOD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDirGuard::new("sanitize-bounds");
+    let slots = tmp.path().join("slots");
+    copy_dir(&repo_root().join("slots/sanitize_bytes"), &slots.join("sanitize_bytes"));
     let core = TrustedCore::new(tmp.path().join("journal")).expect("core");
-    let gate = VerificationGate::with_cli(CliMukozDriver::from_env_or_default());
-    let cfg = LoopHostConfig::new(
-        repo_root().join("slots"),
-        tmp.path().join("store"),
-        tmp.path().join("work"),
-    );
+    let gate = VerificationGate::from_driver(AcceptingDriver);
+    let cfg = LoopHostConfig::new(&slots, tmp.path().join("store"), tmp.path().join("work"));
     let mut host = AgentLoopHost::new(core, gate, cfg).expect("host");
     let stats = |host: &AgentLoopHost| {
         let s = &host.catalog().get("core.sanitize_bytes").unwrap().stats;
@@ -137,18 +203,28 @@ fn sanitize_slot_never_receives_inputs_beyond_its_verified_max_len() {
     };
     let long = "a\x07".repeat(75);
 
+    // A generation staged without verification has no verified bound: never dispatched.
     host.core()
-        .stage_and_activate("core.sanitize_bytes", &host_bounded_len_code(), "bound probe")
-        .expect("activate bound probe");
+        .stage_and_activate("core.sanitize_bytes", &host_bounded_len_code(), "unverified")
+        .expect("activate unverified probe");
+    host.sanitize_untrusted_via_slot(&long, 4096);
+    assert_eq!(stats(&host), (0, 0), "an unverified generation must not be dispatched");
+
+    promote_sanitize(&host, tmp.path(), &host_bounded_len_code());
     host.sanitize_untrusted_via_slot(&long, 4096);
     assert_eq!(stats(&host), (1, 0), "every dispatch must stay within max_len = 64");
 
+    // Widening the contract on disk without re-verification must not widen the inputs.
+    let contract = slots.join("sanitize_bytes/contract.toml");
+    let text = std::fs::read_to_string(&contract).unwrap();
+    std::fs::write(&contract, text.replace("max_len = 64", "max_len = 4096")).unwrap();
+    host.sanitize_untrusted_via_slot(&long, 4096);
+    assert_eq!(stats(&host), (2, 0), "the bound is the one the active generation was verified with");
+
     let bin_bytes = std::fs::read(host_sanitize_bin_path()).expect("read sanitize_bytes.bin");
-    host.core()
-        .stage_and_activate("core.sanitize_bytes", &bin_bytes, "verified sanitize_bytes")
-        .expect("activate sanitize_bytes");
+    promote_sanitize(&host, tmp.path(), &bin_bytes);
     assert_eq!(host.sanitize_untrusted_via_slot(&long, 4096), "a?".repeat(75));
-    assert_eq!(stats(&host), (2, 0));
+    assert_eq!(stats(&host), (3, 0));
 }
 
 #[test]
@@ -264,7 +340,7 @@ fn test_3_sanitize_bytes_native_dispatch_and_safe_fallback() {
     let _guard = DOGFOOD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDirGuard::new("sanitize-bytes");
     let core = TrustedCore::new(tmp.path().join("journal")).expect("core");
-    let gate = VerificationGate::with_cli(CliMukozDriver::from_env_or_default());
+    let gate = VerificationGate::from_driver(AcceptingDriver);
     let cfg = LoopHostConfig::new(
         repo_root().join("slots"),
         tmp.path().join("store"),
@@ -286,9 +362,7 @@ fn test_3_sanitize_bytes_native_dispatch_and_safe_fallback() {
 
     // 2. Promote verified sanitize_bytes.bin -> active_generation 1 -> dispatches natively in W^X!
     let bin_bytes = std::fs::read(host_sanitize_bin_path()).expect("read sanitize_bytes.bin");
-    host.core()
-        .stage_and_activate("core.sanitize_bytes", &bin_bytes, "verified sanitize_bytes")
-        .expect("activate gen1");
+    promote_sanitize(&host, tmp.path(), &bin_bytes);
 
     let native = host.sanitize_untrusted_via_slot("\x1b[31mこんにちは\x07\t\n\x7fOK", 64);
     assert_eq!(native, "こんにちは?\t\n?OK");
@@ -303,9 +377,7 @@ fn test_3_sanitize_bytes_native_dispatch_and_safe_fallback() {
 
     // 3. Inject SIGILL as gen2 -> trap is contained, rolled back to gen1, fault recorded,
     //    AND fallback safely returns a sanitized string without crashing!
-    host.core()
-        .stage_and_activate("core.sanitize_bytes", &host_sigill_code(), "faulting gen2")
-        .expect("activate faulty gen2");
+    promote_sanitize(&host, tmp.path(), &host_sigill_code());
     let recovered = host.sanitize_untrusted_via_slot("\x1b[31mabc\x07\n", 64);
     assert_eq!(recovered, "abc\\u{0007}\n");
     assert_eq!(

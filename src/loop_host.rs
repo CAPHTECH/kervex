@@ -923,16 +923,14 @@ impl AgentLoopHost {
         }
     }
 
-    /// Run `pre` through the promoted slot in chunks no longer than the inputs its
-    /// contract was verified for; `None` when unpromoted or those bounds are unknown.
+    /// Run `pre` through the promoted slot in chunks no longer than the inputs the
+    /// active generation's contract was verified for; `None` when that bound is unknown.
     fn sanitize_via_slot(&mut self, pre: &[u8]) -> Option<Result<String, String>> {
         const SLOT: &str = "core.sanitize_bytes";
-        let active_gen = self.core.slot_status(SLOT).ok()?.active_generation.as_u64();
-        if active_gen == 0 || pre.len() > self.config.dispatch_out_cap {
+        let chunk_len = self.core.verified_input_bound(SLOT)?;
+        if pre.len() > self.config.dispatch_out_cap {
             return None;
         }
-        let contract = self.catalog.get(SLOT)?.contract_path.as_deref()?;
-        let chunk_len = contract_min_max_len(&crate::gate::read_regular_text(contract).ok()?)?;
         let mut clean = Vec::with_capacity(pre.len());
         let mut out_buf = vec![0u8; chunk_len];
         for chunk in pre.chunks(chunk_len) {
@@ -2953,17 +2951,6 @@ fn parse_first_input_var(contract_toml: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// The smallest `max_len` any operand of `contract_toml` declares (`None` if absent,
-/// zero, or unparsable): the longest byte operand its verification covered.
-fn contract_min_max_len(contract_toml: &str) -> Option<usize> {
-    crate::toml::toml_leaf_assignments(contract_toml)
-        .ok()?
-        .into_iter()
-        .filter(|a| a.path.last().is_some_and(|key| key == "max_len"))
-        .map(|a| a.value.parse::<usize>().ok().filter(|&n| n > 0))
-        .min()?
 }
 
 fn parse_linked_u64_input(input_bytes: &[u8]) -> Result<u64, String> {
