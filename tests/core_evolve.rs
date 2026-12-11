@@ -390,27 +390,45 @@ fn test_2_multiturn_core_evolve_and_twin_pending_promotion() {
 
 #[test]
 fn agent_changes_outside_the_patch_are_refused_before_building() {
-    let tmp = TempDirGuard::new("scratch-guard");
-    let src_dir = tmp.path().join("synthetic_src");
-    let twin_dir = tmp.path().join("twin_state");
-    create_synthetic_core_project(&src_dir);
-    // Any executable is a valid active slot; the evolve must fail before staging.
-    let sup = TwinSupervisor::init(&twin_dir, Path::new(env!("CARGO_BIN_EXE_kervex")), "v1").unwrap();
-    let before = std::fs::read(twin_dir.join("twin_state.json")).unwrap();
-    let patch = "KERVEX_CORE_PATCH: {\"summary\":\"v2\",\"edits\":[{\"path\":\"src/main.rs\",\"find\":\"\\\"core-v1\\\"\\n}\",\"replace\":\"\\\"core-v2\\\"\\n}\"}]}";
-    let mut agent = ScriptedEvolveAgent::new(vec![mock_patch_resp("s", patch, "")]);
-    agent.side_effect = Some(|dir| std::fs::write(dir.join("build.rs"), "fn main() {}\n").unwrap());
-    let cfg = CoreEvolveConfig::new(&src_dir, &twin_dir, tmp.path().join("work"), "v2")
-        .max_iterations(1)
-        .build_release(false)
-        .skip_clippy(true);
-    let err = CoreEvolver::evolve(&agent, &cfg).unwrap_err();
-    assert!(
-        matches!(&err, EvolveError::ForbiddenPath { path, .. } if path == "build.rs"),
-        "{err:?}"
-    );
-    assert_eq!(sup.status().pending_slot, None);
-    assert_eq!(std::fs::read(twin_dir.join("twin_state.json")).unwrap(), before);
+    // A planted build script, and planted Cargo output a build could reuse as fresh.
+    let plant_build_rs: fn(&Path) = |dir| std::fs::write(dir.join("build.rs"), "fn main() {}\n").unwrap();
+    let plant_target: fn(&Path) = |dir| {
+        std::fs::create_dir_all(dir.join("target/debug")).unwrap();
+        std::fs::write(dir.join("target/debug/kervex"), "#!/bin/sh\n").unwrap();
+    };
+    for (tag, effect, planted) in [
+        ("build-rs", plant_build_rs, "build.rs"),
+        ("target", plant_target, "target/debug/kervex"),
+    ] {
+        let tmp = TempDirGuard::new(&format!("scratch-guard-{tag}"));
+        let src_dir = tmp.path().join("synthetic_src");
+        let twin_dir = tmp.path().join("twin_state");
+        create_synthetic_core_project(&src_dir);
+        // A committed lockfile, so Cargo's own runs leave the scratch tree unchanged.
+        let lock = std::process::Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&src_dir)
+            .status_guarded()
+            .expect("cargo generate-lockfile");
+        assert!(lock.success());
+        // Any executable is a valid active slot; the evolve must fail before staging.
+        let sup = TwinSupervisor::init(&twin_dir, Path::new(env!("CARGO_BIN_EXE_kervex")), "v1").unwrap();
+        let before = std::fs::read(twin_dir.join("twin_state.json")).unwrap();
+        let patch = "KERVEX_CORE_PATCH: {\"summary\":\"v2\",\"edits\":[{\"path\":\"src/main.rs\",\"find\":\"\\\"core-v1\\\"\\n}\",\"replace\":\"\\\"core-v2\\\"\\n}\"}]}";
+        let mut agent = ScriptedEvolveAgent::new(vec![mock_patch_resp("s", patch, "")]);
+        agent.side_effect = Some(effect);
+        let cfg = CoreEvolveConfig::new(&src_dir, &twin_dir, tmp.path().join("work"), "v2")
+            .max_iterations(1)
+            .build_release(false)
+            .skip_clippy(true);
+        let err = CoreEvolver::evolve(&agent, &cfg).unwrap_err();
+        assert!(
+            matches!(&err, EvolveError::ForbiddenPath { path, .. } if path == planted),
+            "{tag}: {err:?}"
+        );
+        assert_eq!(sup.status().pending_slot, None);
+        assert_eq!(std::fs::read(twin_dir.join("twin_state.json")).unwrap(), before);
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -15,7 +15,7 @@
 use crate::agent::{AgentBackend, SynthesisRequest};
 use crate::evolve::{
     apply_patch_in_scratch, detect_default_developer_dir, parse_core_patch_from_response,
-    boundary_rules, guard_scratch, restore_backups, run_cargo, snapshot_source_tree, validate_editable_path, CorePatch,
+    boundary_rules, built_kervex_bin, guard_scratch, restore_backups, run_cargo, snapshot_source_tree, validate_editable_path, CorePatch,
     EvolveError, DEFAULT_EVOLVE_CARGO_TIMEOUT_MS, DEFAULT_EVOLVE_TURN_TIMEOUT_MS,
 };
 use crate::journal::now_unix_ms;
@@ -920,11 +920,7 @@ fn verify_and_build_once(cargo: &Path, scratch_dir: &Path, cfg: &UpgradeConfig) 
         cfg.developer_dir.as_deref(),
     )?;
 
-    let built_bin = if cfg.build_release {
-        scratch_dir.join("target/release/kervex")
-    } else {
-        scratch_dir.join("target/debug/kervex")
-    };
+    let built_bin = built_kervex_bin(scratch_dir, cfg.build_release);
     if !built_bin.is_file() {
         return Err(format!(
             "cargo build succeeded but binary missing at {}",

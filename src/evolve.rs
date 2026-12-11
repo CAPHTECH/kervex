@@ -229,6 +229,7 @@ fn isolated_home() {
             .file_name()
             .to_string_lossy()
             .starts_with(".verify-home-")));
+        std::fs::remove_dir_all(cargo_target_dir(&scratch)).unwrap();
         std::fs::remove_dir_all(scratch).unwrap();
     }
 }
@@ -913,11 +914,7 @@ impl CoreEvolver {
                 continue;
             }
 
-            let built_bin = if cfg.build_release {
-                scratch_dir.join("target/release/kervex")
-            } else {
-                scratch_dir.join("target/debug/kervex")
-            };
+            let built_bin = built_kervex_bin(&scratch_dir, cfg.build_release);
             if !built_bin.is_file() {
                 let fb = format!(
                     "Iteration {iter} succeeded build but expected binary missing at {}",
@@ -1224,7 +1221,8 @@ pub(crate) fn apply_patch_in_scratch(
 /// Run foreign code (an agent turn, or Cargo executing candidate tests and build
 /// scripts) in `scratch_dir` and refuse any change it made there, so the built tree
 /// is always the snapshot plus the structured patches Kervex applied itself.
-/// Cargo output (`target/`) and cwd-local runtime state (`.kervex/`) are excluded.
+/// Only cwd-local runtime state (`.kervex/`) is excluded; Cargo writes its output to
+/// [`cargo_target_dir`], outside the tree an agent turn gets as its working directory.
 pub(crate) fn guard_scratch<T>(scratch_dir: &Path, run: impl FnOnce() -> T) -> Result<T, EvolveError> {
     let before = scratch_manifest(scratch_dir)?;
     let out = run();
@@ -1248,7 +1246,7 @@ fn scratch_manifest(scratch_dir: &Path) -> Result<BTreeMap<PathBuf, String>, Evo
             let entry = entry?;
             let path = entry.path();
             let rel = path.strip_prefix(root).expect("walked below root").to_path_buf();
-            if dir == root && (entry.file_name() == "target" || entry.file_name() == ".kervex") {
+            if dir == root && entry.file_name() == ".kervex" {
                 continue;
             }
             let ty = entry.file_type()?;
@@ -1268,6 +1266,19 @@ fn scratch_manifest(scratch_dir: &Path) -> Result<BTreeMap<PathBuf, String>, Evo
     let mut out = BTreeMap::new();
     walk(scratch_dir, scratch_dir, &mut out)?;
     Ok(out)
+}
+
+/// Cargo's output directory for `scratch_dir`: a sibling, so the binary that gets
+/// staged is never built from artifacts an agent turn (working in `scratch_dir`) left.
+fn cargo_target_dir(scratch_dir: &Path) -> PathBuf {
+    let mut name = scratch_dir.file_name().unwrap_or_default().to_os_string();
+    name.push(".target");
+    scratch_dir.with_file_name(name)
+}
+
+/// The `kervex` binary `cargo build [--release] --bin kervex` produced for `scratch_dir`.
+pub(crate) fn built_kervex_bin(scratch_dir: &Path, release: bool) -> PathBuf {
+    cargo_target_dir(scratch_dir).join(if release { "release" } else { "debug" }).join("kervex")
 }
 
 pub(crate) fn run_cargo(
@@ -1300,10 +1311,7 @@ pub(crate) fn run_cargo(
             home.0.join("kervex/twin").to_string_lossy(),
         )
         .env("TMPDIR", home.0.to_string_lossy())
-        .env(
-            "CARGO_TARGET_DIR",
-            scratch_dir.join("target").to_string_lossy(),
-        )
+        .env("CARGO_TARGET_DIR", cargo_target_dir(&scratch_dir).to_string_lossy())
         .env("CARGO_NET_OFFLINE", "true")
         .timeout_ms(timeout_ms)
         .max_stdout_bytes(2 * 1024 * 1024)
