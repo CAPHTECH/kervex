@@ -20,6 +20,8 @@ Design constraints for the PAL:
 | **`macos-aarch64`** | `aarch64/raw/apple-arm64/none` | `aarch64/macho/apple-arm64/darwin` *(emulated only in `mukoz` 0.1.0)* | **16 KiB** (`0x4000`) | **>= `0x80_0000_0000`** (`CODE_BASE = 0x80_0010_0000`, above macOS `__PAGEZERO`) | Apple arm64 ABI (`apple-arm64`) |
 | **`linux-x86_64`** | `x86_64/raw/sysv-x86_64/none` | `x86_64/elf/sysv-x86_64/linux` | **4 KiB** (`0x1000`) | Low canonical (`CODE_BASE = 0x100000`; fixed placements `>= 0x10000`) | System V AMD64 ABI (`sysv-x86_64`) |
 
+> **`linux-x86_64` is unverified on real hardware.** No part of Kervex has run on a real Linux machine. The Linux PAL is type-checked, and the test suite has run only under `qemu-user` 7.0 x86-64 emulation (non-root, `seccomp=unconfined`). There, signal trap recovery and the `ucontext` RIP offset, `sigaltstack` recovery, `renameat2(RENAME_EXCHANGE)`, the RW→RX `W^X` path, FP control restore and sent-signal handling behaved as specified. The emulator cannot run linked modules (its own image occupies `0x200000` and it ignores `MAP_FIXED_NOREPLACE`), the isolated worker (no `close_range`, and strict seccomp is refused), or spawn-failure detection. Those paths, and every timing-sensitive test, are unverified on Linux.
+
 **`linux-x86_64` kernel requirements:** Kervex has no old-kernel fallback for these; each failure fails closed.
 - `close_range` (Linux >= 5.9): the isolated worker closes inherited descriptors with it; without it every isolated call fails.
 - `MAP_FIXED_NOREPLACE` (Linux >= 4.17): fixed guest placement. An older kernel treats the flag as a hint, so a displaced mapping is rejected by the exact-address check instead of loaded.

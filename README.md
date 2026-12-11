@@ -106,6 +106,7 @@ Run `specs/xiryu/check.sh`. It needs `xiryu` 0.3.2 or later on `PATH` and the Ca
 ### Prerequisites
 
 - **Platforms:** macOS on Apple Silicon (`macos-aarch64`) or Linux on x86-64 (`linux-x86_64`; the isolated worker primitive needs Linux >= 5.9 for `close_range`). Other targets fail to compile (`compile_error!` in `src/pal/mod.rs`).
+- **Linux verification status:** `linux-x86_64` has **not been run on a real Linux machine**. It is type-checked (`cargo clippy --target x86_64-unknown-linux-gnu`), and the test suite has run only under `qemu-user` 7.0 x86-64 emulation on Apple Silicon, where emulator limits (qemu's own image at `0x200000`, no `close_range`, no strict seccomp) keep linked-module execution and the isolated worker from running at all. Treat Linux support as unverified; see [Platform Abstraction](docs/PLATFORM_ABSTRACTION.md).
 - **Rust:** 1.89 or newer for Kervex itself (`rust-version` in `Cargo.toml`). The optional `crates/kervex-mukoz-api` companion crate needs 1.97+ (see below).
 
 #### Install `mukoz`
