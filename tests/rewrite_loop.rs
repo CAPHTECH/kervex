@@ -1129,6 +1129,35 @@ fn rewrite_uses_pinned_root_for_agent_artifact_paths_in_both_modes() {
     }
 }
 
+/// Kervex writes each candidate into the agent's working directory: a link an agent
+/// turn planted at that name is replaced, never followed, so the bytes cannot be
+/// redirected to another path before (or instead of) verification.
+#[test]
+fn candidate_writes_replace_links_the_agent_planted_in_both_modes() {
+    for module in [false, true] {
+        let tmp = TempDirGuard::new("planted-candidate-link");
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, "untouched").unwrap();
+        let cfg = test_rewrite_config(tmp.path(), module).max_iterations(1);
+        std::fs::write(&cfg.suite_path, "# suite\n").unwrap();
+        let mut agent = ScriptedAgent::new(vec![fixture_response()]);
+        let planted = victim.clone();
+        agent.action = Some(Box::new(move |_, request| {
+            let work = request.working_dir.as_deref().unwrap();
+            std::os::unix::fs::symlink(&planted, work.join("iter_1.bin")).unwrap();
+        }));
+        let gate = VerificationGate::from_driver(MockRewriteDriver::new(
+            MockGateMode::AcceptOnlySha(sha256_hex(&native_copy_code())),
+        ));
+        let core = test_rewrite_core(tmp.path());
+        let result = run_test_rewrite(module, &core, &agent, &gate, &cfg);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched", "module={module}");
+        assert_eq!(result.unwrap(), native_copy_code(), "module={module}");
+        let written = std::fs::symlink_metadata(cfg.work_dir.join("iter_1.bin")).unwrap();
+        assert!(written.file_type().is_file(), "module={module}");
+    }
+}
+
 #[test]
 fn rewrite_rejects_agent_spec_mutation() {
     for (field, turn) in [("suite", 1), ("contract", 2), ("binding", 1)] {
@@ -1230,17 +1259,27 @@ fn optimized_denial_history_matches_selected_candidate() {
         let gate = VerificationGate::from_driver(MockRewriteDriver::new(
             MockGateMode::OptimizedDenial(hold),
         ));
-        let agent = ScriptedAgent::new(vec![make_response(
+        let mut agent = ScriptedAgent::new(vec![make_response(
             None,
             "candidate",
             "",
             Some(native_copy_code()),
         )]);
+        // `mukoz optimize` writes its output path as given; a link the agent planted
+        // there is replaced before the call, so the output cannot be redirected.
+        let victim = tmp.path().join("victim");
+        std::fs::write(&victim, "untouched").unwrap();
+        let planted = victim.clone();
+        agent.action = Some(Box::new(move |_, request| {
+            let work = request.working_dir.as_deref().unwrap();
+            std::os::unix::fs::symlink(&planted, work.join("iter_1_opt.bin")).unwrap();
+        }));
         let Err(RewriteError::MaxIterationsExceeded { history, .. }) =
             SelfRewritingLoop::run(&core, &agent, &gate, &config)
         else {
             panic!("expected full denial")
         };
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
         let record = &history[0];
         let bytes = std::fs::read(record.artifact_path.as_ref().unwrap()).unwrap();
         assert_eq!(bytes, b"optimized");

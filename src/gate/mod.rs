@@ -1293,12 +1293,29 @@ pub(crate) fn copy_regular_file(src: &Path, dst: &Path) -> io::Result<u64> {
     copy_regular_with(src, dst, io::copy::<File, File>)
 }
 
+/// Create `path` as a new private file; an entry already there, even a dangling link,
+/// fails the open instead of being followed or written through.
+fn create_new_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    File::options().write(true).create_new(true).mode(0o600).open(path)
+}
+
+/// Write `bytes` as a new file at `path` in a directory an agent can write to. Whatever
+/// entry is there (a link or file the agent left) is unlinked, never followed or written
+/// through; one planted again before the exclusive create fails the write.
+pub(crate) fn write_new_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    io::Write::write_all(&mut create_new_file(path)?, bytes)
+}
+
 fn copy_regular_with(
     src: &Path, dst: &Path, copy: impl FnOnce(&mut File, &mut File) -> io::Result<u64>,
 ) -> io::Result<u64> {
-    use std::os::unix::fs::OpenOptionsExt;
     let (mut input, metadata) = open_regular_file(src)?;
-    let mut output = File::options().write(true).create_new(true).mode(0o600).open(dst)?;
+    let mut output = create_new_file(dst)?;
     let result = copy(&mut input, &mut output).and_then(|copied| {
         output.set_permissions(metadata.permissions())?;
         Ok(copied)

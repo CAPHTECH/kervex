@@ -19,7 +19,7 @@ use crate::core::{CoreError, PromotionResult, TrustedCore};
 use crate::gate::{
     module_digest, parse_suite_metadata, read_regular_file, regular_metadata, sha256_matches,
     Admission, AttestationRequirement, CounterexampleDiagnostic, GateError, GateReport,
-    GateRequest, OptimizeReport, SuiteMetadata, VerificationGate, NONBLOCK,
+    write_new_file, GateRequest, OptimizeReport, SuiteMetadata, VerificationGate, NONBLOCK,
 };
 use crate::journal::sha256_hex;
 use crate::linked::{parse_link_manifest, DEFAULT_IMPORT_TABLE_ADDR};
@@ -1015,12 +1015,7 @@ impl SelfRewritingLoop {
 
             let artifact_sha = sha256_hex(&raw_bytes);
             let candidate_path = cfg.work_dir.join(format!("iter_{iter}.bin"));
-            std::fs::write(&candidate_path, &raw_bytes).map_err(|e| {
-                RewriteError::Io(format!(
-                    "failed to write candidate {}: {e}",
-                    candidate_path.display()
-                ))
-            })?;
+            write_candidate(&candidate_path, &raw_bytes)?;
 
             check_total_deadline(started, cfg.total_timeout_ms, &history)?;
 
@@ -1126,6 +1121,8 @@ impl SelfRewritingLoop {
             let mut optimized_report: Option<OptimizeReport> = None;
             if cfg.enable_optimize {
                 let opt_path = cfg.work_dir.join(format!("iter_{iter}_opt.bin"));
+                // `mukoz optimize` writes `opt_path` as given: hand it a file Kervex made.
+                write_candidate(&opt_path, &[])?;
                 if let Ok(opt) = gate.optimize_candidate(
                     &cfg.suite_path,
                     &candidate_path,
@@ -1356,12 +1353,7 @@ impl SelfRewritingLoop {
             };
             let artifact_sha = sha256_hex(&raw_bytes);
             let candidate_path = cfg.work_dir.join(format!("iter_{iter}.bin"));
-            std::fs::write(&candidate_path, &raw_bytes).map_err(|e| {
-                RewriteError::Io(format!(
-                    "failed to write candidate {}: {e}",
-                    candidate_path.display()
-                ))
-            })?;
+            write_candidate(&candidate_path, &raw_bytes)?;
 
             check_total_deadline(started, cfg.total_timeout_ms, &history)?;
 
@@ -1573,6 +1565,13 @@ fn append_spec_contexts(
             prompt.push_str(&format!("\n\n[{binding_heading}]\n{}", text.trim_end()));
         }
     }
+}
+
+/// Write a candidate into the work directory, which is the agent's working directory.
+fn write_candidate(path: &Path, bytes: &[u8]) -> Result<(), RewriteError> {
+    write_new_file(path, bytes).map_err(|e| {
+        RewriteError::Io(format!("failed to write candidate {}: {e}", path.display()))
+    })
 }
 
 fn extract_raw_or_retry_feedback(
