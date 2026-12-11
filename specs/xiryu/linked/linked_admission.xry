@@ -3,10 +3,10 @@
 #
 # Abstraction: one linked slot with two modules m0, m1; each module's bytes are one of
 # two contents {u, v}, so a module set is a pair (c0, c1) and its composite digest
-# (linked.rs:113-122) is the pair itself. `acc_xy` is mukoz's (trusted, fixed) verdict
+# (linked.rs:117-128) is the pair itself. `acc_xy` is mukoz's (trusted, fixed) verdict
 # ACCEPT_WITHIN_SCOPE for set (x, y) on this host's target at the bases the loader maps
 # it at; every other verdict (REJECT, HOLD, another target, other bases) counts as
-# not accepted, because check_verified (linked.rs:136-170) compares all of them.
+# not accepted, because check_verified (linked.rs:140-171) compares all of them.
 # The host is single-threaded: a dispatch never runs in the middle of a swap step, but
 # the intermediate states are kept so the `ensure_executable` guard is checked too.
 mode induction
@@ -18,17 +18,17 @@ var acc_uv
 var acc_vu
 var acc_vv
 # ---- latest gate report handed to the host (GateReport, gate/mod.rs) -------------
-enum adm = accept | reject | hold          # report.admission (gate/mod.rs:38-43)
+enum adm = accept | reject | hold          # report.admission (gate/mod.rs:39-43)
 enum rep0 = u | v                          # report.scope.artifact_digest, module m0 part
 enum rep1 = u | v                          # ... module m1 part
 # ---- host / LinkedAssembly state ---------------------------------------------------
-var asm                                    # linked_assemblies contains the slot (loop_host.rs:724)
-var pk                                     # LinkedAssembly.parked: unmapped, bytes retained (linked.rs:367)
-enum c0 = u | v                            # LoadedModule.sha256/bytes of m0 (linked.rs:349-356)
+var asm                                    # linked_assemblies contains the slot (loop_host.rs:726)
+var pk                                     # LinkedAssembly.parked: unmapped, bytes retained (linked.rs:374)
+enum c0 = u | v                            # LoadedModule.sha256/bytes of m0 (linked.rs:355-362)
 enum c1 = u | v
 var rx0                                    # m0 region sealed RX (CodeRegion::is_executable)
 var rx1
-enum sw = idle | m1_freed | m0_freed | err # hot_swap_module progress (linked.rs:595-643)
+enum sw = idle | m1_freed | m0_freed | err # hot_swap_module progress (linked.rs:607-665)
 enum nb = u | v                            # replacement bytes being swapped in
 enum pre0 = u | v                          # ghost: set before the swap began
 enum pre1 = u | v
@@ -44,46 +44,47 @@ assume adm==accept -> ((rep0==u and rep1==u and acc_uu) or (rep0==u and rep1==v 
 # A new gate run (`mukoz check`) produced a report (any verdict for any set).
 action gate_run: sw==idle => havoc(adm, rep0, rep1)
 
-# ensure_linked_assembly (loop_host.rs:1758-1770): verify_candidate returns a report only
-# on ACCEPT (gate/mod.rs:911-917); load_verified maps on-disk bytes only if the report
-# accepts them (check_verified, linked.rs:534; loop_host.rs:1797-1816).
+# ensure_linked_assembly (loop_host.rs:1759-1772): verify_candidate returns a report only
+# on ACCEPT (gate/mod.rs:915-921); load_verified maps on-disk bytes only if the report
+# accepts them (check_verified, linked.rs:543; loop_host.rs:1798-1816).
 action ensure_load: sw==idle and not asm and adm==accept => next.asm and not next.pk and next.rx0 and next.rx1 and next.c0==rep0 and next.c1==rep1
 # (a rejected report / mapping failure leaves the slot unloaded: no state change)
 
 # hot_swap_linked_module on an UNLOADED slot: load on-disk siblings + override
-# (loop_host.rs:971-974) — same check as ensure_load.
+# (loop_host.rs:974-975) — same check as ensure_load.
 action hs_load_unloaded: sw==idle and not asm and adm==accept => next.asm and not next.pk and next.rx0 and next.rx1 and next.c0==rep0 and next.c1==rep1
 
-# Residency (loop_host.rs:1772-1795): every linked set is verified at the same module
+# Residency (loop_host.rs:1774-1794): every linked set is verified at the same module
 # bases, so using another linked slot unmaps this one (LinkedAssembly::unmap,
-# linked.rs:561-569: only a fully executable set) and this slot's next use maps its
+# linked.rs:570-579: only a fully executable set) and this slot's next use maps its
 # retained, already-checked bytes again at the same addresses (ensure_mapped,
-# linked.rs:578-587). A failed unmap or map drops the assembly: that is `unload`.
+# linked.rs:587-598). A failed unmap or map drops the assembly: that is `unload`.
 action park: sw==idle and asm and rx0 and rx1 => next.pk and not next.rx0 and not next.rx1
 action unpark: sw==idle and asm and pk => not next.pk and next.rx0 and next.rx1
 
-# hot_swap_linked_module on a LOADED slot (loop_host.rs:967-970 -> mapped_linked, then
-# linked.rs:595-643). Checks before any mapping change: assembly fully executable and
-# not parked (linked.rs:601, 645-651), the report accepts live siblings + new bytes
-# (check_verified, linked.rs:633). Then free (638) and re-map/seal at the same address (639).
+# hot_swap_linked_module on a LOADED slot (loop_host.rs:969-970 -> mapped_linked, then
+# linked.rs:607-665). Checks before any mapping change: assembly fully executable and
+# not parked (linked.rs:613, 667-673), the report carries the admitted contract/binding
+# digests (641-650) and accepts live siblings + new bytes (check_verified, linked.rs:654).
+# Then free (659) and re-map/seal at the same address (660).
 action hs_m1_free: sw==idle and asm and adm==accept and rx0 and rx1 and c0==rep0 => next.sw==m1_freed and not next.rx1 and next.nb==rep1 and next.pre0==c0 and next.pre1==c1
 action hs_m0_free: sw==idle and asm and adm==accept and rx0 and rx1 and c1==rep1 => next.sw==m0_freed and not next.rx0 and next.nb==rep0 and next.pre0==c0 and next.pre1==c1
 action hs_m1_seal: sw==m1_freed => next.sw==idle and next.rx1 and next.c1==nb
 action hs_m0_seal: sw==m0_freed => next.sw==idle and next.rx0 and next.c0==nb
 # Pre-mapping rejection (report not accepting the set, not executable, size/export
-# checks linked.rs:602-633): LinkedAssembly is untouched ...
+# checks linked.rs:613-654): LinkedAssembly is untouched ...
 action hs_reject_early: sw==idle and asm => next.sw==err and next.pre0==c0 and next.pre1==c1
 # ... or alloc/write/seal failed after the free: the assembly is left non-executable.
 action hs_fail_after_free: sw==m1_freed or sw==m0_freed => next.sw==err
-# Host reaction to any hot-swap Err: drop the assembly (loop_host.rs:976-978).
+# Host reaction to any hot-swap Err: drop the assembly (loop_host.rs:977-979).
 action hs_unload: sw==err => next.sw==idle and not next.asm
 
-# Other unloads: import_bundle (loop_host.rs:1674), a failed unmap/map (loop_host.rs:
-# 1784, 1790-1793); Drop frees all regions.
+# Other unloads: import_bundle (loop_host.rs:1675), a failed unmap/map (loop_host.rs:
+# 1785, 1791-1794); Drop frees all regions.
 action unload: sw==idle => not next.asm
 
 # Dispatch through the assembly: entry_addr requires every module executable and the
-# set mapped (linked.rs:734-735, 645-651); the host only dispatches between turns.
+# set mapped (linked.rs:758-759, 667-673); the host only dispatches between turns.
 action call: sw==idle and asm and rx0 and rx1 => next.ran and next.x0==c0 and next.x1==c1
 
 # L1: whatever can execute is a set mukoz accepted (no REJECT/HOLD set ever executes).
@@ -91,7 +92,7 @@ forbid asm and rx0 and rx1 and not ((c0==u and c1==u and acc_uu) or (c0==u and c
 # L1': every dispatch that ran executed an accepted set.
 forbid ran and not ((x0==u and x1==u and acc_uu) or (x0==u and x1==v and acc_uv) or (x0==v and x1==u and acc_vu) or (x0==v and x1==v and acc_vv))
 # L2: a failed hot-swap leaves the LinkedAssembly either with the old verified set or
-# non-executable (linked.rs:592) ...
+# non-executable (linked.rs:604) ...
 forbid sw==err and asm and rx0 and rx1 and not (c0==pre0 and c1==pre1)
 # L3: ... and the host never keeps a failed assembly loaded past its error handling
 # (a parked one is unmapped on purpose and holds an accepted set, see below).

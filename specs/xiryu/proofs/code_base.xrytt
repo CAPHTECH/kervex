@@ -9,7 +9,7 @@
 ;
 ; so the end of module i is <= the start of module j: modules never overlap.
 ; size_i <= S holds in the code because each module is at most MAX_MODULE_BYTES = 1 MiB
-; (on load and on hot-swap) and MODULE_STRIDE = 1 MiB (linked.rs:21-23).
+; (on load and on hot-swap) and MODULE_STRIDE = 1 MiB (linked.rs:25-28).
 ; Across assemblies there is nothing left to prove: every linked set is verified at the
 ; same bases, the loader refuses a report whose scope.modules[].base differs from base(i)
 ; (check_verified), and the loop host maps at most one set at a time (mapped_linked).

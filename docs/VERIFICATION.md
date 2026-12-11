@@ -95,7 +95,7 @@ init = "input.src"
 access = "r"
 
 [arguments]
-x0 = "bv64(0)" # null HostCtx in this fixture
+x0 = "bv64(0)" # null HostCtx: Kervex calls verified code with x0 = 0
 x1 = "addr(src)"
 x2 = "len(input.src)"
 x3 = "addr(dst)"
@@ -112,6 +112,8 @@ kind = "return_to_sentinel"
 ```
 
 For `linux-x86_64`, the companion `bindings/linux-x86_64/binding.toml` sets `target = "x86_64/raw/sysv-x86_64/none"` and maps the same arguments to `rdi`, `rsi`, `rdx`, `rcx`, and `r8`, with the result in `rax`.
+
+Every `SlotEntryFn` binding in this repository verifies the code with a null `HostCtx`, so Kervex calls an admitted generation the same way: in-process dispatch (`SlotRegistry::dispatch_snapshot`) passes a null `HostCtx` to verified generations, and `LinkedAssembly::call_slot_entry` always does. Only baselines and generations staged without verification receive a live `HostCtx` with hostcalls. Residual: the isolated worker (`pal::trap::isolated_call`, used by `TrustedCore::dispatch_isolated`) passes its own non-null worker context.
 
 #### 3. `suite.toml` (`mukoz.suite/1`)
 
@@ -143,7 +145,7 @@ wall_ms_per_case = 1000
 
 #### 4. Multi-Module-First Slots (`mukoz.link/1`, Default Growth Strategy) & Template Patching (`[[patch]]`)
 
-- **Multi-Module-First Composition (`mukoz.link/1`):** Kervex treats multi-module composition as the default periphery growth strategy (with single-binary slots as the 1-module base case). Up to 16 small, focused modules (up to 1 MiB each) reuse already-verified siblings through a read-only import table (`0x000f_0000` by default on `linux-x86_64`, or `import_table_addr = 0x80000f0000` on `macos-aarch64` above `__PAGEZERO` so the exact same verified modules map and execute natively via `src/linked.rs` / `kervex run-linked` / REPL `/call <linked_slot> <u64>`).
+- **Multi-Module-First Composition (`mukoz.link/1`):** Kervex treats multi-module composition as the default periphery growth strategy (with single-binary slots as the 1-module base case). Up to 16 small, focused modules (up to 1 MiB each) reuse already-verified siblings through a read-only import table (`mukoz`'s default `0x000f_0000` on every ISA, which only `linux-x86_64` can map natively; `macos-aarch64` link files set `import_table_addr` above `__PAGEZERO`, e.g. `0x80000f0000`) so the exact same verified modules map and execute natively via `src/linked.rs` / `kervex run-linked` / REPL `/call <linked_slot> <u64>`. Module `i` maps at the base `mukoz` verified it at (the ISA's code base + `i` MiB). Every linked set shares those bases, so the REPL keeps one linked set mapped at a time and remaps the one it calls.
   - `gate::parse_suite_metadata` automatically resolves `SuiteMetadata.{link_path, entry_symbol}` from `binding.toml`, and `build_option_b_prompt` embeds `[Multi-Module Composition (mukoz.link/1)]` (import table address, exact AArch64/x86-64 indirect-call sequences, existing module byte sizes & exports, `[imports]`, and `[monitors]`) so Growth Drivers synthesize **only** the targeted small module in raw machine code.
   - `[monitors]` binds callee suites to exported symbols so `SelfRewritingLoop::run_module` (`kervex rewrite --module <name>` / REPL `/rewrite <slot_id> [--module <name>] <objective>`, forwarding `--module <name>=<file>` and optional `--policy <file>` to `mukoz check`) verifies the replaced module in context, feeds back precise `caller` (`link.<symbol>.requires`) vs. `callee` (`link.<symbol>.ensures` / `link.<symbol>.abi`) blame with `return_to`, checks the candidate's `scope.modules[]` SHA-256 (re-reading the file to guard against TOCTOU), and hands the verified bytes to `LinkedAssembly::hot_swap_module`, which maps them only if the resulting live module set hashes to the accepted composite `scope.artifact.digest`.
 - **Per-Case Template Patching (`[[patch]]`):** For routines parameterized by compile-time immediates or jump offsets, `binding.toml` can declare `[[patch]]` rules (`aarch64_add_imm12`, `aarch64_movz_movk64`, `aarch64_b_imm26`, `u32_le`, `u64_le`) swept across contract inputs; out-of-range values fail closed (`PATCH_OUT_OF_RANGE` -> `HOLD`).
@@ -200,7 +202,10 @@ Kervex implements a **hybrid Verification Gate** (`src/gate/`) behind the `Mukoz
     - `3`: Internal `mukoz` error
     - `4`: Saving evidence to `.mukoz/` failed
 
-    `kervex qualify`, `gate-check`, `promote`, `rewrite` and `run-linked` exit with the verdict code (`10`/`11`) or pass through `mukoz`'s own nonzero exit code; other gate failures (missing verifier, protocol or digest mismatch) exit `2`.
+    When the gate itself fails, `kervex qualify`, `gate-check`, `promote`, `rewrite` and `run-linked` exit with the verdict code (`10`/`11`) for a denied `HOLD`/`REJECT`, or pass through `mukoz`'s own nonzero exit code. Other gate failures (missing verifier, protocol error, candidate digest mismatch) exit `2`. Outside the gate:
+    - `rewrite` exits `10` on a non-recoverable `HOLD` and `1` on every other loop failure, including running out of iterations after `REJECT`s.
+    - `run-linked` exits `1` when the accepted report does not admit the module set on this host (another target, other module bases, a composite digest mismatch), or when mapping or execution fails.
+    - `promote` exits `1` on a non-gate Core error.
 - **Optional Rust Library Fast Path (`crates/kervex-mukoz-api`, `InProcessMukozDriver`, ADR-29):**
   To keep root `kervex` 100% standalone and zero-dependency (never requiring a sibling `../mukoz` checkout during default builds), the in-process library adapter lives in an excluded companion crate [`crates/kervex-mukoz-api`](../crates/kervex-mukoz-api/Cargo.toml) linking `kervex`, `mukoz`, and `serde_json`. It exposes `InProcessMukozDriver` (implementing `kervex::gate::MukozDriver`) and `inproc_gate(...)`, calling `mukoz::api::check_with_options(suite, artifact, store, &CheckOptions { policy, modules, fail_fast })` alongside `mukoz::api::{platform_probe, platform_qualify, show, shrink, replay, sfi_check}` directly in-process. This reuses the persistent `mukoz-emu-icicle` child worker across checks (~0.34–0.55 ms warm p50 vs ~100 ms cold SLEIGH compile) while keeping the emulator isolated in its own OS process.
   - Because `mukoz` specifies `rust-version = "1.97"`, building the companion crate requires Rust 1.97+ (e.g. `cargo +1.98.0 test --manifest-path crates/kervex-mukoz-api/Cargo.toml`). Set `MUKOZ_EMU` to the emulator file before starting the process; any explicit driver setting must agree. The in-process API refuses finite timeouts; `timeout_ms = 0` opts into an unbounded call. Use the CLI driver for bounded calls, including rewrite loops.
@@ -208,17 +213,20 @@ Kervex implements a **hybrid Verification Gate** (`src/gate/`) behind the `Mukoz
 
 ### Reference Peripheral Slots
 
-Three cross-platform reference slots verified against `mukoz check --gate` on both `macos-aarch64` (`apple-arm64` + `sfi_profile = "aarch64-leaf-v1"`) and `linux-x86_64` (`sysv-x86_64`) are included in this repository:
+Six cross-platform reference slots verified against `mukoz check --gate` on both `macos-aarch64` (`apple-arm64` + `sfi_profile = "aarch64-leaf-v1"`) and `linux-x86_64` (`sysv-x86_64`) are included in this repository:
 
 - [`slots/copy_bounded/`](../slots/copy_bounded/README.md) — Standalone bounded byte-copy routine implementing `pal::abi::SlotEntryFn`, with verified good binaries and negative fixtures for `REJECT`, `HOLD` (`BUDGET_EXHAUSTED`), and `SFI_VIOLATION` (`x18` write).
 - [`slots/slot_surgery/`](../slots/slot_surgery/README.md) — Static slot surgery (`[artifact] base` + `slot`, ADR-33) implementing a bytewise XOR (`^ 0x0f`) transform inside a 4-byte replaceable window, with verified `good_slot.bin`, unpatched `base.bin` (`REJECT`), and `bad_outside_slot.bin` (`SLOT_MISMATCH`).
 - [`slots/linked_pipeline/`](../slots/linked_pipeline/README.md) — Multi-module `mukoz.link/1` assembly (`main` -> `transform` via `import_table_addr = 0x80000f0000` on `macos-aarch64` and `0x000f0000` on `linux-x86_64`, natively executable via `kervex run-linked`) with boundary `[monitors]` exercising `--module <name>=<file>`, `FindingSummary.{blame, return_to}` (`caller` vs. `callee` blame fed directly into `SelfRewritingLoop`), and a `policy.example.toml` (`[[native_trial_zones]]`) template.
+- [`slots/sanitize_bytes/`](../slots/sanitize_bytes/README.md) — `core.sanitize_bytes`, the `SlotEntryFn` leaf that neutralizes control bytes in untrusted text before the REPL prints it, chunked to the verified input bound.
+- [`slots/tty_char_width/`](../slots/tty_char_width/README.md) — `tty.char_width`, a two-module `mukoz.link/1` assembly classifying Unicode display width for the REPL's line editing.
+- [`slots/tty_line_editor/`](../slots/tty_line_editor/README.md) — `tty.line_editor`, a `mukoz.link/1` `SlotEntryFn` assembly implementing the REPL's buffer and cursor editing state machine.
 
 ### Fail-Closed Verdict Policy
 
 | `mukoz` Verdict | Meaning | Kervex Core Action |
 | :--- | :--- | :--- |
-| **`ACCEPT_WITHIN_SCOPE`** | The verifier accepted within its reported scope. | **Admit only after checks:** Verify the on-disk candidate digest (for linked reports, the entry or overridden module's `scope.modules[]` digest; the composite digest is then checked against the exact mapped bytes by `LinkedAssembly::load_verified` / `hot_swap_module`), the expected target and pinned or caller-supplied specification digests when applicable, and any required attestation. Refuse skipped cases, `fail_fast_skipped_*`, `regression_cases_excluded`, and `regression_limit_reached_*` before staging. |
+| **`ACCEPT_WITHIN_SCOPE`** | The verifier accepted within its reported scope. | **Admit only after checks:** Verify the on-disk candidate digest (for linked reports, the entry or overridden module's `scope.modules[]` digest), the expected target and pinned or caller-supplied specification digests when applicable, and any required attestation. Refuse skipped cases, `fail_fast_skipped_*`, `regression_cases_excluded`, and `regression_limit_reached_*` before staging. Every linked admission (`LinkedAssembly::load_verified` for the REPL and `run-linked`, `hot_swap_module`) separately requires an ACCEPT for this host's target whose `scope.modules[]` names and bases are exactly where the modules are mapped and whose composite digest matches the mapped bytes; a hot-swap report must also carry the contract and binding digests of the report that loaded the set. Admitted code then runs only with inputs no longer than the shortest bytes-operand `len_max` in the report's `scope.input_summary` (longer inputs are refused; the output capacity is capped at the same bound) and with a null `HostCtx`. |
 | **`REJECT`** | At least one property (`ensures`, `machine.memory.access`, `machine.abi.*`, `effects.no_forbidden`, etc.) failed. | **Deny:** Do not stage. Inspect via `mukoz show <id> --disasm`, minimize via `mukoz shrink <id>`, and return structured counterexample JSON to the agent. |
 | **`HOLD`** | Evaluation was incomplete or blocked (`BUDGET_EXHAUSTED`, `UNSUPPORTED_DURING_RUN`, `ENGINE_NOT_QUALIFIED`, `NATIVE_NOT_PERMITTED`, `VACUOUS_SCOPE`, `LOW_ADMITTED_CASES`). | **Deny (Fail-Closed):** Never treat `HOLD` as pass. Abort promotion, surface the `HOLD` reason to the agent or operator, and retain the active slot generation. |
 
