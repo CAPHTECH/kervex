@@ -176,9 +176,10 @@ pub struct ScopeInfo {
     pub scalar_range: Option<RangeInclusive<u64>>,
     /// The one symbol the check entered a linked set through: the `[entry] symbol` of
     /// the suite's binding, which [`VerificationGate::verify_candidate`] reads from the
-    /// suite it checked (`mukoz` does not report it; `binding_digest` covers the binding
-    /// that declares it). Linked dispatch is bound to it; with `None` (a single-artifact
-    /// report, or a binding without a symbol entry) no linked set is mapped.
+    /// suite it checked after `mukoz` returns. `mukoz` does not report it, and Kervex
+    /// cannot compare this read with `binding_digest` (a residual: docs/VERIFICATION.md).
+    /// Linked dispatch is bound to it; with `None` (a single-artifact report, or a
+    /// binding without a symbol entry) no linked set is mapped.
     pub entry_symbol: Option<String>,
     pub cases_planned: u64,
     pub cases_completed: u64,
@@ -1310,7 +1311,8 @@ fn create_new_file(path: &Path) -> io::Result<File> {
 
 /// Write `bytes` as a new file at `path` in a directory an agent can write to. Whatever
 /// entry is there (a link or file the agent left) is unlinked, never followed or written
-/// through; one planted again before the exclusive create fails the write.
+/// through; one planted again before the exclusive create, or one that cannot be
+/// unlinked (a directory), fails the write.
 pub(crate) fn write_new_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     match std::fs::remove_file(path) {
         Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
@@ -1413,8 +1415,9 @@ fn require_envelope_version(envelope: &json::JsonValue) -> Result<(), GateError>
 }
 
 /// Parse a `mukoz check` `data` object. Every field it reads is required with its type
-/// (only a finding's `reason`/`detail`/`blame` and a claim's `counterexamples` are
-/// optional, as `mukoz` omits them): a missing or mistyped field refuses the report
+/// (only a finding's `reason`, `detail`, `blame` and `return_to`, read on the finding,
+/// under `detail` or, for `return_to`, in `detail.violations[]`, and a claim's
+/// `counterexamples` are optional, as `mukoz` omits them): a missing or mistyped field refuses the report
 /// rather than reading as a default that could pass admission. So is an ACCEPT whose
 /// case counts `mukoz` never reports for one.
 fn parse_gate_report(output: &DriverCheckOutput) -> Result<GateReport, GateError> {
