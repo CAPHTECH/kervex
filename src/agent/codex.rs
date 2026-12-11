@@ -219,7 +219,7 @@ impl CodexTransportFactory for StdioProcessTransportFactory {
             cmd.env(k, v);
         }
 
-        let mut process = proc_util::ProcessGroup::spawn(&mut cmd, BACKEND_ID)?;
+        let mut process = proc_util::spawn_group(&mut cmd, BACKEND_ID)?;
         let (stdin, stdout, stderr) = process.take_pipes();
         let stdin = stdin.expect("piped stdin");
 

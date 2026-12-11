@@ -31,6 +31,9 @@ use linux_x86_64 as sys;
 compile_error!("Kervex PAL currently supports only macos-aarch64 and linux-x86_64");
 
 mod posix_common;
+mod process_group;
+
+pub(crate) use process_group::ProcessGroup;
 
 pub use posix_common::PalChild;
 pub(crate) use posix_common::spawn_command;
