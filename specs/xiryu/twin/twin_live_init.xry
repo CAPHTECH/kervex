@@ -1,0 +1,13 @@
+# Liveness start states: ANY persisted Twin state that satisfies the invariants proved
+# by twin_safety.xry (S1-S3), with no supervisor running. One supervisor invocation is
+# checked (`done` is absorbing); since every start state satisfying the invariants is
+# covered, "every invocation reaches readiness" rules out brick loops across restarts.
+init pc==off and ex==none and h==0 and r==0 and not cr_a and not cr_b
+init not restart and not fb and not cur_pend and once_runs==0
+init not env_ops and not env_term
+init (active==a -> rec_a==committed) and (active==b -> rec_b==committed)
+init not ((pending==a and active==a) or (pending==b and active==b))
+init not ((pending==a and rec_a!=staged) or (pending==b and rec_b!=staged))
+init (rec_a==committed -> vch_a) and (rec_b==committed -> vch_b)
+init not relaunch
+action halted: pc==done => true   # supervisor exited; nothing further in this run

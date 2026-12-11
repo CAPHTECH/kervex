@@ -1,0 +1,10 @@
+# Twin Core A/B — the supervise loop terminates: handoffs and restarts are bounded
+# (twin.rs:1170-1172). Under the fairness that a ready Core does not run forever, every
+# invocation from any proved-safe state reaches `done`.
+mode ltl_complete
+steps 32
+include twin_model.xry
+include twin_live_init.xry
+# Fairness (assumption): a running Core eventually exits.
+fair pc!=running
+eventually pc==done

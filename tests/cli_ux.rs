@@ -237,6 +237,9 @@ fn assert_mukoz_selection(selection: &str, directory: &str, marker: &str) {
     let cwd = tmp.path().canonicalize().unwrap();
     fs::create_dir(cwd.join("path-bin")).unwrap();
     for (directory, marker) in [(".", "local"), ("path-bin", "path")] {
+        let emulator = cwd.join(directory).join("mukoz-emu-icicle");
+        fs::write(&emulator, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(emulator, fs::Permissions::from_mode(0o700)).unwrap();
         let script = cwd.join(directory).join("fixture-mukoz");
         fs::write(
             &script,
@@ -260,7 +263,8 @@ printf '%s\n' '{{"api_version":"mukoz/1","ok":true,"data":{{"passed":true}}}}'
                 .current_dir(&cwd)
                 .env("HOME", &cwd)
                 .env("PATH", "path-bin")
-                .env_remove("MUKOZ_BIN");
+                .env_remove("MUKOZ_BIN")
+                .env_remove("MUKOZ_EMU");
             if from_env {
                 cmd.env("MUKOZ_BIN", selection);
             } else {
@@ -296,6 +300,31 @@ printf '%s\n' '{{"api_version":"mukoz/1","ok":true,"data":{{"passed":true}}}}'
 }
 
 #[test]
+fn doctor_reports_an_inadmissible_ledger() {
+    let tmp = TempDir::new("kervex-ux-doctor-ledger");
+    let cwd = tmp.path().canonicalize().unwrap();
+    for (name, body) in [("mukoz-emu-icicle", "#!/bin/sh\nexit 0\n"), ("mukoz", "#!/bin/sh\nexit 0\n")] {
+        fs::write(cwd.join(name), body).unwrap();
+        fs::set_permissions(cwd.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::create_dir_all(cwd.join("home/evolutions")).unwrap();
+    fs::write(cwd.join("home/evolutions/ledger.json"), "{}").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_kervex"))
+        .args(["doctor", "--home", "home"])
+        .current_dir(&cwd)
+        .env("HOME", &cwd)
+        .env("MUKOZ_BIN", cwd.join("mukoz"))
+        .env_remove("MUKOZ_EMU")
+        .output_guarded()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !out.status.success() && stdout.contains("[FAIL] Evolutions:") && stdout.contains("invalid ledger schema"),
+        "an unreadable ledger must not look like an empty one:\n{stdout}"
+    );
+}
+
+#[test]
 fn mukoz_bare_selection_matches_doctor() {
     assert_mukoz_selection("fixture-mukoz", "path-bin", "path");
 }
@@ -303,4 +332,126 @@ fn mukoz_bare_selection_matches_doctor() {
 #[test]
 fn mukoz_dotted_selection_matches_doctor() {
     assert_mukoz_selection("./fixture-mukoz", "", "local");
+}
+
+#[test]
+fn supervised_core_resolves_siblings_beside_the_installed_executable() {
+    let tmp = TempDir::new("kervex-ux-install-dir");
+    let root = tmp.path().canonicalize().unwrap();
+    let install = root.join("install");
+    fs::create_dir(&install).unwrap();
+    for name in ["mukoz", "kervex-supervisor"] {
+        fs::write(install.join(name), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(install.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    // A supervised Core runs a boot copy elsewhere; its supervisor names the installation.
+    let doctor = Command::new(env!("CARGO_BIN_EXE_kervex"))
+        .args(["doctor", "--home", root.join("home").to_str().unwrap()])
+        .current_dir(&root)
+        .env("HOME", &root)
+        .env("PATH", "/usr/bin:/bin")
+        .env_remove("MUKOZ_BIN")
+        .env(kervex::twin::ENV_TWIN_INSTALL_DIR, &install)
+        .output_guarded()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&doctor.stdout);
+    for name in ["mukoz", "kervex-supervisor"] {
+        let line = format!("[OK] {name}: {}", install.join(name).display());
+        assert!(stdout.contains(&line), "missing `{line}`:\n{stdout}");
+    }
+}
+
+#[test]
+fn ephemeral_session_keeps_all_state_in_a_removed_temporary_home() {
+    let tmp = TempDir::new("kervex-ux-ephemeral");
+    let root = tmp.path().canonicalize().unwrap();
+    fs::create_dir(root.join("tmp")).unwrap();
+    let kervex = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_kervex"))
+            .args(args)
+            .current_dir(&root)
+            .env_clear()
+            .env("HOME", &root)
+            .env("PATH", "/usr/bin:/bin")
+            .env("TMPDIR", root.join("tmp"))
+            .env("KERVEX_HOME", root.join("home"))
+            .output_guarded()
+            .unwrap()
+    };
+    let out = kervex(&["--ephemeral", "--once", "/slots"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("slot.copy_bounded"));
+    // Neither the configured home (journal, store, slots, evolutions, Twin state) nor the
+    // working directory was written, and the temporary home is gone.
+    let left: Vec<_> = fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(left, ["tmp"], "persistent state written");
+    assert_eq!(fs::read_dir(root.join("tmp")).unwrap().count(), 0, "temporary home not removed");
+
+    for (args, diagnostic) in [
+        (&["--ephemeral", "--home", "elsewhere", "--once", "/slots"][..], "cannot be combined with --home"),
+        (&["--ephemeral", "--sync-core"], "--sync-core requires the supervisor"),
+        (&["--no-supervisor", "--sync-core"], "--sync-core requires the supervisor"),
+    ] {
+        let out = kervex(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(diagnostic), "{args:?}");
+    }
+}
+
+#[test]
+fn start_forwards_option_values_without_interpreting_them() {
+    let tmp = TempDir::new("kervex-ux-once-value");
+    let root = tmp.path().canonicalize().unwrap();
+    // `--sync-core` is the one-shot instruction, not a launcher flag; with no AI backend
+    // on PATH the instruction is attempted and fails at the backend.
+    let out = Command::new(env!("CARGO_BIN_EXE_kervex"))
+        .args(["--no-supervisor", "--home", root.join("home").to_str().unwrap(), "--once", "--sync-core"])
+        .current_dir(&root)
+        .env_clear()
+        .env("HOME", &root)
+        .env("PATH", "/usr/bin:/bin")
+        .output_guarded()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(!stderr.contains("--sync-core requires") && !stderr.contains("missing value"), "{stderr}");
+}
+
+#[test]
+fn doctor_fails_without_the_emulator_mukoz_would_start() {
+    let tmp = TempDir::new("kervex-ux-emulator");
+    let root = tmp.path().canonicalize().unwrap();
+    let install = root.join("install");
+    fs::create_dir(&install).unwrap();
+    for name in ["mukoz", "mukoz-emu-icicle"] {
+        fs::write(install.join(name), "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(install.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let doctor = |mukoz_emu: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_kervex"));
+        cmd.args(["doctor", "--home", root.join("home").to_str().unwrap(), "--mukoz"])
+            .arg(install.join("mukoz"))
+            .current_dir(&root)
+            .env("PATH", "/usr/bin:/bin")
+            .env_remove("MUKOZ_EMU");
+        if let Some(emu) = mukoz_emu {
+            cmd.env("MUKOZ_EMU", emu);
+        }
+        let out = cmd.output_guarded().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let (code, stdout) = doctor(None);
+    let found = format!("[OK] mukoz-emu-icicle: {}", install.join("mukoz-emu-icicle").display());
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(stdout.contains(&found), "{stdout}");
+
+    // `$MUKOZ_EMU` takes precedence, as in mukoz.
+    let (code, stdout) = doctor(Some("missing-emulator"));
+    assert_eq!(code, Some(1), "{stdout}");
+    assert!(stdout.contains("[FAIL] mukoz-emu-icicle not found") && stdout.contains("README"), "{stdout}");
+
+    fs::remove_file(install.join("mukoz-emu-icicle")).unwrap();
+    let (code, stdout) = doctor(None);
+    assert_eq!(code, Some(1), "{stdout}");
+    assert!(stdout.contains("[FAIL] mukoz-emu-icicle not found"), "{stdout}");
 }

@@ -11,8 +11,9 @@
 //!      a valid patch.
 //!    - `cargo test --offline` + `cargo build --offline` passes -> `TwinSupervisor::stage_candidate`
 //!      runs `self-test` and stages into Slot B.
-//!    - `TwinSupervisor::supervise_with_handoff` promotes Slot A -> Slot B when Slot A exits
-//!      with `TWIN_HANDOFF_EXIT_CODE (75)` and runs the evolved binary!
+//!    - `TwinSupervisor::supervise_with_handoff` boots the pending Slot B to readiness and
+//!      promotes it (the in-Core exit-75 handoff is covered in `tests/twin_core.rs`).
+//!    - Foreign code that changes the scratch tree outside the structured patch is refused.
 //! 3. `/evolve-core` slash command in `AgentLoopHost` bypasses natural-language routing
 //!    and refuses forbidden immutable-file patches cleanly.
 
@@ -68,6 +69,8 @@ impl Drop for TempDirGuard {
 struct ScriptedEvolveAgent {
     responses: Mutex<Vec<SynthesisResponse>>,
     seen_requests: Mutex<Vec<SynthesisRequest>>,
+    /// Runs in the agent's working directory during each turn.
+    side_effect: Option<fn(&Path)>,
 }
 
 impl ScriptedEvolveAgent {
@@ -75,6 +78,7 @@ impl ScriptedEvolveAgent {
         Self {
             responses: Mutex::new(responses),
             seen_requests: Mutex::new(Vec::new()),
+            side_effect: None,
         }
     }
 
@@ -106,6 +110,9 @@ impl AgentBackend for ScriptedEvolveAgent {
     }
     fn synthesize(&self, req: &SynthesisRequest) -> Result<SynthesisResponse, AgentError> {
         self.seen_requests.lock().unwrap().push(req.clone());
+        if let (Some(effect), Some(dir)) = (self.side_effect, &req.working_dir) {
+            effect(dir);
+        }
         let mut q = self.responses.lock().unwrap();
         if q.is_empty() {
             return Err(AgentError::InvalidResponse {
@@ -206,6 +213,19 @@ fn test_1_immutable_boundary_guard_and_patch_parser() {
         "src/paths.rs",
         "src/bin/kervex-supervisor.rs",
         "src/twin.rs",
+        "src/core.rs",
+        "src/slot.rs",
+        "src/hostcall.rs",
+        "src/linked.rs",
+        "src/regression.rs",
+        "src/ledger.rs",
+        "src/upgrade.rs",
+        "src/overlay.rs",
+        "src/audit.rs",
+        "src/rewrite.rs",
+        "src/gate/mod.rs",
+        "src/gate/cli.rs",
+        "src/gate/attest.rs",
         "Cargo.toml",
         "Cargo.lock",
         "build.rs",
@@ -254,7 +274,7 @@ fn test_1_immutable_boundary_guard_and_patch_parser() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn test_2_multiturn_core_evolve_and_twin_handoff_promotion() {
+fn test_2_multiturn_core_evolve_and_twin_pending_promotion() {
     let tmp = TempDirGuard::new("t2-evolve-handoff");
     let src_dir = tmp.path().join("synthetic_src");
     let twin_dir = tmp.path().join("twin_state");
@@ -340,10 +360,8 @@ fn test_2_multiturn_core_evolve_and_twin_handoff_promotion() {
         "turn 2 must receive cargo test failure feedback"
     );
 
-    // Reload supervisor and verify handoff flow:
-    // First clear pending_slot momentarily? No: stage_candidate already set pending_slot=Some(B).
-    // Let's test supervise_with_handoff when Slot A is launched and exits with 75 (TWIN_HANDOFF_EXIT_CODE)!
-    // First verify `supervise_with_handoff` promotes pending Slot B directly when pending_slot is set:
+    // The staged candidate is pending, so the next supervised launch boots Slot B
+    // directly and promotes it on readiness.
     let mut sup_reloaded = TwinSupervisor::open(&twin_dir).expect("reopen twin");
     assert_eq!(sup_reloaded.status().pending_slot, Some(CoreSlot::B));
     let promoted = sup_reloaded
@@ -368,6 +386,49 @@ fn test_2_multiturn_core_evolve_and_twin_handoff_promotion() {
     }
     assert_eq!(TWIN_HANDOFF_EXIT_CODE, 75);
     assert_eq!(sup_reloaded.status().active_slot, CoreSlot::B);
+}
+
+#[test]
+fn agent_changes_outside_the_patch_are_refused_before_building() {
+    // A planted build script, and planted Cargo output a build could reuse as fresh.
+    let plant_build_rs: fn(&Path) = |dir| std::fs::write(dir.join("build.rs"), "fn main() {}\n").unwrap();
+    let plant_target: fn(&Path) = |dir| {
+        std::fs::create_dir_all(dir.join("target/debug")).unwrap();
+        std::fs::write(dir.join("target/debug/kervex"), "#!/bin/sh\n").unwrap();
+    };
+    for (tag, effect, planted) in [
+        ("build-rs", plant_build_rs, "build.rs"),
+        ("target", plant_target, "target/debug/kervex"),
+    ] {
+        let tmp = TempDirGuard::new(&format!("scratch-guard-{tag}"));
+        let src_dir = tmp.path().join("synthetic_src");
+        let twin_dir = tmp.path().join("twin_state");
+        create_synthetic_core_project(&src_dir);
+        // A committed lockfile, so Cargo's own runs leave the scratch tree unchanged.
+        let lock = std::process::Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&src_dir)
+            .status_guarded()
+            .expect("cargo generate-lockfile");
+        assert!(lock.success());
+        // Any executable is a valid active slot; the evolve must fail before staging.
+        let sup = TwinSupervisor::init(&twin_dir, Path::new(env!("CARGO_BIN_EXE_kervex")), "v1").unwrap();
+        let before = std::fs::read(twin_dir.join("twin_state.json")).unwrap();
+        let patch = "KERVEX_CORE_PATCH: {\"summary\":\"v2\",\"edits\":[{\"path\":\"src/main.rs\",\"find\":\"\\\"core-v1\\\"\\n}\",\"replace\":\"\\\"core-v2\\\"\\n}\"}]}";
+        let mut agent = ScriptedEvolveAgent::new(vec![mock_patch_resp("s", patch, "")]);
+        agent.side_effect = Some(effect);
+        let cfg = CoreEvolveConfig::new(&src_dir, &twin_dir, tmp.path().join("work"), "v2")
+            .max_iterations(1)
+            .build_release(false)
+            .skip_clippy(true);
+        let err = CoreEvolver::evolve(&agent, &cfg).unwrap_err();
+        assert!(
+            matches!(&err, EvolveError::ForbiddenPath { path, .. } if path == planted),
+            "{tag}: {err:?}"
+        );
+        assert_eq!(sup.status().pending_slot, None);
+        assert_eq!(std::fs::read(twin_dir.join("twin_state.json")).unwrap(), before);
+    }
 }
 
 // ---------------------------------------------------------------------------

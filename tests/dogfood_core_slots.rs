@@ -6,13 +6,15 @@
 mod common;
 
 use kervex::core::TrustedCore;
-use kervex::gate::{CliMukozDriver, GateRequest, VerificationGate};
-use kervex::linked::{parse_link_manifest, LinkedAssembly};
+use kervex::gate::{
+    CliMukozDriver, DriverCheckOutput, DriverCheckRequest, GateError, GateRequest, MukozDriver,
+    VerificationGate,
+};
+use kervex::linked::parse_link_manifest;
 use kervex::loop_host::{
     char_display_width, read_tty_line_from_bytes_with_width, AgentLoopHost, LoopHostConfig,
 };
 use kervex::pal;
-use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -102,12 +104,134 @@ fn host_sigill_code() -> Vec<u8> {
     vec![0x0F, 0x0B]
 }
 
+/// Accepts every candidate: the tests using it exercise dispatch of verified (promoted)
+/// generations, not mukoz itself.
+struct AcceptingDriver;
+
+impl MukozDriver for AcceptingDriver {
+    fn name(&self) -> &str {
+        "accepting-driver"
+    }
+    fn platform_probe(&self, _store: &Path) -> Result<String, GateError> {
+        Ok("{}".to_string())
+    }
+    fn platform_qualify(&self, isa: &str, _store: &Path) -> Result<String, GateError> {
+        Ok(format!("{{\"isa\":\"{isa}\",\"passed\":true}}"))
+    }
+    fn check(&self, req: &DriverCheckRequest) -> Result<DriverCheckOutput, GateError> {
+        let art = req.artifact.as_ref().expect("candidate artifact");
+        let bytes = std::fs::read(art).unwrap();
+        let sha = kervex::journal::sha256_hex(&bytes);
+        let mock = kervex::journal::sha256_hex(b"mock");
+        let data_json = format!(
+            r#"{{"run_id":"accepting","assessment":{{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"reasons":[],"limitations":[],"scope":{{"contract":"core.sanitize_bytes","binding":"mock","contract_digest":"{mock}","binding_digest":"{mock}","suite_digest":"{mock}","evaluator":"emulated","target":"{}","artifact":{{"path":"{}","digest":"{sha}","bytes":{}}},"input_summary":{{"input.src":{{"type":"bytes","len_max":64}},"before.dst":{{"type":"bytes","len_max":64}}}},"cases_planned":1,"cases_completed":1,"cases_failed":0,"cases_skipped":0}}}},"findings":[]}}"#,
+            pal::target_info().mukoz_routine_target,
+            art.display(),
+            bytes.len()
+        );
+        Ok(DriverCheckOutput { exit_code: Some(0), raw_stdout: data_json.clone(), data_json })
+    }
+    fn show(&self, id: &str, _disasm: bool, _store: &Path) -> Result<String, GateError> {
+        Ok(format!("{{\"id\":\"{id}\"}}"))
+    }
+    fn shrink(&self, id: &str, _budget: Option<usize>, _store: &Path) -> Result<String, GateError> {
+        Ok(format!("{{\"id\":\"{id}\"}}"))
+    }
+    fn replay(&self, id: &str, _artifact: Option<&Path>, _store: &Path) -> Result<String, GateError> {
+        Ok(format!("{{\"id\":\"{id}\"}}"))
+    }
+    fn sfi_check(&self, _artifact: &Path, _profile: Option<&str>) -> Result<String, GateError> {
+        Ok("{\"allowed\":true}".to_string())
+    }
+}
+
+/// Promote `code` as a verified generation of `core.sanitize_bytes` through the host's gate.
+fn promote_sanitize(host: &AgentLoopHost, dir: &Path, code: &[u8]) {
+    let art = dir.join(format!("candidate-{}.bin", TEST_SEQ.fetch_add(1, Ordering::Relaxed)));
+    std::fs::write(&art, code).unwrap();
+    let suite = &host.catalog().get("core.sanitize_bytes").unwrap().suite_path;
+    let req = GateRequest::new(suite, &host.config().store_dir).artifact(&art);
+    host.core()
+        .verify_and_promote_slot("core.sanitize_bytes", host.gate(), &req)
+        .expect("promote sanitize_bytes candidate");
+}
+
+fn copy_dir(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let to = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &to);
+        } else {
+            std::fs::copy(entry.path(), &to).unwrap();
+        }
+    }
+}
+
+/// Stand-in that holds the contract's input bound: returns `src_len` when it is at most
+/// 64 (the verified `max_len`) and -1 otherwise, leaving `dst` untouched.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn host_bounded_len_code() -> Vec<u8> {
+    [0xF101_005Fu32, 0x5400_0068, 0xAA02_03E0, 0xD65F_03C0, 0x9280_0000, 0xD65F_03C0]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn host_bounded_len_code() -> Vec<u8> {
+    vec![
+        0x48, 0x83, 0xFA, 0x40, 0x77, 0x04, 0x48, 0x89, 0xD0, 0xC3, 0x48, 0xC7, 0xC0, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xC3,
+    ]
+}
+
+#[test]
+fn sanitize_slot_never_receives_inputs_beyond_its_verified_max_len() {
+    let _guard = DOGFOOD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDirGuard::new("sanitize-bounds");
+    let slots = tmp.path().join("slots");
+    copy_dir(&repo_root().join("slots/sanitize_bytes"), &slots.join("sanitize_bytes"));
+    let core = TrustedCore::new(tmp.path().join("journal")).expect("core");
+    let gate = VerificationGate::from_driver(AcceptingDriver);
+    let cfg = LoopHostConfig::new(&slots, tmp.path().join("store"), tmp.path().join("work"));
+    let mut host = AgentLoopHost::new(core, gate, cfg).expect("host");
+    let stats = |host: &AgentLoopHost| {
+        let s = &host.catalog().get("core.sanitize_bytes").unwrap().stats;
+        (s.dispatches, s.faults)
+    };
+    let long = "a\x07".repeat(75);
+
+    // A generation staged without verification has no verified bound: never dispatched.
+    host.core()
+        .stage_and_activate("core.sanitize_bytes", &host_bounded_len_code(), "unverified")
+        .expect("activate unverified probe");
+    host.sanitize_untrusted_via_slot(&long, 4096);
+    assert_eq!(stats(&host), (0, 0), "an unverified generation must not be dispatched");
+
+    promote_sanitize(&host, tmp.path(), &host_bounded_len_code());
+    host.sanitize_untrusted_via_slot(&long, 4096);
+    assert_eq!(stats(&host), (1, 0), "every dispatch must stay within max_len = 64");
+
+    // Widening the contract on disk without re-verification must not widen the inputs.
+    let contract = slots.join("sanitize_bytes/contract.toml");
+    let text = std::fs::read_to_string(&contract).unwrap();
+    std::fs::write(&contract, text.replace("max_len = 64", "max_len = 4096")).unwrap();
+    host.sanitize_untrusted_via_slot(&long, 4096);
+    assert_eq!(stats(&host), (2, 0), "the bound is the one the active generation was verified with");
+
+    let bin_bytes = std::fs::read(host_sanitize_bin_path()).expect("read sanitize_bytes.bin");
+    promote_sanitize(&host, tmp.path(), &bin_bytes);
+    assert_eq!(host.sanitize_untrusted_via_slot(&long, 4096), "a?".repeat(75));
+    assert_eq!(stats(&host), (3, 0));
+}
+
 #[test]
 fn test_1_tty_char_width_native_matches_rust_across_all_unicode_boundaries() {
     let _guard = DOGFOOD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let manifest = parse_link_manifest(&host_link_path()).expect("parse tty_char_width link");
-    let assembly =
-        LinkedAssembly::load_from_manifest(&manifest, &BTreeMap::new()).expect("load linked");
+    let assembly = common::load_accepted_linked(&manifest);
 
     let samples: &[u32] = &[
         0x00, 0x09, 0x0A, 0x1F, 0x20, 0x41, 0x7E, 0x7F, 0x9F, 0xA0, 0x02FF, 0x0300, 0x036F,
@@ -178,9 +302,21 @@ fn test_2_tty_char_width_and_linked_pipeline_coexist_and_hotswap_live_repl() {
         "expected 2-column CJK erase sequence, got: {echoed1:?}"
     );
 
-    // Now live hot-swap ONLY module `wide` in `tty.char_width` so ASCII 'A' (0x41) returns width 2.
-    host.hot_swap_linked_module("tty.char_width", "wide", &wide_override_only_ascii_a())
-        .expect("live hot-swap wide module");
+    // A `wide` module claiming ASCII 'A' (0x41) is 2 columns wide violates the contract, so
+    // no accepted report covers it: a live hot-swap against the report for the verified set
+    // is refused and unloads the slot instead of mapping unverified code.
+    let suite = host.catalog().get("tty.char_width").unwrap().suite_path.clone();
+    let report = host
+        .gate()
+        .verify_candidate(&GateRequest::new(&suite, tmp.path().join("store")))
+        .expect("verify tty.char_width");
+    let err = host
+        .hot_swap_linked_module("tty.char_width", "wide", &wide_override_only_ascii_a(), &report)
+        .expect_err("unverified module must not be hot-swapped");
+    assert!(err.contains("does not match verified digest"), "{err}");
+    let slots = host.handle_line("/slots").output;
+    let line = slots.lines().find(|l| l.contains("- tty.char_width ")).expect("listed");
+    assert!(line.contains("type=linked(") && !line.contains("linked(loaded)"), "{line}");
 
     let mut out2 = Vec::new();
     let line2 = read_tty_line_from_bytes_with_width(
@@ -192,10 +328,11 @@ fn test_2_tty_char_width_and_linked_pipeline_coexist_and_hotswap_live_repl() {
     .expect("some line2");
     assert_eq!(line2, "");
     let echoed2 = String::from_utf8(out2).unwrap();
-    assert_eq!(
-        echoed2, "A\x08\x08  \x08\x08\n",
-        "hot-swapped `wide` module must take effect immediately in REPL editing"
-    );
+    assert_eq!(echoed2, "A\x08 \x08\n", "ASCII keeps its verified 1-column width");
+
+    // The next use re-verifies the on-disk set and loads it again.
+    let cw = host.handle_line("/call tty.char_width 0x41");
+    assert!(cw.ok && cw.output.contains("-> 1"), "{}", cw.output);
 }
 
 #[test]
@@ -203,7 +340,7 @@ fn test_3_sanitize_bytes_native_dispatch_and_safe_fallback() {
     let _guard = DOGFOOD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDirGuard::new("sanitize-bytes");
     let core = TrustedCore::new(tmp.path().join("journal")).expect("core");
-    let gate = VerificationGate::with_cli(CliMukozDriver::from_env_or_default());
+    let gate = VerificationGate::from_driver(AcceptingDriver);
     let cfg = LoopHostConfig::new(
         repo_root().join("slots"),
         tmp.path().join("store"),
@@ -225,9 +362,7 @@ fn test_3_sanitize_bytes_native_dispatch_and_safe_fallback() {
 
     // 2. Promote verified sanitize_bytes.bin -> active_generation 1 -> dispatches natively in W^X!
     let bin_bytes = std::fs::read(host_sanitize_bin_path()).expect("read sanitize_bytes.bin");
-    host.core()
-        .stage_and_activate("core.sanitize_bytes", &bin_bytes, "verified sanitize_bytes")
-        .expect("activate gen1");
+    promote_sanitize(&host, tmp.path(), &bin_bytes);
 
     let native = host.sanitize_untrusted_via_slot("\x1b[31mこんにちは\x07\t\n\x7fOK", 64);
     assert_eq!(native, "こんにちは?\t\n?OK");
@@ -242,9 +377,7 @@ fn test_3_sanitize_bytes_native_dispatch_and_safe_fallback() {
 
     // 3. Inject SIGILL as gen2 -> trap is contained, rolled back to gen1, fault recorded,
     //    AND fallback safely returns a sanitized string without crashing!
-    host.core()
-        .stage_and_activate("core.sanitize_bytes", &host_sigill_code(), "faulting gen2")
-        .expect("activate faulty gen2");
+    promote_sanitize(&host, tmp.path(), &host_sigill_code());
     let recovered = host.sanitize_untrusted_via_slot("\x1b[31mabc\x07\n", 64);
     assert_eq!(recovered, "abc\\u{0007}\n");
     assert_eq!(
@@ -268,10 +401,7 @@ fn test_3_sanitize_bytes_native_dispatch_and_safe_fallback() {
 #[test]
 fn live_mukoz_dogfood_slots_verify_both_isas_and_auto_load() {
     let _guard = DOGFOOD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mukoz_bin) = common::find_live_mukoz_bin() else {
-        eprintln!("[skip] live mukoz binary unavailable in environment");
-        return;
-    };
+    let mukoz_bin = common::find_live_mukoz_bin().expect("live mukoz binary required; set MUKOZ_BIN");
     let driver = CliMukozDriver::with_binary(mukoz_bin);
     let gate = VerificationGate::with_cli(driver);
 
@@ -343,4 +473,44 @@ fn live_mukoz_dogfood_slots_verify_both_isas_and_auto_load() {
         1
     );
     assert_eq!(pal::target_info().pal_id, pal::target_info().pal_id);
+}
+
+#[test]
+fn a_linked_hot_swap_needs_a_report_for_the_contract_the_slot_was_admitted_under() {
+    let _guard = DOGFOOD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDirGuard::new("hotswap-foreign-contract");
+    let core = TrustedCore::new(tmp.path().join("journal")).expect("core");
+    let gate = VerificationGate::with_cli(CliMukozDriver::from_env_or_default());
+    let cfg = LoopHostConfig::new(repo_root().join("slots"), tmp.path().join("store"), tmp.path().join("work"));
+    let mut host = AgentLoopHost::new(core, gate, cfg).expect("host");
+    let pipe = host.handle_line("/call pipeline.double_inc 21");
+    assert!(pipe.ok && pipe.output.contains("-> 43"), "{}", pipe.output);
+
+    // The same link file and modules under a contract that promises nothing.
+    let loose = tmp.path().join("loose");
+    copy_dir(&repo_root().join("slots/linked_pipeline"), &loose);
+    let contract = std::fs::read_to_string(loose.join("contract.toml")).unwrap();
+    let vacuous = contract.replace(r#"expr = "result.out == (input.n + input.n + bv64(1))""#, r#"expr = "true""#);
+    assert_ne!(vacuous, contract);
+    std::fs::write(loose.join("contract.toml"), vacuous).unwrap();
+    let suite = format!("suite.{}.toml", std::env::consts::ARCH);
+    let admitted = host
+        .gate()
+        .verify_candidate(&GateRequest::new(repo_root().join("slots/linked_pipeline").join(&suite), tmp.path().join("store")))
+        .expect("verify pipeline");
+    let foreign = host
+        .gate()
+        .verify_candidate(&GateRequest::new(loose.join(&suite), tmp.path().join("store")))
+        .expect("verify the looser contract");
+    assert_eq!(foreign.scope.artifact_digest, admitted.scope.artifact_digest, "same module set");
+    assert_ne!(foreign.scope.contract_digest, admitted.scope.contract_digest);
+
+    let manifest = parse_link_manifest(&repo_root().join(format!("slots/linked_pipeline/link.{}.toml", std::env::consts::ARCH))).unwrap();
+    let transform = std::fs::read(&manifest.modules[1].path).unwrap();
+    let err = host
+        .hot_swap_linked_module("pipeline.double_inc", "transform", &transform, &foreign)
+        .expect_err("a report for another contract must not admit a hot-swap");
+    assert!(err.contains("contract"), "{err}");
+    host.hot_swap_linked_module("pipeline.double_inc", "transform", &transform, &admitted)
+        .expect("the slot's own contract admits it");
 }

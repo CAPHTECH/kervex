@@ -1,0 +1,112 @@
+; Linked module placement (src/linked.rs `load_verified`), over unbounded Nat.
+;
+;   base(i) = default_code_base + i * MODULE_STRIDE        (module i in link order: the
+;                                                            layout mukoz verifies at)
+; Module i occupies [base(i), base(i) + size_i). With the stride written as
+; S = size_i + k (i.e. size_i <= S, witnessed by the slack k), for every j = i + 1 + d > i:
+;
+;   base(j) = (base(i) + size_i) + (k + d * S)
+;
+; so the end of module i is <= the start of module j: modules never overlap.
+; size_i <= S holds in the code because each module is at most MAX_MODULE_BYTES = 1 MiB
+; (on load and on hot-swap) and MODULE_STRIDE = 1 MiB (linked.rs:25-28).
+; Across assemblies there is nothing left to prove: every linked set is verified at the
+; same bases, the loader refuses a report whose scope.modules[].base differs from base(i)
+; (check_verified), and the loop host maps at most one set at a time (mapped_linked).
+; NOT covered: machine arithmetic (the Rust computation is usize `+`/`*`); see README "Proofs".
+
+(def add
+  (-> Nat Nat Nat)
+  (Lam ((x Nat) (y Nat))
+    (NatRec (Lam _ Nat Nat) y (Lam ((_ Nat) (ih Nat)) (Succ ih)) x)))
+
+; mul 0 y = 0 ; mul (S x) y = y + mul x y
+(def mul
+  (-> Nat Nat Nat)
+  (Lam ((x Nat) (y Nat))
+    (NatRec (Lam _ Nat Nat) 0 (Lam ((_ Nat) (ih Nat)) (App add y ih)) x)))
+
+(def eq_sym
+  (Pi ((a Nat) (b Nat) (e (Eq Nat a b))) (Eq Nat b a))
+  (Lam ((a Nat) (b Nat) (e (Eq Nat a b)))
+    (EqRec Nat a (Lam w Nat (Eq Nat w a)) (Refl Nat a) b e)))
+
+(def eq_trans
+  (Pi ((a Nat) (b Nat) (c Nat) (p (Eq Nat a b)) (q (Eq Nat b c))) (Eq Nat a c))
+  (Lam ((a Nat) (b Nat) (c Nat) (p (Eq Nat a b)) (q (Eq Nat b c)))
+    (EqRec Nat b (Lam w Nat (Eq Nat a w)) p c q)))
+
+(def cong
+  (Pi ((f (-> Nat Nat)) (a Nat) (b Nat) (e (Eq Nat a b))) (Eq Nat (App f a) (App f b)))
+  (Lam ((f (-> Nat Nat)) (a Nat) (b Nat) (e (Eq Nat a b)))
+    (EqRec Nat a (Lam w Nat (Eq Nat (App f a) (App f w))) (Refl Nat (App f a)) b e)))
+
+; (a + b) + c = a + (b + c)
+(def add_assoc
+  (Pi ((a Nat) (b Nat) (c Nat)) (Eq Nat (App add (App add a b) c) (App add a (App add b c))))
+  (Lam ((a Nat) (b Nat) (c Nat))
+    (NatRec (Lam k Nat (Eq Nat (App add (App add k b) c) (App add k (App add b c))))
+      (Refl Nat (App add b c))
+      (Lam ((k Nat) (ih (Eq Nat (App add (App add k b) c) (App add k (App add b c)))))
+        (App cong (Lam w Nat (Succ w)) (App add (App add k b) c) (App add k (App add b c)) ih))
+      a)))
+
+; (x + y) * z = x * z + y * z
+(def mul_add_distr
+  (Pi ((x Nat) (y Nat) (z Nat)) (Eq Nat (App mul (App add x y) z) (App add (App mul x z) (App mul y z))))
+  (Lam ((x Nat) (y Nat) (z Nat))
+    (NatRec (Lam k Nat (Eq Nat (App mul (App add k y) z) (App add (App mul k z) (App mul y z))))
+      (Refl Nat (App mul y z))
+      (Lam ((k Nat) (ih (Eq Nat (App mul (App add k y) z) (App add (App mul k z) (App mul y z)))))
+        ; z + (k+y)*z  =  z + (k*z + y*z)  =  (z + k*z) + y*z
+        (App eq_trans
+          (App add z (App mul (App add k y) z))
+          (App add z (App add (App mul k z) (App mul y z)))
+          (App add (App add z (App mul k z)) (App mul y z))
+          (App cong (Lam w Nat (App add z w)) (App mul (App add k y) z) (App add (App mul k z) (App mul y z)) ih)
+          (App eq_sym
+            (App add (App add z (App mul k z)) (App mul y z))
+            (App add z (App add (App mul k z) (App mul y z)))
+            (App add_assoc z (App mul k z) (App mul y z)))))
+      x)))
+
+; Non-overlap. b = default_code_base, S = MODULE_STRIDE = size + k (size <= S), j = i + (d + 1) > i.
+(def code_base_disjoint
+  (Pi ((b Nat) (i Nat) (d Nat) (size Nat) (k Nat))
+    (Eq Nat
+      (App add b (App mul (App add i (Succ d)) (App add size k)))
+      (App add (App add (App add b (App mul i (App add size k))) size) (App add k (App mul d (App add size k))))))
+  (Lam ((b Nat) (i Nat) (d Nat) (size Nat) (k Nat))
+    ; P = i*S, M = d*S, Z = size + (k + M)
+    ; b + (i + S d)*S  = b + (P + (S + M))                [distr; mul (S d) S = S + M]
+    ;                  = b + (P + Z)                      [assoc size k M]
+    ;                  = (b + P) + Z                      [assoc b P Z]^-1
+    ;                  = ((b + P) + size) + (k + M)       [assoc (b+P) size (k+M)]^-1
+    (App eq_trans
+      (App add b (App mul (App add i (Succ d)) (App add size k)))
+      (App add b (App add (App mul i (App add size k)) (App add (App add size k) (App mul d (App add size k)))))
+      (App add (App add (App add b (App mul i (App add size k))) size) (App add k (App mul d (App add size k))))
+      (App cong (Lam w Nat (App add b w))
+        (App mul (App add i (Succ d)) (App add size k))
+        (App add (App mul i (App add size k)) (App add (App add size k) (App mul d (App add size k))))
+        (App mul_add_distr i (Succ d) (App add size k)))
+      (App eq_trans
+        (App add b (App add (App mul i (App add size k)) (App add (App add size k) (App mul d (App add size k)))))
+        (App add b (App add (App mul i (App add size k)) (App add size (App add k (App mul d (App add size k))))))
+        (App add (App add (App add b (App mul i (App add size k))) size) (App add k (App mul d (App add size k))))
+        (App cong (Lam w Nat (App add b (App add (App mul i (App add size k)) w)))
+          (App add (App add size k) (App mul d (App add size k)))
+          (App add size (App add k (App mul d (App add size k))))
+          (App add_assoc size k (App mul d (App add size k))))
+        (App eq_trans
+          (App add b (App add (App mul i (App add size k)) (App add size (App add k (App mul d (App add size k))))))
+          (App add (App add b (App mul i (App add size k))) (App add size (App add k (App mul d (App add size k)))))
+          (App add (App add (App add b (App mul i (App add size k))) size) (App add k (App mul d (App add size k))))
+          (App eq_sym
+            (App add (App add b (App mul i (App add size k))) (App add size (App add k (App mul d (App add size k)))))
+            (App add b (App add (App mul i (App add size k)) (App add size (App add k (App mul d (App add size k))))))
+            (App add_assoc b (App mul i (App add size k)) (App add size (App add k (App mul d (App add size k))))))
+          (App eq_sym
+            (App add (App add (App add b (App mul i (App add size k))) size) (App add k (App mul d (App add size k))))
+            (App add (App add b (App mul i (App add size k))) (App add size (App add k (App mul d (App add size k)))))
+            (App add_assoc (App add b (App mul i (App add size k))) size (App add k (App mul d (App add size k))))))))))

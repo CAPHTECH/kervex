@@ -12,13 +12,14 @@
 //!   under `boot_timeout_ms`, atomically commits `pending_slot -> active_slot` on
 //!   validated post-initialization readiness, and rolls back an unready pending
 //!   slot on tamper, crash, bad token, or startup hang. No post-ready liveness guarantee.
-//! - Runtime recovery classifies signal deaths and exit101 as crashes, not ordinary errors.
+//! - Runtime recovery classifies fault-signal deaths and exit101 as crashes, not
+//!   ordinary errors or termination signals.
 //! - Host permissions must protect the installed supervisor; this is not a same-UID sandbox.
 
 use crate::json::{parse_json_checked, require_unsigned_integer, write_string as write_json_str, JsonValue, SchemaToken};
 use crate::journal::{
     append_sync_file, is_valid_sha256_hex, now_unix_ms, open_append, open_regular, random_hex,
-    sha256_hex, FileLock, PrivateDir, NONBLOCK,
+    repair_torn_tail, sha256_hex, FileLock, PrivateDir, NONBLOCK,
 };
 use crate::pal::fs::atomic_write;
 use crate::pal::proc::{proc_run, ProcSpec};
@@ -38,6 +39,9 @@ pub const ENV_TWIN_GENERATION: &str = "KERVEX_TWIN_GENERATION";
 pub const ENV_TWIN_READY_FILE: &str = "KERVEX_TWIN_READY_FILE";
 pub const ENV_TWIN_TOKEN: &str = "KERVEX_TWIN_TOKEN";
 pub const ENV_TWIN_STATE: &str = "KERVEX_TWIN_STATE";
+/// Directory of the supervising installation. A supervised Core executes a private
+/// boot copy, so executable-relative lookups must use this instead of its own path.
+pub const ENV_TWIN_INSTALL_DIR: &str = "KERVEX_TWIN_INSTALL_DIR";
 
 /// Read a supplied path in the supervisor or supervised CLI. An empty argument
 /// is not omission, and must not turn into a path relative to the current directory.
@@ -164,10 +168,10 @@ impl TwinCoreState {
         self.active_slot.other()
     }
 
-    fn set_slot_record(&mut self, record: CoreSlotRecord) {
+    fn set_slot_record(&mut self, record: CoreSlotRecord) -> Option<CoreSlotRecord> {
         match record.slot {
-            CoreSlot::A => self.slot_a = Some(record),
-            CoreSlot::B => self.slot_b = Some(record),
+            CoreSlot::A => self.slot_a.replace(record),
+            CoreSlot::B => self.slot_b.replace(record),
         }
     }
 
@@ -178,7 +182,11 @@ impl TwinCoreState {
     }
 }
 
-/// Advisory events written to `twin_journal.jsonl` (no authenticated chain or sequence).
+/// Committed generation `(generation, sha256)` -> the generation active before it
+/// (`None` for an `Initialized` root), replayed from the journal.
+pub type CommitParents = BTreeMap<(u64, String), Option<(u64, String)>>;
+
+/// Events written to `twin_journal.jsonl` (unauthenticated: no chain or sequence).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TwinJournalEvent {
     Initialized {
@@ -753,19 +761,75 @@ impl TwinSupervisor {
         Ok(&self.state)
     }
 
-    /// Return all persisted JSONL event lines from `twin_journal.jsonl`.
+    /// Return all persisted JSONL event lines from `twin_journal.jsonl`. A torn final
+    /// append is cut on bytes (it may end inside a multibyte character), and each line
+    /// is decoded on its own, so one undecodable line, which an older append could leave
+    /// mid-file, does not hide the others.
     pub fn journal_events(&self) -> Result<Vec<String>, TwinError> {
         let path = self.state_dir.join(JOURNAL_FILENAME);
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let content = crate::gate::read_regular_text(&path)?;
-        Ok(content
-            .lines()
-            .map(str::trim)
+        let bytes = crate::gate::read_regular_file(&path)?;
+        Ok(bytes[..crate::journal::complete_lines_end(&bytes)]
+            .split(|&b| b == b'\n')
+            .map(|line| String::from_utf8_lossy(line).trim().to_string())
             .filter(|l| !l.is_empty())
-            .map(str::to_string)
             .collect())
+    }
+
+    /// Replay the journal into the proven lineage of committed generations, keyed by
+    /// `(generation, sha256)`: `Initialized` has no parent, and `BootCommitted` has the
+    /// record committed in the slot that was active just before it. The journal is not
+    /// authenticated and can lack lines (a crash between a state save and its append, a
+    /// deleted or rotated journal, a torn line left mid-file), so a parent is recorded only
+    /// when every event it depends on was replayed: staging into a slot drops the slot's
+    /// committed record, a rollback must reach a replayed committed record, a commit must
+    /// follow the replayed active slot, and a line that is not a readable event drops
+    /// everything replayed before it. A commit whose parent is unproven has no entry.
+    pub fn commit_parents(&self) -> Result<CommitParents, TwinError> {
+        let mut committed: [Option<(u64, String)>; 2] = [None, None];
+        let mut active = None;
+        let mut parents = BTreeMap::new();
+        for line in self.journal_events()? {
+            let event = crate::json::parse_json(&line, 4).ok();
+            let field = |key: &str| event.as_ref()?.get(key);
+            let slot = |key: &str| field(key)?.as_str()?.parse::<CoreSlot>().ok();
+            let generation = |key: &str| field(key)?.as_u64();
+            let record = || Some((generation("generation")?, field("sha256")?.as_str()?.to_string()));
+            let replayed = match field("kind").and_then(JsonValue::as_str) {
+                Some("Initialized") => slot("slot").zip(record()).map(|(slot, record)| {
+                    committed = [None, None];
+                    parents.insert(record.clone(), None);
+                    committed[slot_index(slot)] = Some(record);
+                    active = Some(slot);
+                }),
+                Some("CandidateStaged") => slot("slot").map(|slot| committed[slot_index(slot)] = None),
+                Some("BootCommitted") => slot("slot").zip(slot("previous_slot")).zip(record()).map(
+                    |((slot, previous), record)| {
+                        if let Some(parent) = committed[slot_index(previous)].clone().filter(|_| active == Some(previous)) {
+                            parents.insert(record.clone(), Some(parent));
+                        }
+                        committed[slot_index(slot)] = Some(record);
+                        active = Some(slot);
+                    },
+                ),
+                Some("ManualRollback") => slot("to_slot").zip(generation("to_generation")).map(|(to, generation)| {
+                    if committed[slot_index(to)].as_ref().map(|r| r.0) != Some(generation) {
+                        committed[slot_index(to)] = None;
+                    }
+                    active = Some(to);
+                }),
+                Some("RuntimeCrashRolledBack") => slot("rolled_back_to").map(|to| active = Some(to)),
+                Some("PreflightPassed" | "PreflightFailed" | "BootStarted" | "BootRolledBack" | "RuntimeCrashRestarted") => Some(()),
+                _ => None,
+            };
+            if replayed.is_none() {
+                committed = [None, None];
+                active = None;
+            }
+        }
+        Ok(parents)
     }
 
     /// Stage a candidate Core binary into the standby slot (`active_slot.other()`),
@@ -885,20 +949,36 @@ impl TwinSupervisor {
         };
         let standby = self.state.standby_slot();
         let generation = self.state.next_generation();
-        let dest = slots_dir.join(standby.binary_filename());
-        std::fs::rename(&temp_staged, &dest)?;
-        std::fs::File::open(&slots_dir)?.sync_all()?;
 
         let desc = description.into();
         let record = CoreSlotRecord {
             slot: standby,
-            binary_path: dest,
+            binary_path: staged_binary_path(&slots_dir, standby, generation),
             sha256: sha256.clone(),
             generation,
             staged_at_unix_ms: now_unix_ms(),
             committed_at_unix_ms: None,
             description: desc.clone(),
         };
+
+        // A published record's file is never written. The bytes move to a path no
+        // record names (a generation not yet issued) and become durable before the
+        // record that names them is published; the replaced record's file is removed
+        // only after that. A reader without the lock, a crash or a failure at any step
+        // therefore sees a record whose bytes are on disk, and a failure before the
+        // publish keeps the previous standby record.
+        std::fs::rename(&temp_staged, &record.binary_path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&temp_staged);
+        })?;
+        std::fs::File::open(&slots_dir)?.sync_all()?;
+        let replaced = self.state.set_slot_record(record.clone());
+        self.state.pending_slot = Some(standby);
+        self.state.last_event = format!("CandidateStaged Slot {standby} (gen-{generation})");
+        self.save_state()?;
+        if let Some(replaced) = replaced {
+            // Unreferenced now; a file left by a failed removal is never read.
+            let _ = std::fs::remove_file(replaced.binary_path);
+        }
 
         self.append_journal(&TwinJournalEvent::PreflightPassed {
             slot: standby,
@@ -910,11 +990,6 @@ impl TwinSupervisor {
                 checks_passed.join(",")
             },
         })?;
-
-        self.state.set_slot_record(record.clone());
-        self.state.pending_slot = Some(standby);
-        self.state.last_event = format!("CandidateStaged Slot {standby} (gen-{generation})");
-        self.save_state()?;
 
         self.append_journal(&TwinJournalEvent::CandidateStaged {
             slot: standby,
@@ -931,10 +1006,11 @@ impl TwinSupervisor {
     ///
     /// - If a verified pending candidate writes the valid per-boot ready token
     ///   within `boot_timeout_ms`, immediately commits `active_slot = pending_slot`.
-    /// - If an unready pending candidate is tampered, crashes, writes a bad token,
-    ///   exits cleanly without readiness, or hangs past `boot_timeout_ms`, clears
+    /// - If an unready pending candidate is tampered, exits for any reason before
+    ///   readiness, writes a bad token, or hangs past `boot_timeout_ms`, clears
     ///   `pending_slot`, logs `BootRolledBack`, and relaunches the intact `active_slot`.
-    /// - Ordinary nonzero exits are returned as-is; no post-ready hang detection.
+    /// - Ordinary nonzero exits of a ready or active Core are returned as-is; no
+    ///   post-ready hang detection.
     pub fn supervise_launch(
         &mut self,
         args: &[String],
@@ -1036,15 +1112,6 @@ impl TwinSupervisor {
                         stderr: child_out.stderr,
                     })
                 }
-                Ok(child_out) if child_out.exit_code != 0 && !is_crash(child_out.exit_code) => {
-                    Ok(SuperviseOutcome::ActiveRan {
-                        slot: pending,
-                        generation: pending_rec.generation,
-                        exit_code: child_out.exit_code,
-                        stdout: child_out.stdout,
-                        stderr: child_out.stderr,
-                    })
-                }
                 Ok(child_out) => {
                     let reason = format!(
                         "pending Core Slot {pending} exited without boot readiness (status {}) ({})",
@@ -1102,7 +1169,9 @@ impl TwinSupervisor {
     ///
     /// - Clean exit (`0`) or exhausted handoff/restart budgets always terminate cleanly
     ///   (never infinite-loops).
-    /// - On signal death, exit101 (Rust panic), or active startup watchdog failure when
+    /// - A followed handoff relaunches with the same arguments, so callers running a
+    ///   one-shot command disable `follow_handoff` (and `auto_recover`) to run it once.
+    /// - On fault-signal death, exit101 (Rust panic), or active startup watchdog failure when
     ///   `opts.auto_recover` is enabled and `restarts < opts.max_restarts`:
     ///   - If the standby slot (`active.other()`) has a previously committed
     ///     (`committed_at_unix_ms.is_some()`) binary whose on-disk SHA-256 matches its
@@ -1436,8 +1505,13 @@ impl TwinSupervisor {
         let executable = prepare_executable(&bytes, &boot_dir.0)?;
         before_spawn(&executable);
 
+        let exe = std::env::current_exe()?;
+        let install_dir = exe.parent().ok_or_else(|| {
+            TwinError::Io(format!("supervisor executable has no directory: {}", exe.display()))
+        })?;
         let mut cmd = Command::new(&executable);
         cmd.args(args)
+            .env(ENV_TWIN_INSTALL_DIR, install_dir)
             .env(ENV_TWIN_SLOT, record.slot.as_str())
             .env(ENV_TWIN_GENERATION, record.generation.to_string())
             .env(ENV_TWIN_READY_FILE, &ready_file)
@@ -1589,7 +1663,7 @@ impl TwinSupervisor {
 
         Ok(MonitoredOutput {
             ready: ready_ok,
-            exit_code: final_status.code().unwrap_or(-1),
+            exit_code: exit_code(final_status),
             stdout: String::from_utf8_lossy(&capture.stdout_bytes).into_owned(),
             stderr: String::from_utf8_lossy(&capture.stderr_bytes).into_owned(),
         })
@@ -1601,11 +1675,14 @@ impl TwinSupervisor {
         Ok(())
     }
 
+    /// Callers may hold `state.lock`; `journal.lock` is always acquired innermost.
     fn append_journal(&self, event: &TwinJournalEvent) -> Result<(), TwinError> {
         let mut line = event.to_json_line(now_unix_ms());
         line.push('\n');
         let path = self.state_dir.join(JOURNAL_FILENAME);
+        let _lock = FileLock::acquire(&self.state_dir.join("journal.lock"), true)?;
         let mut file = open_append(&path)?;
+        repair_torn_tail(&mut file, &path)?;
         append_sync_file(&mut file, &path, line.as_bytes())?;
         Ok(())
     }
@@ -1625,8 +1702,27 @@ struct MonitoredOutput {
     stderr: String,
 }
 
+/// A process exit code, or the negated signal number of a signal death.
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    status
+        .code()
+        .unwrap_or_else(|| -status.signal().expect("a Unix status without a code has a signal"))
+}
+
+/// A Rust panic (exit101) or a fault signal is a crash. Termination signals
+/// (TERM/KILL/INT/HUP, e.g. an operator or the OOM killer) are not.
 fn is_crash(exit_code: i32) -> bool {
-    exit_code == -1 || exit_code == 101
+    const SIGILL: i32 = 4;
+    const SIGTRAP: i32 = 5;
+    const SIGABRT: i32 = 6;
+    const SIGFPE: i32 = 8;
+    #[cfg(target_os = "macos")]
+    const SIGBUS: i32 = 10;
+    #[cfg(target_os = "linux")]
+    const SIGBUS: i32 = 7;
+    const SIGSEGV: i32 = 11;
+    exit_code == 101 || [SIGILL, SIGTRAP, SIGABRT, SIGFPE, SIGBUS, SIGSEGV].contains(&-exit_code)
 }
 
 #[cfg(test)]
@@ -1964,6 +2060,11 @@ fn write_opt_slot_record(rec: Option<&CoreSlotRecord>, out: &mut String) {
     out.push('}');
 }
 
+/// Where `stage` installs generation `generation` of `slot`: a path no earlier record names.
+fn staged_binary_path(slots: &Path, slot: CoreSlot, generation: u64) -> PathBuf {
+    slots.join(format!("{}-{generation}", slot.binary_filename()))
+}
+
 fn slot_directory(state_dir: &Path) -> Result<PathBuf, TwinError> {
     let slots = state_dir.join("slots");
     if !std::fs::symlink_metadata(&slots)?.file_type().is_dir() {
@@ -1997,16 +2098,18 @@ fn load_twin_state(state_dir: &Path) -> Result<TwinCoreState, TwinError> {
     let slots = slot_directory(state_dir)?;
     for slot in [CoreSlot::A, CoreSlot::B] {
         if let Some(mut record) = state.slot_record(slot).cloned() {
-            let expected = slots.join(slot.binary_filename());
-            if record.binary_path != expected
-                || std::fs::symlink_metadata(&expected).is_ok_and(|m| m.file_type().is_symlink())
-            {
+            // `init` installs the fixed slot path; `stage` a path named by its generation.
+            let allowed = [slots.join(slot.binary_filename()), staged_binary_path(&slots, slot, record.generation)];
+            let Some(path) = allowed.iter().find(|path| **path == record.binary_path).filter(|path| {
+                !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+            }) else {
                 return Err(TwinError::StateCorrupt(format!(
-                    "slot {slot} binary_path must be {} without symlink redirection",
-                    expected.display()
+                    "slot {slot} binary_path must be {} or {} without symlink redirection",
+                    allowed[0].display(),
+                    allowed[1].display()
                 )));
-            }
-            record.binary_path = expected;
+            };
+            record.binary_path = path.clone();
             state.set_slot_record(record);
         }
     }
@@ -2441,11 +2544,11 @@ mod tests {
             "#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\necho \"EVOLVED_SLOT=$KERVEX_TWIN_SLOT\"\nexit 0\n",
         );
 
-        // Pre-compute a valid staged `twin_state.json` + `core-b` by staging in a helper copy,
+        // Pre-compute a valid staged `twin_state.json` + `core-b-2` by staging in a helper copy,
         // so Core A's script can simulate `/evolve-core` staging Slot B on disk and exiting 75!
         let core_a_stub = dir.join("core_a.sh");
         let core_a_script = format!(
-            "#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\ncp '{snap}/slots/core-b' \"$KERVEX_TWIN_STATE/slots/core-b\"\nchmod +x \"$KERVEX_TWIN_STATE/slots/core-b\"\ncp '{snap}/twin_state.json' \"$KERVEX_TWIN_STATE/twin_state.json\"\nexit 75\n",
+            "#!/bin/sh\nprintf '%s' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\ncp '{snap}/slots/core-b-2' \"$KERVEX_TWIN_STATE/slots/core-b-2\"\nchmod +x \"$KERVEX_TWIN_STATE/slots/core-b-2\"\ncp '{snap}/twin_state.json' \"$KERVEX_TWIN_STATE/twin_state.json\"\nexit 75\n",
             snap = staged_snapshot_dir.display()
         );
         write_exec(&core_a_stub, &core_a_script);

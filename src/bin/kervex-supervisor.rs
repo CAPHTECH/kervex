@@ -564,11 +564,13 @@ fn forward_streams(stdout: &str, stderr: &str) {
     }
 }
 
+/// The supervisor's exit status for a Core exit: its code, or `128 + N` (the shell
+/// convention) when signal `N` ended it, which `supervise_loop` reports as `-N`.
 fn to_exit_u8(code: i32) -> u8 {
-    if (0..=255).contains(&code) {
-        code as u8
-    } else {
-        1
+    match code {
+        0..=255 => code as u8,
+        -127..=-1 => (128 - code) as u8,
+        _ => 1,
     }
 }
 

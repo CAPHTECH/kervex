@@ -233,6 +233,10 @@ fn mock_check_data_json(
                 \"digest\":\"{artifact_digest}\",\
                 \"bytes\":44\
               }},\
+              \"input_summary\":{{\
+                \"input.src\":{{\"type\":\"bytes\",\"len_min\":0,\"len_max\":64}},\
+                \"before.dst\":{{\"type\":\"bytes\",\"len_min\":0,\"len_max\":64}}\
+              }},\
               \"cases_planned\":128,\
               \"cases_completed\":128,\
               \"cases_failed\":{failed},\
@@ -330,6 +334,86 @@ fn offline_accept_promotes_executes_and_logs_full_provenance() {
         &recs[2].event,
         JournalEvent::SlotActivated { generation: 1, .. }
     ));
+}
+
+#[test]
+fn the_input_bound_is_what_the_accepting_report_exercised_not_the_contract_on_disk() {
+    let dir = TempDirGuard::new("bound-from-report");
+    let suite_path = dir.path().join("suite.toml");
+    let artifact_path = dir.path().join("cand.bin");
+    let code = native_copy_code();
+    std::fs::write(&suite_path, "schema = \"mukoz.suite/1\"\ncontract = \"contract.toml\"\n").unwrap();
+    // The contract on disk (which mukoz's canonical contract digest does not bind) claims more.
+    std::fs::write(dir.path().join("contract.toml"), "[inputs]\nsrc = { type = \"bytes\", max_len = 4096 }\n").unwrap();
+    std::fs::write(&artifact_path, &code).unwrap();
+    let data_json = mock_check_data_json(
+        "ACCEPT_WITHIN_SCOPE", &artifact_path, &sha256_hex(&code), pal::target_info().mukoz_routine_target, &[], &[], &[],
+    )
+    .replace("\"input.src\":{\"type\":\"bytes\",\"len_min\":0,\"len_max\":64}", "\"input.src\":{\"type\":\"bytes\",\"len_min\":0,\"len_max\":8}");
+    let gate = VerificationGate::from_driver(MockDriver::from_data_json(0, data_json));
+    let core = TrustedCore::new(dir.path().join("state")).expect("init core");
+    core.register_slot("slot.mock").expect("register slot");
+    core.verify_and_promote_slot("slot.mock", &gate, &GateRequest::new(&suite_path, dir.path().join("store")).artifact(&artifact_path))
+        .expect("promote");
+    assert_eq!(core.verified_input_bound("slot.mock"), Some(8));
+}
+
+/// Returns its out_cap argument (`mov x0, x4` / `mov rax, r8`).
+#[cfg(target_arch = "aarch64")]
+fn returning_out_cap_code() -> Vec<u8> {
+    [0xAA04_03E0u32, 0xD65F_03C0].iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+#[cfg(target_arch = "x86_64")]
+fn returning_out_cap_code() -> Vec<u8> {
+    vec![0x4C, 0x89, 0xC0, 0xC3]
+}
+
+/// Returns its HostCtx argument (`ret` / `mov rax, rdi`).
+#[cfg(target_arch = "aarch64")]
+fn returning_ctx_code() -> Vec<u8> {
+    0xD65F_03C0u32.to_le_bytes().to_vec()
+}
+#[cfg(target_arch = "x86_64")]
+fn returning_ctx_code() -> Vec<u8> {
+    vec![0x48, 0x89, 0xF8, 0xC3]
+}
+
+/// Promote `code` under a mock ACCEPT whose check exercised byte operands of at most 64 bytes.
+fn promote_mock(dir: &Path, core: &TrustedCore, slot: &str, code: &[u8]) {
+    let artifact_path = dir.join(format!("{slot}.bin"));
+    std::fs::write(&artifact_path, code).unwrap();
+    std::fs::write(dir.join("suite.toml"), "# mock suite\n").unwrap();
+    let data_json = mock_check_data_json(
+        "ACCEPT_WITHIN_SCOPE", &artifact_path, &sha256_hex(code), pal::target_info().mukoz_routine_target, &[], &[], &[],
+    );
+    let gate = VerificationGate::from_driver(MockDriver::from_data_json(0, data_json));
+    core.register_slot(slot).expect("register slot");
+    core.verify_and_promote_slot(slot, &gate, &GateRequest::new(dir.join("suite.toml"), dir.join("store")).artifact(&artifact_path))
+        .expect("promote");
+}
+
+#[test]
+fn verified_code_runs_only_inside_the_operands_its_check_exercised() {
+    let dir = TempDirGuard::new("verified-env");
+    let core = TrustedCore::new(dir.path().join("state")).expect("init core");
+    promote_mock(dir.path(), &core, "slot.cap", &returning_out_cap_code());
+    promote_mock(dir.path(), &core, "slot.ctx", &returning_ctx_code());
+
+    // In-process dispatch (/call, NL dispatch, auto-heal retry, /rewrite --verify-input).
+    let mut out = vec![0u8; 4096];
+    let (status, _) = unsafe { core.dispatch_with_hostcalls("slot.cap", &[0u8; 64], &mut out, 500) }.expect("within bound");
+    assert_eq!(status, 64, "out_cap is capped at the verified 64 bytes");
+    let over = unsafe { core.dispatch_with_hostcalls("slot.cap", &[0u8; 65], &mut out, 500) };
+    assert!(matches!(over, Err(CoreError::Dispatch(ref e)) if !e.is_runtime_fault()), "65 input bytes are refused: {over:?}");
+    assert_eq!(core.slot_status("slot.cap").unwrap().active_generation, GenerationId::new(1), "a refusal is not a fault");
+    // Every binding pins x0 = bv64(0): verified code never saw a HostCtx.
+    let (ctx, _) = unsafe { core.dispatch_with_hostcalls("slot.ctx", &[], &mut out, 500) }.expect("ctx probe");
+    assert_eq!(ctx, 0, "verified code receives the null HostCtx it was verified with");
+
+    // Isolated dispatch.
+    let cfg = pal::IsolatedCallConfig::default();
+    assert_eq!(core.dispatch_isolated("slot.cap", &[], 4096, &cfg).expect("isolated").status, 64);
+    assert!(core.dispatch_isolated("slot.cap", &[0u8; 65], 4096, &cfg).is_err(), "isolated over-bound input is refused");
 }
 
 #[test]
@@ -570,6 +654,37 @@ fn admission_rejects_excluded_or_limited_regressions() {
 }
 
 #[test]
+fn admission_rejects_skipped_cases() {
+    let dir = TempDirGuard::new("skipped-cases");
+    let artifact = dir.path().join("candidate.bin");
+    let bytes = b"fixture";
+    std::fs::write(&artifact, bytes).unwrap();
+    let req = GateRequest::new(dir.path().join("suite.toml"), dir.path()).artifact(&artifact);
+    let accept = |limitations: &[&str]| {
+        mock_check_data_json(
+            "ACCEPT_WITHIN_SCOPE",
+            &artifact,
+            &sha256_hex(bytes),
+            pal::target_info().mukoz_routine_target,
+            &[],
+            &[],
+            limitations,
+        )
+    };
+    let skipped = accept(&[]).replace("\"cases_skipped\":0", "\"cases_skipped\":3");
+    assert!(skipped.contains("\"cases_skipped\":3"));
+    for data in [skipped, accept(&["fail_fast_skipped_5_cases"])] {
+        let gate = VerificationGate::from_driver(MockDriver::from_data_json(0, data));
+        assert!(matches!(
+            gate.verify_candidate(&req),
+            Err(GateError::FailFastDisallowedForAdmission)
+        ));
+    }
+    let gate = VerificationGate::from_driver(MockDriver::from_data_json(0, accept(&[])));
+    assert!(gate.verify_candidate(&req).is_ok(), "control must admit");
+}
+
+#[test]
 fn offline_real_ssh_keygen_attestation_passes_and_detects_tamper() {
     let dir = TempDirGuard::new("offline-attest");
     let state_dir = dir.path().join("state");
@@ -752,12 +867,7 @@ fn host_suite_name() -> &'static str {
 
 #[test]
 fn live_mukoz_copy_bounded_e2e_promote_deny_and_diagnose() {
-    let Some(mukoz_bin) = find_live_mukoz_bin() else {
-        eprintln!(
-            "[skip] live mukoz binary not accessible in this environment; skipping live copy_bounded E2E test"
-        );
-        return;
-    };
+    let mukoz_bin = find_live_mukoz_bin().expect("live mukoz binary required; set MUKOZ_BIN");
     let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let slot_dir = workspace.join("slots/copy_bounded");
     let suite = slot_dir.join(host_suite_name());
@@ -888,12 +998,7 @@ fn live_mukoz_copy_bounded_e2e_promote_deny_and_diagnose() {
 
 #[test]
 fn live_mukoz_slot_surgery_e2e_promote_and_slot_mismatch() {
-    let Some(mukoz_bin) = find_live_mukoz_bin() else {
-        eprintln!(
-            "[skip] live mukoz binary not accessible in this environment; skipping live slot_surgery E2E test"
-        );
-        return;
-    };
+    let mukoz_bin = find_live_mukoz_bin().expect("live mukoz binary required; set MUKOZ_BIN");
     let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let slot_dir = workspace.join("slots/slot_surgery");
     let suite = slot_dir.join(host_suite_name());

@@ -394,6 +394,7 @@ impl MukozDriver for MockRewriteDriver {
                   \"evaluator\":\"emulated\",\
                   \"target\":\"{target}\",\
                   \"artifact\":{{\"path\":\"{artifact_path}\",\"digest\":\"{artifact_sha}\",\"bytes\":{}}}{modules},\
+                  \"input_summary\":{{\"input.src\":{{\"type\":\"bytes\",\"len_max\":64}}}},\
                   \"cases_planned\":64,\
                   \"cases_completed\":64,\
                   \"cases_failed\":{failed},\
@@ -1373,14 +1374,42 @@ fn offline_option_b_rejects_assembly_text_without_assembler() {
     let err = SelfRewritingLoop::run(&core, &agent, &gate, &cfg)
         .expect_err("assembly text must fail closed");
     assert!(
-        matches!(err, RewriteError::InvalidRawArtifact(_)),
-        "expected InvalidRawArtifact, got {err:?}"
+        matches!(&err, RewriteError::MaxIterationsExceeded { history, .. }
+            if matches!(history[..], [ref only] if matches!(only.outcome, RewriteIterationOutcome::InvalidArtifact { .. }))),
+        "expected one InvalidArtifact attempt, got {err:?}"
     );
 
     // Active slot generation remained strictly at baseline gen-0
     assert_eq!(
         core.slot_status("slot.optb").unwrap().active_generation,
         GenerationId::BASELINE
+    );
+}
+
+#[test]
+fn exhausted_iterations_summarize_every_attempt_not_only_the_last() {
+    let dir = TempDirGuard::new("offline-summary");
+    let suite_path = dir.path().join("suite.toml");
+    std::fs::write(&suite_path, "schema = \"mukoz.suite/1\"\n").unwrap();
+    let asm = || make_response(Some("s"), "asm", "```asm\nret\n```\n", None);
+    let raw = || make_response(Some("s"), "raw", "", Some(vec![0xc0, 0x03, 0x5f, 0xd6]));
+    let agent = ScriptedAgent::new(vec![raw(), asm(), raw()]);
+    let gate = VerificationGate::from_driver(MockRewriteDriver::new(MockGateMode::AlwaysReject));
+    let core = TrustedCore::new(dir.path().join("state")).unwrap();
+    core.register_slot("slot.sum").unwrap();
+    let cfg = RewriteConfig::new(
+        "slot.sum",
+        &suite_path,
+        dir.path().join("store"),
+        dir.path().join("work"),
+        "emit raw",
+    )
+    .max_iterations(3);
+    let err = SelfRewritingLoop::run(&core, &agent, &gate, &cfg).expect_err("all attempts fail");
+    let shown = err.to_string();
+    assert!(
+        shown.contains("3 attempts: 2 REJECT (ensures mismatch), 1 no artifact"),
+        "{shown}"
     );
 }
 
@@ -1593,12 +1622,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 
 #[test]
 fn live_mukoz_multiturn_rewrite_optimize_and_regression_capture() {
-    let Some(mukoz_bin) = find_live_mukoz_bin() else {
-        eprintln!(
-            "[skip] live mukoz binary not accessible in this environment; skipping live rewrite E2E test"
-        );
-        return;
-    };
+    let mukoz_bin = find_live_mukoz_bin().expect("live mukoz binary required; set MUKOZ_BIN");
 
     let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let tmp = TempDirGuard::new("live-rewrite-e2e");

@@ -735,26 +735,10 @@ pub(crate) fn import_slot_bundle_checked(
     let staging_dir = req.slots_dir.join(format!(
         ".kervex-import-{dir_name}-{pid}-{nonce}"
     ));
-    let backup_dir = req.slots_dir.join(format!(
-        ".kervex-import-bak-{dir_name}-{pid}-{nonce}"
-    ));
     crate::paths::validate_distribution_write_root(&req.slots_dir)
         .map_err(AuditError::BundleInvalid)?;
     let replace_existing = validate_import_target(seed, req, &target_dir)?;
-    for path in std::iter::once(&staging_dir).chain(replace_existing.then_some(&backup_dir)) {
-        validate_import_destination(seed, &req.slots_dir, path)?;
-    }
-    if replace_existing {
-        match backup_dir.symlink_metadata() {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(_) => {
-                return Err(AuditError::BundleInvalid(
-                    "import backup path already exists".to_string(),
-                ));
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
+    validate_import_destination(seed, &req.slots_dir, &staging_dir)?;
     // Step 2: Stage into a sibling temp directory inside `slots_dir`.
     std::fs::create_dir_all(&req.slots_dir)?;
     // Descendants written below have safe relative paths in this fresh tree.
@@ -812,7 +796,7 @@ pub(crate) fn import_slot_bundle_checked(
     }
 
     // Step 4: Atomically move staging_dir -> target_dir.
-    crate::overlay::install_staged_dir(&staging_dir, &target_dir, &backup_dir, replace_existing)
+    crate::overlay::install_staged_dir(&staging_dir, &target_dir, replace_existing)
         .map_err(AuditError::Io)?;
 
     staging_guard.disarm();

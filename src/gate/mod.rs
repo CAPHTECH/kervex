@@ -32,7 +32,7 @@ use std::str::FromStr;
 
 use crate::journal::{is_valid_sha256_hex, normalize_sha256_hex, sha256_hex};
 use crate::pal::PalError;
-use crate::toml::{decode_toml_string, inline_items, toml_assignments, unsigned_token};
+use crate::toml::{decode_toml_string, inline_items, toml_leaf_assignments, unsigned_token};
 
 /// Admission verdict returned by `mukoz check`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,7 +142,7 @@ pub struct DriverCheckOutput {
 }
 
 /// Per-module provenance reported under `assessment.scope.modules` for `mukoz.link/1` suites.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModuleScopeInfo {
     pub name: String,
     pub base: String,
@@ -151,7 +151,7 @@ pub struct ModuleScopeInfo {
 }
 
 /// Structured `scope` provenance extracted from a `mukoz check` result.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScopeInfo {
     pub contract_id: String,
     pub binding_id: String,
@@ -164,6 +164,10 @@ pub struct ScopeInfo {
     pub artifact_digest: String,
     pub artifact_bytes: usize,
     pub modules: Vec<ModuleScopeInfo>,
+    /// The longest byte operand the check exercised: the smallest `len_max` over the
+    /// `bytes` operands of `scope.input_summary` (0 if it exercised none). Code this
+    /// report admits is verified only for inputs and outputs of at most this many bytes.
+    pub io_bound: usize,
     pub cases_planned: u64,
     pub cases_completed: u64,
     pub cases_failed: u64,
@@ -392,11 +396,10 @@ pub fn parse_suite_metadata(suite_path: &Path) -> Result<SuiteMetadata, GateErro
     let mut max_bytes = None;
     let mut sfi_profile = None;
     let mut base = None;
-    let mut slot: Option<(usize, usize)> = None;
     let mut slot_table_offset: Option<usize> = None;
     let mut slot_table_len: Option<usize> = None;
 
-    let assignments = toml_assignments(&text)
+    let assignments = toml_leaf_assignments(&text)
         .map_err(|e| GateError::Protocol(format!("{}: {e}", suite_path.display())))?;
     for (line_idx, assignment) in assignments.into_iter().enumerate() {
         if assignment.array_element.is_some() {
@@ -507,15 +510,6 @@ pub fn parse_suite_metadata(suite_path: &Path) -> Result<SuiteMetadata, GateErro
                     })?;
                     base = Some(crate::paths::resolve_relative_path(base_dir, &s));
                 }
-                "slot" => {
-                    slot = Some(parse_toml_slot_inline_table(val).map_err(|e| {
-                        GateError::Protocol(format!(
-                            "{}:{}: invalid artifact.slot: {e}",
-                            suite_path.display(),
-                            line_idx + 1
-                        ))
-                    })?);
-                }
                 _ => {}
             },
             "artifact.slot" => match key {
@@ -543,11 +537,7 @@ pub fn parse_suite_metadata(suite_path: &Path) -> Result<SuiteMetadata, GateErro
         }
     }
 
-    if slot.is_none() {
-        if let (Some(offset), Some(len)) = (slot_table_offset, slot_table_len) {
-            slot = Some((offset, len));
-        }
-    }
+    let slot = slot_table_offset.zip(slot_table_len);
 
     let (link_path, entry_symbol) = match binding.as_deref() {
         Some(bp) if bp.is_file() => parse_binding_link_and_entry(bp)?,
@@ -584,7 +574,7 @@ fn parse_binding_link_and_entry(
     let mut link_path: Option<PathBuf> = None;
     let mut entry_kind: Option<String> = None;
     let mut entry_symbol: Option<String> = None;
-    let assignments = toml_assignments(&text)
+    let assignments = toml_leaf_assignments(&text)
         .map_err(|e| GateError::Protocol(format!("{}: {e}", binding_path.display())))?;
     for (line_idx, assignment) in assignments.into_iter().enumerate() {
         if assignment.array_element.is_some() {
@@ -688,31 +678,6 @@ fn parse_toml_usize(raw: &str) -> Result<usize, String> {
         cleaned
             .parse::<usize>()
             .map_err(|e| format!("invalid integer `{raw}`: {e}"))
-    }
-}
-
-fn parse_toml_slot_inline_table(raw: &str) -> Result<(usize, usize), String> {
-    let s = raw.trim();
-    let items = inline_items(s, '{', '}')
-        .ok_or_else(|| {
-            format!("expected inline table `{{ offset = ..., len = ... }}`, got `{s}`")
-        })?;
-
-    let mut offset = None;
-    let mut len = None;
-    for entry in items {
-        let (k, v) = entry
-            .split_once('=')
-            .ok_or_else(|| format!("expected `key = value` inside inline table, got `{entry}`"))?;
-        match k.trim() {
-            "offset" => offset = Some(parse_toml_usize(v)?),
-            "len" => len = Some(parse_toml_usize(v)?),
-            other => return Err(format!("unknown slot key `{other}`")),
-        }
-    }
-    match (offset, len) {
-        (Some(o), Some(l)) => Ok((o, l)),
-        _ => Err("slot inline table must specify both `offset` and `len`".to_string()),
     }
 }
 
@@ -992,12 +957,8 @@ impl VerificationGate {
                 });
             }
         } else {
-            if !sha256_matches(&report.scope.artifact_digest, &report.scope.artifact_digest) {
-                return Err(GateError::Protocol(
-                    "invalid linked composite digest".into(),
-                ));
-            }
-
+            // The composite `scope.artifact.digest` binds the whole module set; the linked
+            // loader checks it against the bytes it maps (`LinkedAssembly::load_verified`).
             // Every explicitly overridden module must match its reported `scope.modules[]` digest.
             let mut identities = BTreeMap::new();
             let mut names = BTreeSet::new();
@@ -1462,6 +1423,18 @@ fn parse_gate_report(output: &DriverCheckOutput) -> Result<GateReport, GateError
             }
         }
     }
+    let io_bound = scope_val
+        .get("input_summary")
+        .and_then(json::JsonValue::as_object)
+        .into_iter()
+        .flat_map(|operands| operands.values())
+        .filter(|operand| operand.get("type").and_then(json::JsonValue::as_str) == Some("bytes"))
+        .map(|operand| {
+            let len_max = operand.get("len_max").and_then(json::JsonValue::as_u64);
+            len_max.and_then(|n| usize::try_from(n).ok()).unwrap_or(0)
+        })
+        .min()
+        .unwrap_or(0);
     let scope = ScopeInfo {
         contract_id: str_field(scope_val, "contract"),
         binding_id: str_field(scope_val, "binding"),
@@ -1481,6 +1454,7 @@ fn parse_gate_report(output: &DriverCheckOutput) -> Result<GateReport, GateError
             .and_then(json::JsonValue::as_u64)
             .unwrap_or(0) as usize,
         modules,
+        io_bound,
         cases_planned: u64_field(scope_val, "cases_planned"),
         cases_completed: u64_field(scope_val, "cases_completed"),
         cases_failed: u64_field(scope_val, "cases_failed"),
@@ -2475,6 +2449,39 @@ slot = { offset = 0x40, len = 0x10 }
             .expect("parse copy_bounded suite metadata");
         assert_eq!(copy_meta.link_path, None);
         assert_eq!(copy_meta.entry_symbol, None);
+    }
+
+    #[test]
+    fn suite_and_binding_inline_tables_read_like_table_sections() {
+        let dir = temp_dir("inline-tables");
+        std::fs::write(
+            dir.join("binding.toml"),
+            "link = \"link.toml\"\nentry = { kind = \"symbol\", symbol = \"main.run\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("suite.toml"),
+            "schema = \"mukoz.suite/1\"\nbinding = \"binding.toml\"\n\
+             artifact = { path = \"a.bin\", max_bytes = 0x40, slot = { offset = 8, len = 4 } }\n",
+        )
+        .unwrap();
+        let meta = parse_suite_metadata(&dir.join("suite.toml")).expect("inline tables parse");
+        assert_eq!(meta.artifact_path, Some(dir.join("a.bin")));
+        assert_eq!(meta.max_bytes, Some(0x40));
+        assert_eq!(meta.slot, Some((8, 4)));
+        assert_eq!(meta.link_path, Some(dir.join("link.toml")));
+        assert_eq!(meta.entry_symbol.as_deref(), Some("main.run"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_json_nesting_is_bounded() {
+        json::test_support::assert_scalar_depth_boundary(
+            r#"{"assessment":{"admission":"REJECT"}}"#,
+            json::GATE_DEPTH,
+            |input| check_data_admission(input).is_ok(),
+        );
+        assert!(check_data_admission(&"[".repeat(1 << 20)).is_err());
     }
 }
 

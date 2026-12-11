@@ -4,11 +4,11 @@
 
 Rather than acting as a conventional LLM tool-calling wrapper that pays an inference round-trip on every action, Kervex separates a living application into three distinct roles:
 
-1. **The Seed (Immutable Trust Root & Twin Core):** A tiny, zero-external-dependency **Micro-Supervisor** (`kervex-supervisor`) + thin **Platform Abstraction Layer (PAL)** + fail-closed **Verification Gate** + **Twin Core (A/B)** responsible for capability lifecycle management, verification gating, `W^X` artifact loading, OS-isolated execution, fault containment, and atomic rollback.
+1. **The Seed (Immutable Trust Root & Twin Core):** A tiny, zero-external-dependency **Micro-Supervisor** (`kervex-supervisor`) + thin **Platform Abstraction Layer (PAL)** + fail-closed **Verification Gate** + **Twin Core (A/B)** responsible for capability lifecycle management, verification gating, `W^X` artifact loading, in-process fault containment, and atomic rollback.
 2. **Growth Drivers (Pluggable AI Catalysts):** Untrusted AI synthesis backends (**Codex App Server** primary, **Claude Code**, **AGY**, or custom adapters) invoked *only when growing, repairing, or evolving capabilities* in response to user instructions or runtime regressions.
 3. **Crystallized Native Capabilities (Self-Growing Periphery):** Versioned, hot-swappable peripheral slots surrounding the Seed that crystallize verified behavior into raw native machine-code routines and multi-module programs—executing deterministically at native CPU speed with zero LLM overhead on subsequent invocations.
 
-Every candidate peripheral growth must pass a fail-closed **Verification Gate** powered by **[CAPHTECH/mukoz](https://github.com/CAPHTECH/mukoz)** (`v0.1.0+`) before entering executable memory. Because `mukoz` executes and inspects machine code directly against declarative contracts (`mukoz.contract/1`, `mukoz.binding/1`, and `mukoz.suite/1`), Kervex never trusts source-to-binary equivalence or external compilers for synthesized capabilities. And when the Core itself needs to grow, Twin Core A/B handoffs (`/evolve-core` + `kervex-supervisor launch --interactive --follow-handoff`) stage, verify, and boot a standby Core without risking bricking the running Seed.
+Every candidate peripheral growth must pass a fail-closed **Verification Gate** powered by **[CAPHTECH/mukoz](https://github.com/CAPHTECH/mukoz)** (`v0.1.0+`) before entering executable memory. Because `mukoz` executes and inspects machine code directly against declarative contracts (`mukoz.contract/1`, `mukoz.binding/1`, and `mukoz.suite/1`), Kervex never trusts source-to-binary equivalence or external compilers for synthesized capabilities. And when the Core itself needs to grow, Twin Core A/B handoffs (`/evolve-core` + `kervex-supervisor launch --interactive --follow-handoff`) stage, verify, and boot a standby Core; a candidate that fails before signalling readiness is rolled back and the last committed Core runs instead.
 
 By design, `mukoz` is an evidence engine—its `release_authorized` flag is always `false`, and it intentionally provides no loader (ADR-30). Kervex supplies the missing runtime half: the **App Seed loader, policy enforcement, fault containment, atomic rollback, and Twin Core supervisor**, built atop a thin **PAL** targeting **macOS (Apple Silicon / AArch64)** and **x86-64 Linux**.
 
@@ -18,9 +18,15 @@ By design, `mukoz` is an evidence engine—its `release_authorized` flag is alwa
 
 Kervex is an open research experiment investigating the **Verified Self-Growing App Seed** architecture: software that starts from a minimal immutable core and grows contract-verified native capabilities inside itself rather than outsourcing every operation to repeated LLM round-trips.
 
-- **Self-Contained, Pure-Compute Periphery:** Synthesized peripheral capabilities are strictly **pure-compute, syscall-free, memory-bounded** machine-code routines loaded exclusively into Kervex's own `W^X` memory regions after fail-closed `mukoz` verification (`ACCEPT_WITHIN_SCOPE`, AArch64 static `sfi` leaf allowlist where applicable, emulated byte-level memory contracts, and runtime `pal::trap` / `isolated_call` with macOS Seatbelt deny-default and Linux `SECCOMP_MODE_STRICT`).
-- **Read-Only AI Proposers & Isolated Source-Level Core Evolution:** Built-in AI synthesis backends run strictly read-only / plan-only by default (`codex` `sandbox=read-only` + `approvalPolicy=never`, `claude` `--restricted --tools Read,Grep,Glob --permission-mode plan`, `agy` `--mode plan --sandbox`). Core upgrades (`/evolve-core` and `kervex upgrade`) operate on isolated scratch copies of existing `.rs` files under `src/` and `tests/` only (enforced by `validate_editable_path`, blocking `kervex-supervisor.rs`, `twin.rs`, `Cargo.toml`, `build.rs`, `slots/**`, `crates/**`) and validate with `cargo test` + `clippy` before Twin Core A/B handoff. Note: as with any local `cargo test` invocation, running `/evolve-core` executes synthesized Rust unit/integration tests on the host unless Kervex itself is run inside an OS container or sandbox.
+- **Verified, In-Process Periphery (not OS-sandboxed):** Peripheral capabilities are raw machine-code routines that `mukoz` must accept (`ACCEPT_WITHIN_SCOPE`) before they are mapped into Kervex's own `W^X` memory. Being pure-compute, syscall-free and memory-bounded is a **verification-time** property: `mukoz` checks the contract, declared `[effects]`, byte-level memory accesses and (AArch64, where the suite sets `sfi_profile`) a static instruction allowlist for the **enumerated cases** it runs. At runtime, production dispatch (`/call`, natural-language dispatch, `run-linked`, dogfooded slots) executes **in the Kervex process** under signal-based trap containment (`pal::trap::trap_run`: `SIGSEGV`/`SIGBUS`/`SIGILL`/`SIGFPE`/`SIGTRAP` and a watchdog timeout). A trap in a registered single-artifact slot (`/call`, natural-language dispatch, `core.sanitize_bytes`) rolls the slot back to an eligible older generation; linked `mukoz.link/1` dispatch (`run-linked`, the `tty.*` slots, `/call` on a linked slot) is not rolled back: it reports or counts the fault, and the `tty.*` slots fall back to their Rust implementation. Nothing at runtime blocks a syscall or an out-of-bounds write by admitted code: such a write can silently corrupt Kervex memory. The PAL also provides `pal::trap::isolated_call`, a forked worker that fails closed unless it can apply FD closure, rlimits and an OS sandbox (macOS Seatbelt deny-default, Linux `SECCOMP_MODE_STRICT`); it is used by tests and the explicit `TrustedCore::dispatch_isolated` API, not by production dispatch.
+- **Read-Only AI Proposers & Isolated Source-Level Core Evolution:** Built-in AI synthesis backends run read-only / plan-only by default (`codex` `sandbox=read-only` + `approvalPolicy=never`, `claude` `--restricted --tools Read,Grep,Glob --permission-mode plan`, `agy` `--mode plan --sandbox`), with a scratch working directory under `work_dir`. Core evolution (`/evolve-core`, `kervex evolve-core`, AI rebase in `kervex upgrade`) edits a scratch snapshot through structured patches that may change only existing `.rs` files under `src/` and `tests/`, and never the trust root (`validate_editable_path` in `src/evolve.rs`: `src/bin/kervex-supervisor.rs`, `twin.rs`, `evolve.rs`, `journal.rs`, `json.rs`, `toml.rs`, `lib.rs`, `paths.rs`, `core.rs`, `slot.rs`, `hostcall.rs`, `linked.rs`, `regression.rs`, `ledger.rs`, `upgrade.rs`, `overlay.rs`, `audit.rs`, `rewrite.rs`, `src/pal/**`, `src/gate/**`, plus `Cargo.toml`, `Cargo.lock`, `build.rs`, `slots/**`, `crates/**`, `docs/**`). What remains editable is the CLI (`src/main.rs`), the Agent Loop Host (`src/loop_host.rs`), `/extend` (`src/extend.rs`), the AI backends (`src/agent/**`) and `tests/**`. These are not only user-facing code: the Agent Loop Host decides when a linked slot's module set is verified and mapped (its linked admission policy), and `src/agent/mod.rs` defines the agent interface types that protected modules call. Evolution Ledger entries edit these files, so they stay editable; a Core evolution that weakens them is caught only by the candidate's own build and tests and by Twin Core preflight, handoff and rollback, not by the path guard. Any other change to the scratch tree during an agent turn or a Cargo run is refused. By default, candidates must pass `cargo test --all-targets`, `clippy -D warnings` and a release build before Twin Core A/B handoff. The REPL `/evolve-core` always runs all three; `kervex evolve-core` can skip clippy (`--skip-clippy`) or build in debug (`--debug-build`), and `kervex upgrade` accepts both plus `--no-tests`. Note: `/evolve-core` runs synthesized Rust tests on the host, unsandboxed, unless Kervex itself runs inside an OS container or sandbox.
 - **Explicit Non-Goals:** Kervex does **not** patch external binaries, inject code into other processes, bypass OS code-signing or iOS/App Store execution policies (research targets are macOS and x86-64 Linux only), or execute unverified machine code.
+
+### Formal Verification (xiryu)
+
+`specs/xiryu/` holds xiryu models of four Kervex state machines (Twin Core A/B supervision, linked-slot admission and hot-swap, the Core Evolution Ledger against Twin generations, overlay slot installation) and two `xiryu-tt` arithmetic proofs (sanitizer chunking, linked code-base allocation). The results are proofs about hand-written models derived from the code, not about the Rust code itself: each model cites the source lines it abstracts and states its assumptions, and a `VERIFIED` result says nothing about behaviour the model leaves out.
+
+Run `specs/xiryu/check.sh`. It needs `xiryu` 0.3.2 or later on `PATH` and the CaDiCaL SAT solver (`cadical` on `PATH` or `$XIRYU_CADICAL`), takes a few minutes, and exits nonzero if any result differs from the recorded one. Models, latest results, assumptions and known limitations: [specs/xiryu/README.md](specs/xiryu/README.md).
 
 ---
 
@@ -63,7 +69,7 @@ Kervex is an open research experiment investigating the **Verified Self-Growing 
 |  - linux-x86_64  (sysv-x86_64,    |  |    ([artifact] base + slot)    |
 |    4 KiB pages,  0x100000)        |  |  - Link modules (mukoz.link/1) |
 |  pal_mem | pal_abi | pal_trap     |  |    with boundary [monitors]    |
-|  pal_proc | pal_fs | isolated_call|  |  - Deterministic native speed  |
+|  pal_proc | pal_fs | pal_tty      |  |  - Deterministic native speed  |
 +-----------------------------------+  +--------------------------------+
 ```
 
@@ -71,14 +77,14 @@ Kervex is an open research experiment investigating the **Verified Self-Growing 
 
 ## Core Principles
 
-- **Minimal TCB & Multi-Module-First Periphery:** Keep the Trusted Core small, auditable, and strictly off-limits to agent self-modification. Complexity grows in the periphery **Multi-Module-First (`mukoz.link/1`)**—preferring small, composable modules connected through a read-only import table (`[imports]`), verified with boundary `[monitors]`, and hot-swapped individually via `--module <name>=<file>` (`LinkedAssembly::hot_swap_module`), while single-binary routines and ADR-33 `[artifact] base` + `slot` patches serve as the 1-module base case.
-- **Fail-Closed Verification:** No peripheral artifact is staged or promoted unless `mukoz` returns `ACCEPT_WITHIN_SCOPE` (exit `0` under `--gate`). Both `REJECT` (exit `11`) and `HOLD` (exit `10`), as well as load-time errors such as `SFI_VIOLATION` or `SLOT_MISMATCH` (exit `2`), block admission.
+- **Minimal TCB & Multi-Module-First Periphery:** Keep the trust root (supervisor, Twin state machine, slot registry, loader, gate, PAL, ledger and overlay) small, auditable, and outside what `/evolve-core` may patch; the CLI, Agent Loop Host and AI backends remain agent-editable through verified Twin Core handoffs. Complexity grows in the periphery **Multi-Module-First (`mukoz.link/1`)**—preferring small, composable modules connected through a read-only import table (`[imports]`), verified with boundary `[monitors]`, and hot-swapped individually via `--module <name>=<file>` (`LinkedAssembly::hot_swap_module`), while single-binary routines and ADR-33 `[artifact] base` + `slot` patches serve as the 1-module base case.
+- **Fail-Closed Verification:** No peripheral artifact is staged or promoted unless `mukoz` returns `ACCEPT_WITHIN_SCOPE` (exit `0` under `--gate`). Both `REJECT` (exit `11`) and `HOLD` (exit `10`), as well as load-time errors such as `SFI_VIOLATION` or `SLOT_MISMATCH` (exit `2`), block admission. `mukoz.link/1` slots are mapped only through `LinkedAssembly::load_verified`, which requires an `ACCEPT_WITHIN_SCOPE` for the host target whose `scope.modules[]` bases are the mapped addresses and whose composite `scope.artifact.digest` equals the hash of the exact module bytes (names, order, and the import table address only when the link file sets `import_table_addr`).
 - **Evidence vs. Execution Separation:** `mukoz` evaluates enumerated cases and produces scope digests and evidence (`release_authorized: false`); Kervex's Trusted Core owns attestation verification, `W^X` loading, and execution containment.
-- **Thin Platform Abstraction:** Abstract only the minimal OS and ISA primitives (`pal_mem`, `pal_abi`, `pal_trap`, `pal_proc`, `pal_fs`) needed to run identically across **macOS (Apple Silicon / AArch64, `apple-arm64`)** and **x86-64 Linux (`sysv-x86_64`)**.
-- **Atomic Swap & Deterministic Rollback:** Peripheral updates commit atomically by slot generation. Runtime faults, traps, or post-activation check failures immediately revert to the last-known-good generation.
+- **Thin Platform Abstraction:** Abstract only the minimal OS and ISA primitives (`pal_mem`, `pal_abi`, `pal_trap`, `pal_proc`, `pal_fs`, `pal_tty`) needed to run identically across **macOS (Apple Silicon / AArch64, `apple-arm64`)** and **x86-64 Linux (`sysv-x86_64`)**.
+- **Atomic Swap & Deterministic Rollback:** Peripheral updates commit atomically by slot generation. A trap or watchdog timeout in a registered single-artifact slot reverts it to an eligible older generation (or disables execution when none is eligible). A fault in a linked `mukoz.link/1` slot is reported and counted, not rolled back.
 - **Monotonic Verification & Regression Accumulation:** The rewrite loop rejects changes to its specification files across agent turns, pins contract and binding digests, and refuses admission when `mukoz` reports skipped, excluded, or limited regressions. `mukoz` stores counterexamples separately; Kervex appends captured runtime inputs to `suite.toml` outside agent turns. These checks do not sandbox an agent's filesystem access.
 - **Pluggable Growth Drivers (Multi-Backend Synthesis):** AI synthesis backends are decoupled behind a clean `AgentBackend` trait defaulting to **Codex App Server** (`codex app-server`, JSON-RPC 2.0 over stdio), with built-in adapters for **Claude Code** (`claude`) and **AGY** (`agy`) plus runtime registration for custom backends. Once a capability crystallizes into a verified native slot, it executes deterministically without further LLM calls.
-- **Twin Core Resilience (Micro-Supervisor + A/B Core):** An immutable, zero-LLM **Micro-Supervisor** (`kervex-supervisor`) manages two symmetric Core slots (**Core Slot A** and **Core Slot B**) with preflight `self-test`, optional `ssh-keygen -Y` attestation, pre-exec TOCTOU SHA-256 verification, readiness watchdog (`KERVEX_TWIN_READY_FILE`), atomic commit, and automatic fallback relaunch so a broken candidate Core can never brick Kervex.
+- **Twin Core Resilience (Micro-Supervisor + A/B Core):** An immutable, zero-LLM **Micro-Supervisor** (`kervex-supervisor`) manages two symmetric Core slots (**Core Slot A** and **Core Slot B**) with preflight `self-test`, optional `ssh-keygen -Y` attestation, pre-exec TOCTOU SHA-256 verification, readiness watchdog (`KERVEX_TWIN_READY_FILE`), and atomic commit. A pending candidate that is tampered, exits for any reason, or hangs before readiness is rolled back and the verified active Core is relaunched; after readiness, `--auto-recover` restarts (or flips to a verified committed standby) only on fault-signal deaths (`SIGSEGV`/`SIGBUS`/`SIGILL`/`SIGFPE`/`SIGTRAP`/`SIGABRT`) and Rust panic exit `101`. The committed active Core is recovered the same way when, before readiness, it crashes, hangs, exits `0`, writes an invalid readiness token, or fails its pre-exec digest check, but an ordinary nonzero exit before readiness (for example `1` on a configuration error) is returned without switching versions: that generation already reached readiness once, so the failure most likely comes from the environment or arguments. If the generation itself is broken, `kervex-supervisor rollback` flips to the committed standby. There is no post-readiness hang detection.
 
 ---
 
@@ -97,7 +103,12 @@ Kervex is an open research experiment investigating the **Verified Self-Growing 
 
 ## Quick Start
 
-### Prerequisites: Install `mukoz`
+### Prerequisites
+
+- **Platforms:** macOS on Apple Silicon (`macos-aarch64`) or Linux on x86-64 (`linux-x86_64`; the isolated worker primitive needs Linux >= 5.9 for `close_range`). Other targets fail to compile (`compile_error!` in `src/pal/mod.rs`).
+- **Rust:** 1.89 or newer for Kervex itself (`rust-version` in `Cargo.toml`). The optional `crates/kervex-mukoz-api` companion crate needs 1.97+ (see below).
+
+#### Install `mukoz`
 
 Peripheral verification, `/rewrite`, `/extend`, and `--auto-load` require **[CAPHTECH/mukoz](https://github.com/CAPHTECH/mukoz)** (`mukoz` + its sibling emulator worker `mukoz-emu-icicle`). Building `mukoz` requires the Rust toolchain pinned in its `rust-toolchain.toml`, a C compiler (for Capstone), and network access on first build:
 
@@ -115,7 +126,7 @@ cp ../mukoz/target/release/mukoz ../mukoz/target/release/mukoz-emu-icicle ~/bin/
 # (or pass `--mukoz ../mukoz/target/release/mukoz` when launching kervex)
 ```
 
-> **Note:** Keep `mukoz` and `mukoz-emu-icicle` side by side in the same directory so `emulated` verification does not fail closed with `EMULATOR_UNAVAILABLE`. At least one AI backend CLI (`codex`, `claude`, or `agy`) is also needed for `/rewrite`, `/extend`, `/evolve-core`, or natural-language instructions.
+> **Note:** `mukoz` looks for its emulator in `$MUKOZ_EMU`, else beside the running `mukoz`, else on `PATH`. Keep `mukoz` and `mukoz-emu-icicle` side by side so `emulated` verification does not fail closed with `EMULATOR_UNAVAILABLE`; `kervex doctor` checks this. At least one AI backend CLI (`codex`, `claude`, or `agy`) is also needed for `/rewrite`, `/extend`, `/evolve-core`, or natural-language instructions.
 
 ### Zero-Config Launch (3 Commands)
 
@@ -142,16 +153,16 @@ cargo build --release
 You can also run `cargo run` directly (`kervex` is configured as `default-run`), or pass single-shot commands like `kervex --once "/slots"` or `kervex --backend claude`.
 
 **What `kervex` configures automatically:**
-- **Twin Core A/B Supervision:** Locates `kervex-supervisor` next to the binary or on `$PATH`, initializes Twin Core A/B state if needed, and enables TTY pass-through (`--interactive`), live Core handoffs (`--follow-handoff`), and post-boot crash recovery (`--auto-recover`). Pass `--no-supervisor` to run unsupervised.
-- **Persistent Home & Growth Isolation:** Defaults to `./.kervex` when inside a Kervex checkout/project, or `$XDG_DATA_HOME/kervex` / `$HOME/.kervex` otherwise (override with `--home <dir>` or `$KERVEX_HOME`; pass `--ephemeral` for a temporary session). Imported bundles and runtime regression captures live in the user layer `<home>/slots/` over read-only Seed `slots/`; regression writes use Copy-on-Write (`UserOverride`), while rewrite-only artifacts stay in work_dir/store without pinning seed slots. Verified Core self-evolutions are recorded in a generation-bound `<home>/evolutions/ledger.json` for upstream-safe upgrades (`kervex upgrade`).
-- **Auto-Discovery:** Detects `slots/`, the Rust `source_dir` for `/evolve-core`, the `mukoz` verification gate, and the first installed AI synthesis backend (`codex` -> `claude` -> `agy`, overrideable via `--backend` or `$KERVEX_BACKEND`). For `mukoz`, `--mukoz` takes precedence over `MUKOZ_BIN`: a bare name searches `PATH` only, while a value with a slash (e.g. `./mukoz`) selects that path only. With neither override, discovery searches `PATH`, then `~/bin`, then beside the Kervex executable. `kervex doctor` displays the resolved absolute path used for invocation.
+- **Twin Core A/B Supervision:** Locates `kervex-supervisor` beside the installed executable or on `$PATH`, initializes `<home>/twin` if needed, and enables TTY pass-through (`--interactive`), live Core handoffs (`--follow-handoff`), and post-boot crash recovery (`--auto-recover`). Pass `--no-supervisor` to run unsupervised. A one-shot `--once` command is started with `--no-follow-handoff --no-auto-recover`, so it never runs twice: if it stages a Core (exit `75`), the candidate boots on the next launch and is promoted on readiness or rolled back. If the installed `kervex` differs from the active Twin slot, the supervisor warns and runs the old active slot; `--sync-core` instead stages the installed binary (with `self-test` preflight) and boots it. A generation staged outside the Core Evolution Ledger this way (or via `kervex-supervisor stage`) is adopted by the ledger with an unknown baseline, carrying the entries of its nearest committed ancestor known to the ledger, marked `needs_rebase`; `/evolve-core` refuses until `kervex upgrade --new-source <checkout>` re-establishes the baseline. The lineage comes from the Twin journal and must be proven: if a lost or unreadable journal line leaves the active generation's lineage unproven, the ledger refuses every command until `kervex-supervisor rollback` returns to a generation with a provable view; an unproven standby is just not adopted. `--sync-core` together with `--no-supervisor` or `--ephemeral` is a usage error.
+- **Persistent Home & Growth Isolation:** Defaults to `./.kervex` when the current directory contains `.kervex` or a `slots/` directory, else `$XDG_DATA_HOME/kervex`, else `$HOME/.kervex` (override with `--home <dir>` or `$KERVEX_HOME`). `--ephemeral` instead uses a fresh temporary home (journal, work dir, `mukoz` store, user slots, evolutions) that is removed on exit and runs unsupervised (no Twin Core); it cannot be combined with `--home`. Explicit `--journal`, `--store`, `--work-dir` or `--user-slots-dir` are still honored and persist; seed slots are still resolved read-only. Imported bundles and runtime regression captures live in the user layer `<home>/slots/` over read-only Seed `slots/`; regression writes use Copy-on-Write (`UserOverride`), while rewrite-only artifacts stay in work_dir/store without pinning seed slots. Verified Core self-evolutions are recorded in a generation-bound `<home>/evolutions/ledger.json` for upstream-safe upgrades (`kervex upgrade`).
+- **Auto-Discovery:** Detects `slots/`, the Rust `source_dir` for `/evolve-core`, the `mukoz` verification gate, and the first installed AI synthesis backend (`codex` -> `claude` -> `agy`, overrideable via `--backend` or `$KERVEX_BACKEND`). For `mukoz`, `--mukoz` takes precedence over `MUKOZ_BIN`: a bare name searches `PATH` only, while a value with a slash (e.g. `./mukoz`) selects that path only. With neither override, discovery searches `PATH`, then `~/bin`, then the installed Kervex executable's directory (under supervision, `KERVEX_TWIN_INSTALL_DIR`, the supervisor's directory, because the Core runs from a private boot copy). `kervex doctor` displays the resolved absolute path used for invocation and checks that `mukoz-emu-icicle` is resolvable the way `mukoz` resolves it.
 
 ### Inside the REPL
 
-- **Operator commands:** `/help`, `/slots`, `/use <codex|claude|agy>`, `/call <slot_id> <text|hex:...>` (or `/call <linked_slot> <n|0x...>` for native `u64` dispatch on `mukoz.link/1` assemblies via `LinkedAssembly`), `/rewrite <slot_id> [--module <name>] <objective>` (on linked multi-module slots, defaults `--module` to the last non-entry module, verifies via `SelfRewritingLoop::run_module`, and hot-swaps live into `LinkedAssembly::hot_swap_module`), `/extend <slot_id> [--module <name>] <goal>` (monotonically appends new `[[ensures]]` clauses and `[generate.vars.*]` cases to `<home>/slots/`, verifies both linked and monitored leaf suites with `mukoz check --gate`, commits Copy-on-Write as `UserOverride`, and hot-swaps live without restarting), `/import-bundle <bundle_dir> [slot_dir_name] [--verify] [--overwrite]`, `/evolve-core <goal>` (bypasses natural-language routing), `/journal [n]`, `/quit`.
+- **Operator commands:** `/help`, `/slots`, `/use <codex|claude|agy>`, `/call <slot_id> <text|hex:...>` (or `/call <linked_slot> <n|0x...>` for native `u64` dispatch on `mukoz.link/1` assemblies via `LinkedAssembly`), `/rewrite <slot_id> [--module <name>] <objective>` (on linked multi-module slots, defaults `--module` to the last non-entry module, verifies via `SelfRewritingLoop::run_module`, and hot-swaps live into `LinkedAssembly::hot_swap_module` for this session only: nothing is written to the slot, so a restart re-verifies and loads the on-disk module set), `/extend <slot_id> [--module <name>] <goal>` (monotonically appends new `[[ensures]]` clauses and `[generate.vars.*]` cases to `<home>/slots/`, verifies both linked and monitored leaf suites with `mukoz check --gate`, commits Copy-on-Write as `UserOverride` so the extension persists, and hot-swaps live without restarting), `/import-bundle <bundle_dir> [slot_dir_name] [--verify] [--overwrite]`, `/evolve-core <goal>` (bypasses natural-language routing), `/journal [n]`, `/quit`.
 - **Natural-language instructions:** routed through the active `AgentBackend` into structured actions (`Dispatch` with automatic `mukoz`-gated self-rewrite auto-healing if a slot is still at `gen-0` safe-mode or traps, `Rewrite` with optional `module` target and immediate verification dispatch, `Extend` for monotonic append-only feature growth inside existing slots, `Status`, or `Respond`). Core evolution is never executed by natural-language routing: it can only suggest that the operator explicitly run `/evolve-core <goal>`.
 - **Binary overrides:** set `KERVEX_CODEX_BIN`, `KERVEX_CLAUDE_BIN`, or `KERVEX_AGY_BIN` to pin an explicit backend executable path.
-- **Default synthesis models:** defaults to `gpt-6.2-sol` (Codex), `claude-opus-5-5` (Claude Code), and `gemini-4-neon-high` (AGY), overrideable via `KERVEX_CODEX_MODEL`, `KERVEX_CLAUDE_MODEL`, or `KERVEX_AGY_MODEL`. Planning, `/extend`, and `/rewrite` default to a `300,000 ms` (5 min) per-turn budget (`1,200,000 ms` total for `/rewrite`/`/extend`), overrideable via `KERVEX_AGENT_TIMEOUT_MS`.
+- **Default synthesis models:** defaults to `gpt-6.2-sol` (Codex), `claude-opus-5-5` (Claude Code), and `gemini-4-neon-high` (AGY), overrideable via `KERVEX_CODEX_MODEL`, `KERVEX_CLAUDE_MODEL`, or `KERVEX_AGY_MODEL`. Planning, `/extend` proposals, and each peripheral synthesis turn (`/rewrite`, `/extend`) default to a `300,000 ms` (5 min) budget, overrideable via `KERVEX_AGENT_TIMEOUT_MS`. Core evolution turns (`/evolve-core`, `kervex evolve-core`, AI rebase in `kervex upgrade`) ignore that variable: they default to `600,000 ms` (10 min) per turn, set with `--evolve-timeout-ms`. Each rewrite loop has a total budget of `max(1,200,000 ms, per-turn budget)`. `/rewrite` runs one loop; `/extend` runs up to 3 proposal turns plus one loop per ISA suite of the slot (about 3,300 s worst case for the bundled two-ISA slots at the defaults).
 
 ---
 
@@ -160,7 +171,8 @@ You can also run `cargo run` directly (`kervex` is configured as `default-run`),
 ### Build & Run Tests (Zero External Dependencies)
 
 ```sh
-# Default build: pure Rust std + minimal OS FFI (no external crates)
+# Default build: pure Rust std + minimal OS FFI (no external crates).
+# Live verifier tests need mukoz: set MUKOZ_BIN (mukoz-emu-icicle beside it).
 cargo test --all-targets
 
 # Inspect host PAL target, agent backends, and run live W^X + fault-rollback self-test
@@ -179,6 +191,8 @@ Six verified cross-platform reference slots (`macos-aarch64` + `linux-x86_64`) a
 - [`slots/slot_surgery`](slots/slot_surgery/README.md) — static slot surgery (`[artifact] base` + `slot`, ADR-33).
 - [`slots/linked_pipeline`](slots/linked_pipeline/README.md) — multi-module `mukoz.link/1` assembly with `[monitors]` caller/callee blame (`--module <name>=<file>`) and `policy.example.toml` (`[[native_trial_zones]]`).
 
+The examples below use `macos-aarch64` paths. On `linux-x86_64`, use `suite.x86_64.toml`, `bindings/linux-x86_64/…`, `link.x86_64.toml`, and `--isa x86_64`.
+
 ```sh
 # Qualify the local mukoz emulator in a temporary store
 cargo run -- qualify --isa aarch64 --store /tmp/kervex-mukoz-store
@@ -190,11 +204,13 @@ cargo run -- gate-check \
   --store /tmp/kervex-mukoz-store
 
 # Verify, stage into W^X memory, and promote into TrustedCore
+# (--journal keeps the Audit Journal used by `audit` / `export-bundle` below)
 cargo run -- promote \
   --slot slot.copy_bounded \
   --suite slots/copy_bounded/suite.aarch64.toml \
   --artifact slots/copy_bounded/bindings/macos-aarch64/copy_bounded.bin \
-  --store /tmp/kervex-mukoz-store
+  --store /tmp/kervex-mukoz-store \
+  --journal /tmp/kervex-journal
 
 # Run the autonomous raw-binary self-rewriting loop (Option B: raw machine code only)
 # Multi-Module-First (default strategy): synthesize & verify ONLY one module in a mukoz.link/1 assembly
@@ -235,7 +251,21 @@ kervex run --ephemeral --auto-load
 kervex run --once "/slots"
 ```
 
-Supported flags: `--home <dir>`, `--slots-dir <dir>`, `--backend <auto|codex|claude|agy>`, `--store <dir>`, `--journal <dir>`, `--work-dir <dir>`, `--ephemeral`, `--source-dir <dir>`, `--twin-state <dir>`, `--mukoz <bin>`, `--max-iters <n>`, `--optimize`, `--auto-load`, `--once "<instruction>"`.
+Supported flags: `--home <dir>`, `--slots-dir <dir>`, `--user-slots-dir <dir>`, `--backend <auto|codex|claude|agy>`, `--store <dir>`, `--journal <dir>`, `--work-dir <dir>`, `--ephemeral`, `--source-dir <dir>`, `--twin-state <dir>`, `--evolve-timeout-ms <ms>`, `--mukoz <bin>`, `--max-iters <n>`, `--optimize`, `--auto-load`, `--once "<instruction>"`. `kervex run` never starts the supervisor; `kervex` / `kervex start` accept the same flags plus `--no-supervisor` and `--sync-core`.
+
+`kervex rewrite`, `kervex extend` and `kervex evolve-core` select their backend like the REPL: `--backend`, else `$KERVEX_BACKEND`, else the first available of `codex` -> `claude` -> `agy` (`auto` means automatic selection); `rewrite` and `evolve-core` fail with exit `2` if the selected backend is unavailable.
+
+### Exit Codes
+
+| Code | Meaning |
+| :--- | :--- |
+| `0` | Success (for verification commands: `ACCEPT_WITHIN_SCOPE`) |
+| `1` | Runtime failure (initialization, I/O, failed command, failed dispatch) |
+| `2` | Usage/argument error, or a gate failure that is not a verdict: `mukoz` load/usage error (`SFI_VIOLATION`, `SLOT_MISMATCH`, ...), missing `mukoz`, protocol error, or candidate digest mismatch |
+| `10` / `11` | `mukoz` `HOLD` / `REJECT` from the gate, passed through by `qualify`, `gate-check`, `promote`, `rewrite`, and `run-linked`; `rewrite` also exits `10` on a non-recoverable `HOLD` and `1` on other loop failures (including exhausted iterations); `run-linked` exits `1` when the report does not admit the module set on this host (target, module bases or composite digest); other nonzero `mukoz` exit codes (`3` internal error, `4` evidence-store failure) are passed through the same way |
+| `75` | A supervised Core staged a Twin Core candidate and requests handoff |
+
+`kervex-supervisor` returns the exit code of the Core it ran last, `128 + N` when signal `N` ended that Core (the shell convention), or `2` for its own errors. A committed active Core that fails before readiness (exits `0` without readiness, hangs past the readiness watchdog, writes an invalid token, or fails its pre-exec digest check) is such an error when `--auto-recover` is off or its restart budget is spent: the supervisor then exits `2`, not with the Core's code.
 
 ### Live Real-Agent Verification
 
@@ -260,7 +290,7 @@ target/debug/kervex-supervisor launch --state-dir /tmp/kervex-twin -- self-test
 # Stage a candidate Core into standby Slot B (runs preflight `self-test` + optional ssh-keygen attestation)
 target/debug/kervex-supervisor stage --state-dir /tmp/kervex-twin --candidate target/debug/kervex --desc "v0.2.0"
 
-# Launch pending Slot B; commits A -> B on ready handshake, or rolls back & relaunches Slot A on crash/hang/tamper
+# Launch pending Slot B; commits A -> B on ready handshake, or rolls back & relaunches Slot A on tamper, hang, or any exit before readiness
 target/debug/kervex-supervisor launch --state-dir /tmp/kervex-twin -- twin-status
 target/debug/kervex-supervisor status --state-dir /tmp/kervex-twin
 target/debug/kervex-supervisor rollback --state-dir /tmp/kervex-twin
@@ -271,8 +301,9 @@ target/debug/kervex-supervisor rollback --state-dir /tmp/kervex-twin
 Inspect historical Audit Journal & Twin Core provenance, export/import tamper-evident slot bundles across App Seed instances, or execute verified `mukoz.link/1` multi-module assemblies natively with per-module hot-swap:
 
 ```sh
-# Audit journal + Twin Core A/B binary SHA-256 digests
-cargo run -- audit --journal /tmp/kervex-journal --twin-state /tmp/kervex-twin
+# Audit the journal written by `promote --journal` above (add --twin-state <dir> for an
+# initialized Twin state, e.g. ~/.kervex/twin or /tmp/kervex-twin from the next section)
+cargo run -- audit --journal /tmp/kervex-journal
 
 # Export, verify, and import a self-contained slot bundle into another home's user layer
 cargo run -- export-bundle \
@@ -285,21 +316,25 @@ cargo run -- verify-bundle --bundle /tmp/kervex-bundle
 cargo run -- import-bundle \
   --bundle /tmp/kervex-bundle \
   --home /tmp/other-kervex-home \
-  --slots-dir /tmp/other-seed/slots \
+  --slots-dir slots \
   --verify --store /tmp/kervex-mukoz-store
 
-# Execute a verified mukoz.link/1 multi-module assembly natively (uses 0x80000f0000 on macOS arm64)
+# Verify a mukoz.link/1 suite's module set with mukoz, then map exactly that set and run it
+# natively (import table at 0x80000f0000 on macOS arm64, 0x000f0000 on Linux x86-64)
 cargo run --bin kervex -- run-linked \
-  --link slots/linked_pipeline/link.aarch64.toml \
+  --suite slots/linked_pipeline/suite.aarch64.toml \
   --entry main.run \
-  --arg-u64 21
+  --arg-u64 21 \
+  --store /tmp/kervex-mukoz-store
 ```
+
+`run-linked` reads the link manifest named by the suite; each `--module <name>=<file>` override is passed to `mukoz check` as `--module` and must belong to the manifest. The module set is mapped only through `LinkedAssembly::load_verified` against the accepted composite digest. `--store` defaults to `.mukoz` (as for `gate-check`). `import-bundle --slots-dir` names an existing seed directory; the bundle is installed into `<home>/slots` (or `--user-slots-dir`).
 
 ### Upstream Upgrades & Growth Isolation (`upgrade`, `evolutions`, `slots`)
 
 Kervex keeps distributed **Seed** assets strictly separate from **User Growth** under `<home>` so pulling or installing a newer Kervex release never clobbers user-evolved capabilities:
 
-- **Periphery Two-Layer Overlay (`kervex slots`):** Distributed `slots/` stays read-only (`origin=seed`), including with explicit `--slots-dir` (which always selects the seed). Runtime-fault regression writes Copy-on-Write materialize the slot into `<home>/slots/` (`origin=user-override` + `.kervex-origin.json`); rewrite-only operations do not materialize it. CLI/REPL imports install directly in the user layer, classified as `user` for new IDs or `user-override` for matching seed IDs, without creating seed origin metadata. Run `kervex slots status` to inspect origins/pending additions without merging, or `kervex slots sync` to monotonically merge safe upstream tests while preserving private regressions and warning on breaking contract changes. Override the writable layer with `--user-slots-dir` on run/slots/import-bundle.
+- **Periphery Two-Layer Overlay (`kervex slots`):** Distributed `slots/` stays read-only (`origin=seed`), including with explicit `--slots-dir` (which always selects the seed). Runtime-fault regression writes Copy-on-Write materialize the slot into `<home>/slots/` (`origin=user-override` + `.kervex-origin.json`); rewrite-only operations do not materialize it. CLI/REPL imports install directly in the user layer, classified as `user` for new IDs or `user-override` for matching seed IDs, without creating seed origin metadata. Run `kervex slots status` to inspect origins/pending additions without merging, or `kervex slots sync` to monotonically merge safe upstream tests while preserving private regressions and warning on breaking contract changes. Override the writable layer with `--user-slots-dir` on run/extend/slots/import-bundle.
 - **Core Evolution Ledger & Intent-Based Rebase (`kervex evolutions`, `kervex upgrade`):** Verified `/evolve-core` patches, including successful upgrade repairs with structured audit attribution, are stored in one atomically replaced `<home>/evolutions/ledger.json` and cumulatively stacked from the committed Twin generation. The initial binding is saved before first stage, staged changes remain pending until Twin commit, and the applied view follows generation/SHA through rollback. Operator replay selection persists independently of snapshots; skipped patches must be assessed against the new baseline and cannot replay until verified. Schema 4 does not automatically migrate schema 1–3 manifests or `entries/evo-NNNN.json` files; preserve legacy data separately (see [Twin Core](docs/TWIN_CORE.md#core-evolution-ledger--upstream-upgrades-kervex-evolutions--kervex-upgrade)). Every upgrade mode requires explicit `--new-source` with meaningful package/version/source metadata; pairing its separately supplied binary remains the operator's responsibility. Binding and disjoint layer configuration are validated before stage; sync uses target seed slots only after validation. When upgrading Kervex:
 
 ```sh
@@ -349,10 +384,10 @@ Because Kervex wants **zero gap between what is verified and what the CPU execut
 ## Project Status
 
 Kervex has completed **all roadmap phases (Phase 0 through Phase 4 + Twin Core)**:
-- **Phase 0–1:** Minimal Trusted Core, thin `macos-aarch64` / `linux-x86_64` PAL (`W^X`, `SA_ONSTACK` trap rollback, crash-safe journal), and pluggable multi-backend agent layer (Codex App Server primary + Claude Code & AGY).
+- **Phase 0–1:** Minimal Trusted Core, thin `macos-aarch64` / `linux-x86_64` PAL (`W^X`, in-process `SA_ONSTACK` trap rollback, crash-safe journal), and pluggable multi-backend agent layer (Codex App Server primary + Claude Code & AGY).
 - **Phase 2:** Standalone zero-dependency hybrid `mukoz` Verification Gate + excluded `crates/kervex-mukoz-api` companion crate and cross-platform reference slots (`copy_bounded`, `slot_surgery`).
 - **Phase 3 & Live Proof:** Strict Option B raw-binary self-rewriting loop (`kervex rewrite`), C-ABI `HostcallTable`, monotonic `suite.toml` regression capture, persistent `kervex run` REPL, and live real-agent verification against `codex app-server` and `claude`.
-- **Twin Core:** Immutable Micro-Supervisor (`kervex-supervisor`) managing A/B Core slots with preflight checks, TOCTOU SHA-256 verification, readiness watchdog, and automatic fallback relaunch.
-- **Phase 4:** Multi-Module-First periphery default (`mukoz.link/1` + `[monitors]` boundary blame in `slots/linked_pipeline`, `SelfRewritingLoop::run_module`, `kervex rewrite --module/--policy`, and REPL `/rewrite [--module]` + `/call <u64>` live `LinkedAssembly::hot_swap_module`), OS-isolated worker execution (`pal::trap::isolated_call` with macOS Seatbelt deny-default & Linux `SECCOMP_MODE_STRICT`), and `kervex audit` / `export-bundle` / `verify-bundle` / `import-bundle` tooling.
+- **Twin Core:** Micro-Supervisor (`kervex-supervisor`, outside `/evolve-core`'s editable set) managing A/B Core slots with preflight checks, TOCTOU SHA-256 verification, readiness watchdog, and automatic fallback relaunch.
+- **Phase 4:** Multi-Module-First periphery default (`mukoz.link/1` + `[monitors]` boundary blame in `slots/linked_pipeline`, `SelfRewritingLoop::run_module`, `kervex rewrite --module/--policy`, and REPL `/rewrite [--module]` + `/call <u64>` live `LinkedAssembly::hot_swap_module`), a fail-closed OS-isolated worker primitive (`pal::trap::isolated_call` with macOS Seatbelt deny-default & Linux `SECCOMP_MODE_STRICT`; used by tests and `TrustedCore::dispatch_isolated`, not by production dispatch), and `kervex audit` / `export-bundle` / `verify-bundle` / `import-bundle` tooling.
 
 See [ROADMAP.md](docs/ROADMAP.md) for the full breakdown.

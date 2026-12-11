@@ -22,10 +22,14 @@ use crate::core::{CoreError, TrustedCore};
 use crate::evolve::{
     validate_editable_path, CoreEvolveConfig, CoreEvolver, DEFAULT_EVOLVE_TURN_TIMEOUT_MS,
 };
-use crate::gate::{parse_suite_metadata, GateRequest, SuiteMetadata, VerificationGate};
+use crate::gate::{
+    GateReport, GateRequest, SuiteMetadata, VerificationGate,
+};
 use crate::journal::{hex_encode, sha256_hex, JournalEvent};
-use crate::linked::{default_import_table_addr, parse_link_manifest, LinkedAssembly, LinkedError};
-use crate::overlay::{materialize_slot_cow, SlotOrigin};
+use crate::linked::{
+    module_monitor_suite, parse_link_manifest, LinkedAssembly, LinkedError, DEFAULT_IMPORT_TABLE_ADDR,
+};
+use crate::overlay::{materialize_slot_cow, read_slot_identity, SlotIdentity, SlotOrigin};
 use crate::regression::{capture_trap_regression, edit_suite_regression, RegressionError, TrapRegressionTarget};
 use crate::rewrite::{
     sanitize_untrusted_text, RewriteConfig, RewriteOutcome, SelfRewritingLoop,
@@ -199,56 +203,31 @@ impl SlotCatalog {
     }
 
     /// Read only this slot; identity_dir preserves its logical basename while it is staged.
-    pub(crate) fn read_slot_dir(
+    fn read_slot_dir(
         dir: &Path,
         host_pal_id: &str,
         origin: SlotOrigin,
         identity_dir: &Path,
     ) -> Result<Option<CatalogSlot>, LoopHostError> {
-        let preferred_suite = crate::overlay::preferred_suite(host_pal_id);
-        let candidate = dir.join(preferred_suite);
-        let suite_path = if candidate.is_file() {
-            candidate
-        } else {
-            let fallback = dir.join("suite.toml");
-            if fallback.is_file() {
-                fallback
-            } else {
-                return Ok(None);
-            }
+        let Some(SlotIdentity { suite_path, metadata, contract_text, slot_id }) =
+            read_slot_identity(dir, host_pal_id, identity_dir).map_err(LoopHostError::Catalog)?
+        else {
+            return Ok(None);
         };
-
-        let metadata = parse_suite_metadata(&suite_path).map_err(|e| {
-            LoopHostError::Catalog(format!("failed to parse {}: {e}", suite_path.display()))
-        })?;
-
-        let (contract_id, regression_var, contract_preview) = match metadata.contract.as_deref() {
-            Some(cp) if cp.is_file() => match crate::gate::read_regular_text(cp) {
-                Ok(text) => {
-                    let cid = parse_toml_top_level_string(&text, "id");
-                    let rvar = parse_first_input_var(&text).unwrap_or_else(|| "src".to_string());
-                    let preview = truncate_preview(&text, 600);
-                    (cid, rvar, preview)
-                }
-                Err(_) => (None, "src".to_string(), String::new()),
-            },
-            _ => (None, "src".to_string(), String::new()),
+        let (regression_var, contract_preview) = match contract_text.as_deref() {
+            Some(text) => (
+                parse_first_input_var(text).unwrap_or_else(|| "src".to_string()),
+                truncate_preview(text, 600),
+            ),
+            None => ("src".to_string(), String::new()),
         };
-
-        let slot_id = contract_id.or_else(|| {
-            metadata.suite_id.as_deref().map(|sid| {
-                sid.strip_suffix(".aarch64").or_else(|| sid.strip_suffix(".x86_64")).unwrap_or(sid).to_string()
-            })
-        }).unwrap_or_else(|| {
-            identity_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "slot.unnamed".to_string())
-        });
 
         let (link_modules, import_table_addr, imports_summary) = if let Some(ref lp) = metadata.link_path {
             if lp.is_file() {
                 match parse_link_manifest(lp) {
                     Ok(manifest) => {
                         let mods: Vec<String> = manifest.modules.iter().map(|m| m.name.clone()).collect();
-                        let import_addr = manifest.import_table_addr.or(Some(default_import_table_addr() as u64));
+                        let import_addr = manifest.import_table_addr.or(Some(DEFAULT_IMPORT_TABLE_ADDR as u64));
                         let imps: Vec<String> = manifest.imports.iter().map(|(idx, sym)| format!("slot {idx} -> {sym}")).collect();
                         (mods, import_addr, imps)
                     }
@@ -743,8 +722,8 @@ pub struct AgentLoopHost {
     gate: VerificationGate,
     catalog: SlotCatalog,
     config: LoopHostConfig,
+    /// Admitted linked sets; at most one is mapped ([`Self::mapped_linked`]).
     linked_assemblies: BTreeMap<String, LinkedAssembly>,
-    linked_code_bases: BTreeMap<String, usize>,
     planner_session_id: Option<String>,
     turn_counter: u64,
     last_panic: Option<String>,
@@ -784,7 +763,6 @@ impl AgentLoopHost {
             catalog,
             config,
             linked_assemblies: BTreeMap::new(),
-            linked_code_bases: BTreeMap::new(),
             planner_session_id: None,
             turn_counter: 0,
             last_panic: None,
@@ -813,12 +791,7 @@ impl AgentLoopHost {
             .clone();
 
         if slot_info.link_path.is_some() {
-            let req = GateRequest::new(&slot_info.suite_path, &self.config.store_dir);
-            self.gate
-                .verify_candidate(&req)
-                .map_err(|e| e.to_string())?;
-            let _ = self.ensure_linked_assembly(&slot_info)?;
-            return Ok(());
+            return self.ensure_linked_assembly(&slot_info).map(drop);
         }
 
         if let Some(ref art) = slot_info.default_artifact_path {
@@ -837,7 +810,7 @@ impl AgentLoopHost {
     /// `mukoz.link/1` assembly when loaded, falling back safely to [`char_display_width`].
     pub fn resolve_char_display_width(&mut self, ch: char) -> usize {
         let timeout_ms = self.config.dispatch_timeout_ms;
-        if let Some(assembly) = self.linked_assemblies.get("tty.char_width") {
+        if let Ok(assembly) = self.mapped_linked("tty.char_width") {
             match unsafe { assembly.call_u64_1("main.width", ch as u64, timeout_ms) } {
                 Ok(w) if w <= 2 => {
                     if let Some(s) = self.catalog.get_mut("tty.char_width") {
@@ -876,16 +849,15 @@ impl AgentLoopHost {
         let timeout_ms = self.config.dispatch_timeout_ms;
         let clamped_cursor = cursor.min(chars.len());
         if chars.len() <= EDITOR_MAX_LINE_CHARS {
-            if let Some(assembly) = self.linked_assemblies.get("tty.line_editor") {
+            if let Ok(assembly) = self.mapped_linked("tty.line_editor") {
                 let in_buf = encode_line_editor_input(chars, clamped_cursor, op, arg);
-                // Exactly one frame of headroom: with at most EDITOR_MAX_LINE_CHARS chars,
-                // src and dst stay inside the contract's verified max_len (4104 / 4108).
+                // One char of headroom. With at most EDITOR_MAX_LINE_CHARS chars src stays
+                // within the 4104 bytes the check exercised; call_slot_entry caps dst at the
+                // same bound, so an insert into a full line returns -1 and the Rust step runs.
                 let mut out_buf = vec![0u8; 8 + (chars.len() + 1) * 4];
-                let mut host_ctx = crate::pal::HostCtx::empty();
                 let res = unsafe {
                     assembly.call_slot_entry(
                         "main.step",
-                        &mut host_ctx,
                         &in_buf,
                         &mut out_buf,
                         timeout_ms,
@@ -932,72 +904,80 @@ impl AgentLoopHost {
     /// when active, falling back seamlessly to [`sanitize_untrusted_text`] if unpromoted
     /// or on any runtime trap/validation error.
     pub fn sanitize_untrusted_via_slot(&mut self, input: &str, max_chars: usize) -> String {
-        let active_gen = self
-            .core
-            .slot_status("core.sanitize_bytes")
-            .map(|s| s.active_generation.as_u64())
-            .unwrap_or(0);
-        if active_gen > 0 {
-            let pre = strip_ansi_csi_and_cr(input);
-            if pre.len() <= self.config.dispatch_out_cap {
-                let mut out_buf = vec![0u8; self.config.dispatch_out_cap];
-                // Safety: only active generations promoted for `core.sanitize_bytes`
-                // are dispatched here under bounded input/output buffers and `pal_trap`.
-                let disp = unsafe {
-                    self.core.dispatch_with_hostcalls(
-                        "core.sanitize_bytes",
-                        pre.as_bytes(),
-                        &mut out_buf,
-                        self.config.dispatch_timeout_ms,
-                    )
-                };
-                match disp {
-                    Ok((ret, _)) if ret >= 0 && (ret as usize) == pre.len() => {
-                        if let Ok(clean) = std::str::from_utf8(&out_buf[..ret as usize]) {
-                            if let Some(s) = self.catalog.get_mut("core.sanitize_bytes") {
-                                s.stats.dispatches += 1;
-                            }
-                            return truncate_chars_with_suffix(clean, max_chars);
-                        }
-                    }
-                    Ok((ret, _)) => {
-                        if let Some(s) = self.catalog.get_mut("core.sanitize_bytes") {
-                            s.stats.faults += 1;
-                            s.stats.last_error = Some(format!(
-                                "sanitize_bytes length mismatch: ret={ret}, expected={}",
-                                pre.len()
-                            ));
-                        }
-                    }
-                    Err(err) => {
-                        if let Some(s) = self.catalog.get_mut("core.sanitize_bytes") {
-                            s.stats.faults += 1;
-                            s.stats.last_error = Some(err.to_string());
-                        }
-                    }
+        let pre = strip_ansi_csi_and_cr(input);
+        let result = self.sanitize_via_slot(pre.as_bytes());
+        if let (Some(result), Some(s)) = (&result, self.catalog.get_mut("core.sanitize_bytes")) {
+            match result {
+                Ok(_) => s.stats.dispatches += 1,
+                Err(err) => {
+                    s.stats.faults += 1;
+                    s.stats.last_error = Some(err.clone());
                 }
             }
         }
-        sanitize_untrusted_text(input, max_chars)
+        match result {
+            Some(Ok(clean)) => truncate_chars_with_suffix(&clean, max_chars),
+            _ => sanitize_untrusted_text(input, max_chars),
+        }
     }
 
-    /// Live-replace one module inside an already-registered `mukoz.link/1` slot
-    /// without restarting Kervex or disturbing sibling modules.
+    /// Run `pre` through the promoted slot in chunks no longer than the inputs the
+    /// active generation was verified for; `None` when there is no such (nonzero) bound.
+    fn sanitize_via_slot(&mut self, pre: &[u8]) -> Option<Result<String, String>> {
+        const SLOT: &str = "core.sanitize_bytes";
+        let chunk_len = self.core.verified_input_bound(SLOT).filter(|&n| n > 0)?;
+        if pre.len() > self.config.dispatch_out_cap {
+            return None;
+        }
+        let mut clean = Vec::with_capacity(pre.len());
+        let mut out_buf = vec![0u8; chunk_len];
+        for chunk in pre.chunks(chunk_len) {
+            // Safety: only active generations promoted for `core.sanitize_bytes` are
+            // dispatched here, within its verified bounds and under `pal_trap`.
+            let disp = unsafe {
+                self.core.dispatch_with_hostcalls(SLOT, chunk, &mut out_buf, self.config.dispatch_timeout_ms)
+            };
+            match disp {
+                Ok((ret, _)) if usize::try_from(ret).ok() == Some(chunk.len()) => {
+                    clean.extend_from_slice(&out_buf[..chunk.len()]);
+                }
+                Ok((ret, _)) => {
+                    return Some(Err(format!(
+                        "sanitize_bytes length mismatch: ret={ret}, expected={}",
+                        chunk.len()
+                    )))
+                }
+                Err(err) => return Some(Err(err.to_string())),
+            }
+        }
+        Some(String::from_utf8(clean).map_err(|e| format!("sanitize_bytes output is not UTF-8: {e}")))
+    }
+
+    /// Live-replace one module of a `mukoz.link/1` slot without disturbing its siblings
+    /// (an unloaded slot loads its on-disk siblings with the new module). `report` must
+    /// have accepted exactly the resulting module set for this host, against the
+    /// contract and binding the loaded set was admitted under
+    /// ([`LinkedAssembly::hot_swap_module`]); any failure unloads the slot, so its next
+    /// use re-verifies the on-disk set.
     pub fn hot_swap_linked_module(
         &mut self,
         slot_id: &str,
         module_name: &str,
         new_bytes: &[u8],
-    ) -> Result<String, String> {
-        let slot_info = self
-            .catalog
-            .get(slot_id)
-            .ok_or_else(|| format!("slot '{slot_id}' not found"))?
-            .clone();
-        let assembly = self.ensure_linked_assembly(&slot_info)?;
-        assembly
-            .hot_swap_module(module_name, new_bytes)
-            .map_err(|e| e.to_string())
+        report: &GateReport,
+    ) -> Result<(), String> {
+        let swapped = if self.linked_assemblies.contains_key(slot_id) {
+            self.mapped_linked(slot_id).and_then(|assembly| {
+                assembly.hot_swap_module(module_name, new_bytes, report).map(drop).map_err(|e| e.to_string())
+            })
+        } else {
+            let overrides = BTreeMap::from([(module_name.to_string(), new_bytes.to_vec())]);
+            self.load_linked_assembly(slot_id, &overrides, report)
+        };
+        if swapped.is_err() {
+            self.linked_assemblies.remove(slot_id);
+        }
+        swapped
     }
 
     pub fn core(&self) -> &TrustedCore {
@@ -1288,6 +1268,10 @@ impl AgentLoopHost {
         );
         req.session_id = self.planner_session_id.clone();
         req.timeout_ms = self.config.planner_timeout_ms;
+        match self.agent_scratch_dir("planner") {
+            Ok(dir) => req.working_dir = Some(dir),
+            Err(err) => return LoopTurnReport::err("planner_error", err),
+        }
 
         let resp = match self.core.agent().synthesize(&req) {
             Ok(r) => r,
@@ -1687,6 +1671,8 @@ impl AgentLoopHost {
 
         match crate::overlay::import_user_bundle(self.config.seed_dir(), &req) {
             Ok(imported) => {
+                // A replaced linked slot must re-verify its new on-disk set before running.
+                self.linked_assemblies.remove(&imported.slot_id);
                 if let Err(err) = self.reload_slots() {
                     return LoopTurnReport::err(
                         "import_bundle",
@@ -1774,29 +1760,59 @@ impl AgentLoopHost {
         &mut self,
         slot_info: &CatalogSlot,
     ) -> Result<&mut LinkedAssembly, String> {
-        let slot_id = slot_info.slot_id.clone();
-        if !self.linked_assemblies.contains_key(&slot_id) {
-            let Some(ref link_path) = slot_info.link_path else {
-                return Err(format!("slot '{slot_id}' has no link manifest"));
-            };
-            let manifest = parse_link_manifest(link_path)
-                .map_err(|e| format!("failed to parse link manifest '{}': {e}", link_path.display()))?;
-            let code_base = if let Some(&existing_base) = self.linked_code_bases.get(&slot_id) {
-                existing_base
-            } else {
-                let idx = self.linked_code_bases.len();
-                let base = crate::pal::target_info().default_code_base + idx * 0x0100_0000;
-                self.linked_code_bases.insert(slot_id.clone(), base);
-                base
-            };
-            let assembly =
-                LinkedAssembly::load_from_manifest_at_base(&manifest, &BTreeMap::new(), code_base)
-                    .map_err(|e| format!("failed to load linked assembly '{slot_id}': {e}"))?;
-            self.linked_assemblies.insert(slot_id.clone(), assembly);
+        let slot_id = &slot_info.slot_id;
+        if !self.linked_assemblies.contains_key(slot_id) {
+            let report = self
+                .gate
+                .verify_candidate(&GateRequest::new(&slot_info.suite_path, &self.config.store_dir))
+                .map_err(|e| format!("linked slot '{slot_id}' verification denied: {e}"))?;
+            self.load_linked_assembly(slot_id, &BTreeMap::new(), &report)?;
         }
+        self.mapped_linked(slot_id)
+    }
+
+    /// Every linked set is verified at the same module bases (mukoz maps module `i` at
+    /// the ISA's code base + `i` MiB), so at most one is mapped: unmap any other set,
+    /// then map `slot_id`'s admitted set from its retained verified bytes. A set that
+    /// fails to unmap or map is dropped, so its next use re-verifies it.
+    fn mapped_linked(&mut self, slot_id: &str) -> Result<&mut LinkedAssembly, String> {
+        if !self.linked_assemblies.contains_key(slot_id) {
+            return Err(format!("linked assembly '{slot_id}' unavailable"));
+        }
+        self.unmap_linked_except(slot_id);
+        let assembly = self.linked_assemblies.get_mut(slot_id).expect("checked above");
+        if let Err(err) = assembly.ensure_mapped() {
+            self.linked_assemblies.remove(slot_id);
+            return Err(format!("linked assembly '{slot_id}' could not be mapped: {err}"));
+        }
+        Ok(self.linked_assemblies.get_mut(slot_id).expect("just mapped"))
+    }
+
+    fn unmap_linked_except(&mut self, slot_id: &str) {
         self.linked_assemblies
-            .get_mut(&slot_id)
-            .ok_or_else(|| format!("linked assembly '{slot_id}' unavailable"))
+            .retain(|id, assembly| id == slot_id || assembly.is_unmapped() || assembly.unmap().is_ok());
+    }
+
+    /// Map the slot's on-disk module set (with `overrides`) only if `report` accepted
+    /// those exact bytes for this host ([`LinkedAssembly::load_verified`]).
+    fn load_linked_assembly(
+        &mut self,
+        slot_id: &str,
+        overrides: &BTreeMap<String, Vec<u8>>,
+        report: &GateReport,
+    ) -> Result<(), String> {
+        let link_path = self
+            .catalog
+            .get(slot_id)
+            .and_then(|slot| slot.link_path.clone())
+            .ok_or_else(|| format!("slot '{slot_id}' has no link manifest"))?;
+        let manifest = parse_link_manifest(&link_path)
+            .map_err(|e| format!("failed to parse link manifest '{}': {e}", link_path.display()))?;
+        self.unmap_linked_except(slot_id);
+        let assembly = LinkedAssembly::load_verified(&manifest, overrides, report)
+            .map_err(|e| format!("failed to load linked assembly '{slot_id}': {e}"))?;
+        self.linked_assemblies.insert(slot_id.to_string(), assembly);
+        Ok(())
     }
 
     fn execute_linked_dispatch(
@@ -1822,9 +1838,8 @@ impl AgentLoopHost {
                 }
             };
             let mut out_buf = vec![0u8; out_cap];
-            let mut ctx = crate::pal::HostCtx::empty();
             return match unsafe {
-                assembly.call_slot_entry(&entry_symbol, &mut ctx, input_bytes, &mut out_buf, timeout_ms)
+                assembly.call_slot_entry(&entry_symbol, input_bytes, &mut out_buf, timeout_ms)
             } {
                 Ok(ret) => {
                     if let Some(s) = self.catalog.get_mut(&slot_info.slot_id) {
@@ -2012,13 +2027,16 @@ impl AgentLoopHost {
             );
         }
 
-        let turn_work = self.config.work_dir.join(format!(
+        let turn_name = format!(
             "turn_{}_{}_{}",
             self.turn_counter,
             sanitize_filename(slot_id),
             sanitize_filename(&target_module)
-        ));
+        );
+        let turn_work = self.config.work_dir.join(&turn_name);
 
+        // Module rewrites do not support `mukoz optimize`; the module's monitored
+        // leaf suite is verified too, as for `/extend`.
         let mut rw_cfg = RewriteConfig::new(
             slot_id,
             &slot_info.suite_path,
@@ -2027,9 +2045,7 @@ impl AgentLoopHost {
             objective,
         )
         .module_name(&target_module)
-        .max_iterations(self.config.max_iterations)
-        .enable_optimize(self.config.enable_optimize)
-        .optimize_budget(self.config.optimize_budget);
+        .max_iterations(self.config.max_iterations);
 
         if let Some(ref cp) = slot_info.contract_path {
             rw_cfg = rw_cfg.contract_path(cp);
@@ -2037,14 +2053,44 @@ impl AgentLoopHost {
         if let Some(ref bp) = slot_info.binding_path {
             rw_cfg = rw_cfg.binding_path(bp);
         }
+        let manifest = match slot_info.link_path.as_deref().map(parse_link_manifest) {
+            Some(Ok(manifest)) => manifest,
+            Some(Err(err)) => return LoopTurnReport::err("rewrite", format!("[DENIED] {err}")),
+            None => {
+                return LoopTurnReport::err(
+                    "rewrite",
+                    format!("[DENIED] slot '{slot_id}' has no link manifest"),
+                )
+            }
+        };
+        if let Some(mon) = module_monitor_suite(&manifest, &target_module) {
+            rw_cfg = rw_cfg.monitor_suite_path(mon);
+        }
 
-        let outcome = match SelfRewritingLoop::run_module(self.core.agent(), &self.gate, &rw_cfg) {
-            Ok(out) => out,
+        let live_dir = self.config.work_dir.join(format!("{turn_name}_live"));
+        let activated = self
+            .pin_live_siblings(slot_id, &target_module, &live_dir, rw_cfg)
+            .and_then(|rw_cfg| {
+                SelfRewritingLoop::run_module(self.core.agent(), &self.gate, &rw_cfg)
+                    .map_err(|err| format!("[DENIED] {err}"))
+            })
+            .and_then(|outcome| {
+                self.hot_swap_linked_module(
+                    slot_id,
+                    &target_module,
+                    &outcome.artifact_bytes,
+                    &outcome.gate_report,
+                )
+                .map_err(|err| format!("[DENIED] live activation failed: {err}"))?;
+                Ok(outcome)
+            });
+        let outcome = match activated {
+            Ok(outcome) => outcome,
             Err(err) => {
                 if let Some(s) = self.catalog.get_mut(slot_id) {
-                    s.stats.last_error = Some(err.to_string());
+                    s.stats.last_error = Some(err.clone());
                 }
-                return LoopTurnReport::err("rewrite", format!("[DENIED] {err}"));
+                return LoopTurnReport::err("rewrite", err);
             }
         };
 
@@ -2059,30 +2105,6 @@ impl AgentLoopHost {
             ),
         );
 
-        let swapped_sha = {
-            let assembly = match self.ensure_linked_assembly(slot_info) {
-                Ok(a) => a,
-                Err(err) => {
-                    if let Some(s) = self.catalog.get_mut(slot_id) {
-                        s.stats.last_error = Some(err.clone());
-                    }
-                    return LoopTurnReport::err("rewrite", format!("[DENIED] {err}"));
-                }
-            };
-            match assembly.hot_swap_module(&target_module, &outcome.artifact_bytes) {
-                Ok(sha) => sha,
-                Err(err) => {
-                    if let Some(s) = self.catalog.get_mut(slot_id) {
-                        s.stats.last_error = Some(err.to_string());
-                    }
-                    return LoopTurnReport::err(
-                        "rewrite",
-                        format!("[DENIED] live hot-swap failed: {err}"),
-                    );
-                }
-            }
-        };
-
         if let Some(s) = self.catalog.get_mut(slot_id) {
             s.stats.rewrites += 1;
             s.stats.last_error = None;
@@ -2091,7 +2113,7 @@ impl AgentLoopHost {
         let mut msg = format!(
             "[HOT-SWAPPED] Linked slot '{slot_id}' module '{}' (sha256={}..) after {} iteration(s).",
             target_module,
-            &swapped_sha[..12.min(swapped_sha.len())],
+            &outcome.artifact_sha256[..12.min(outcome.artifact_sha256.len())],
             outcome.iterations_used
         );
         let mut report = LoopTurnReport::ok("rewrite", "");
@@ -2171,26 +2193,28 @@ impl AgentLoopHost {
             format_denied_with_trace(err_msg, "", trace.as_deref())
         })?;
         // From here on the extension is on disk; failures only affect the live session.
-        let not_live = |e: String| {
-            format!(
-                "[COMMITTED, NOT LIVE] extension committed to {} but live activation failed: {e}",
-                outcome.user_slot_dir.display()
-            )
-        };
-
+        // Journal the accepted run that admitted the committed slot before any live
+        // activation is attempted (activation journals itself only when it happens).
         let _ = self.core.record_verification(
             slot_id,
             &outcome.artifact_sha256,
-            "ACCEPT_WITHIN_SCOPE",
-            "extend",
+            outcome.gate_report.admission.as_str(),
+            &outcome.gate_report.run_id,
             format!(
-                "slot extended (+{} ensures, +{} suite values, module={:?}, {} iteration(s))",
+                "slot extension committed to {} (+{} ensures, +{} suite values, module={:?}, {} iteration(s))",
+                outcome.user_slot_dir.display(),
                 outcome.added_ensures,
                 outcome.added_suite_values,
                 outcome.module_name,
                 outcome.iterations_used
             ),
         );
+        let not_live = |e: String| {
+            format!(
+                "[COMMITTED, NOT LIVE] extension committed to {} but live activation failed: {e}",
+                outcome.user_slot_dir.display()
+            )
+        };
 
         self.reload_slots().map_err(|e| not_live(e.to_string()))?;
         let updated_slot = self
@@ -2200,8 +2224,17 @@ impl AgentLoopHost {
             .clone();
 
         if let Some(ref mod_name) = outcome.module_name {
-            self.hot_swap_linked_module(slot_id, mod_name, &outcome.artifact_bytes)
-                .map_err(not_live)?;
+            let swapped = self.hot_swap_linked_module(
+                slot_id,
+                mod_name,
+                &outcome.artifact_bytes,
+                &outcome.gate_report,
+            );
+            if swapped.is_err() {
+                // Live siblings (e.g. session rewrites) are not the committed set the
+                // extension was verified with: re-verify and load the committed set.
+                self.ensure_linked_assembly(&updated_slot).map(drop).map_err(not_live)?;
+            }
         } else if let Some(ref art_path) = updated_slot.default_artifact_path {
             let prom_req = GateRequest::new(&updated_slot.suite_path, &self.config.store_dir)
                 .artifact(art_path);
@@ -2264,6 +2297,10 @@ impl AgentLoopHost {
             prompt,
         );
         req.timeout_ms = self.config.planner_timeout_ms;
+        match self.agent_scratch_dir("extend_propose") {
+            Ok(dir) => req.working_dir = Some(dir),
+            Err(err) => return LoopTurnReport::err("extend", err),
+        }
 
         let mut last_resp_summary = String::new();
         let mut last_resp_raw = String::new();
@@ -2455,6 +2492,37 @@ impl AgentLoopHost {
                 Err(err.to_string())
             }
         }
+    }
+
+    /// Pin `module`'s live siblings (when `slot_id` is loaded) as `--module` overrides, so
+    /// a rewrite is verified with exactly the module set it will be hot-swapped into.
+    fn pin_live_siblings(
+        &self,
+        slot_id: &str,
+        module: &str,
+        dir: &Path,
+        mut cfg: RewriteConfig,
+    ) -> Result<RewriteConfig, String> {
+        let Some(assembly) = self.linked_assemblies.get(slot_id) else {
+            return Ok(cfg);
+        };
+        std::fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+        for (name, bytes) in assembly.module_bytes().filter(|(name, _)| *name != module) {
+            let path = dir.join(format!("{}.bin", sanitize_filename(name)));
+            std::fs::write(&path, bytes)
+                .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+            cfg = cfg.sibling_module(name, path);
+        }
+        Ok(cfg)
+    }
+
+    /// A scratch working directory for an agent turn, so backends never run in the
+    /// process cwd (e.g. a checkout holding an owner policy).
+    fn agent_scratch_dir(&self, name: &str) -> Result<PathBuf, String> {
+        let dir = self.config.work_dir.join(name);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed to create agent scratch dir {}: {e}", dir.display()))?;
+        Ok(dir)
     }
 
     fn evolve_context(&self) -> Result<(PathBuf, PathBuf, bool), &'static str> {
@@ -2872,27 +2940,6 @@ fn binding_declares_regions(binding_path: &Path) -> bool {
         let trimmed = crate::toml::strip_comment(raw_line).trim();
         trimmed.starts_with("[regions.")
     })
-}
-
-pub(crate) fn parse_toml_top_level_string(content: &str, key: &str) -> Option<String> {
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') {
-            break;
-        }
-        if let Some(after_key) = line.strip_prefix(key) {
-            let after_ws = after_key.trim_start();
-            if let Some(after_eq) = after_ws.strip_prefix('=') {
-                if let Some(value) = crate::toml::double_quoted_prefix(after_eq.trim()) {
-                    return Some(value.to_owned());
-                }
-            }
-        }
-    }
-    None
 }
 
 fn parse_first_input_var(contract_toml: &str) -> Option<String> {
@@ -3787,8 +3834,9 @@ mod tests {
 
     #[test]
     fn consolidation_characterizes_loop_metadata_lookup() {
-        assert_eq!(parse_toml_top_level_string("# intro\nid = \"a#b\" # tail\n[inputs]", "id").as_deref(), Some("a#b"));
-        assert_eq!(parse_toml_top_level_string("[inputs]\nid = \"not top level\"", "id"), None);
+        let top_level = crate::toml::parse_toml_top_level_string;
+        assert_eq!(top_level("# intro\nid = \"a#b\" # tail\n[inputs]", "id").as_deref(), Some("a#b"));
+        assert_eq!(top_level("[inputs]\nid = \"not top level\"", "id"), None);
         assert_eq!(parse_first_input_var("[inputs]\n# skip\nbad.key = 1\nname_1 = 2").as_deref(), Some("name_1"));
         assert_eq!(parse_first_input_var("[inputs] # not an exact header\nx = 1"), None);
     }

@@ -21,6 +21,9 @@ use std::str::FromStr;
 pub const LEDGER_SCHEMA_VERSION: u32 = 4;
 
 const LEDGER_FILENAME: &str = "ledger.json";
+/// Baseline of a committed generation the ledger did not stage. It never equals
+/// a Cargo version or source fingerprint, so evolve refuses until `kervex upgrade`.
+pub const UNKNOWN_BASELINE: &str = "unknown";
 
 /// Lifecycle status of a single Core evolution entry in the ledger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,7 +197,7 @@ impl AdmittedLedger {
     }
 
     pub(crate) fn entries(&self, upgrade: bool) -> Result<(Vec<EvolutionEntry>, Vec<EvolutionEntry>), LedgerError> {
-        let entries = self.snapshot()?.map_or(&[][..], |snapshot| snapshot.entries.as_slice());
+        let entries = self.snapshot().map_or(&[][..], |snapshot| snapshot.entries.as_slice());
         let replay = entries.iter().filter(|entry| {
             if upgrade { self.state.selected(entry) }
             else { self.state.effective_status(entry) == EvolutionStatus::Active }
@@ -202,15 +205,12 @@ impl AdmittedLedger {
         Ok((entries.to_vec(), replay))
     }
 
-    fn snapshot(&self) -> Result<Option<&LedgerSnapshot>, LedgerError> {
-        match (&self.state.twin_dir, &self.active) {
-            (Some(_), Some(active)) => self.state.snapshot_for(active).map(Some),
-            _ => Ok(None),
-        }
+    fn snapshot(&self) -> Option<&LedgerSnapshot> {
+        self.state.snapshot_for(self.active.as_ref()?)
     }
 
     pub(crate) fn validate_evolve_baseline(&self, version: &str, fingerprint: &str) -> Result<(), LedgerError> {
-        if let Some(snapshot) = self.snapshot()? {
+        if let Some(snapshot) = self.snapshot() {
             let committed = (snapshot.base_kervex_version.as_str(), snapshot.base_source_fingerprint.as_str());
             let unused = committed == ("", "") && snapshot.entries.is_empty();
             if !unused && (version, fingerprint) != committed {
@@ -336,9 +336,11 @@ impl LedgerStore {
             ));
         }
         let active = supervisor.as_ref().map(committed_record).transpose()?.cloned();
-        let admitted = AdmittedLedger { state, twin_dir, active };
-        admitted.snapshot()?;
-        Ok(admitted)
+        let mut state = state;
+        if let Some(sup) = &supervisor {
+            state.adopt(sup)?;
+        }
+        Ok(AdmittedLedger { state, twin_dir, active })
     }
 
     #[cfg(test)]
@@ -352,10 +354,11 @@ impl LedgerStore {
 
     /// Load the baseline selected by Twin's committed active generation.
     pub fn load_ledger(&self) -> Result<EvolutionLedger, LedgerError> {
-        let state = self.read_state()?;
+        let mut state = self.read_state()?;
+        let next_seq = state.next_seq.max(1);
         let applied = state.applied()?;
         Ok(EvolutionLedger {
-            next_seq: state.next_seq.max(1),
+            next_seq,
             base_kervex_version: applied
                 .map(|s| s.base_kervex_version.clone())
                 .unwrap_or_default(),
@@ -381,11 +384,10 @@ impl LedgerStore {
 
     /// Load all entries in deterministic ledger order.
     pub fn list_entries(&self) -> Result<Vec<EvolutionEntry>, LedgerError> {
-        let state = self.read_state()?;
-        Ok(state
-            .applied_entries()?
-            .iter()
-            .cloned()
+        let mut state = self.read_state()?;
+        let entries = state.applied()?.map_or_else(Vec::new, |s| s.entries.clone());
+        Ok(entries
+            .into_iter()
             .map(|mut entry| {
                 entry.status = state.effective_status(&entry);
                 entry
@@ -428,7 +430,7 @@ impl LedgerStore {
             })?;
         let version = rec.base_kervex_version.clone();
         let fingerprint = rec.base_source_fingerprint.clone();
-        let entries = expected.snapshot()?.map_or_else(Vec::new, |s| s.entries.clone());
+        let entries = expected.snapshot().map_or_else(Vec::new, |s| s.entries.clone());
         let added =
             self.stage_snapshot(expected, record, &version, &fingerprint, entries, vec![rec])?;
         Ok(added.into_iter().next().expect("one new evolution"))
@@ -462,7 +464,7 @@ impl LedgerStore {
         };
         let admitted = self.admit(None)?;
         let mut entry = admitted
-            .snapshot()?
+            .snapshot()
             .and_then(|s| s.entries.iter().find(|entry| entry.id == id))
             .cloned()
             .ok_or_else(|| LedgerError::NotFound(id.to_string()))?;
@@ -672,12 +674,6 @@ fn validate_entry(entry: &EvolutionEntry) -> Result<(), LedgerError> {
 }
 
 impl LedgerState {
-    fn applied_entries(&self) -> Result<&[EvolutionEntry], LedgerError> {
-        Ok(self
-            .applied()?
-            .map_or(&[], |snapshot| snapshot.entries.as_slice()))
-    }
-
     fn effective_status(&self, entry: &EvolutionEntry) -> EvolutionStatus {
         match entry.status {
             EvolutionStatus::AbsorbedByUpstream | EvolutionStatus::NeedsRebase => entry.status,
@@ -686,28 +682,96 @@ impl LedgerState {
         }
     }
 
+    /// Operator selection for upgrade replay. An absorbed revision is never replayed.
     fn selected(&self, entry: &EvolutionEntry) -> bool {
-        self.selection
-            .get(&entry.id)
-            .copied()
-            .unwrap_or(entry.status != EvolutionStatus::Disabled)
+        entry.status != EvolutionStatus::AbsorbedByUpstream
+            && self
+                .selection
+                .get(&entry.id)
+                .copied()
+                .unwrap_or(entry.status != EvolutionStatus::Disabled)
     }
 
-    fn applied(&self) -> Result<Option<&LedgerSnapshot>, LedgerError> {
+    fn applied(&mut self) -> Result<Option<&LedgerSnapshot>, LedgerError> {
         let Some(dir) = &self.twin_dir else {
             return Ok(None);
         };
         let sup = TwinSupervisor::open(dir).map_err(twin_error)?;
-        self.snapshot_for(committed_record(&sup)?).map(Some)
+        let active = committed_record(&sup)?.clone();
+        self.adopt(&sup)?;
+        Ok(self.snapshot_for(&active))
     }
 
-    fn snapshot_for(&self, active: &CoreSlotRecord) -> Result<&LedgerSnapshot, LedgerError> {
+    /// Twin, not the ledger, decides which generation is committed. A bound ledger
+    /// gives a committed generation it did not stage (supervisor `stage`/`--sync-core`,
+    /// evolve without a ledger, or a stage interrupted before recording) an unknown
+    /// baseline carrying, as `needs_rebase`, the entries of its nearest ancestor with a
+    /// snapshot in the committed lineage replayed from the Twin journal, never those of
+    /// a rolled-back or uncommitted candidate: evolve refuses it and `kervex upgrade`
+    /// re-establishes the baseline. Both committed slot records are adopted, so a later
+    /// write persists their views before it prunes the ancestors they derive from. A
+    /// record whose lineage the journal does not prove is never adopted: admission fails
+    /// only when it is the active record; an unproven standby stays without a view.
+    fn adopt(&mut self, sup: &TwinSupervisor) -> Result<(), LedgerError> {
+        let twin = sup.status();
+        let missing: Vec<CoreSlotRecord> = [&twin.slot_a, &twin.slot_b]
+            .into_iter()
+            .flatten()
+            .filter(|r| r.committed_at_unix_ms.is_some() && self.snapshot_for(r).is_none())
+            .cloned()
+            .collect();
+        if self.twin_dir.is_none() || missing.is_empty() {
+            return Ok(());
+        }
+        // An unreadable journal proves no lineage; it matters only to an active record.
+        let parents = match sup.commit_parents() {
+            Ok(parents) => parents,
+            Err(_) if missing.iter().all(|r| r.slot != twin.active_slot) => return Ok(()),
+            Err(err) => return Err(twin_error(err)),
+        };
+        for record in missing {
+            let mut child = (record.generation, record.sha256.clone());
+            let entries = loop {
+                let parent = match parents.get(&child) {
+                    Some(None) => break Ok(Vec::new()),
+                    Some(Some(parent)) if parent.0 < child.0 => parent.clone(),
+                    _ => break Err(child.0),
+                };
+                if let Some(s) = self.snapshots.iter().find(|s| s.generation == parent.0 && s.sha256 == parent.1) {
+                    break Ok(s.entries.clone());
+                }
+                child = parent;
+            };
+            let entries = match entries {
+                Ok(entries) => entries,
+                Err(_) if record.slot != twin.active_slot => continue,
+                Err(generation) => return Err(LedgerError::Parse(format!(
+                    "Twin journal does not record a consistent commit of generation {generation}; cannot adopt it"
+                ))),
+            };
+            self.snapshots.push(LedgerSnapshot {
+                generation: record.generation,
+                sha256: record.sha256,
+                base_kervex_version: UNKNOWN_BASELINE.to_string(),
+                base_source_fingerprint: UNKNOWN_BASELINE.to_string(),
+                entries: entries
+                    .into_iter()
+                    .map(|mut entry| {
+                        if entry.status == EvolutionStatus::Active {
+                            entry.status = EvolutionStatus::NeedsRebase;
+                        }
+                        entry
+                    })
+                    .collect(),
+            });
+        }
+        Ok(())
+    }
+
+    fn snapshot_for(&self, active: &CoreSlotRecord) -> Option<&LedgerSnapshot> {
         self.snapshots
             .iter()
             .find(|s| s.generation == active.generation && s.sha256 == active.sha256)
-            .ok_or_else(|| {
-                LedgerError::Parse("no ledger snapshot for committed Twin generation".to_string())
-            })
     }
 }
 
@@ -1314,11 +1378,189 @@ mod review_tests {
         assert!(f.store.list_entries().unwrap().is_empty());
         f.stage(); // Simulate interruption before recording this candidate.
         f.commit();
+        let admitted = f.store.admit(Some(&f.twin)).unwrap();
+        let refused = admitted.validate_evolve_baseline("0.1.0", "base").unwrap_err();
         assert!(
-            f.store.list_entries().is_err(),
-            "an unrepresented committed generation must fail closed"
+            refused.to_string().contains("kervex upgrade"),
+            "an unrepresented committed generation must not establish a baseline: {refused}"
         );
-        assert!(f.store.validate_binding(&f.twin).is_err());
+        assert_eq!(f.store.load_ledger().unwrap().base_kervex_version, UNKNOWN_BASELINE);
+    }
+
+    #[test]
+    fn generation_staged_outside_the_ledger_stays_repairable_by_upgrade() {
+        let f = Fixture::new("outside-stage");
+        f.store.prepare_stage(&f.twin).unwrap();
+        let entry = f.record(&f.stage());
+        f.commit();
+        // Supervisor `stage`/`--sync-core` or evolve without a ledger.
+        f.stage();
+        f.commit();
+        let admitted = f.store.admit(Some(&f.twin)).expect("ledger stays admissible");
+        let (all, evolve_replay) = admitted.entries(false).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].status, EvolutionStatus::NeedsRebase);
+        assert!(evolve_replay.is_empty(), "unverified on this binary: never replayed by evolve");
+        assert_eq!(admitted.entries(true).unwrap().1.len(), 1, "upgrade must revalidate it");
+        assert!(admitted.validate_evolve_baseline("0.1.0", "base").is_err());
+        assert_eq!(f.store.load_entry(&entry.id).unwrap().status, EvolutionStatus::NeedsRebase);
+        // `kervex upgrade` path: stage onto the adopted view and record a new baseline.
+        let mut admitted = f.store.admit(Some(&f.twin)).unwrap();
+        admitted.prepare_stage(&f.store).unwrap();
+        let upgraded = f.stage();
+        let mut rebased = all[0].clone();
+        rebased.status = EvolutionStatus::Active;
+        f.store
+            .stage_snapshot(&mut admitted, &upgraded, "0.2.0", "upgraded", vec![rebased], Vec::new())
+            .unwrap();
+        f.commit();
+        let ledger = f.store.load_ledger().unwrap();
+        assert_eq!(ledger.base_kervex_version, "0.2.0");
+        assert_eq!(f.store.load_entry(&entry.id).unwrap().status, EvolutionStatus::Active);
+    }
+
+    #[test]
+    fn adopted_view_never_carries_a_rolled_back_candidates_entries() {
+        let f = Fixture::new("adopt-rolled-back");
+        f.store.prepare_stage(&f.twin).unwrap();
+        let rejected = f.record(&f.stage());
+        TwinSupervisor::open(&f.twin).unwrap().manual_rollback().unwrap();
+        // The next generation, staged outside the ledger, overwrites the rejected record.
+        f.stage();
+        f.commit();
+        let (all, _) = f.store.admit(Some(&f.twin)).unwrap().entries(true).unwrap();
+        assert!(
+            all.iter().all(|entry| entry.id != rejected.id),
+            "a never-committed candidate's entry leaked into the adopted view: {:?}",
+            all.iter().map(|entry| &entry.id).collect::<Vec<_>>()
+        );
+    }
+
+    fn adopted_view(f: &Fixture) -> Vec<(String, EvolutionStatus)> {
+        let (all, _) = f.store.admit(Some(&f.twin)).unwrap().entries(true).unwrap();
+        all.into_iter().map(|entry| (entry.id, entry.status)).collect()
+    }
+
+    #[test]
+    fn consecutive_commits_outside_the_ledger_keep_the_ancestors_entries() {
+        let f = Fixture::new("adopt-chain");
+        f.store.prepare_stage(&f.twin).unwrap();
+        let entry = f.record(&f.stage());
+        f.commit();
+        for _ in 0..2 {
+            f.stage();
+            f.commit();
+        }
+        assert_eq!(adopted_view(&f), vec![(entry.id, EvolutionStatus::NeedsRebase)]);
+    }
+
+    #[test]
+    fn adopted_view_follows_a_manual_rollback() {
+        let f = Fixture::new("adopt-after-rollback");
+        f.store.prepare_stage(&f.twin).unwrap();
+        let kept = f.record(&f.stage());
+        f.commit();
+        let rolled_back = f.record(&f.stage());
+        f.commit();
+        TwinSupervisor::open(&f.twin).unwrap().manual_rollback().unwrap();
+        for _ in 0..2 {
+            f.stage();
+            f.commit();
+        }
+        let view = adopted_view(&f);
+        assert_eq!(view, vec![(kept.id, EvolutionStatus::NeedsRebase)], "not {}", rolled_back.id);
+    }
+
+    #[test]
+    fn a_ledger_write_never_prunes_the_lineage_of_a_committed_standby() {
+        let f = Fixture::new("adopt-pruned-lineage");
+        f.store.prepare_stage(&f.twin).unwrap();
+        let entry = f.record(&f.stage());
+        f.commit();
+        for _ in 0..2 {
+            f.stage();
+            f.commit();
+        }
+        // A write while the newest generation is active prunes the overwritten ancestor.
+        f.store.set_status(&entry.id, EvolutionStatus::Active).unwrap();
+        TwinSupervisor::open(&f.twin).unwrap().manual_rollback().unwrap();
+        f.stage();
+        f.commit();
+        assert_eq!(adopted_view(&f), vec![(entry.id, EvolutionStatus::NeedsRebase)]);
+    }
+
+    #[test]
+    fn adoption_without_journal_lineage_fails_closed() {
+        let f = Fixture::new("adopt-no-journal");
+        f.store.prepare_stage(&f.twin).unwrap();
+        f.stage();
+        f.commit();
+        std::fs::remove_file(f.twin.join("twin_journal.jsonl")).unwrap();
+        let refused = f.store.admit(Some(&f.twin)).err().expect("adoption needs the commit lineage");
+        assert!(refused.to_string().contains("Twin journal"), "{refused}");
+    }
+
+    #[test]
+    fn an_unproven_committed_standby_stays_unadopted_until_it_is_active() {
+        let f = Fixture::new("adopt-unproven-standby");
+        f.store.prepare_stage(&f.twin).unwrap();
+        let entry = f.record(&f.stage());
+        f.commit();
+        f.stage();
+        f.commit();
+        // A crash between commit_ready's state save and its BootCommitted append.
+        let journal = f.twin.join("twin_journal.jsonl");
+        let mut lines: Vec<String> = std::fs::read_to_string(&journal).unwrap().lines().map(|l| format!("{l}\n")).collect();
+        let last = lines.iter().rposition(|line| line.contains("\"BootCommitted\"")).unwrap();
+        lines.remove(last);
+        std::fs::write(&journal, lines.concat()).unwrap();
+        TwinSupervisor::open(&f.twin).unwrap().manual_rollback().unwrap();
+        // The active generation has its own snapshot, so the ledger stays admissible.
+        assert_eq!(adopted_view(&f), vec![(entry.id.clone(), EvolutionStatus::Active)]);
+        assert_eq!(f.store.load_ledger().unwrap().base_kervex_version, "0.1.0");
+        // Nor does a journal that cannot be read at all block it.
+        let saved = f.root.join("journal.saved");
+        std::fs::rename(&journal, &saved).unwrap();
+        std::fs::create_dir(&journal).unwrap();
+        assert!(TwinSupervisor::open(&f.twin).unwrap().commit_parents().is_err());
+        f.store.set_status(&entry.id, EvolutionStatus::Disabled).unwrap();
+        assert_eq!(f.store.list_entries().unwrap()[0].status, EvolutionStatus::Disabled);
+        std::fs::remove_dir(&journal).unwrap();
+        std::fs::rename(&saved, &journal).unwrap();
+        // Rolled forward again, the unproven generation is active: admission fails closed.
+        TwinSupervisor::open(&f.twin).unwrap().manual_rollback().unwrap();
+        let refused = f.store.list_entries().expect_err("an unproven active generation is never adopted");
+        assert!(refused.to_string().contains("Twin journal"), "{refused}");
+    }
+
+    #[test]
+    fn absorbed_revision_is_never_selected_for_upgrade_replay() {
+        let f = Fixture::new("absorbed");
+        f.store.prepare_stage(&f.twin).unwrap();
+        let entry = f.record(&f.stage());
+        f.commit();
+        let mut absorbed = f.store.load_entry(&entry.id).unwrap();
+        absorbed.status = EvolutionStatus::AbsorbedByUpstream;
+        let next = f.stage();
+        f.store
+            .stage_snapshot(
+                &mut f.store.admit(Some(&f.twin)).unwrap(),
+                &next,
+                "0.2.0",
+                "upstream",
+                vec![absorbed],
+                Vec::new(),
+            )
+            .unwrap();
+        f.commit();
+        for enabled in [false, true] {
+            if enabled {
+                f.store.set_status(&entry.id, EvolutionStatus::Active).unwrap();
+            }
+            let (all, replay) = f.store.admit(Some(&f.twin)).unwrap().entries(true).unwrap();
+            assert_eq!(all.len(), 1);
+            assert!(replay.is_empty(), "absorbed revision selected for replay (enabled={enabled})");
+        }
     }
 
     #[test]

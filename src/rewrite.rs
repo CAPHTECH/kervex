@@ -22,9 +22,7 @@ use crate::gate::{
     GateRequest, OptimizeReport, SuiteMetadata, VerificationGate, NONBLOCK,
 };
 use crate::journal::sha256_hex;
-use crate::linked::{
-    parse_link_manifest, DEFAULT_LINUX_IMPORT_TABLE_ADDR, DEFAULT_MACOS_IMPORT_TABLE_ADDR,
-};
+use crate::linked::{parse_link_manifest, DEFAULT_IMPORT_TABLE_ADDR};
 use crate::pal;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -118,6 +116,9 @@ pub struct RewriteConfig {
     pub module_name: Option<String>,
     /// Optional monitored standalone suite for `module_name` verified alongside the linked suite.
     pub monitor_suite_path: Option<PathBuf>,
+    /// Sibling `mukoz.link/1` modules pinned via `--module <name>=<file>` (e.g. the live
+    /// assembly's bytes), so the candidate is verified with exactly those siblings.
+    pub sibling_modules: Vec<(String, PathBuf)>,
     /// Optional owner `policy.toml` path forwarded via `--policy <file>` (e.g., native trial zones).
     pub policy_path: Option<PathBuf>,
     /// Optional `ssh-keygen -Y verify -n mukoz-attestation` requirement for promotion.
@@ -159,6 +160,7 @@ impl RewriteConfig {
             expected_suite_digest: None,
             module_name: None,
             monitor_suite_path: None,
+            sibling_modules: Vec::new(),
             policy_path: None,
             attestation: None,
         }
@@ -231,6 +233,11 @@ impl RewriteConfig {
 
     pub fn monitor_suite_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.monitor_suite_path = Some(path.into());
+        self
+    }
+
+    pub fn sibling_module(mut self, name: impl Into<String>, path: impl Into<PathBuf>) -> Self {
+        self.sibling_modules.push((name.into(), path.into()));
         self
     }
 
@@ -344,8 +351,9 @@ impl fmt::Display for RewriteError {
                 history,
             } => write!(
                 f,
-                "rewrite loop timed out after {elapsed_ms} ms (budget {budget_ms} ms, {} iterations completed)",
-                history.len()
+                "rewrite loop timed out after {elapsed_ms} ms (budget {budget_ms} ms, {} iterations completed: {})",
+                history.len(),
+                summarize_history(history)
             ),
             RewriteError::Agent(err) => write!(f, "synthesis agent error: {err}"),
             RewriteError::InvalidRawArtifact(msg) => {
@@ -361,14 +369,39 @@ impl fmt::Display for RewriteError {
                 history,
             } => write!(
                 f,
-                "rewrite loop exhausted max_iterations={max_iterations} without ACCEPT_WITHIN_SCOPE ({} attempts recorded)",
-                history.len()
+                "rewrite loop exhausted max_iterations={max_iterations} without ACCEPT_WITHIN_SCOPE ({} attempts: {})",
+                history.len(),
+                summarize_history(history)
             ),
         }
     }
 }
 
 impl std::error::Error for RewriteError {}
+
+/// Per-iteration outcomes, grouped in first-seen order, e.g. `2 REJECT (VIOLATED: x), 1 no artifact`.
+fn summarize_history(history: &[RewriteIterationRecord]) -> String {
+    let mut groups: Vec<(String, usize)> = Vec::new();
+    for record in history {
+        let with_reason = |kind: &str, reasons: &[String]| match reasons.first() {
+            Some(reason) => format!("{kind} ({})", sanitize_untrusted_text(reason, 120)),
+            None => kind.to_string(),
+        };
+        let label = match &record.outcome {
+            RewriteIterationOutcome::Rejected { reasons, .. } => with_reason("REJECT", reasons),
+            RewriteIterationOutcome::HoldRecoverable { reasons } => with_reason("HOLD", reasons),
+            RewriteIterationOutcome::LoadRejected { code, .. } => format!("load error ({code})"),
+            RewriteIterationOutcome::InvalidArtifact { .. } => "no artifact".to_string(),
+            RewriteIterationOutcome::Promoted { .. } => "accepted".to_string(),
+        };
+        match groups.iter_mut().find(|(l, _)| *l == label) {
+            Some((_, count)) => *count += 1,
+            None => groups.push((label, 1)),
+        }
+    }
+    let parts: Vec<String> = groups.into_iter().map(|(label, n)| format!("{n} {label}")).collect();
+    parts.join(", ")
+}
 
 impl From<AgentError> for RewriteError {
     fn from(err: AgentError) -> Self {
@@ -972,7 +1005,6 @@ impl SelfRewritingLoop {
                 &resp,
                 &root,
                 iter,
-                cfg.max_iterations,
                 &session_id,
                 &mut history,
                 &mut prior_feedback,
@@ -1273,7 +1305,6 @@ impl SelfRewritingLoop {
             append_module_target_section(
                 &mut base_prompt,
                 m,
-                &target_tuple,
                 Some(&specs.metadata),
                 specs.contract.as_deref(),
             );
@@ -1316,7 +1347,6 @@ impl SelfRewritingLoop {
                 &resp,
                 &root,
                 iter,
-                cfg.max_iterations,
                 &session_id,
                 &mut history,
                 &mut prior_feedback,
@@ -1427,8 +1457,20 @@ impl SelfRewritingLoop {
                             .artifact(&candidate_path)
                             .timeout_ms(mon_full_timeout)
                             .expected_target(&target_tuple);
+                        // The monitor verdict must cover the same bytes this call returns.
+                        let mon_res = match gate.verify_candidate(&mon_req) {
+                            Ok(mon) if !sha256_matches(&mon.scope.artifact_digest, &disk_sha) => {
+                                return Err(RewriteError::Gate(GateError::DigestMismatch {
+                                    field: "monitor artifact",
+                                    expected: disk_sha,
+                                    actual: mon.scope.artifact_digest.clone(),
+                                    report: Box::new(mon),
+                                }));
+                            }
+                            res => res,
+                        };
                         if !handle_full_denial(
-                            gate.verify_candidate(&mon_req),
+                            mon_res,
                             gate,
                             &cfg,
                             iter,
@@ -1491,7 +1533,7 @@ impl SelfRewritingLoop {
     }
 }
 
-fn resolve_import_table_addr(target_tuple: &str, suite_meta: Option<&SuiteMetadata>) -> u64 {
+fn resolve_import_table_addr(suite_meta: Option<&SuiteMetadata>) -> u64 {
     if let Some(link_path) = suite_meta.and_then(|m| m.link_path.as_deref()) {
         if let Ok(manifest) = parse_link_manifest(link_path) {
             if let Some(addr) = manifest.import_table_addr {
@@ -1499,11 +1541,7 @@ fn resolve_import_table_addr(target_tuple: &str, suite_meta: Option<&SuiteMetada
             }
         }
     }
-    if target_tuple.starts_with("aarch64/") {
-        DEFAULT_MACOS_IMPORT_TABLE_ADDR as u64
-    } else {
-        DEFAULT_LINUX_IMPORT_TABLE_ADDR as u64
-    }
+    DEFAULT_IMPORT_TABLE_ADDR as u64
 }
 
 fn read_prompt_snippet(path: &Path, max_bytes: usize) -> Option<String> {
@@ -1541,7 +1579,6 @@ fn extract_raw_or_retry_feedback(
     resp: &SynthesisResponse,
     working_root: &File,
     iter: usize,
-    max_iterations: usize,
     session_id: &Option<String>,
     history: &mut Vec<RewriteIterationRecord>,
     prior_feedback: &mut Option<String>,
@@ -1549,9 +1586,7 @@ fn extract_raw_or_retry_feedback(
     match extract_raw_artifact_bytes(resp, working_root) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(RewriteError::InvalidRawArtifact(reason))
-            if resp.artifact_path.is_none()
-                && resp.artifact_bytes.is_none()
-                && iter < max_iterations =>
+            if resp.artifact_path.is_none() && resp.artifact_bytes.is_none() =>
         {
             let feedback = format!(
                 "Previous response was rejected (Option B): {reason}\n\
@@ -1742,11 +1777,10 @@ fn handle_full_denial(
 fn append_module_target_section(
     prompt: &mut String,
     mod_name: &str,
-    target_tuple: &str,
     suite_meta: Option<&SuiteMetadata>,
     root_contract: Option<&Path>,
 ) {
-    let import_addr = resolve_import_table_addr(target_tuple, suite_meta);
+    let import_addr = resolve_import_table_addr(suite_meta);
     prompt.push_str(&format!(
         "\n\n[Multi-Module Target (mukoz.link/1)]\n\
          - Target module to replace via `--module {mod_name}=<file>`: `{mod_name}`.\n\
@@ -1876,20 +1910,14 @@ pub fn build_option_b_prompt(
         }
         if let Some(ref link_path) = meta.link_path {
             if let Ok(manifest) = parse_link_manifest(link_path) {
-                let import_addr = manifest.import_table_addr.unwrap_or_else(|| {
-                    if target_tuple.starts_with("aarch64/") {
-                        DEFAULT_MACOS_IMPORT_TABLE_ADDR as u64
-                    } else {
-                        DEFAULT_LINUX_IMPORT_TABLE_ADDR as u64
-                    }
-                });
+                let import_addr = manifest.import_table_addr.unwrap_or(DEFAULT_IMPORT_TABLE_ADDR as u64);
                 out.push_str("\n[Multi-Module Composition (mukoz.link/1)]\n");
                 out.push_str(
                     "- Multi-Module-First Strategy: reuse existing verified modules via `[imports]` instead of emitting a monolithic binary; synthesize ONLY the targeted small module in raw machine code.\n",
                 );
                 out.push_str(&format!("- Import table address: 0x{import_addr:x}\n"));
                 if target_tuple.starts_with("aarch64/") {
-                    if import_addr == DEFAULT_MACOS_IMPORT_TABLE_ADDR as u64 {
+                    if import_addr == 0x80_000f_0000 {
                         out.push_str(
                             "- AArch64 import call sequence (slot k): `movz x16, #0x80, lsl #32; movk x16, #0xf, lsl #16; ldr x16, [x16, #8*k]; blr x16` (save/restore x30 around BLR).\n",
                         );
@@ -2281,6 +2309,9 @@ fn build_gate_request(
         .expected_target(target_tuple);
 
     req = CandidateOverride::from_module_name(cfg.module_name.as_deref()).apply(req, artifact_path);
+    for (name, path) in &cfg.sibling_modules {
+        req = req.module(name, path);
+    }
     if let Some(ref policy_path) = cfg.policy_path {
         req = req.policy(policy_path.clone());
     }
@@ -2553,6 +2584,7 @@ mod tests {
                 artifact_digest: "dd".repeat(32),
                 artifact_bytes: 52,
                 modules: Vec::new(),
+                io_bound: 64,
                 cases_planned: 272,
                 cases_completed: 1,
                 cases_failed: 1,

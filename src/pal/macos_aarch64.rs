@@ -15,20 +15,13 @@ use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{compiler_fence, AtomicI32, AtomicUsize, Ordering};
-use std::sync::Once;
-use super::posix_common::TrapFrame;
+use std::sync::atomic::{compiler_fence, Ordering};
 
 #[cfg(not(feature = "macos-hardened-jit"))]
 use super::REGION_FLAG_GUARDED;
-use super::posix_common::{
-    encode_isolated_ok_header, encode_isolated_setup_err_header, encode_isolated_trap_header,
-    isolated_parent_wait, isolated_host_ctx, raw_write_all, ISO_FLAG_FDS_CLOSED, ISO_FLAG_RLIMITS_APPLIED,
-    ISO_FLAG_SANDBOX_APPLIED,
-};
 use super::{
-    CodeRegion, DataRegion, HostCtx, IsolatedCallConfig, IsolatedCallOutcome, PalError,
-    PalTargetInfo, SlotEntryFn, TrapInfo, TrapKind, REGION_FLAG_MACH_VM, REGION_FLAG_MAP_JIT,
+    CodeRegion, DataRegion, HostCtx, PalError, PalTargetInfo, SlotEntryFn, TrapKind,
+    REGION_FLAG_MACH_VM, REGION_FLAG_MAP_JIT,
 };
 
 pub const PAGE_SIZE: usize = 16 * 1024; // 0x4000 (16 KiB)
@@ -73,8 +66,6 @@ const TTY_VTIME: usize = 17;
 const TCSANOW: i32 = 0;
 pub(crate) const TIOCGWINSZ: std::ffi::c_ulong = 0x4008_7468;
 
-const PROT_NONE_ALL: i32 = 0x0;
-
 #[cfg(not(feature = "macos-hardened-jit"))]
 const PROT_NONE: i32 = 0x0;
 const PROT_READ: i32 = 0x1;
@@ -101,8 +92,6 @@ pub(crate) const FAULT_SIGNALS: [i32; 5] = [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIG
 const SA_ONSTACK: i32 = 0x0001;
 const SA_SIGINFO: i32 = 0x0040;
 const SS_DISABLE: i32 = 0x0004;
-const SIG_DFL: usize = 0;
-const ALT_STACK_SIZE: usize = 128 * 1024; // SIGSTKSZ on macOS arm64
 
 // Offsets verified against macOS arm64 SDK:
 //   siginfo_t.si_addr = 24
@@ -115,7 +104,7 @@ const MCONTEXT_SS_PC_OFFSET: usize = 16 + 256;
 
 type MachPort = u32;
 type PthreadT = usize;
-type PthreadKey = usize;
+pub(crate) type PthreadKey = usize;
 pub(crate) type SigSet = u32;
 pub(crate) const SIG_BLOCK: i32 = 1;
 pub(crate) const SIG_UNBLOCK: i32 = 2;
@@ -197,6 +186,7 @@ extern "C" {
     fn close(fd: i32) -> i32;
     fn pipe(fds: *mut i32) -> i32;
     fn _exit(status: i32) -> !;
+    fn syscall(number: i32, ...) -> i32;
     fn getpid() -> i32;
     fn setrlimit(resource: i32, rlp: *const RLimit) -> i32;
     fn proc_pidinfo(
@@ -226,16 +216,18 @@ extern "C" {
 
     pub(crate) fn pthread_self() -> PthreadT;
     pub(crate) fn pthread_kill(thread: PthreadT, sig: i32) -> i32;
-    fn pthread_key_create(
+    pub(crate) fn pthread_key_create(
         key: *mut PthreadKey,
         destructor: Option<unsafe extern "C" fn(*mut c_void)>,
     ) -> i32;
-    fn pthread_setspecific(key: PthreadKey, value: *const c_void) -> i32;
-    fn pthread_getspecific(key: PthreadKey) -> *mut c_void;
+    pub(crate) fn pthread_setspecific(key: PthreadKey, value: *const c_void) -> i32;
+    pub(crate) fn pthread_getspecific(key: PthreadKey) -> *mut c_void;
 }
 
 // Only this native frame returns twice. Rust resource owners stay above it;
 // callback frames may be abandoned only under trap_run's non-unwinding contract.
+// savemask=0: Darwin's mask-restoring longjmp uses sigprocmask, which XNU applies
+// to every thread of the process; recovery restores the caller mask itself.
 core::arch::global_asm!(
     ".text", ".p2align 2", ".globl _kervex_trap_boundary",
     "_kervex_trap_boundary:",
@@ -677,59 +669,40 @@ pub unsafe fn abi_call_trampoline(
 // pal_trap
 // ---------------------------------------------------------------------------
 
-static TRAP_INIT: Once = Once::new();
-static TRAP_TLS_KEY: AtomicUsize = AtomicUsize::new(0);
-
-pub(crate) fn current_trap_frame() -> *mut TrapFrame {
-    if !TRAP_INIT.is_completed() { return ptr::null_mut(); }
-    unsafe { pthread_getspecific(TRAP_TLS_KEY.load(Ordering::Acquire) as PthreadKey) as *mut TrapFrame }
+/// Install `handler` (`SA_SIGINFO | SA_ONSTACK`) for `sig`. Returns the previous
+/// disposition as `(handler, uses SA_SIGINFO)`, or `None` if `sigaction` failed.
+pub(crate) unsafe fn set_handler(sig: i32, handler: usize) -> Option<(usize, bool)> {
+    let act = SigAction {
+        sa_sigaction: handler,
+        sa_mask: 0,
+        sa_flags: SA_SIGINFO | SA_ONSTACK,
+    };
+    let mut old = act;
+    (sigaction(sig, &act, &mut old) == 0)
+        .then_some((old.sa_sigaction, old.sa_flags & SA_SIGINFO != 0))
 }
 
-pub(crate) unsafe fn set_trap_frame(frame: *mut TrapFrame) {
-    let rc = pthread_setspecific(TRAP_TLS_KEY.load(Ordering::Acquire) as PthreadKey, frame.cast());
-    assert_eq!(rc, 0, "pthread_setspecific failed");
+/// Install (`Some`) or disable (`None`) the calling thread's alternate signal stack.
+pub(crate) unsafe fn set_alt_stack(stack: Option<(*mut u8, usize)>) -> bool {
+    let (sp, size) = stack.unwrap_or((ptr::null_mut(), 0));
+    let ss = StackT {
+        ss_sp: sp.cast(),
+        ss_size: size,
+        ss_flags: if stack.is_some() { 0 } else { SS_DISABLE },
+    };
+    sigaltstack(&ss, ptr::null_mut()) == 0
 }
 
-struct AltStackGuard {
-    buf: *mut u8,
-    len: usize,
-}
-
-impl AltStackGuard {
-    fn install() -> Self {
-        let mut v = vec![0u8; ALT_STACK_SIZE].into_boxed_slice();
-        let ptr = v.as_mut_ptr();
-        let len = v.len();
-        std::mem::forget(v);
-
-        let ss = StackT {
-            ss_sp: ptr as *mut c_void,
-            ss_size: len,
-            ss_flags: 0,
-        };
-        let rc = unsafe { sigaltstack(&ss, ptr::null_mut()) };
-        debug_assert_eq!(rc, 0, "sigaltstack install failed");
-        Self { buf: ptr, len }
+/// Clear the calling thread's "on alternate stack" flag after leaving a handler by
+/// longjmp. XNU records it per thread and clears it only in sigreturn, so without
+/// this the next guest fault would be delivered on the (possibly corrupt) guest
+/// stack. This is the per-thread call libc longjmp makes (`_sigunaltstack`).
+pub(crate) fn leave_alt_stack() {
+    const SYS_SIGRETURN: i32 = 184;
+    const UC_RESET_ALT_STACK: i32 = 0x8000_0000_u32 as i32;
+    if unsafe { syscall(SYS_SIGRETURN, ptr::null_mut::<c_void>(), UC_RESET_ALT_STACK, 0) } != 0 {
+        std::process::abort(); // later guest faults could no longer be contained
     }
-}
-
-impl Drop for AltStackGuard {
-    fn drop(&mut self) {
-        let ss = StackT {
-            ss_sp: ptr::null_mut(),
-            ss_size: 0,
-            ss_flags: SS_DISABLE,
-        };
-        unsafe {
-            let _ = sigaltstack(&ss, ptr::null_mut());
-            let slice = ptr::slice_from_raw_parts_mut(self.buf, self.len);
-            drop(Box::from_raw(slice));
-        }
-    }
-}
-
-thread_local! {
-    static THREAD_ALT_STACK: AltStackGuard = AltStackGuard::install();
 }
 
 pub(crate) fn signal_to_trap_kind(sig: i32) -> TrapKind {
@@ -744,7 +717,7 @@ pub(crate) fn signal_to_trap_kind(sig: i32) -> TrapKind {
     }
 }
 
-unsafe fn extract_fault_addr(sig: i32, info: *const c_void) -> usize {
+pub(crate) unsafe fn extract_fault_addr(sig: i32, info: *const c_void) -> usize {
     if sig == SIGUSR2 || info.is_null() {
         return 0;
     }
@@ -752,7 +725,7 @@ unsafe fn extract_fault_addr(sig: i32, info: *const c_void) -> usize {
     ptr::read_unaligned(ptr)
 }
 
-unsafe fn extract_fault_pc(ucontext: *const c_void) -> usize {
+pub(crate) unsafe fn extract_fault_pc(ucontext: *const c_void) -> usize {
     if ucontext.is_null() {
         return 0;
     }
@@ -763,73 +736,6 @@ unsafe fn extract_fault_pc(ucontext: *const c_void) -> usize {
     }
     let pc_ptr = mctx.add(MCONTEXT_SS_PC_OFFSET) as *const u64;
     ptr::read_unaligned(pc_ptr) as usize
-}
-
-unsafe extern "C" fn trap_signal_handler(
-    sig: i32,
-    info: *const c_void,
-    ucontext: *const c_void,
-) {
-    let key = TRAP_TLS_KEY.load(Ordering::Acquire) as PthreadKey;
-    // Target embedding assumption, not a POSIX guarantee: initialized libpthread
-    // TLS lookup must be usable in a signal handler. See F8 residual in PAL docs.
-    let frame_ptr = pthread_getspecific(key) as *mut TrapFrame;
-
-    if !frame_ptr.is_null() {
-        let frame = &*frame_ptr;
-        if frame
-            .active
-            .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            let kind = signal_to_trap_kind(sig);
-            let fault_addr = extract_fault_addr(sig, info);
-            let fault_pc = extract_fault_pc(ucontext);
-
-            frame.trap_kind.store(kind as u32, Ordering::SeqCst);
-            frame.fault_addr.store(fault_addr, Ordering::SeqCst);
-            frame.fault_pc.store(fault_pc, Ordering::SeqCst);
-
-            siglongjmp(frame.jmp_buf.get(), 1);
-        }
-    }
-
-    // Late or stray watchdog signal after trap_run disarmed: ignore cleanly.
-    if sig == SIGUSR2 {
-        return;
-    }
-    #[cfg(test)]
-    super::posix_common::exit_on_host_fault_probe();
-
-    // Genuine fault outside trap_run: restore default action and let the OS terminate cleanly.
-    let dfl = SigAction {
-        sa_sigaction: SIG_DFL,
-        sa_mask: 0,
-        sa_flags: 0,
-    };
-    let _ = sigaction(sig, &dfl, ptr::null_mut());
-}
-
-pub(crate) fn ensure_trap_runtime_initialized() {
-    TRAP_INIT.call_once(|| {
-        let mut key: PthreadKey = 0;
-        let kr = unsafe { pthread_key_create(&mut key, None) };
-        assert_eq!(kr, 0, "pthread_key_create failed");
-        TRAP_TLS_KEY.store(key as usize, Ordering::Release);
-
-        let act = SigAction {
-            sa_sigaction: trap_signal_handler as *const () as usize,
-            sa_mask: 0,
-            sa_flags: SA_SIGINFO | SA_ONSTACK,
-        };
-        for sig in FAULT_SIGNALS.into_iter().chain([SIGUSR2]) {
-            let rc = unsafe { sigaction(sig, &act, ptr::null_mut()) };
-            assert_eq!(rc, 0, "sigaction install failed for signal {sig}");
-        }
-    });
-
-    // Ensure current thread has its 128 KiB sigaltstack installed.
-    THREAD_ALT_STACK.with(|_| {});
 }
 
 // ---------------------------------------------------------------------------
@@ -876,55 +782,41 @@ pub fn sync_parent_dir(path: &Path) -> Result<(), PalError> {
 }
 
 // ---------------------------------------------------------------------------
-// pal_trap::isolated_call — OS-isolated forked worker + Seatbelt deny-default
+// pal_trap::isolated_call — worker primitives (shared flow in posix_common)
 // ---------------------------------------------------------------------------
 
-static ISOLATED_CHILD_PIPE_FD: AtomicI32 = AtomicI32::new(-1);
+pub(crate) const SANDBOX_MECHANISM: &str = "seatbelt_deny_default";
 
 pub(crate) unsafe fn raw_sys_exit(code: usize) -> ! { _exit(code as i32) }
 
-unsafe extern "C" fn isolated_child_trap_handler(
-    sig: i32,
-    info: *const c_void,
-    ucontext: *const c_void,
-) {
-    let fd = ISOLATED_CHILD_PIPE_FD.load(Ordering::Acquire);
-    if fd >= 0 {
-        let kind = signal_to_trap_kind(sig);
-        let fault_addr = extract_fault_addr(sig, info);
-        let fault_pc = extract_fault_pc(ucontext);
-        let hdr = encode_isolated_trap_header(kind, fault_addr, fault_pc);
-        raw_write_all(fd, &hdr);
-    }
-    _exit(0);
-}
-
-unsafe fn child_close_fds_except(keep_fd: i32) -> bool {
+/// Close every descriptor except `keep_fd`, re-listing until only `keep_fd`
+/// remains: any descriptor count fits a fixed buffer without allocating after fork.
+pub(crate) unsafe fn child_close_fds_except(keep_fd: i32) -> bool {
     let mut buf = [ProcFdInfo {
         proc_fd: 0,
         proc_fdtype: 0,
-    }; 1024];
-    let size = std::mem::size_of_val(&buf) as i32;
-    let n = proc_pidinfo(
-        getpid(),
-        PROC_PIDLISTFDS,
-        0,
-        buf.as_mut_ptr() as *mut c_void,
-        size,
-    );
-    if n <= 0 || n >= size {
-        return false;
-    }
-    let count = (n as usize) / std::mem::size_of::<ProcFdInfo>();
-    for info in &buf[..count] {
-        if info.proc_fd >= 0 && info.proc_fd != keep_fd {
-            let _ = close(info.proc_fd);
+    }; 256];
+    loop {
+        let size = std::mem::size_of_val(&buf) as i32;
+        let n = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, buf.as_mut_ptr().cast(), size);
+        if n <= 0 {
+            return false;
+        }
+        let listed = &buf[..n as usize / std::mem::size_of::<ProcFdInfo>()];
+        let mut closed_any = false;
+        for info in listed.iter().filter(|info| info.proc_fd != keep_fd) {
+            if close(info.proc_fd) != 0 {
+                return false;
+            }
+            closed_any = true;
+        }
+        if !closed_any {
+            return true;
         }
     }
-    true
 }
 
-unsafe fn child_apply_rlimits(cpu_limit_secs: u64) -> bool {
+pub(crate) unsafe fn child_apply_rlimits(cpu_limit_secs: u64) -> bool {
     let cpu = RLimit {
         rlim_cur: cpu_limit_secs.max(1),
         rlim_max: cpu_limit_secs.max(1),
@@ -943,7 +835,7 @@ unsafe fn child_apply_rlimits(cpu_limit_secs: u64) -> bool {
         && setrlimit(RLIMIT_CORE, &core) == 0
 }
 
-unsafe fn child_scrub_env() {
+pub(crate) unsafe fn child_scrub_env() {
     static mut EMPTY_ENV: [*mut c_char; 1] = [ptr::null_mut()];
     let env_ptr = _NSGetEnviron();
     if !env_ptr.is_null() {
@@ -951,20 +843,20 @@ unsafe fn child_scrub_env() {
     }
 }
 
-pub fn isolated_call(
-    code_bytes: &[u8],
-    input: &[u8],
-    out_cap: usize,
-    cfg: &IsolatedCallConfig,
-) -> Result<Result<IsolatedCallOutcome, TrapInfo>, PalError> {
-    if code_bytes.is_empty() {
-        return Err(PalError::InvalidArgument(
-            "isolated_call requires non-empty code_bytes",
-        ));
+/// Enter the Seatbelt deny-default profile; `Err(errno)` if it was not applied.
+pub(crate) unsafe fn child_enter_sandbox() -> Result<(), i32> {
+    let mut err_buf: *mut c_char = ptr::null_mut();
+    let rc = sandbox_init(c"(version 1)(deny default)".as_ptr(), 0, &mut err_buf);
+    let errno = last_errno();
+    if !err_buf.is_null() {
+        sandbox_free_error(err_buf);
     }
+    if rc == 0 { Ok(()) } else { Err(errno) }
+}
 
-    let effective_out_cap = out_cap.min(cfg.max_output_bytes);
-    let creation = super::lock_process_creation();
+/// Darwin lacks `pipe2`: set CLOEXEC immediately; cooperating launches are
+/// excluded from this window by the process-creation boundary.
+pub(crate) fn isolated_pipe() -> Result<(i32, i32), PalError> {
     let mut fds = [-1i32; 2];
     if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
         return Err(PalError::OsError {
@@ -972,194 +864,12 @@ pub fn isolated_call(
             errno: last_errno(),
         });
     }
-    let pipe_rd = fds[0];
-    let pipe_wr = fds[1];
-
-    // Cooperating launches are excluded from pipe through CLOEXEC and fork.
-    if unsafe { fcntl(pipe_rd, F_SETFD, FD_CLOEXEC) } < 0
-        || unsafe { fcntl(pipe_wr, F_SETFD, FD_CLOEXEC) } < 0 {
+    if fds.iter().any(|&fd| unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) } < 0) {
         let errno = last_errno();
-        unsafe { close(pipe_rd); close(pipe_wr); }
+        unsafe { close(fds[0]); close(fds[1]); }
         return Err(PalError::OsError { op: "fcntl(CLOEXEC isolated pipe)", errno });
     }
-
-    let pid = unsafe { super::posix_common::fork_at_boundary() };
-    let fork_errno = if pid < 0 { last_errno() } else { 0 };
-    if pid != 0 {
-        unsafe { close(pipe_wr); }
-        drop(creation);
-    }
-    if pid < 0 {
-        unsafe {
-            let _ = close(pipe_rd);
-        }
-        return Err(PalError::OsError {
-            op: "fork(isolated_call)",
-            errno: fork_errno,
-        });
-    }
-
-    if pid == 0 {
-        // Raw mapping/setup avoids Rust allocation, but public sandbox_init below
-        // is not async-signal-safe after a multithreaded fork. Parent deadline bounds hangs.
-        unsafe {
-            let _ = close(pipe_rd);
-            let fds_closed = child_close_fds_except(pipe_wr);
-            child_scrub_env();
-            let rlimits_applied = child_apply_rlimits(cfg.cpu_limit_secs);
-
-            // 1. Allocate guarded W^X code pages (16 KiB granularity) before entering sandbox.
-            let usable_code = match round_up_page(code_bytes.len()) {
-                Ok(sz) => sz,
-                Err(_) => {
-                    let hdr = encode_isolated_setup_err_header(1, 22);
-                    raw_write_all(pipe_wr, &hdr);
-                    _exit(0);
-                }
-            };
-            let total_code = usable_code + 2 * PAGE_SIZE;
-            let raw_code = mmap(
-                ptr::null_mut(),
-                total_code,
-                PROT_NONE_ALL,
-                MAP_PRIVATE | MAP_ANON,
-                -1,
-                0,
-            );
-            if raw_code == usize::MAX as *mut c_void {
-                let hdr = encode_isolated_setup_err_header(1, last_errno());
-                raw_write_all(pipe_wr, &hdr);
-                _exit(0);
-            }
-            let code_base = (raw_code as *mut u8).add(PAGE_SIZE);
-            if mprotect(code_base as *mut c_void, usable_code, PROT_READ | PROT_WRITE) != 0 {
-                let hdr = encode_isolated_setup_err_header(1, last_errno());
-                raw_write_all(pipe_wr, &hdr);
-                _exit(0);
-            }
-            ptr::copy_nonoverlapping(code_bytes.as_ptr(), code_base, code_bytes.len());
-            if mprotect(code_base as *mut c_void, usable_code, PROT_READ | PROT_EXEC) != 0 {
-                let hdr = encode_isolated_setup_err_header(2, last_errno());
-                raw_write_all(pipe_wr, &hdr);
-                _exit(0);
-            }
-            sys_icache_invalidate(code_base as *mut c_void, usable_code);
-
-            // 2. Allocate output buffer via raw mmap (zero heap allocations).
-            let out_ptr: *mut u8 = if effective_out_cap > 0 {
-                let out_pages = match round_up_page(effective_out_cap) {
-                    Ok(sz) => sz,
-                    Err(_) => {
-                        let hdr = encode_isolated_setup_err_header(1, 22);
-                        raw_write_all(pipe_wr, &hdr);
-                        _exit(0);
-                    }
-                };
-                let p = mmap(
-                    ptr::null_mut(),
-                    out_pages,
-                    PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANON,
-                    -1,
-                    0,
-                );
-                if p == usize::MAX as *mut c_void {
-                    let hdr = encode_isolated_setup_err_header(1, last_errno());
-                    raw_write_all(pipe_wr, &hdr);
-                    _exit(0);
-                }
-                p as *mut u8
-            } else {
-                ptr::null_mut()
-            };
-
-            // 3. Install 128 KiB sigaltstack + SA_ONSTACK trap handlers (prevents DiagnosticReports).
-            let alt_mem = mmap(
-                ptr::null_mut(),
-                ALT_STACK_SIZE,
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANON,
-                -1,
-                0,
-            );
-            if alt_mem != usize::MAX as *mut c_void {
-                let ss = StackT {
-                    ss_sp: alt_mem,
-                    ss_size: ALT_STACK_SIZE,
-                    ss_flags: 0,
-                };
-                let _ = sigaltstack(&ss, ptr::null_mut());
-            }
-            ISOLATED_CHILD_PIPE_FD.store(pipe_wr, Ordering::Release);
-            let act = SigAction {
-                sa_sigaction: isolated_child_trap_handler as *const () as usize,
-                sa_mask: 0,
-                sa_flags: SA_SIGINFO | SA_ONSTACK,
-            };
-            for sig in [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGALRM] {
-                let _ = sigaction(sig, &act, ptr::null_mut());
-            }
-
-            // 4. Enter Seatbelt deny-default profile right before jumping to peripheral code.
-            let profile = b"(version 1)(deny default)\0";
-            let mut err_buf: *mut c_char = ptr::null_mut();
-            let sb_rc = sandbox_init(profile.as_ptr() as *const c_char, 0, &mut err_buf);
-            if !err_buf.is_null() {
-                sandbox_free_error(err_buf);
-            }
-            let sandbox_applied = sb_rc == 0;
-            if !sandbox_applied && cfg.require_sandbox {
-                let hdr = encode_isolated_setup_err_header(3, last_errno());
-                raw_write_all(pipe_wr, &hdr);
-                _exit(0);
-            }
-
-            // 5. Execute sealed peripheral entry point through apple-arm64 C-ABI trampoline.
-            let entry: SlotEntryFn = std::mem::transmute::<*const u8, SlotEntryFn>(code_base);
-            let in_ptr = if input.is_empty() {
-                ptr::null()
-            } else {
-                input.as_ptr()
-            };
-            let mut host_ctx = isolated_host_ctx(pipe_wr);
-            let status = abi_call_trampoline(
-                entry,
-                &mut host_ctx,
-                in_ptr,
-                input.len(),
-                out_ptr,
-                effective_out_cap,
-            );
-
-            // 6. Send OK frame + output bytes over pipe and exit cleanly.
-            let mut flags = 0u8;
-            if sandbox_applied {
-                flags |= ISO_FLAG_SANDBOX_APPLIED;
-            }
-            if fds_closed {
-                flags |= ISO_FLAG_FDS_CLOSED;
-            }
-            if rlimits_applied {
-                flags |= ISO_FLAG_RLIMITS_APPLIED;
-            }
-            let hdr = encode_isolated_ok_header(status, effective_out_cap as u32, flags);
-            raw_write_all(pipe_wr, &hdr);
-            if effective_out_cap > 0 && !out_ptr.is_null() {
-                let out_slice = std::slice::from_raw_parts(out_ptr, effective_out_cap);
-                raw_write_all(pipe_wr, out_slice);
-            }
-            _exit(0);
-        }
-    }
-
-    // Parent: monitor only after closing its writer and releasing the guard.
-    isolated_parent_wait(
-        pid,
-        pipe_rd,
-        effective_out_cap,
-        cfg,
-        "seatbelt_deny_default",
-    )
+    Ok((fds[0], fds[1]))
 }
 
 // ---------------------------------------------------------------------------
@@ -1199,5 +909,52 @@ pub(crate) fn tty_enter_raw_mode() -> Result<Option<Termios>, PalError> {
 pub(crate) fn tty_restore_mode(orig: &Termios) {
     unsafe {
         let _ = tcsetattr(0, TCSANOW, orig);
+    }
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+    use super::super::posix_common::raw_write_all;
+    extern "C" {
+        fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+        fn getrlimit(resource: i32, limit: *mut RLimit) -> i32;
+        fn dup(fd: i32) -> i32;
+        fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
+    }
+    const RLIMIT_NOFILE: i32 = 8;
+    const F_GETFD: i32 = 1;
+
+    #[test]
+    fn darwin_close_fds_closes_more_than_one_listing_buffer() {
+        let (read_fd, write_fd) = isolated_pipe().unwrap(); // actual production constructor
+        let pid = unsafe { super::super::fork_test_child() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                // More descriptors than both the listing buffer and the old 1024 cap.
+                let mut limit = RLimit { rlim_cur: 0, rlim_max: 0 };
+                let mut ready = getrlimit(RLIMIT_NOFILE, &mut limit) == 0;
+                limit.rlim_cur = limit.rlim_max.min(4096);
+                ready &= setrlimit(RLIMIT_NOFILE, &limit) == 0;
+                let mut highest = write_fd;
+                for _ in 0..1100 {
+                    let fd = dup(write_fd);
+                    ready &= fd >= 0;
+                    highest = highest.max(fd);
+                }
+                let closed = child_close_fds_except(write_fd);
+                let only_pipe = (0..=highest).all(|fd| (fcntl(fd, F_GETFD) != -1) == (fd == write_fd));
+                raw_write_all(write_fd, &[u8::from(ready && closed && only_pipe)]);
+                _exit(0);
+            }
+        }
+        unsafe { close(write_fd) };
+        let mut report = [0u8; 1];
+        let n = unsafe { read(read_fd, report.as_mut_ptr().cast(), 1) };
+        let mut status = 0;
+        assert_eq!(unsafe { waitpid(pid, &mut status, 0) }, pid);
+        unsafe { close(read_fd) };
+        assert_eq!((n, report, status), (1, [1], 0));
     }
 }

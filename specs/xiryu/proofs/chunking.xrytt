@@ -1,0 +1,181 @@
+; Sanitizer chunking (src/loop_host.rs:926-954, `pre.chunks(chunk_len)`), over unbounded Nat.
+;
+; Model: `run c f r` is the total length of the chunks emitted for `r` remaining bytes with
+; chunk length `c` and `f` iterations of fuel. Each iteration emits `min c r` bytes and
+; continues with `r - min c r` (a 0-length entry stands for "no further chunk"). Fuel only
+; makes the recursion structural: with c >= 1 every non-empty step consumes >= 1 byte, so
+; f = r iterations always suffice (theorem `chunks_sum`).
+;
+; Proved:
+;   chunk_le_len : every chunk length (min c r) is <= c              (chunks are bounded)
+;   chunks_sum   : forall c' f r, r <= f -> run (S c') f r = r       (lengths sum to n)
+;   chunks_sum_n : forall c' n, run (S c') n n = n                   (instantiation f = n)
+; `a <= b` is encoded as (Eq Nat (sub a b) 0) with truncated subtraction.
+; Not covered: usize overflow (none arises: sums never exceed n), and chunk_len = 0 —
+; the code makes chunk_len >= 1 by construction (`verified_input_bound(..).filter(|&n| n > 0)`,
+; loop_host.rs:928), so `chunks(0)` (which would panic) is unreachable.
+
+(def add
+  (-> Nat Nat Nat)
+  (Lam ((x Nat) (y Nat))
+    (NatRec (Lam _ Nat Nat) y (Lam ((_ Nat) (ih Nat)) (Succ ih)) x)))
+
+; sub x 0 = x ; sub 0 (S y) = 0 ; sub (S x) (S y) = sub x y   (all definitional)
+(def sub
+  (-> Nat Nat Nat)
+  (Lam ((x Nat) (y Nat))
+    (App
+      (NatRec (Lam _ Nat (-> Nat Nat))
+        (Lam x0 Nat x0)
+        (Lam ((_ Nat) (ih (-> Nat Nat)))
+          (Lam x1 Nat (NatRec (Lam _ Nat Nat) 0 (Lam ((x2 Nat) (_ Nat)) (App ih x2)) x1)))
+        y)
+      x)))
+
+; min 0 b = 0 ; min (S a) 0 = 0 ; min (S a) (S b) = S (min a b)
+(def min
+  (-> Nat Nat Nat)
+  (Lam ((a Nat) (b Nat))
+    (App
+      (NatRec (Lam _ Nat (-> Nat Nat))
+        (Lam b0 Nat 0)
+        (Lam ((_ Nat) (ih (-> Nat Nat)))
+          (Lam b1 Nat (NatRec (Lam _ Nat Nat) 0 (Lam ((b2 Nat) (_ Nat)) (Succ (App ih b2))) b1)))
+        a)
+      b)))
+
+; run c f r = sum of chunk lengths
+(def run
+  (-> Nat Nat Nat Nat)
+  (Lam ((c Nat) (f Nat))
+    (NatRec (Lam _ Nat (-> Nat Nat))
+      (Lam r0 Nat 0)
+      (Lam ((_ Nat) (ih (-> Nat Nat)))
+        (Lam r1 Nat (App add (App min c r1) (App ih (App sub r1 (App min c r1))))))
+      f)))
+
+; ---- logic helpers -------------------------------------------------------------------
+(def eq_sym
+  (Pi ((a Nat) (b Nat) (e (Eq Nat a b))) (Eq Nat b a))
+  (Lam ((a Nat) (b Nat) (e (Eq Nat a b)))
+    (EqRec Nat a (Lam w Nat (Eq Nat w a)) (Refl Nat a) b e)))
+
+(def cong_succ
+  (Pi ((a Nat) (b Nat) (e (Eq Nat a b))) (Eq Nat (Succ a) (Succ b)))
+  (Lam ((a Nat) (b Nat) (e (Eq Nat a b)))
+    (EqRec Nat a (Lam w Nat (Eq Nat (Succ a) (Succ w))) (Refl Nat (Succ a)) b e)))
+
+; ex falso: S x = 0 proves (sub y f = 0) for anything (large elimination into Type 0)
+(def succ_ne_zero_elim
+  (Pi ((x Nat) (y Nat) (f Nat) (e (Eq Nat (Succ x) 0))) (Eq Nat (App sub y f) 0))
+  (Lam ((x Nat) (y Nat) (f Nat) (e (Eq Nat (Succ x) 0)))
+    (EqRec Nat (Succ x)
+      (Lam z Nat (NatRec (Lam _ Nat (Type 0)) (Eq Nat (App sub y f) 0) (Lam ((_ Nat) (_ (Type 0))) (Eq Nat 0 0)) z))
+      (Refl Nat 0)
+      0 e)))
+
+; ---- arithmetic lemmas -----------------------------------------------------------------
+; sub 0 y = 0
+(def sub_zero_l
+  (Pi y Nat (Eq Nat (App sub 0 y) 0))
+  (Lam y Nat
+    (NatRec (Lam k Nat (Eq Nat (App sub 0 k) 0))
+      (Refl Nat 0)
+      (Lam ((k Nat) (_ (Eq Nat (App sub 0 k) 0))) (Refl Nat 0))
+      y)))
+
+; chunk_le_len: min a b <= a
+(def chunk_le_len
+  (Pi ((a Nat) (b Nat)) (Eq Nat (App sub (App min a b) a) 0))
+  (Lam a Nat
+    (NatRec (Lam k Nat (Pi b Nat (Eq Nat (App sub (App min k b) k) 0)))
+      (Lam b Nat (Refl Nat 0))
+      (Lam ((k Nat) (ih (Pi b Nat (Eq Nat (App sub (App min k b) k) 0))))
+        (Lam b Nat
+          (NatRec (Lam m Nat (Eq Nat (App sub (App min (Succ k) m) (Succ k)) 0))
+            (Refl Nat 0)
+            (Lam ((m Nat) (_ (Eq Nat (App sub (App min (Succ k) m) (Succ k)) 0))) (App ih m))
+            b)))
+      a)))
+
+; min a b + (b - min a b) = b
+(def take_rest
+  (Pi ((a Nat) (b Nat)) (Eq Nat (App add (App min a b) (App sub b (App min a b))) b))
+  (Lam a Nat
+    (NatRec (Lam k Nat (Pi b Nat (Eq Nat (App add (App min k b) (App sub b (App min k b))) b)))
+      (Lam b Nat (Refl Nat b))
+      (Lam ((k Nat) (ih (Pi b Nat (Eq Nat (App add (App min k b) (App sub b (App min k b))) b))))
+        (Lam b Nat
+          (NatRec (Lam m Nat (Eq Nat (App add (App min (Succ k) m) (App sub m (App min (Succ k) m))) m))
+            (Refl Nat 0)
+            (Lam ((m Nat) (_ (Eq Nat (App add (App min (Succ k) m) (App sub m (App min (Succ k) m))) m)))
+              (App cong_succ (App add (App min k m) (App sub m (App min k m))) m (App ih m)))
+            b)))
+      a)))
+
+; S x <= f -> x <= f
+(def le_succ_l
+  (Pi ((f Nat) (x Nat) (h (Eq Nat (App sub (Succ x) f) 0))) (Eq Nat (App sub x f) 0))
+  (Lam f Nat
+    (NatRec (Lam g Nat (Pi ((x Nat) (h (Eq Nat (App sub (Succ x) g) 0))) (Eq Nat (App sub x g) 0)))
+      (Lam ((x Nat) (h (Eq Nat (Succ x) 0))) (App succ_ne_zero_elim x x 0 h))
+      (Lam ((g Nat) (ih (Pi ((x Nat) (h (Eq Nat (App sub (Succ x) g) 0))) (Eq Nat (App sub x g) 0))))
+        (Lam x Nat
+          (NatRec (Lam y Nat (Pi h (Eq Nat (App sub (Succ y) (Succ g)) 0) (Eq Nat (App sub y (Succ g)) 0)))
+            (Lam h (Eq Nat (App sub 1 (Succ g)) 0) (Refl Nat 0))
+            (Lam ((y Nat) (_ (Pi h (Eq Nat (App sub (Succ y) (Succ g)) 0) (Eq Nat (App sub y (Succ g)) 0))))
+              (Lam h (Eq Nat (App sub (Succ (Succ y)) (Succ g)) 0) (App ih y h)))
+            x)))
+      f)))
+
+; x <= f -> (x - m) <= f
+(def le_sub_mono
+  (Pi ((m Nat) (x Nat) (f Nat) (h (Eq Nat (App sub x f) 0))) (Eq Nat (App sub (App sub x m) f) 0))
+  (Lam m Nat
+    (NatRec (Lam n Nat (Pi ((x Nat) (f Nat) (h (Eq Nat (App sub x f) 0))) (Eq Nat (App sub (App sub x n) f) 0)))
+      (Lam ((x Nat) (f Nat) (h (Eq Nat (App sub x f) 0))) h)
+      (Lam ((n Nat) (ih (Pi ((x Nat) (f Nat) (h (Eq Nat (App sub x f) 0))) (Eq Nat (App sub (App sub x n) f) 0))))
+        (Lam ((x Nat) (f Nat))
+          (NatRec (Lam y Nat (Pi h (Eq Nat (App sub y f) 0) (Eq Nat (App sub (App sub y (Succ n)) f) 0)))
+            (Lam h (Eq Nat (App sub 0 f) 0) (App sub_zero_l f))
+            (Lam ((y Nat) (_ (Pi h (Eq Nat (App sub y f) 0) (Eq Nat (App sub (App sub y (Succ n)) f) 0))))
+              (Lam h (Eq Nat (App sub (Succ y) f) 0) (App ih y f (App le_succ_l f y h))))
+            x)))
+      m)))
+
+; ---- main theorem ----------------------------------------------------------------------
+(def chunks_sum
+  (Pi ((c Nat) (f Nat) (r Nat) (h (Eq Nat (App sub r f) 0))) (Eq Nat (App run (Succ c) f r) r))
+  (Lam ((c Nat) (f Nat))
+    (NatRec (Lam g Nat (Pi ((r Nat) (h (Eq Nat (App sub r g) 0))) (Eq Nat (App run (Succ c) g r) r)))
+      ; f = 0: hypothesis is r = 0
+      (Lam ((r Nat) (h (Eq Nat r 0))) (App eq_sym r 0 h))
+      (Lam ((g Nat) (ih (Pi ((r Nat) (h (Eq Nat (App sub r g) 0))) (Eq Nat (App run (Succ c) g r) r))))
+        (Lam r Nat
+          (NatRec (Lam s Nat (Pi h (Eq Nat (App sub s (Succ g)) 0) (Eq Nat (App run (Succ c) (Succ g) s) s)))
+            ; r = 0: run g 0 = 0
+            (Lam h (Eq Nat 0 0) (App ih 0 (App sub_zero_l g)))
+            ; r = S s: chunk S (min c s), rest s - min c s
+            (Lam ((s Nat) (_ (Pi h (Eq Nat (App sub s (Succ g)) 0) (Eq Nat (App run (Succ c) (Succ g) s) s))))
+              (Lam h (Eq Nat (App sub s g) 0)
+                (EqRec Nat
+                  (App sub s (App min c s))
+                  (Lam w Nat (Eq Nat (Succ (App add (App min c s) w)) (Succ s)))
+                  (App cong_succ (App add (App min c s) (App sub s (App min c s))) s (App take_rest c s))
+                  (App run (Succ c) g (App sub s (App min c s)))
+                  (App eq_sym
+                    (App run (Succ c) g (App sub s (App min c s)))
+                    (App sub s (App min c s))
+                    (App ih (App sub s (App min c s)) (App le_sub_mono (App min c s) s g h))))))
+            r)))
+      f)))
+
+; chunk_len >= 1 (c = S c'), any n: the chunk lengths sum to n.
+(def chunks_sum_n
+  (Pi ((c Nat) (n Nat)) (Eq Nat (App run (Succ c) n n) n))
+  (Lam ((c Nat) (n Nat))
+    (App chunks_sum c n n
+      (NatRec (Lam k Nat (Eq Nat (App sub k k) 0))
+        (Refl Nat 0)
+        (Lam ((k Nat) (ih (Eq Nat (App sub k k) 0))) ih)
+        n))))

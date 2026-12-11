@@ -8,6 +8,8 @@
 //!   with Immutable Boundary Guard enforcement, and CLI subcommands (`upgrade`,
 //!   `evolutions`, `slots`).
 
+mod common;
+
 use kervex::pal::TestCommandExt;
 use kervex::agent::{
     AgentBackend, AgentError, BackendCapabilities, BackendHealth, BackendKind, SynthesisRequest,
@@ -709,6 +711,13 @@ mod tests {
         store.load_entry("evo-0002").unwrap().status,
         EvolutionStatus::AbsorbedByUpstream
     );
+
+    // With the only replayable entry disabled, the absorbed entry must not force
+    // a source replay: the fast path applies and the absorption stays final.
+    store.set_status("evo-0001", EvolutionStatus::Disabled).unwrap();
+    let preview = CoreUpgrader::upgrade(None, &up_cfg.clone().dry_run(true)).expect("preview");
+    assert_eq!(preview.scratch_dir, None, "an absorbed revision was selected for replay");
+    assert!(preview.entries.iter().all(|e| e.id != "evo-0002"), "{:?}", preview.entries);
 }
 
 // ---------------------------------------------------------------------------
@@ -1937,7 +1946,7 @@ fn import_cannot_replace_populated_twin_storage_or_an_ancestor() {
     let before = tree_bytes(&twin);
     assert!(
         before.contains_key(Path::new("slots/core-a"))
-            && before.contains_key(Path::new("slots/core-b"))
+            && before.contains_key(Path::new("slots/core-b-2"))
     );
     for (root, name) in [
         (&twin, "twin_journal.jsonl"),
@@ -2044,10 +2053,11 @@ fn explicit_import_rejections_leave_ready_and_destination_untouched() {
         let diagnostic = String::from_utf8_lossy(&direct.stderr);
         assert!(diagnostic.contains(expected), "{diagnostic}");
         assert!(!ready.exists());
+        // The unready pending candidate is rejected; the active Core refuses the same request.
         let result = sup.supervise_launch(&args, 5_000).unwrap();
-        assert!(matches!(result, kervex::twin::SuperviseOutcome::ActiveRan { exit_code: actual, .. } if actual == exit_code), "{result:?}");
-        assert_eq!(std::fs::read(state.join("twin_state.json")).unwrap(), pending);
+        assert!(matches!(result, kervex::twin::SuperviseOutcome::RolledBackToActive { fallback_exit_code: actual, .. } if actual == exit_code), "{result:?}");
         assert_eq!(tree_bytes(&user), before);
+        std::fs::write(state.join("twin_state.json"), &pending).unwrap();
     }
     let args = vec!["verify-bundle".to_owned(), "--bundle".to_owned(), missing_manifest.to_str().unwrap().to_owned()];
     let direct = Command::new(core).args(&args)
@@ -2057,8 +2067,8 @@ fn explicit_import_rejections_leave_ready_and_destination_untouched() {
     assert!(String::from_utf8_lossy(&direct.stderr).contains("bundle_manifest.json must be a regular file"));
     assert!(!ready.exists());
     let result = sup.supervise_launch(&args, 5_000).unwrap();
-    assert!(matches!(result, kervex::twin::SuperviseOutcome::ActiveRan { exit_code: 2, .. }), "{result:?}");
-    assert_eq!(std::fs::read(state.join("twin_state.json")).unwrap(), pending);
+    assert!(matches!(result, kervex::twin::SuperviseOutcome::RolledBackToActive { fallback_exit_code: 2, .. }), "{result:?}");
+    std::fs::write(state.join("twin_state.json"), &pending).unwrap();
     assert!(std::fs::read_dir(missing_manifest).unwrap().next().is_none());
     let direct = Command::new(core)
         .args(["import-bundle", "--verify", "--bundle", bundle.to_str().unwrap(), "--home", home.to_str().unwrap(), "--user-slots-dir", user.to_str().unwrap(), "--name", "new"])
@@ -2776,32 +2786,23 @@ impl kervex::gate::MukozDriver for ReviewAcceptDriver {
         &self,
         req: &kervex::gate::DriverCheckRequest,
     ) -> Result<kervex::gate::DriverCheckOutput, kervex::gate::GateError> {
-        let artifact = match (&req.artifact, req.modules.first()) {
-            (Some(artifact), _) => artifact,
-            (None, Some((_, module))) => module,
-            _ => panic!("fixture requires an artifact or explicit module"),
+        // As mukoz reports it: a linked suite checked without `--artifact` covers its whole
+        // module set (with `--module` overrides) under the composite digest.
+        let (path, digest, len, modules) = match common::linked_scope(&req.suite, &req.modules) {
+            Some(scope) if req.artifact.is_none() => {
+                (scope.artifact_path, scope.composite, scope.artifact_bytes, scope.modules_json)
+            }
+            _ => {
+                let artifact = req.artifact.clone().expect("fixture requires an artifact or linked suite");
+                let bytes = std::fs::read(&artifact).unwrap();
+                (artifact, sha256_hex(&bytes), bytes.len(), String::new())
+            }
         };
-        let bytes = std::fs::read(artifact).unwrap();
-        let digest = sha256_hex(&bytes);
         let context_digest = sha256_hex(b"review-scope");
         let target = pal::target_info().mukoz_routine_target;
-        let modules: Vec<_> = req
-            .modules
-            .iter()
-            .map(|(name, path)| {
-                let bytes = std::fs::read(path).unwrap();
-                format!(
-                    r#"{{"name":"{name}","base":"0x8000200000","bytes":{},"digest":"{}"}}"#,
-                    bytes.len(),
-                    sha256_hex(&bytes)
-                )
-            })
-            .collect();
-        let modules = modules.join(",");
         let data_json = format!(
-            r#"{{"run_id":"review-accept","assessment":{{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"reasons":[],"limitations":[],"scope":{{"contract":"review","binding":"review@host","contract_digest":"{context_digest}","binding_digest":"{context_digest}","suite_digest":"{context_digest}","evaluator":"emulated","target":"{target}","artifact":{{"path":"{}","digest":"{digest}","bytes":{}}},"modules":[{modules}],"cases_planned":1,"cases_completed":1,"cases_failed":0,"cases_skipped":0}}}},"findings":[]}}"#,
-            artifact.display(),
-            bytes.len()
+            r#"{{"run_id":"review-accept","assessment":{{"admission":"ACCEPT_WITHIN_SCOPE","release_authorized":false,"reasons":[],"limitations":[],"scope":{{"contract":"review","binding":"review@host","contract_digest":"{context_digest}","binding_digest":"{context_digest}","suite_digest":"{context_digest}","evaluator":"emulated","target":"{target}","artifact":{{"path":"{}","digest":"{digest}","bytes":{len}}},"modules":[{modules}],"input_summary":{{"input.src":{{"type":"bytes","len_max":64}}}},"cases_planned":1,"cases_completed":1,"cases_failed":0,"cases_skipped":0}}}},"findings":[]}}"#,
+            path.display(),
         );
         Ok(kervex::gate::DriverCheckOutput {
             exit_code: Some(0),

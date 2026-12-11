@@ -387,7 +387,7 @@ impl TrustedCore {
             "mukoz verified run={} contract={}",
             report.run_id, report.scope.contract_id
         );
-        let generation = self.slots.stage_and_activate(slot_id, &bytes, desc)?;
+        let generation = self.slots.stage_and_activate(slot_id, &bytes, desc, Some(report.scope.io_bound))?;
         let status = self.slots.slot_status(slot_id)?;
 
         Ok(PromotionResult {
@@ -499,7 +499,7 @@ impl TrustedCore {
         description: impl Into<String>,
     ) -> Result<Arc<SlotGeneration>, CoreError> {
         self.slots
-            .stage(slot_id, code, description)
+            .stage(slot_id, code, description, None)
             .map_err(CoreError::Slot)
     }
 
@@ -522,7 +522,7 @@ impl TrustedCore {
         description: impl Into<String>,
     ) -> Result<Arc<SlotGeneration>, CoreError> {
         self.slots
-            .stage_and_activate(slot_id, code, description)
+            .stage_and_activate(slot_id, code, description, None)
             .map_err(CoreError::Slot)
     }
 
@@ -597,12 +597,7 @@ impl TrustedCore {
                     slot_id, active_gen, &mut ctx, (input, buf.as_mut_slice()), cfg.timeout_ms,
                 ) }
                 .map_err(CoreError::Dispatch)?;
-            let out_len = if status > 0 {
-                (status as usize).min(buf.len())
-            } else {
-                0
-            };
-            buf.truncate(out_len);
+            buf.truncate(pal::status_output_len(status, buf.len()));
             return Ok(IsolatedCallOutcome {
                 status,
                 output: buf,
@@ -616,6 +611,8 @@ impl TrustedCore {
             });
         };
 
+        let out_cap = crate::slot::verified_out_cap(active_gen.io_bound, input.len(), out_cap)
+            .map_err(|e| CoreError::Dispatch(DispatchError::InputOverBound(e)))?;
         let result = pal::trap::isolated_call(code_bytes, input, out_cap, cfg)
             .map_err(|e| CoreError::Slot(SlotError::Pal(e)))?;
 
@@ -684,6 +681,14 @@ impl TrustedCore {
     /// Query current active/fallback status of `slot_id`.
     pub fn slot_status(&self, slot_id: &str) -> Result<SlotStatus, CoreError> {
         self.slots.slot_status(slot_id).map_err(CoreError::Slot)
+    }
+
+    /// The longest byte operand the accepted check that promoted `slot_id`'s active
+    /// generation exercised ([`crate::gate::ScopeInfo::io_bound`], taken from that report
+    /// by [`Self::verify_and_promote_slot`], 0 if it exercised none). `None` for a
+    /// generation staged without verification.
+    pub fn verified_input_bound(&self, slot_id: &str) -> Option<usize> {
+        self.slots.active_generation(slot_id).ok()?.io_bound
     }
 }
 
