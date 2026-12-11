@@ -2584,6 +2584,7 @@ mod tests {
                 artifact_digest: "dd".repeat(32),
                 artifact_bytes: 52,
                 modules: Vec::new(),
+                io_bound: 64,
                 cases_planned: 272,
                 cases_completed: 1,
                 cases_failed: 1,

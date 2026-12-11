@@ -233,6 +233,10 @@ fn mock_check_data_json(
                 \"digest\":\"{artifact_digest}\",\
                 \"bytes\":44\
               }},\
+              \"input_summary\":{{\
+                \"input.src\":{{\"type\":\"bytes\",\"len_min\":0,\"len_max\":64}},\
+                \"before.dst\":{{\"type\":\"bytes\",\"len_min\":0,\"len_max\":64}}\
+              }},\
               \"cases_planned\":128,\
               \"cases_completed\":128,\
               \"cases_failed\":{failed},\
@@ -330,6 +334,28 @@ fn offline_accept_promotes_executes_and_logs_full_provenance() {
         &recs[2].event,
         JournalEvent::SlotActivated { generation: 1, .. }
     ));
+}
+
+#[test]
+fn the_input_bound_is_what_the_accepting_report_exercised_not_the_contract_on_disk() {
+    let dir = TempDirGuard::new("bound-from-report");
+    let suite_path = dir.path().join("suite.toml");
+    let artifact_path = dir.path().join("cand.bin");
+    let code = native_copy_code();
+    std::fs::write(&suite_path, "schema = \"mukoz.suite/1\"\ncontract = \"contract.toml\"\n").unwrap();
+    // The contract on disk (which mukoz's canonical contract digest does not bind) claims more.
+    std::fs::write(dir.path().join("contract.toml"), "[inputs]\nsrc = { type = \"bytes\", max_len = 4096 }\n").unwrap();
+    std::fs::write(&artifact_path, &code).unwrap();
+    let data_json = mock_check_data_json(
+        "ACCEPT_WITHIN_SCOPE", &artifact_path, &sha256_hex(&code), pal::target_info().mukoz_routine_target, &[], &[], &[],
+    )
+    .replace("\"input.src\":{\"type\":\"bytes\",\"len_min\":0,\"len_max\":64}", "\"input.src\":{\"type\":\"bytes\",\"len_min\":0,\"len_max\":8}");
+    let gate = VerificationGate::from_driver(MockDriver::from_data_json(0, data_json));
+    let core = TrustedCore::new(dir.path().join("state")).expect("init core");
+    core.register_slot("slot.mock").expect("register slot");
+    core.verify_and_promote_slot("slot.mock", &gate, &GateRequest::new(&suite_path, dir.path().join("store")).artifact(&artifact_path))
+        .expect("promote");
+    assert_eq!(core.verified_input_bound("slot.mock"), Some(8));
 }
 
 #[test]

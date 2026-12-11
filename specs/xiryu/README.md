@@ -240,7 +240,7 @@ Model check of the earlier variants. P6/P7 hold for the fixed model. Copies of t
 
 Out of scope: `inspect_user_slot` (overlay.rs:388-469) rewrites the user suite and the origin JSON in two separate atomic writes. A crash between them leaves them inconsistent until the next sync, which appears to self-heal; this was not modelled.
 
-## 5. Proof: sanitizer chunking — `proofs/chunking.xrytt` (loop_host.rs:925-939)
+## 5. Proof: sanitizer chunking — `proofs/chunking.xrytt` (loop_host.rs:925-954)
 
 **Theorems**
 - `chunks_sum`: `∀ c' f r, r ≤ f → run (S c') f r = r`, and `chunks_sum_n`: `∀ c' n, run (S c') n n = n`. With chunk_len ≥ 1, the chunk lengths sum to n.
@@ -249,12 +249,12 @@ Out of scope: `inspect_user_slot` (overlay.rs:388-469) rewrites the user suite a
 All definitions are QED, over unbounded Nat. `run` uses fuel only to make the recursion structural, and fuel = n always suffices.
 
 **Code-level answers**
-- `chunk_len` is the bound `verify_and_promote_slot` read from the contract the active generation was verified against (core.rs:395-406), returned by `verified_input_bound` (core.rs:703-710); a later change to the contract on disk does not change it.
-- `chunk_len = 0` cannot occur. `contract_min_max_len` (core.rs:715-722) maps every `max_len` to `parse::<usize>().ok().filter(|&n| n > 0)` and takes `.min()?` over `Option`. Because `None < Some`, a single zero, unparsable or missing `max_len` yields `None`, no bound is recorded for that generation, and `sanitize_via_slot` returns `None` (no slot path, fail closed). So `pre.chunks(chunk_len)` (which panics on 0) is unreachable with 0.
+- `chunk_len` is the bound `verify_and_promote_slot` took from the accepted report that promoted the active generation, returned by `verified_input_bound` (core.rs:693-704). It is `scope.io_bound`, the smallest `len_max` over the `bytes` operands of the report's `scope.input_summary` (gate/mod.rs:1426-1437): the longest byte operand `mukoz` actually exercised. A bytes operand without `len_max`, or a report with no bytes operand, gives 0. Nothing is re-read from disk, so a later change to the contract file does not change it.
+- `chunk_len = 0` cannot reach `chunks`. `sanitize_via_slot` takes `verified_input_bound(SLOT).filter(|&n| n > 0)?` (loop_host.rs:929): a generation without a bound (staged without verification) or with bound 0 returns `None` (no slot path, fail closed). So `pre.chunks(chunk_len)` (which panics on 0) is unreachable with 0.
 - `&out_buf[..chunk.len()]`-style use is in bounds because each chunk is ≤ chunk_len = `out_buf.len()`.
-- Inputs longer than `dispatch_out_cap` are rejected before chunking (loop_host.rs:931).
+- Inputs longer than `dispatch_out_cap` are rejected before chunking (loop_host.rs:930).
 - The sums never exceed n, so no usize overflow is possible.
-- Observation, not a bug: `out_buf = vec![0u8; chunk_len]` sizes the buffer from the contract's `max_len` rather than `min(chunk_len, pre.len())`. A very large declared `max_len` therefore allocates that much on every call, and an absurd value aborts on allocation failure.
+- Observation, not a bug: `out_buf = vec![0u8; chunk_len]` sizes the buffer from the verified bound rather than `min(chunk_len, pre.len())`. A very large exercised `len_max` therefore allocates that much on every call.
 
 ## 6. Proof: linked module placement — `proofs/code_base.xrytt` (linked.rs `load_verified`)
 

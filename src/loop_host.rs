@@ -923,10 +923,10 @@ impl AgentLoopHost {
     }
 
     /// Run `pre` through the promoted slot in chunks no longer than the inputs the
-    /// active generation's contract was verified for; `None` when that bound is unknown.
+    /// active generation was verified for; `None` when there is no such (nonzero) bound.
     fn sanitize_via_slot(&mut self, pre: &[u8]) -> Option<Result<String, String>> {
         const SLOT: &str = "core.sanitize_bytes";
-        let chunk_len = self.core.verified_input_bound(SLOT)?;
+        let chunk_len = self.core.verified_input_bound(SLOT).filter(|&n| n > 0)?;
         if pre.len() > self.config.dispatch_out_cap {
             return None;
         }
