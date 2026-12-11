@@ -2745,6 +2745,10 @@ fn twin_journal_append_repairs_a_torn_final_line() {
         .unwrap()
         .write_all(b"{\"torn\":")
         .unwrap();
+    // Before any repairing append, readers already ignore the torn final append,
+    // so lineage replay (ledger admission) is not blocked by it.
+    assert_eq!(sup.journal_events().unwrap(), before, "a torn final append is not a record");
+    sup.commit_parents().expect("lineage replay must ignore a torn final append");
     sup.supervise_launch(&[], 3000).unwrap();
     let after = sup.journal_events().unwrap();
     assert_eq!(after[..before.len()], before[..], "complete lines must be kept");

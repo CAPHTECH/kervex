@@ -807,8 +807,14 @@ fn read_journal(file: &mut File) -> io::Result<(Vec<u8>, usize)> {
     file.seek(SeekFrom::Start(0))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let end = complete_lines_end(&bytes);
     Ok((bytes, end))
+}
+
+/// Length of the prefix made of complete (newline-terminated) lines. A torn final
+/// append is not a record: readers ignore it and the next append truncates it.
+pub(crate) fn complete_lines_end(bytes: &[u8]) -> usize {
+    bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)
 }
 
 /// Truncate a torn final append on the same descriptor, keeping complete lines.

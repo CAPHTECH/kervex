@@ -768,7 +768,7 @@ impl TwinSupervisor {
             return Ok(Vec::new());
         }
         let content = crate::gate::read_regular_text(&path)?;
-        Ok(content
+        Ok(content[..crate::journal::complete_lines_end(content.as_bytes())]
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())
