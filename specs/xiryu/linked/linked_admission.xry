@@ -1,5 +1,6 @@
 # Linked slot (mukoz.link/1) admission and live hot-swap — safety (k-induction).
-# Derived from src/loop_host.rs, src/linked.rs, src/gate/mod.rs (citations: fix/residuals).
+# Derived from src/loop_host.rs, src/linked.rs, src/gate/mod.rs; line references are to
+# the current tree and are kept in step with the code.
 #
 # Abstraction: one linked slot with two modules m0, m1; each module's bytes are one of
 # two contents {u, v}, so a module set is a pair (c0, c1) and its composite digest
@@ -22,7 +23,7 @@ enum adm = accept | reject | hold          # report.admission (gate/mod.rs:40-44
 enum rep0 = u | v                          # report.scope.artifact_digest, module m0 part
 enum rep1 = u | v                          # ... module m1 part
 # ---- host / LinkedAssembly state ---------------------------------------------------
-var asm                                    # linked_assemblies contains the slot (loop_host.rs:727)
+var asm                                    # linked_assemblies contains the slot (loop_host.rs:725)
 var pk                                     # LinkedAssembly.parked: unmapped, bytes retained (linked.rs:391)
 enum c0 = u | v                            # LoadedModule.sha256/bytes of m0 (linked.rs:372-379)
 enum c1 = u | v
@@ -44,17 +45,17 @@ assume adm==accept -> ((rep0==u and rep1==u and acc_uu) or (rep0==u and rep1==v 
 # A new gate run (`mukoz check`) produced a report (any verdict for any set).
 action gate_run: sw==idle => havoc(adm, rep0, rep1)
 
-# ensure_linked_assembly (loop_host.rs:1761-1774): verify_candidate returns a report only
+# ensure_linked_assembly (loop_host.rs:1774-1787): verify_candidate returns a report only
 # on ACCEPT (gate/mod.rs:1017-1023); load_verified maps on-disk bytes only if the report
-# accepts them (check_verified, linked.rs:565; loop_host.rs:1800-1818).
+# accepts them (check_verified, linked.rs:565; loop_host.rs:1813-1831).
 action ensure_load: sw==idle and not asm and adm==accept => next.asm and not next.pk and next.rx0 and next.rx1 and next.c0==rep0 and next.c1==rep1
 # (a rejected report / mapping failure leaves the slot unloaded: no state change)
 
 # hot_swap_linked_module on an UNLOADED slot: load on-disk siblings + override
-# (loop_host.rs:975-976) — same check as ensure_load.
+# (loop_host.rs:973-974) — same check as ensure_load.
 action hs_load_unloaded: sw==idle and not asm and adm==accept => next.asm and not next.pk and next.rx0 and next.rx1 and next.c0==rep0 and next.c1==rep1
 
-# Residency (loop_host.rs:1776-1796): every linked set is verified at the same module
+# Residency (loop_host.rs:1789-1809): every linked set is verified at the same module
 # bases, so using another linked slot unmaps this one (LinkedAssembly::unmap,
 # linked.rs:594-603: only a fully executable set) and this slot's next use maps its
 # retained, already-checked bytes again at the same addresses (ensure_mapped,
@@ -62,10 +63,10 @@ action hs_load_unloaded: sw==idle and not asm and adm==accept => next.asm and no
 action park: sw==idle and asm and rx0 and rx1 => next.pk and not next.rx0 and not next.rx1
 action unpark: sw==idle and asm and pk => not next.pk and next.rx0 and next.rx1
 
-# hot_swap_linked_module on a LOADED slot (loop_host.rs:970-971 -> mapped_linked, then
+# hot_swap_linked_module on a LOADED slot (loop_host.rs:968-969 -> mapped_linked, then
 # linked.rs:631-691). Checks before any mapping change: assembly fully executable and
 # not parked (linked.rs:637, 693-699), the report carries the admitted contract/binding
-# digests (665-674) and accepts live siblings + new bytes (check_verified, linked.rs:678).
+# digests (665-673) and accepts live siblings + new bytes (check_verified, linked.rs:678).
 # Then free (683) and re-map/seal at the same address (684).
 action hs_m1_free: sw==idle and asm and adm==accept and rx0 and rx1 and c0==rep0 => next.sw==m1_freed and not next.rx1 and next.nb==rep1 and next.pre0==c0 and next.pre1==c1
 action hs_m0_free: sw==idle and asm and adm==accept and rx0 and rx1 and c1==rep1 => next.sw==m0_freed and not next.rx0 and next.nb==rep0 and next.pre0==c0 and next.pre1==c1
@@ -76,11 +77,11 @@ action hs_m0_seal: sw==m0_freed => next.sw==idle and next.rx0 and next.c0==nb
 action hs_reject_early: sw==idle and asm => next.sw==err and next.pre0==c0 and next.pre1==c1
 # ... or alloc/write/seal failed after the free: the assembly is left non-executable.
 action hs_fail_after_free: sw==m1_freed or sw==m0_freed => next.sw==err
-# Host reaction to any hot-swap Err: drop the assembly (loop_host.rs:978-980).
+# Host reaction to any hot-swap Err: drop the assembly (loop_host.rs:976-978).
 action hs_unload: sw==err => next.sw==idle and not next.asm
 
-# Other unloads: import_bundle (loop_host.rs:1677), a failed unmap/map (loop_host.rs:
-# 1787, 1793-1796); Drop frees all regions.
+# Other unloads: import_bundle (loop_host.rs:1690), a failed unmap/map (loop_host.rs:
+# 1800, 1806-1809); Drop frees all regions.
 action unload: sw==idle => not next.asm
 
 # Dispatch through the assembly: entry_addr requires every module executable and the

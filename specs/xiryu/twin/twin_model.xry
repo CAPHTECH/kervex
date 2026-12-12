@@ -1,6 +1,7 @@
 # Twin Core A/B lifecycle — shared transition model (no mode/steps/properties).
-# Derived from src/twin.rs, src/bin/kervex-supervisor.rs and src/main.rs at commit 0dc1029.
-# Line references are `twin.rs:N` unless another file is named.
+# Derived from src/twin.rs, src/bin/kervex-supervisor.rs and src/main.rs.
+# Line references are `twin.rs:N` unless another file is named; they are to the current
+# tree and are kept in step with the code.
 #
 # Abstractions (see specs/xiryu/README.md):
 # - generations are identified by slot + record state; `next_generation` (twin.rs:178)
@@ -111,7 +112,7 @@ action boot_term_early: pc==boot and env_term and ((cur==a and ok_a) or (cur==b 
 # rollback_and_launch_active (twin.rs:1433-1481): pending cleared, active relaunched.
 action judge_pending_rollback: pc==judge and cur_pend => next.pc==boot and next.pending==none and next.cur==active and not next.cur_pend and next.fb
 # Active / fallback boot: Err(FallbackFailed | DigestMismatch) propagates (twin.rs:1154-1155,
-# 1459); a nonzero exit is returned as ActiveRan / RolledBackToActive (twin.rs:1157-1163, 1472-1480).
+# 1470); a nonzero exit is returned as ActiveRan / RolledBackToActive (twin.rs:1157-1163, 1472-1480).
 action judge_active: pc==judge and not cur_pend => next.pc==decide
 
 # ---- Core running after readiness ----------------------------------------------

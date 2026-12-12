@@ -1,9 +1,10 @@
 # xiryu (犀龍) models of Kervex's core state machines
 
 Formal models of four Kervex state machines and two arithmetic proofs, checked with
-`xiryu` 0.3.2 (SAT + DRAT/LRAT kernel, CaDiCaL) and `xiryu-tt`. The models were resynced
-to the code at commit `0dc1029` plus the L-1 fix (journal-lineage adoption in
-src/ledger.rs and `TwinSupervisor::commit_parents` in src/twin.rs); every state variable, action and guard carries a `file:line` comment in the spec.
+`xiryu` 0.3.2 (SAT + DRAT/LRAT kernel, CaDiCaL) and `xiryu-tt`. The models include the
+L-1 fix (journal-lineage adoption in src/ledger.rs and `TwinSupervisor::commit_parents` in
+src/twin.rs). Every state variable, action and guard carries a `file:line` comment in the
+spec; line references are to the current tree and are kept in step with the code.
 
 Results are proofs **about the models**. A model is an abstraction of the code. Each
 section below lists what was abstracted away. VERIFIED here never means "the Rust code is
@@ -139,7 +140,7 @@ At `0ddc499`, crash and FallbackFailed recovery relaunched a one-shot run with t
 ## 2. Linked slot admission and hot-swap — `linked/linked_admission.xry`
 
 **Sources**
-- src/loop_host.rs: `hot_swap_linked_module` 963-982, `ensure_linked_assembly` 1761-1774, `mapped_linked` / `unmap_linked_except` 1776-1796, `load_linked_assembly` 1800-1818, unload at 978-980, 1677, 1787 and 1793-1796.
+- src/loop_host.rs: `hot_swap_linked_module` 961-980, `ensure_linked_assembly` 1774-1787, `mapped_linked` / `unmap_linked_except` 1789-1809, `load_linked_assembly` 1813-1831, unload at 976-978, 1690, 1800 and 1806-1809.
 - src/linked.rs: `check_verified` 158-188 (admission, host target, module bases, composite digest, entry symbol), `load_verified` 429-592, `unmap` 596-603, `ensure_mapped` 613-622, `hot_swap_module` 631-691 (contract/binding pin 665-673), `entry_addr` 789-809.
 - src/gate/mod.rs: `verify_candidate` 1008-1186 (ACCEPT only 1017-1023).
 
@@ -225,7 +226,7 @@ Model check of the earlier variants. P6/P7 hold for the fixed model. Copies of t
 **Sources**
 - src/overlay.rs: `install_staged_dir` 585-588, `publish_dir` 597-611, `sync_tree` 613-623, `exchange_paths` 626-655, CoW 177-247.
 - Callers: audit.rs:731-801, extend.rs:729-766.
-- Discovery skips dot-directories: loop_host.rs:187-194.
+- Discovery skips dot-directories: loop_host.rs:185-192.
 
 | Property | Result |
 | --- | --- |
@@ -245,7 +246,7 @@ Model check of the earlier variants. P6/P7 hold for the fixed model. Copies of t
 
 Out of scope: `inspect_user_slot` (overlay.rs:388-469) rewrites the user suite and the origin JSON in two separate atomic writes. A crash between them leaves them inconsistent until the next sync, which appears to self-heal; this was not modelled.
 
-## 5. Proof: sanitizer chunking — `proofs/chunking.xrytt` (loop_host.rs:927-955)
+## 5. Proof: sanitizer chunking — `proofs/chunking.xrytt` (loop_host.rs:925-953)
 
 **Theorems**
 - `chunks_sum`: `∀ c' f r, r ≤ f → run (S c') f r = r`, and `chunks_sum_n`: `∀ c' n, run (S c') n n = n`. With chunk_len ≥ 1, the chunk lengths sum to n.
@@ -255,9 +256,9 @@ All definitions are QED, over unbounded Nat. `run` uses fuel only to make the re
 
 **Code-level answers**
 - `chunk_len` is the bound `verify_and_promote_slot` took from the accepted report that promoted the active generation, returned by `verified_input_bound` (core.rs:686-692), stored on the generation as `SlotGeneration::io_bound`. It is `scope.io_bound`, the smallest `len_max` over the `bytes` operands of the report's `scope.input_summary` (`parse_input_bounds`, gate/mod.rs:1632-1656): the longest byte operand `mukoz` actually exercised. A report without `input_summary`, or with a bytes operand without `len_max`, is refused as malformed; a report with no bytes operand gives 0. Nothing is re-read from disk, so a later change to the contract file does not change it.
-- `chunk_len = 0` cannot reach `chunks`. `sanitize_via_slot` takes `verified_input_bound(SLOT).filter(|&n| n > 0)?` (loop_host.rs:929): a generation without a bound (staged without verification) or with bound 0 returns `None` (no slot path, fail closed). So `pre.chunks(chunk_len)` (which panics on 0) is unreachable with 0.
+- `chunk_len = 0` cannot reach `chunks`. `sanitize_via_slot` takes `verified_input_bound(SLOT).filter(|&n| n > 0)?` (loop_host.rs:927): a generation without a bound (staged without verification) or with bound 0 returns `None` (no slot path, fail closed). So `pre.chunks(chunk_len)` (which panics on 0) is unreachable with 0.
 - `&out_buf[..chunk.len()]`-style use is in bounds because each chunk is ≤ chunk_len = `out_buf.len()`.
-- Inputs longer than `dispatch_out_cap` are rejected before chunking (loop_host.rs:930).
+- Inputs longer than `dispatch_out_cap` are rejected before chunking (loop_host.rs:928).
 - The sums never exceed n, so no usize overflow is possible.
 - Observation, not a bug: `out_buf = vec![0u8; chunk_len]` sizes the buffer from the verified bound rather than `min(chunk_len, pre.len())`. A very large exercised `len_max` therefore allocates that much on every call.
 
@@ -272,7 +273,7 @@ So the end of module i is ≤ the base of every later module j > i of the same a
 **Code-level answers**
 - **Placement is mukoz's.** `mukoz` maps module `i` of a link file at its ISA layout's `code_base + i·MODULE_STRIDE` (0x10_0000 on x86_64, 0x80_0010_0000 on aarch64; a link file cannot choose another base) and reports it as `scope.modules[i].base`. `load_verified` maps module `i` at the host's `default_code_base + i·MODULE_STRIDE`, the same address, and `check_verified` (linked.rs:158-188) refuses a report whose bases, names or order differ. `hot_swap_module` keeps each module's base.
 - **size ≤ S is enforced.** Each module is ≤ `MAX_MODULE_BYTES` = 1 MiB = `MODULE_STRIDE` on load and on hot-swap, and an assembly has 1..=16 modules (`MAX_LINK_MODULES`). Regions are page-rounded with no guard pages, so adjacent modules may touch. They do not overlap.
-- **Across assemblies.** Every linked set is verified at the same bases, so two sets cannot be mapped at once. The loop host maps at most one: `mapped_linked` unmaps every other set before it maps the one it needs from its retained, already-checked bytes (loop_host.rs:1776-1796). The fixed-address mappings fail closed if two ever collided: Linux uses `MAP_FIXED_NOREPLACE` and macOS `VM_FLAGS_FIXED`, so `FixedPlacementFailed` is returned rather than clobbering a mapping. (Before this scheme the host placed the i-th loaded slot at `default_code_base + i·0x0100_0000`, which mukoz never verified.)
+- **Across assemblies.** Every linked set is verified at the same bases, so two sets cannot be mapped at once. The loop host maps at most one: `mapped_linked` unmaps every other set before it maps the one it needs from its retained, already-checked bytes (loop_host.rs:1789-1809). The fixed-address mappings fail closed if two ever collided: Linux uses `MAP_FIXED_NOREPLACE` and macOS `VM_FLAGS_FIXED`, so `FixedPlacementFailed` is returned rather than clobbering a mapping. (Before this scheme the host placed the i-th loaded slot at `default_code_base + i·0x0100_0000`, which mukoz never verified.)
 - **The import table** is mapped at the link file's `import_table_addr`, else at `mukoz`'s default `0x000f_0000` on both ISAs (below macOS's 4 GiB `__PAGEZERO`, so such a set is refused there with `ImportTableUnmappable`). It is checked against `min_fixed_addr`, page alignment and this assembly's code range (linked.rs:455-483). Shipped manifests set it explicitly; non-overlap with other sets' tables no longer matters because only one set is mapped.
 - **Overflow (not covered by the Nat proof).** `modules_end` uses `checked_add`; the per-module `code_base + idx·STRIDE` is bounded by it.
 
@@ -284,3 +285,4 @@ So the end of module i is ≤ the base of every later module j > i of the same a
   - README.md and docs/TWIN_CORE.md did not say that an ordinary nonzero exit of the committed active Core *before readiness* is not recovered. They now state it, its rationale (T-1) and the `kervex-supervisor rollback` remedy.
   - ledger.rs `adopt` ("newest known entries"), docs/TWIN_CORE.md and README.md described the pre-L-1 behaviour. They now describe adoption from the nearest snapshotted ancestor in the journal lineage.
 - Earlier citation errors found while resyncing: README section 4 placed `inspect_user_slot` in loop_host.rs (it is in overlay.rs), and two model citations pointed next to the cited code (the hot-swap size check in code_base.xrytt, the bundle copy range in overlay_publish.xry). All three are corrected.
+- Found while moving citations to the current tree: twin_model.xry cited a `BootRolledBack` journal field instead of the fallback launch whose error propagates (twin.rs:1470), linked_admission.xry's contract/binding pin range and twin_terminates.xry's termination range each took in one line of the next statement. All three are corrected.

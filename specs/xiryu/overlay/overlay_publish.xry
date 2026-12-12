@@ -1,13 +1,14 @@
 # Overlay slot install crash-safety — safety (k-induction).
 # Derived from src/overlay.rs (publish_dir / install_staged_dir / exchange_paths,
 # overlay.rs:584-655) and its callers: bundle import (audit.rs:731-801), /extend
-# (extend.rs:729-766), CoW materialization (overlay.rs:177-247), at commit 0dc1029.
+# (extend.rs:729-766), CoW materialization (overlay.rs:177-247). Line references are to
+# the current tree and are kept in step with the code.
 #
 # File-system model (assumption): data and directory entries become durable only when
 # fsynced; a crash discards anything not yet durable. rename / renameat2(RENAME_EXCHANGE) /
 # renamex_np(RENAME_SWAP) are atomic and become durable once the parent directory is
 # fsynced; a crash before that persists either the pre- or the post-rename namespace.
-# Slot discovery after restart skips dot-prefixed directories (loop_host.rs:187-194).
+# Slot discovery after restart skips dot-prefixed directories (loop_host.rs:185-192).
 mode induction
 steps 1
 
