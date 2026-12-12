@@ -256,7 +256,7 @@ fn test_3_crashing_candidate_rolls_back_and_relaunches_active_slot() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 4: Hanging candidate (sleeps past 250ms) -> watchdog kills & rolls back
+// Test 4: Hanging candidate (sleeps 10 s) -> watchdog kills & rolls back
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -270,9 +270,12 @@ fn test_4_hanging_candidate_killed_by_watchdog_and_rolled_back() {
     sup.stage_candidate(&hanging, "hanging v2", &PreflightPolicy::default())
         .unwrap();
 
+    // The boot watchdog also bounds the fallback relaunch of the healthy Slot A, so the
+    // budget must cover a healthy boot on a loaded host (250 ms did not under the
+    // parallel test suite); it stays far below the candidate's 10 s hang.
     let start = std::time::Instant::now();
     let outcome = sup
-        .supervise_launch(&["ping".to_string()], 250)
+        .supervise_launch(&["ping".to_string()], 1_000)
         .expect("hanging candidate must be killed and rolled back");
     let elapsed = start.elapsed();
     assert!(
