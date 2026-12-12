@@ -849,6 +849,95 @@ pub trait MukozDriver: Send + Sync {
             exit_code: Some(2),
         })
     }
+
+    /// `mukoz consistency <suite> --store <store> --gate`: whether the suite's contract
+    /// contradicts itself at a planned case. A driver without it decides nothing.
+    fn consistency(&self, suite: &Path, store: &Path) -> Result<Consistency, GateError> {
+        let _ = (suite, store);
+        Ok(Consistency::Undecided(format!(
+            "UNSUPPORTED_FEATURE: driver `{}` does not implement consistency",
+            self.name()
+        )))
+    }
+}
+
+/// Verdict of `mukoz consistency` on one suite (mukoz ADR-35). It only ever denies:
+/// neither of the other verdicts says the contract is consistent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Consistency {
+    Contradiction(Contradiction),
+    NoContradictionFound,
+    /// Nothing was certified; the reasons (`<REASON>: <message>`, `; `-joined).
+    Undecided(String),
+}
+
+/// A certified `CONTRADICTION`: no result satisfies every `core` claim at the planned case
+/// `case_id` with inputs `values`, and `checker` accepted the UNSAT proof of that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Contradiction {
+    pub case_id: String,
+    /// `(input, value)` pairs; a value is mukoz's JSON for it, a string without quotes.
+    pub values: Vec<(String, String)>,
+    pub core: Vec<CoreClaim>,
+    /// The proof checker's file name and result: `xiryu-kernel: VERIFIED (UNSAT)`.
+    pub checker: String,
+}
+
+/// One claim of a contradiction's minimal core.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreClaim {
+    /// `<contract id>/<ensures id>` or `<contract id>/frame.<state>`.
+    pub property: String,
+    /// The claim reduced at the case, for display only.
+    pub residual: String,
+}
+
+/// Parse a `mukoz consistency` `data` object of schema `mukoz.consistency/1`. A
+/// `CONTRADICTION` is refused unless its proof checker's result is `VERIFIED (UNSAT)`.
+fn parse_consistency(data: &json::JsonValue) -> Result<Consistency, GateError> {
+    let schema = str_field(data, "schema")?;
+    if schema != "mukoz.consistency/1" {
+        return Err(GateError::Protocol(format!(
+            "unsupported consistency schema `{schema}` (expected `mukoz.consistency/1`)"
+        )));
+    }
+    match str_field(data, "verdict")?.as_str() {
+        "NO_CONTRADICTION_FOUND" => Ok(Consistency::NoContradictionFound),
+        "UNDECIDED" => {
+            let reasons = field(data, "undecided", "an array", json::JsonValue::as_array)?
+                .iter()
+                .map(|u| Ok(format!("{}: {}", str_field(u, "reason")?, str_field(u, "message")?)))
+                .collect::<Result<Vec<_>, GateError>>()?;
+            Ok(Consistency::Undecided(reasons.join("; ")))
+        }
+        "CONTRADICTION" => {
+            let conflict = object_field(data, "conflict")?;
+            let checker = object_field(object_field(conflict, "certificate")?, "checker")?;
+            let values = field(conflict, "values", "an object", json::JsonValue::as_object)?
+                .iter()
+                .map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_json_string(), str::to_string)))
+                .collect();
+            let core = field(conflict, "core", "an array", json::JsonValue::as_array)?
+                .iter()
+                .map(|c| Ok(CoreClaim { property: str_field(c, "property")?, residual: str_field(c, "residual")? }))
+                .collect::<Result<Vec<_>, GateError>>()?;
+            let result = str_field(checker, "result")?;
+            if result != "VERIFIED (UNSAT)" {
+                return Err(GateError::Protocol(format!(
+                    "consistency CONTRADICTION whose proof checker result is `{result}`, not `VERIFIED (UNSAT)`"
+                )));
+            }
+            let program = str_field(checker, "program")?;
+            let name = Path::new(&program).file_name().map_or(program.clone(), |n| n.to_string_lossy().into_owned());
+            Ok(Consistency::Contradiction(Contradiction {
+                case_id: str_field(conflict, "case_id")?,
+                values,
+                core,
+                checker: format!("{name}: {result}"),
+            }))
+        }
+        other => Err(GateError::Protocol(format!("unrecognized consistency verdict `{other}`"))),
+    }
 }
 
 /// Fail-closed Verification Gate enforcing `mukoz` evidence, digest provenance,
@@ -1575,7 +1664,7 @@ fn field<'a, T>(
     as_ty: impl FnOnce(&'a json::JsonValue) -> Option<T>,
 ) -> Result<T, GateError> {
     obj.get(key).and_then(as_ty).ok_or_else(|| {
-        GateError::Protocol(format!("check data `{key}` is missing or not {ty}"))
+        GateError::Protocol(format!("mukoz data `{key}` is missing or not {ty}"))
     })
 }
 

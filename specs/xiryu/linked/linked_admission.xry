@@ -45,7 +45,7 @@ assume adm==accept -> ((rep0==u and rep1==u and acc_uu) or (rep0==u and rep1==v 
 action gate_run: sw==idle => havoc(adm, rep0, rep1)
 
 # ensure_linked_assembly (loop_host.rs:1761-1774): verify_candidate returns a report only
-# on ACCEPT (gate/mod.rs:928-934); load_verified maps on-disk bytes only if the report
+# on ACCEPT (gate/mod.rs:1017-1023); load_verified maps on-disk bytes only if the report
 # accepts them (check_verified, linked.rs:565; loop_host.rs:1800-1818).
 action ensure_load: sw==idle and not asm and adm==accept => next.asm and not next.pk and next.rx0 and next.rx1 and next.c0==rep0 and next.c1==rep1
 # (a rejected report / mapping failure leaves the slot unloaded: no state change)

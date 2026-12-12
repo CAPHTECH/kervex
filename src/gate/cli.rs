@@ -10,11 +10,14 @@ use crate::pal::proc::{proc_run, ProcSpec};
 
 use crate::json::{parse_json, JsonValue, GATE_DEPTH};
 use super::{
-    parse_check_admission, require_envelope_version, DriverCheckOutput, DriverCheckRequest,
-    GateError, MukozDriver,
+    parse_check_admission, parse_consistency, require_envelope_version, Consistency,
+    DriverCheckOutput, DriverCheckRequest, GateError, MukozDriver,
 };
 
 const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+/// mukoz stops `consistency` solving at 120 s and ends at most one case's encoding later;
+/// the rest covers loading and planning, as for a check.
+const CONSISTENCY_TIMEOUT_MS: u64 = 180_000;
 const DEFAULT_MAX_STDOUT_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_MAX_STDERR_BYTES: usize = 4 * 1024 * 1024;
 
@@ -130,7 +133,7 @@ impl CliMukozDriver {
 
         let mut spec = ProcSpec::new(bin)
             .args(args)
-            .env_allowlist(["PATH", "MUKOZ_EMU"])
+            .env_allowlist(["PATH", "MUKOZ_EMU", "MUKOZ_SAT_SOLVER", "MUKOZ_DRAT_CHECKER"])
             .timeout_ms(effective_timeout)
             .max_stdout_bytes(self.config.max_stdout_bytes)
             .max_stderr_bytes(self.config.max_stderr_bytes);
@@ -415,6 +418,31 @@ impl MukozDriver for CliMukozDriver {
         }
         Ok(data.to_json_string())
     }
+
+    fn consistency(&self, suite: &Path, store: &Path) -> Result<Consistency, GateError> {
+        let args = vec![
+            "consistency".to_string(),
+            suite.to_string_lossy().into_owned(),
+            "--store".to_string(),
+            store.to_string_lossy().into_owned(),
+            "--gate".to_string(),
+        ];
+        let (exit_code, stdout, stderr) =
+            self.run_mukoz("consistency", args, CONSISTENCY_TIMEOUT_MS)?;
+        let data = self.parse_envelope("consistency", exit_code, &stdout, &stderr)?;
+        let verdict = parse_consistency(&data)?;
+        let expected_exit = match verdict {
+            Consistency::NoContradictionFound => 0,
+            Consistency::Undecided(_) => 10,
+            Consistency::Contradiction(_) => 11,
+        };
+        if exit_code != Some(expected_exit) {
+            return Err(GateError::Protocol(format!(
+                "consistency: --gate exit code {exit_code:?} disagrees with its verdict (expected {expected_exit})"
+            )));
+        }
+        Ok(verdict)
+    }
 }
 
 fn validate_diagnostic_id(op: &'static str, id: &str) -> Result<(), GateError> {
@@ -588,6 +616,48 @@ printf '%s\n' '{"api_version":"mukoz/1","ok":true,"data":{}}'
         assert!(driver
             .replay("cex-001", Some(Path::new("fixture.bin")), &dir)
             .is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn consistency_parses_verdicts_and_refuses_a_disagreeing_exit_code() {
+        let dir = super::super::tests::temp_dir("consistency");
+        let calls = std::cell::Cell::new(0);
+        // A new file per call: rewriting an executable that just ran can fail with ETXTBSY.
+        let run = |exit: i32, data: &str| {
+            calls.set(calls.get() + 1);
+            let verifier = dir.join(format!("mock-verifier-{}", calls.get()));
+            std::fs::write(&verifier, format!(
+                "#!/bin/sh\n[ \"$1 $3 $5\" = \"consistency --store --gate\" ] || exit 2\nprintf '%s\\n' '{{\"api_version\":\"mukoz/1\",\"ok\":true,\"data\":{data}}}'\nexit {exit}\n"
+            )).unwrap();
+            std::fs::set_permissions(&verifier, std::fs::Permissions::from_mode(0o700)).unwrap();
+            CliMukozDriver::with_binary(&verifier).consistency(Path::new("suite.toml"), &dir)
+        };
+        let contradiction = r#"{"schema":"mukoz.consistency/1","verdict":"CONTRADICTION","conflict":{"case_id":"bnd-1","values":{"input.cp":"0x1f1e6"},"core":[{"property":"c/a","residual":"(result.w == bv64(0x1))","abstracted":false},{"property":"c/b","residual":"(result.w == bv64(0x2))","abstracted":false}],"certificate":{"checker":{"program":"/bin/xiryu-kernel","result":"VERIFIED (UNSAT)"}}}}"#;
+        assert_eq!(
+            run(11, contradiction),
+            Ok(Consistency::Contradiction(super::super::Contradiction {
+                case_id: "bnd-1".into(),
+                values: vec![("input.cp".into(), "0x1f1e6".into())],
+                core: [("c/a", "(result.w == bv64(0x1))"), ("c/b", "(result.w == bv64(0x2))")]
+                    .map(|(p, r)| super::super::CoreClaim { property: p.into(), residual: r.into() })
+                    .into(),
+                checker: "xiryu-kernel: VERIFIED (UNSAT)".into(),
+            }))
+        );
+        assert!(matches!(run(0, contradiction), Err(GateError::Protocol(_))));
+        let rejected = contradiction.replace("VERIFIED (UNSAT)", "REJECTED");
+        assert!(matches!(run(11, &rejected), Err(GateError::Protocol(_))), "an unaccepted proof is no contradiction");
+        let other_schema = contradiction.replace("mukoz.consistency/1", "mukoz.consistency/2");
+        assert!(matches!(run(11, &other_schema), Err(GateError::Protocol(_))));
+        let undecided = r#"{"schema":"mukoz.consistency/1","verdict":"UNDECIDED","conflict":null,"undecided":[{"reason":"CHECKER_UNAVAILABLE","message":"m1"},{"case_id":"c2","reason":"TIME_LIMIT","message":"m2"}]}"#;
+        assert_eq!(
+            run(10, undecided),
+            Ok(Consistency::Undecided("CHECKER_UNAVAILABLE: m1; TIME_LIMIT: m2".into()))
+        );
+        let none = r#"{"schema":"mukoz.consistency/1","verdict":"NO_CONTRADICTION_FOUND"}"#;
+        assert_eq!(run(0, none), Ok(Consistency::NoContradictionFound));
+        assert!(matches!(run(10, none), Err(GateError::Protocol(_))));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
