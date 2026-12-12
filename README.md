@@ -1,5 +1,15 @@
 # Kervex
 
+> [!CAUTION]
+> **Kervex is a research experiment that can damage the machine it runs on. Try it only in a disposable environment** (a virtual machine or a separate user account with no secrets, credentials or important data), never on a machine you depend on. It comes with no warranty ([Apache-2.0](LICENSE)).
+>
+> - **It runs AI-generated machine code inside its own process.** `mukoz` verifies each routine only for the cases it enumerates. At run time nothing blocks a system call or an out-of-bounds write by admitted code, and such a write can silently corrupt Kervex's memory ([Safety Model](#research-experiment--safety-model--non-goals)).
+> - **`/evolve-core` builds and runs AI-written Rust code and tests on your host, unsandboxed**, unless you run Kervex inside a container or sandbox yourself.
+> - **The AI backends (`codex`, `claude`, `agy`) can read files on your machine.** They run read-only or plan-only, but what they read is sent to their providers, and their usage is billed to your accounts.
+> - **Linux x86-64 has not been run on a real machine**; only macOS on Apple Silicon has.
+>
+> Report security problems as [GitHub Issues](https://github.com/CAPHTECH/kervex/issues) ([SECURITY.md](SECURITY.md)). The repository is published for trying Kervex out: pull requests from outside are not accepted.
+
 **Ker**nel + **V**erify + **Ex**tend — a **Verified Self-Growing App Seed** that starts as a minimal native kernel and safely grows new, hardware-verified capabilities on demand.
 
 Rather than acting as a conventional LLM tool-calling wrapper that pays an inference round-trip on every action, Kervex separates a living application into three distinct roles:
