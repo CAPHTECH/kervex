@@ -1216,10 +1216,16 @@ fn live_mukoz_extend_stops_certified_contradiction_before_synthesis() {
     assert_eq!(std::fs::read_dir(&user).unwrap().count(), 0, "nothing committed");
 }
 
-/// [`MockShaDriver`] whose `mukoz consistency` gives `verdict` for every suite.
+/// [`MockShaDriver`] whose `mukoz consistency` gives `verdict(suite)`.
 struct ConsistencyMock {
     inner: MockShaDriver,
-    verdict: Consistency,
+    verdict: Box<dyn Fn(&Path) -> Consistency + Send + Sync>,
+}
+
+impl ConsistencyMock {
+    fn every(verdict: Consistency) -> Self {
+        Self { inner: MockShaDriver::default(), verdict: Box::new(move |_| verdict.clone()) }
+    }
 }
 
 impl MukozDriver for ConsistencyMock {
@@ -1247,8 +1253,8 @@ impl MukozDriver for ConsistencyMock {
     fn sfi_check(&self, artifact: &Path, profile: Option<&str>) -> Result<String, GateError> {
         self.inner.sfi_check(artifact, profile)
     }
-    fn consistency(&self, _suite: &Path, _store: &Path) -> Result<Consistency, GateError> {
-        Ok(self.verdict.clone())
+    fn consistency(&self, suite: &Path, _store: &Path) -> Result<Consistency, GateError> {
+        Ok((self.verdict)(suite))
     }
 }
 
@@ -1288,7 +1294,7 @@ fn run_copy_bounded_extend(
     (rep, seen)
 }
 
-fn copy_bounded_contradiction(core: &[(&str, &str)]) -> Consistency {
+fn contradiction(core: &[(&str, &str)]) -> Consistency {
     Consistency::Contradiction(Contradiction {
         case_id: "bnd-00003".into(),
         values: vec![("input.src".into(), "0x4142".into())],
@@ -1306,11 +1312,11 @@ fn copy_bounded_contradiction(core: &[(&str, &str)]) -> Consistency {
 /// the agent is never asked to synthesize.
 #[test]
 fn offline_extend_retries_contradiction_with_a_proposed_clause() {
-    let verdict = copy_bounded_contradiction(&[
+    let verdict = contradiction(&[
         ("slot.copy_bounded/written_or_error", "(result.written == bv64(0x2))"),
         ("slot.copy_bounded/cons_prop", "(result.written == bv64(0x7))"),
     ]);
-    let (rep, seen) = run_copy_bounded_extend(ConsistencyMock { inner: MockShaDriver::default(), verdict }, 3);
+    let (rep, seen) = run_copy_bounded_extend(ConsistencyMock::every(verdict), 3);
     assert!(!rep.ok);
     assert_eq!(seen.len(), 3, "three proposal turns and no synthesis turn: {}", rep.output);
     let feedback = seen[1].prior_feedback.as_deref().unwrap_or_default();
@@ -1331,17 +1337,80 @@ fn offline_extend_retries_contradiction_with_a_proposed_clause() {
 /// the turn ends after one proposal without feedback.
 #[test]
 fn offline_extend_contradiction_of_existing_claims_is_final() {
-    let verdict = copy_bounded_contradiction(&[
+    let verdict = contradiction(&[
         ("slot.copy_bounded/written_or_error", "(result.written == bv64(0x2))"),
         ("slot.copy_bounded/frame.scratch", "(after.scratch == bv64(0x0))"),
     ]);
-    let (rep, seen) = run_copy_bounded_extend(ConsistencyMock { inner: MockShaDriver::default(), verdict }, 3);
+    let (rep, seen) = run_copy_bounded_extend(ConsistencyMock::every(verdict), 3);
     assert!(!rep.ok);
     assert_eq!(seen.len(), 1, "final after one proposal: {}", rep.output);
     assert!(seen[0].prior_feedback.is_none());
     assert!(rep.output.contains("not attributable to the proposal; not retried"), "{}", rep.output);
     assert!(rep.output.contains("existing slot.copy_bounded/frame.scratch"), "{}", rep.output);
     assert!(!rep.output.contains("proposed slot.copy_bounded/"), "{}", rep.output);
+}
+
+/// A contradiction is the proposal's only when its core holds a clause the proposal
+/// appended to the contract of the suite that found it: on `tty.char_width --module wide`
+/// the module clause counts in the `[monitors]` suite `wide/suite.*.toml`, but an id that
+/// only the module list holds does not count in the root suite.
+#[test]
+fn offline_extend_attributes_contradictions_per_suite_contract() {
+    let run = |verdict: Box<dyn Fn(&Path) -> Consistency + Send + Sync>| {
+        let dir = TempDirGuard::new("extend-consistency-per-suite");
+        let user = dir.path().join("user");
+        std::fs::create_dir_all(&user).unwrap();
+        let proposal = r#"KERVEX_EXTEND: {"module":"wide","root_ensures":[{"id":"ri_width","expr":"true"}],"module_ensures":[{"id":"ri_is_wide","expr":"true"}],"root_suite_values":{"cp":["0x1f1e6"]},"module_suite_values":{"cp":["0x1f1e6"]}}"#;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let backend = RecordingExtendBackend {
+            responses: Arc::new(Mutex::new(vec![(None, proposal.to_string()); 3])),
+            seen_requests: Arc::clone(&seen),
+        };
+        let core = TrustedCore::with_backend(dir.path().join("state"), Box::new(backend)).unwrap();
+        let mut host = AgentLoopHost::new(
+            core,
+            VerificationGate::from_driver(ConsistencyMock { inner: MockShaDriver::default(), verdict }),
+            LoopHostConfig::new(&user, dir.path().join("store"), dir.path().join("work"))
+                .with_seed_slots(Some(repo_root().join("slots")))
+                .user_slots_dir(&user),
+        )
+        .expect("init host");
+        let rep = host.handle_line("/extend tty.char_width --module wide treat U+1F1E6..U+1F1FF as wide");
+        assert!(!rep.ok, "{}", rep.output);
+        let calls = seen.lock().unwrap().len();
+        (rep.output, calls)
+    };
+    let is_monitor = |suite: &Path| suite.parent().and_then(Path::file_name) == Some("wide".as_ref());
+
+    // The monitor suite's contract got `ri_is_wide`: retried.
+    let (output, calls) = run(Box::new(move |suite| {
+        if is_monitor(suite) {
+            contradiction(&[
+                ("tty.char_width.wide/is_wide_classification", "(result.is_wide == bv64(0x0))"),
+                ("tty.char_width.wide/ri_is_wide", "(result.is_wide == bv64(0x1))"),
+            ])
+        } else {
+            Consistency::NoContradictionFound
+        }
+    }));
+    assert_eq!(calls, 3, "a proposed module clause in the monitor suite is retried: {output}");
+    assert!(output.contains("mukoz rejects the extended contract or suite: wide/suite."), "{output}");
+    assert!(output.contains("proposed tty.char_width.wide/ri_is_wide"), "{output}");
+
+    // The root contract never got `ri_is_wide`: final.
+    let (output, calls) = run(Box::new(move |suite| {
+        if is_monitor(suite) {
+            Consistency::NoContradictionFound
+        } else {
+            contradiction(&[
+                ("tty.char_width/display_width_classification", "(result.width == bv64(0x1))"),
+                ("tty.char_width/ri_is_wide", "(result.width == bv64(0x2))"),
+            ])
+        }
+    }));
+    assert_eq!(calls, 1, "a module-only id in the root suite is not the proposal's: {output}");
+    assert!(output.contains("not attributable to the proposal; not retried"), "{output}");
+    assert!(output.contains("existing tty.char_width/ri_is_wide"), "{output}");
 }
 
 /// The check only denies: an `UNDECIDED` verdict, or a driver without the command,
@@ -1354,10 +1423,9 @@ fn offline_extend_proceeds_when_consistency_is_undecided_or_unsupported() {
             "UNSUPPORTED_FEATURE: driver `mock-sha-driver` does not implement consistency".into()
         ))
     );
-    let undecided = ConsistencyMock {
-        inner: MockShaDriver::default(),
-        verdict: Consistency::Undecided("CHECKER_UNAVAILABLE: cannot start `xiryu-kernel`".into()),
-    };
+    let undecided = ConsistencyMock::every(Consistency::Undecided(
+        "CHECKER_UNAVAILABLE: cannot start `xiryu-kernel`".into(),
+    ));
     let (rep, seen) = run_copy_bounded_extend(undecided, 1);
     assert!(rep.ok && rep.output.contains("[EXTENDED]"), "{}", rep.output);
     assert_eq!(seen.len(), 3, "one proposal turn, then one synthesis turn per ISA");
