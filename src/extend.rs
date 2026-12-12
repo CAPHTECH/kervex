@@ -686,18 +686,22 @@ fn plan_isa_build(
     Ok(IsaBuild { suite, meta, target, artifact_dest, monitor_suite })
 }
 
-/// Append `ensures` once to each distinct contract (contracts are shared across ISAs).
+/// Append `ensures` once to each distinct contract (contracts are shared across ISAs),
+/// recording their ids under the contract's path relative to `stage_slot`.
 fn append_to_contracts(
     stage_slot: &Path,
     contracts: BTreeSet<PathBuf>,
     ensures: &[ContractEnsureSpec],
     modified: &mut Vec<PathBuf>,
+    proposed: &mut BTreeMap<PathBuf, BTreeSet<String>>,
 ) -> Result<usize, ExtendError> {
     let mut added = 0;
     for contract in contracts {
         ensure_within_dir(stage_slot, &contract)?;
         added += append_contract_ensures(&contract, ensures)?;
-        modified.push(rel_inside(stage_slot, &contract)?);
+        let rel = rel_inside(stage_slot, &contract)?;
+        proposed.entry(rel.clone()).or_default().extend(ensures.iter().map(|e| e.id.trim().to_string()));
+        modified.push(rel);
     }
     Ok(added)
 }
@@ -780,7 +784,7 @@ pub struct StagedExtension {
 /// loads its `[monitors]` contracts, and each `[monitors]` suite) against the committed
 /// binaries, and `mukoz consistency` check each such suite's own contract. A load error
 /// naming a clause or variable the proposal added, or a certified contradiction whose
-/// core holds a clause the proposal added to that contract, is
+/// core holds a clause the proposal appended to that contract file, is
 /// [`ExtendError::IllFormedProposal`]; any other failure is final
 /// ([`ExtendError::NotFromProposal`]). The check verdict is ignored, and so are
 /// consistency verdicts other than a contradiction (an `UNDECIDED` reason is printed).
@@ -842,6 +846,7 @@ pub fn stage_slot_extension(
     let mut modified_rel_paths: Vec<PathBuf> = Vec::new();
     let mut added_ensures = 0usize;
     let mut added_values = 0usize;
+    let mut proposed_ids = BTreeMap::new();
     if !spec.root_ensures.is_empty() {
         let contracts = builds
             .iter()
@@ -855,7 +860,7 @@ pub fn stage_slot_extension(
             })
             .collect::<Result<BTreeSet<_>, _>>()?;
         added_ensures +=
-            append_to_contracts(&stage_slot, contracts, &spec.root_ensures, &mut modified_rel_paths)?;
+            append_to_contracts(&stage_slot, contracts, &spec.root_ensures, &mut modified_rel_paths, &mut proposed_ids)?;
     }
     added_values += append_values_to_matching_suites(
         &stage_slot,
@@ -886,6 +891,7 @@ pub fn stage_slot_extension(
                 contracts,
                 &spec.module_ensures,
                 &mut modified_rel_paths,
+                &mut proposed_ids,
             )?;
         }
         for mon_dir in mon_dirs {
@@ -914,16 +920,15 @@ pub fn stage_slot_extension(
     }
     // A standalone suite names its committed binary (its own `[artifact]` path); linked
     // and `[monitors]` suites load theirs from the link manifest or their `[artifact]`.
-    // Each suite's contract got the root or the module clauses.
-    let suites: BTreeMap<&Path, (Option<&Path>, &[ContractEnsureSpec])> = builds
+    let suites: BTreeMap<&Path, Option<&Path>> = builds
         .iter()
         .flat_map(|b| {
             let own = b.meta.link_path.is_none().then_some(b.artifact_dest.as_path());
-            std::iter::once((b.suite.as_path(), (own, spec.root_ensures.as_slice())))
-                .chain(b.monitor_suite.as_deref().map(|m| (m, (None, spec.module_ensures.as_slice()))))
+            std::iter::once((b.suite.as_path(), own))
+                .chain(b.monitor_suite.as_deref().map(|m| (m, None)))
         })
         .collect();
-    for (suite, (artifact, proposed)) in suites {
+    for (suite, artifact) in suites {
         let mut check = GateRequest::new(suite, &store).fail_fast(true);
         if let Some(artifact) = artifact {
             check = check.artifact(artifact);
@@ -948,8 +953,16 @@ pub fn stage_slot_extension(
         let rel = rel_inside(&stage_slot, suite)?;
         match req.gate.driver().consistency(suite, &store) {
             Ok(Consistency::Contradiction(c)) => {
+                // The clauses the proposal appended to the contract this suite checks.
+                let contract = parse_suite_metadata(suite)
+                    .map_err(|e| ExtendError::Io(format!("failed to parse staged suite: {e}")))?
+                    .contract;
+                let proposed = match contract {
+                    Some(c) => proposed_ids.get(&rel_inside(&stage_slot, &c)?),
+                    None => None,
+                };
                 let is_proposed = |property: &str| {
-                    property.rsplit_once('/').is_some_and(|(_, id)| proposed.iter().any(|e| e.id == id))
+                    property.rsplit_once('/').is_some_and(|(_, id)| proposed.is_some_and(|p| p.contains(id)))
                 };
                 let msg = contradiction_message(&rel, &c, is_proposed);
                 return Err(if c.core.iter().any(|claim| is_proposed(&claim.property)) {

@@ -1353,10 +1353,11 @@ fn offline_extend_contradiction_of_existing_claims_is_final() {
 /// A contradiction is the proposal's only when its core holds a clause the proposal
 /// appended to the contract of the suite that found it: on `tty.char_width --module wide`
 /// the module clause counts in the `[monitors]` suite `wide/suite.*.toml`, but an id that
-/// only the module list holds does not count in the root suite.
+/// only the module list holds does not count in the root suite; and when the monitor
+/// suites name the root contract, the root clause counts in them too.
 #[test]
 fn offline_extend_attributes_contradictions_per_suite_contract() {
-    let run = |verdict: Box<dyn Fn(&Path) -> Consistency + Send + Sync>| {
+    let run = |seed: &Path, verdict: Box<dyn Fn(&Path) -> Consistency + Send + Sync>| {
         let dir = TempDirGuard::new("extend-consistency-per-suite");
         let user = dir.path().join("user");
         std::fs::create_dir_all(&user).unwrap();
@@ -1371,7 +1372,7 @@ fn offline_extend_attributes_contradictions_per_suite_contract() {
             core,
             VerificationGate::from_driver(ConsistencyMock { inner: MockShaDriver::default(), verdict }),
             LoopHostConfig::new(&user, dir.path().join("store"), dir.path().join("work"))
-                .with_seed_slots(Some(repo_root().join("slots")))
+                .with_seed_slots(Some(seed.to_path_buf()))
                 .user_slots_dir(&user),
         )
         .expect("init host");
@@ -1382,8 +1383,9 @@ fn offline_extend_attributes_contradictions_per_suite_contract() {
     };
     let is_monitor = |suite: &Path| suite.parent().and_then(Path::file_name) == Some("wide".as_ref());
 
+    let seed = repo_root().join("slots");
     // The monitor suite's contract got `ri_is_wide`: retried.
-    let (output, calls) = run(Box::new(move |suite| {
+    let (output, calls) = run(&seed, Box::new(move |suite| {
         if is_monitor(suite) {
             contradiction(&[
                 ("tty.char_width.wide/is_wide_classification", "(result.is_wide == bv64(0x0))"),
@@ -1398,7 +1400,7 @@ fn offline_extend_attributes_contradictions_per_suite_contract() {
     assert!(output.contains("proposed tty.char_width.wide/ri_is_wide"), "{output}");
 
     // The root contract never got `ri_is_wide`: final.
-    let (output, calls) = run(Box::new(move |suite| {
+    let (output, calls) = run(&seed, Box::new(move |suite| {
         if is_monitor(suite) {
             Consistency::NoContradictionFound
         } else {
@@ -1411,6 +1413,35 @@ fn offline_extend_attributes_contradictions_per_suite_contract() {
     assert_eq!(calls, 1, "a module-only id in the root suite is not the proposal's: {output}");
     assert!(output.contains("not attributable to the proposal; not retried"), "{output}");
     assert!(output.contains("existing tty.char_width/ri_is_wide"), "{output}");
+
+    // Monitor suites that name the root contract: it got both clauses, so the root
+    // clause found through a monitor suite is the proposal's.
+    let shared = TempDirGuard::new("extend-consistency-shared-contract");
+    let slot = shared.path().join("tty_char_width");
+    let st = std::process::Command::new("cp")
+        .arg("-R")
+        .arg(seed.join("tty_char_width"))
+        .arg(&slot)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    for isa in ["aarch64", "x86_64"] {
+        let suite = slot.join(format!("wide/suite.{isa}.toml"));
+        let text = std::fs::read_to_string(&suite).unwrap();
+        std::fs::write(&suite, text.replace("contract = \"contract.toml\"", "contract = \"../contract.toml\"")).unwrap();
+    }
+    let (output, calls) = run(shared.path(), Box::new(move |suite| {
+        if is_monitor(suite) {
+            contradiction(&[
+                ("tty.char_width/display_width_classification", "(result.width == bv64(0x1))"),
+                ("tty.char_width/ri_width", "(result.width == bv64(0x2))"),
+            ])
+        } else {
+            Consistency::NoContradictionFound
+        }
+    }));
+    assert_eq!(calls, 3, "a root clause in a monitor suite naming the root contract is retried: {output}");
+    assert!(output.contains("proposed tty.char_width/ri_width"), "{output}");
 }
 
 /// The check only denies: an `UNDECIDED` verdict, or a driver without the command,

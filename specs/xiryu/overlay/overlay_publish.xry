@@ -1,7 +1,7 @@
 # Overlay slot install crash-safety — safety (k-induction).
 # Derived from src/overlay.rs (publish_dir / install_staged_dir / exchange_paths,
 # overlay.rs:584-655) and its callers: bundle import (audit.rs:731-801), /extend
-# (extend.rs:725-762), CoW materialization (overlay.rs:177-247), at commit 0dc1029.
+# (extend.rs:729-766), CoW materialization (overlay.rs:177-247), at commit 0dc1029.
 #
 # File-system model (assumption): data and directory entries become durable only when
 # fsynced; a crash discards anything not yet durable. rename / renameat2(RENAME_EXCHANGE) /
@@ -24,7 +24,7 @@ var crashed                      # ghost: a crash happened and the system restar
 init pc==start and stg==absent and not new_durable and not crashed
 init (replace -> tgt==old and tgt_d==old) and (not replace -> tgt==absent and tgt_d==absent)
 
-# create_dir(staging) + copy files (audit.rs:745-787, extend.rs:738-756, overlay.rs:208-228)
+# create_dir(staging) + copy files (audit.rs:745-787, extend.rs:742-760, overlay.rs:208-228)
 action mkstage: pc==start => next.pc==copying and next.stg==partial
 action copy_done: pc==copying => next.pc==copied and next.stg==full
 # sync_tree(staging): fsync every file and directory (overlay.rs:598, 613-623)
@@ -38,7 +38,7 @@ action sync_parent: pc==swapped => next.pc==parent_synced and next.tgt_d==tgt
 # best-effort remove_dir_all(staging) of the old tree (overlay.rs:606-609)
 action cleanup: pc==parent_synced => next.pc==cleaned and next.stg==absent
 # any error before the namespace change: callers remove the staging dir (audit.rs TempDirCleanup,
-# extend.rs:758-760, overlay.rs:233-234); target untouched
+# extend.rs:762-764, overlay.rs:233-234); target untouched
 action fail_early: pc==copying or pc==copied or pc==synced => next.pc==failed and next.stg==absent
 
 # Crash at any point (power loss / kill -9), including after completion or during recovery,
