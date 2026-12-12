@@ -135,6 +135,10 @@ cp ../mukoz/target/release/mukoz ../mukoz/target/release/mukoz-emu-icicle ~/bin/
 # Option B: Keep them in ../mukoz/target/release and point Kervex to `mukoz` via env/flag:
 # export MUKOZ_BIN="$PWD/../mukoz/target/release/mukoz"
 # (or pass `--mukoz ../mukoz/target/release/mukoz` when launching kervex)
+
+# 3. For the consistency check of `/extend`: CaDiCaL and the proof checker `xiryu-kernel`
+brew install cadical    # Linux: sudo apt-get install cadical
+cargo install --locked --git https://github.com/CAPHTECH/xiryu --tag v0.3.2 xiryu-kernel --bin xiryu-kernel
 ```
 
 > **Note:** `mukoz` looks for its emulator in `$MUKOZ_EMU`, else beside the running `mukoz`, else on `PATH`. Keep `mukoz` and `mukoz-emu-icicle` side by side so `emulated` verification does not fail closed with `EMULATOR_UNAVAILABLE`; `kervex doctor` checks this. `/extend` also has `mukoz consistency` check each staged contract before synthesis (see below); that needs CaDiCaL (`cadical`) and the proof checker `xiryu-kernel`, each found through `$MUKOZ_SAT_SOLVER` / `$MUKOZ_DRAT_CHECKER`, else beside `mukoz`, else on `PATH` (set `MUKOZ_DRAT_CHECKER` when `xiryu-kernel` is in neither place). Without them the check is `UNDECIDED` and skipped, and `/extend` prints the reason. At least one AI backend CLI (`codex`, `claude`, or `agy`) is also needed for `/rewrite`, `/extend`, `/evolve-core`, or natural-language instructions.
