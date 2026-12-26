@@ -15,7 +15,75 @@ use crate::util::proc::{proc_run, ProcSpec};
 use crate::util::toml::require_package_version_declaration;
 use crate::util::{sanitize_untrusted_text, sha256_hex};
 
-/// Default isolated Cargo [`WorkspaceBuilder`].
+/// Configuration parameterizing [`ConfiguredWorkspaceBuilder`] for single-crate
+/// or multi-crate virtual Cargo workspaces.
+#[derive(Debug, Clone)]
+pub struct WorkspaceBuilderConfig {
+    pub app_home_env: String,
+    pub app_home_subdir: String,
+    pub twin_state_env: String,
+    pub fingerprint_dirs: Vec<String>,
+    pub entry_files: Vec<String>,
+    pub test_args: Option<Vec<String>>,
+    pub clippy_args: Option<Vec<String>>,
+}
+
+impl WorkspaceBuilderConfig {
+    pub fn kervex() -> Self {
+        Self {
+            app_home_env: "KERVEX_HOME".to_string(),
+            app_home_subdir: "kervex".to_string(),
+            twin_state_env: "KERVEX_TWIN_STATE".to_string(),
+            fingerprint_dirs: vec!["src".to_string(), "tests".to_string()],
+            entry_files: vec!["src/main.rs".to_string(), "src/lib.rs".to_string()],
+            test_args: None,
+            clippy_args: None,
+        }
+    }
+
+    pub fn oritaku() -> Self {
+        Self {
+            app_home_env: "ORITAKU_HOME".to_string(),
+            app_home_subdir: "oritaku".to_string(),
+            twin_state_env: "ORITAKU_TWIN_STATE".to_string(),
+            fingerprint_dirs: vec!["crates".to_string()],
+            entry_files: vec!["crates/oritaku-cli/src/main.rs".to_string()],
+            test_args: Some(
+                ["test", "--offline", "--all-targets", "--", "--test-threads=1"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            ),
+            clippy_args: Some(
+                [
+                    "clippy",
+                    "--offline",
+                    "--workspace",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            ),
+        }
+    }
+}
+
+/// Configurable isolated Cargo [`WorkspaceBuilder`].
+pub struct ConfiguredWorkspaceBuilder {
+    config: WorkspaceBuilderConfig,
+}
+
+impl ConfiguredWorkspaceBuilder {
+    pub fn new(config: WorkspaceBuilderConfig) -> Self {
+        Self { config }
+    }
+}
+
+/// Default isolated Cargo [`WorkspaceBuilder`] preserving Kervex defaults.
 pub struct DefaultWorkspaceBuilder;
 
 impl WorkspaceBuilder for DefaultWorkspaceBuilder {
@@ -25,11 +93,77 @@ impl WorkspaceBuilder for DefaultWorkspaceBuilder {
         source_dir: &Path,
         timeout_ms: u64,
     ) -> Result<String, EvolveError> {
+        ConfiguredWorkspaceBuilder::new(WorkspaceBuilderConfig::kervex())
+            .read_package_version(target, source_dir, timeout_ms)
+    }
+
+    fn snapshot_source_tree(
+        &self,
+        target: &BuildTarget,
+        source_dir: &Path,
+        scratch_dir: &Path,
+    ) -> Result<(), EvolveError> {
+        ConfiguredWorkspaceBuilder::new(WorkspaceBuilderConfig::kervex())
+            .snapshot_source_tree(target, source_dir, scratch_dir)
+    }
+
+    fn apply_patch(
+        &self,
+        scratch_dir: &Path,
+        patch: &CorePatch,
+        backups: &mut BTreeMap<PathBuf, Vec<u8>>,
+        guard: &dyn BoundaryGuard,
+    ) -> Result<Vec<PathBuf>, EvolveError> {
+        ConfiguredWorkspaceBuilder::new(WorkspaceBuilderConfig::kervex())
+            .apply_patch(scratch_dir, patch, backups, guard)
+    }
+
+    fn restore_backups(
+        &self,
+        scratch_dir: &Path,
+        backups: &mut BTreeMap<PathBuf, Vec<u8>>,
+        guard: &dyn BoundaryGuard,
+    ) -> Result<(), EvolveError> {
+        ConfiguredWorkspaceBuilder::new(WorkspaceBuilderConfig::kervex())
+            .restore_backups(scratch_dir, backups, guard)
+    }
+
+    fn run_cargo(&self, req: &CargoBuildRequest) -> Result<(), String> {
+        ConfiguredWorkspaceBuilder::new(WorkspaceBuilderConfig::kervex()).run_cargo(req)
+    }
+
+    fn list_editable_files(
+        &self,
+        scratch_dir: &Path,
+        guard: &dyn BoundaryGuard,
+    ) -> Vec<WorkspaceFileEntry> {
+        ConfiguredWorkspaceBuilder::new(WorkspaceBuilderConfig::kervex())
+            .list_editable_files(scratch_dir, guard)
+    }
+
+    fn has_nonempty_source(&self, source_dir: &Path) -> bool {
+        ConfiguredWorkspaceBuilder::new(WorkspaceBuilderConfig::kervex())
+            .has_nonempty_source(source_dir)
+    }
+
+    fn compute_source_fingerprint(&self, source_dir: &Path) -> Result<String, EvolveError> {
+        ConfiguredWorkspaceBuilder::new(WorkspaceBuilderConfig::kervex())
+            .compute_source_fingerprint(source_dir)
+    }
+}
+
+impl WorkspaceBuilder for ConfiguredWorkspaceBuilder {
+    fn read_package_version(
+        &self,
+        target: &BuildTarget,
+        source_dir: &Path,
+        timeout_ms: u64,
+    ) -> Result<String, EvolveError> {
         let cargo = safe_fs::require_tool("cargo").map_err(EvolveError::InvalidConfig)?;
-        let manifest = source_dir
+        let canonical_root = source_dir
             .canonicalize()
-            .map_err(|e| EvolveError::InvalidConfig(format!("{}: {e}", source_dir.display())))?
-            .join("Cargo.toml");
+            .map_err(|e| EvolveError::InvalidConfig(format!("{}: {e}", source_dir.display())))?;
+        let manifest = canonical_root.join("Cargo.toml");
         let raw = safe_fs::read_regular_text(&manifest)
             .map_err(|e| EvolveError::InvalidConfig(format!("{}: {e}", manifest.display())))?;
         if target.require_direct_package_version {
@@ -82,11 +216,18 @@ impl WorkspaceBuilder for DefaultWorkspaceBuilder {
             .and_then(JsonValue::as_array)
             .and_then(|packages| {
                 packages.iter().find(|package| {
-                    package
+                    let manifest_matches = package
                         .get("manifest_path")
                         .and_then(JsonValue::as_str)
                         .map(Path::new)
-                        == Some(manifest.as_path())
+                        .is_some_and(|p| {
+                            if target.require_direct_package_version {
+                                p == manifest.as_path()
+                            } else {
+                                p.starts_with(&canonical_root)
+                            }
+                        });
+                    manifest_matches
                         && package.get("name").and_then(JsonValue::as_str)
                             == Some(target.package_name.as_str())
                 })
@@ -214,23 +355,31 @@ impl WorkspaceBuilder for DefaultWorkspaceBuilder {
             }
         }
         let args: Vec<String> = match &req.kind {
-            CargoCommandKind::TestAllTargetsOffline => {
-                vec!["test", "--offline", "--all-targets"]
+            CargoCommandKind::TestAllTargetsOffline => self.config.test_args.clone().unwrap_or_else(
+                || {
+                    vec!["test", "--offline", "--all-targets"]
+                        .into_iter()
+                        .map(String::from)
+                        .collect()
+                },
+            ),
+            CargoCommandKind::ClippyAllTargetsDenyWarningsOffline => self
+                .config
+                .clippy_args
+                .clone()
+                .unwrap_or_else(|| {
+                    vec![
+                        "clippy",
+                        "--offline",
+                        "--all-targets",
+                        "--",
+                        "-D",
+                        "warnings",
+                    ]
                     .into_iter()
                     .map(String::from)
                     .collect()
-            }
-            CargoCommandKind::ClippyAllTargetsDenyWarningsOffline => vec![
-                "clippy",
-                "--offline",
-                "--all-targets",
-                "--",
-                "-D",
-                "warnings",
-            ]
-            .into_iter()
-            .map(String::from)
-            .collect(),
+                }),
             CargoCommandKind::BuildBinaryOffline {
                 binary_name,
                 release,
@@ -246,15 +395,16 @@ impl WorkspaceBuilder for DefaultWorkspaceBuilder {
             }
         };
 
+        let app_home = home.0.join(&self.config.app_home_subdir);
         let mut spec = ProcSpec::new(cargo)
             .args(args)
             .working_dir(&scratch_dir)
             .env_allowlist(["PATH", "USER", "DEVELOPER_DIR", "SDKROOT"])
             .env("HOME", home.0.to_string_lossy())
-            .env("KERVEX_HOME", home.0.join("kervex").to_string_lossy())
+            .env(&self.config.app_home_env, app_home.to_string_lossy())
             .env(
-                "KERVEX_TWIN_STATE",
-                home.0.join("kervex/twin").to_string_lossy(),
+                &self.config.twin_state_env,
+                app_home.join("twin").to_string_lossy(),
             )
             .env("TMPDIR", home.0.to_string_lossy())
             .env("CARGO_TARGET_DIR", req.target_dir.to_string_lossy())
@@ -306,7 +456,7 @@ impl WorkspaceBuilder for DefaultWorkspaceBuilder {
     }
 
     fn has_nonempty_source(&self, source_dir: &Path) -> bool {
-        ["src/main.rs", "src/lib.rs"].iter().any(|rel| {
+        self.config.entry_files.iter().any(|rel| {
             safe_fs::read_regular_text(&source_dir.join(rel))
                 .is_ok_and(|text| !text.trim().is_empty())
         })
@@ -314,7 +464,7 @@ impl WorkspaceBuilder for DefaultWorkspaceBuilder {
 
     fn compute_source_fingerprint(&self, source_dir: &Path) -> Result<String, EvolveError> {
         let mut files = Vec::new();
-        for top in ["src", "tests"] {
+        for top in &self.config.fingerprint_dirs {
             let root = source_dir.join(top);
             if root.is_dir() {
                 collect_rs_files(source_dir, &root, &mut files)?;
@@ -435,9 +585,22 @@ fn collect_rs_files(
         .collect();
     entries.sort();
     for path in entries {
-        if path.is_dir() {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if matches!(name, "target" | ".git" | ".codegraphen") {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| EvolveError::Io(e.to_string()))?;
+        if meta.file_type().is_symlink() {
+            return Err(EvolveError::ForbiddenPath {
+                path: path.display().to_string(),
+                reason: "symlink forbidden while fingerprinting source tree".to_string(),
+            });
+        }
+        if meta.is_dir() {
             collect_rs_files(source_root, &path, out)?;
-        } else if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("rs") {
+        } else if meta.is_file() && path.extension().and_then(|s| s.to_str()) == Some("rs") {
             let rel = path
                 .strip_prefix(source_root)
                 .map_err(|e| EvolveError::Io(e.to_string()))?;

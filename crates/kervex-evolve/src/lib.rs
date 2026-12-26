@@ -20,7 +20,7 @@ pub use agent::{
     ClaudeCodeBackend, CodexAppServerBackend, DefaultBackendRegistry,
 };
 pub use boundary::{ConfiguredPatchCodec, DefaultBoundaryGuard, DefaultPatchCodec};
-pub use build::DefaultWorkspaceBuilder;
+pub use build::{ConfiguredWorkspaceBuilder, DefaultWorkspaceBuilder, WorkspaceBuilderConfig};
 pub use evolve::DefaultCoreEvolver;
 pub use ledger::DefaultLedgerStore;
 pub use upgrade::DefaultCoreUpgrader;

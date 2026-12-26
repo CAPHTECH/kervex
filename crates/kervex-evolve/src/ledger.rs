@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use kervex_core_spec::{CommitParents, CoreSlotRecord, TwinCoreEngine, TwinCoreState};
+use kervex_core_spec::{CommitParents, CoreSlotRecord, TwinCoreEngine, TwinCoreState, TwinProfile};
 use kervex_evolve_spec::{
     AdmittedLedgerState, BoundaryGuard, EvolutionEntry, EvolutionLedger, EvolutionLedgerPort,
     EvolutionStatus, LedgerError, LedgerSnapshot, NewEvolutionRecord, RebaseRecord,
@@ -16,19 +16,23 @@ use crate::util::json::{parse_json, JsonValue, GATE_DEPTH};
 use crate::util::{fs as safe_fs, now_unix_ms, sha256_hex, twin_view};
 
 const LEDGER_FILENAME: &str = "ledger.json";
-const ENV_TWIN_STATE: &str = "KERVEX_TWIN_STATE";
-const ENV_TWIN_GENERATION: &str = "KERVEX_TWIN_GENERATION";
-const ENV_TWIN_READY_FILE: &str = "KERVEX_TWIN_READY_FILE";
-const ENV_TWIN_TOKEN: &str = "KERVEX_TWIN_TOKEN";
 
 /// Default crash-safe generation-bound Evolution Ledger store (schema v4).
 pub struct DefaultLedgerStore {
     root: PathBuf,
+    profile: TwinProfile,
 }
 
 impl DefaultLedgerStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self::with_profile(root, TwinProfile::kervex())
+    }
+
+    pub fn with_profile(root: impl Into<PathBuf>, profile: TwinProfile) -> Self {
+        Self {
+            root: root.into(),
+            profile,
+        }
     }
 
     fn ledger_path(&self) -> PathBuf {
@@ -351,9 +355,10 @@ impl EvolutionLedgerPort for DefaultLedgerStore {
             );
             let unused = committed == ("", "") && snapshot.entries.is_empty();
             if !unused && (version, fingerprint) != committed {
-                return Err(LedgerError::Parse(
-                    "evolve package version or source fingerprint differs from the committed ledger baseline; use `kervex upgrade` to change baselines".into(),
-                ));
+                return Err(LedgerError::Parse(format!(
+                    "evolve package version or source fingerprint differs from the committed ledger baseline; use `{} upgrade` to change baselines",
+                    self.profile.app_name
+                )));
             }
         }
         Ok(())
@@ -362,14 +367,14 @@ impl EvolutionLedgerPort for DefaultLedgerStore {
     fn check_before_ready(&self, admitted: &AdmittedLedgerState) -> Result<(), LedgerError> {
         if let (Some(dir), Some(boot_home), Some(_), Some(_)) = (
             &admitted.twin_dir,
-            std::env::var_os(ENV_TWIN_STATE),
-            std::env::var_os(ENV_TWIN_READY_FILE).filter(|v| !v.is_empty()),
-            std::env::var_os(ENV_TWIN_TOKEN).filter(|v| !v.is_empty()),
+            std::env::var_os(&self.profile.env_state),
+            std::env::var_os(&self.profile.env_ready_file).filter(|v| !v.is_empty()),
+            std::env::var_os(&self.profile.env_token).filter(|v| !v.is_empty()),
         ) {
             let boot_home =
                 std::fs::canonicalize(boot_home).map_err(|e| LedgerError::Io(e.to_string()))?;
             if *dir == boot_home {
-                let boot_generation = std::env::var(ENV_TWIN_GENERATION)
+                let boot_generation = std::env::var(&self.profile.env_generation)
                     .ok()
                     .and_then(|v| v.parse::<u64>().ok());
                 if boot_generation != admitted.active.as_ref().map(|a| a.generation) {

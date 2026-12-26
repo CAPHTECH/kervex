@@ -18,7 +18,7 @@ use kervex_evolve_spec::{
 use crate::agent::{default_codex_config, CodexAppServerBackend};
 use crate::boundary::DefaultBoundaryGuard;
 use crate::boundary::DefaultPatchCodec;
-use crate::build::DefaultWorkspaceBuilder;
+use crate::build::{ConfiguredWorkspaceBuilder, DefaultWorkspaceBuilder, WorkspaceBuilderConfig};
 use crate::ledger::DefaultLedgerStore;
 use crate::util::{fs as safe_fs, sha256_hex};
 
@@ -437,5 +437,119 @@ fn codex_timeout_kills_grandchild_holding_pipes_open() {
     assert!(
         elapsed < std::time::Duration::from_secs(5),
         "codex shutdown must kill grandchild process group promptly, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn configured_workspace_builder_supports_virtual_workspace_and_fingerprint() {
+    let tmp = TempDir::new("virtual-ws");
+    let demo_src = tmp.path().join("crates/demo-cli/src");
+    std::fs::create_dir_all(&demo_src).expect("mkdir demo-cli/src");
+    std::fs::write(
+        tmp.path().join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/demo-cli\"]\nresolver = \"2\"\n",
+    )
+    .expect("write root Cargo.toml");
+    std::fs::write(
+        tmp.path().join("crates/demo-cli/Cargo.toml"),
+        "[package]\nname = \"demo-cli\"\nversion = \"0.2.3\"\nedition = \"2021\"\n",
+    )
+    .expect("write member Cargo.toml");
+    let main_rs = demo_src.join("main.rs");
+    std::fs::write(&main_rs, "fn main() { println!(\"v1\"); }\n").expect("write main.rs");
+
+    let lock = std::process::Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("generate lockfile");
+    assert!(
+        lock.status.success(),
+        "generate-lockfile failed: {}",
+        String::from_utf8_lossy(&lock.stderr)
+    );
+
+    let mut cfg = WorkspaceBuilderConfig::oritaku();
+    cfg.fingerprint_dirs = vec!["crates".to_string()];
+    cfg.entry_files = vec!["crates/demo-cli/src/main.rs".to_string()];
+    let builder = ConfiguredWorkspaceBuilder::new(cfg);
+
+    let target = kervex_evolve_spec::BuildTarget {
+        package_name: "demo-cli".to_string(),
+        binary_name: "demo-cli".to_string(),
+        patch_marker: "DEMO_PATCH:".to_string(),
+        target_tuple: "test".to_string(),
+        scratch_runtime_dir: ".demo".to_string(),
+        snapshot_files: vec!["Cargo.toml".to_string(), "Cargo.lock".to_string()],
+        snapshot_dirs: vec!["crates".to_string()],
+        ignored_snapshot_entries: vec!["target".to_string(), ".git".to_string()],
+        require_direct_package_version: false,
+    };
+
+    let version = builder
+        .read_package_version(&target, tmp.path(), 30_000)
+        .expect("read virtual workspace package version");
+    assert_eq!(version, "0.2.3");
+    assert!(builder.has_nonempty_source(tmp.path()));
+
+    let fp1 = builder
+        .compute_source_fingerprint(tmp.path())
+        .expect("fingerprint 1");
+    std::fs::write(&main_rs, "fn main() { println!(\"v2\"); }\n").expect("update main.rs");
+    let fp2 = builder
+        .compute_source_fingerprint(tmp.path())
+        .expect("fingerprint 2");
+    assert_ne!(fp1, fp2, "changing crates/demo-cli/src/main.rs must change fingerprint");
+}
+
+#[test]
+fn ledger_with_oritaku_profile_checks_oritaku_twin_env() {
+    let tmp = TempDir::new("oritaku-ledger-env");
+    let twin_dir = std::fs::canonicalize(tmp.path())
+        .expect("canon")
+        .join("twin");
+    std::fs::create_dir_all(&twin_dir).expect("mkdir twin");
+    let ledger_dir = tmp.path().join("ledger");
+
+    let profile = kervex_core_spec::TwinProfile::oritaku();
+    let guard = DefaultBoundaryGuard::new(BoundaryPolicy::for_workspace_crates(
+        "oritaku-test",
+        &["crates/oritaku-cli/src/elastic/"],
+    ));
+    let store = DefaultLedgerStore::with_profile(&ledger_dir, profile.clone());
+    let twin = FakeTwin::new(twin_dir.clone(), 1, &"a".repeat(64));
+    let admitted = store.admit(Some(&twin), &guard).expect("admit");
+    let mut admitted = admitted;
+    admitted.twin_dir = Some(twin_dir.clone());
+
+    struct EnvGuard {
+        keys: Vec<String>,
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for k in &self.keys {
+                std::env::remove_var(k);
+            }
+        }
+    }
+    let _env = EnvGuard {
+        keys: vec![
+            profile.env_state.clone(),
+            profile.env_ready_file.clone(),
+            profile.env_token.clone(),
+            profile.env_generation.clone(),
+        ],
+    };
+    std::env::set_var(&profile.env_state, &twin_dir);
+    std::env::set_var(&profile.env_ready_file, tmp.path().join("ready.tok"));
+    std::env::set_var(&profile.env_token, "tok-abc");
+    std::env::set_var(&profile.env_generation, "2");
+
+    let err = store
+        .check_before_ready(&admitted)
+        .expect_err("pending generation 2 must block ledger mutation before ready");
+    assert!(
+        err.to_string().contains("awaiting readiness"),
+        "unexpected error: {err}"
     );
 }

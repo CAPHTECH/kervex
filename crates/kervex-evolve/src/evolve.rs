@@ -382,7 +382,11 @@ fn build_evolve_prompt(
     }
     out.push_str("\n\n");
     out.push_str(&guard.policy().render_rules());
-    out.push_str("- Keep zero external crate dependencies (`std` only) and zero `clippy -D warnings` issues.\n\n");
+    if target.package_name == "kervex" {
+        out.push_str("- Keep zero external crate dependencies (`std` only) and zero `clippy -D warnings` issues.\n\n");
+    } else {
+        out.push_str("- Do not add new external crate dependencies to Cargo.toml, and keep zero `clippy -D warnings` issues.\n\n");
+    }
     out.push_str("[Execution Guidance]\n");
     out.push_str("- Your working directory (`cwd`) is the isolated scratch copy of the repository.\n");
     out.push_str("- Read ONLY the specific target files you need; do not run shell commands that mutate files or require interactive approval.\n");
