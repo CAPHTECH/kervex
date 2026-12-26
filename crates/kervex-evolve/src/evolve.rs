@@ -77,8 +77,8 @@ impl CoreEvolutionEngine for DefaultCoreEvolver {
         let version = builder.read_package_version(target, &cfg.source_dir, cfg.cargo_timeout_ms)?;
         let src_fp = builder.compute_source_fingerprint(&cfg.source_dir)?;
         if let (Some(l), Some(admitted)) = (ledger, &admitted_opt) {
-            l.validate_evolve_baseline(admitted, &version, &src_fp)?;
             l.check_before_ready(admitted)?;
+            l.validate_evolve_baseline(admitted, &version, &src_fp)?;
         }
 
         ready();
