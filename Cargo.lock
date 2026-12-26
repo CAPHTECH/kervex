@@ -5,3 +5,46 @@ version = 4
 [[package]]
 name = "kervex"
 version = "0.1.0"
+
+[[package]]
+name = "kervex-core"
+version = "0.1.0"
+dependencies = [
+ "kervex-core-spec",
+]
+
+[[package]]
+name = "kervex-core-spec"
+version = "0.1.0"
+
+[[package]]
+name = "kervex-evolve"
+version = "0.1.0"
+dependencies = [
+ "kervex-core-spec",
+ "kervex-evolve-spec",
+]
+
+[[package]]
+name = "kervex-evolve-spec"
+version = "0.1.0"
+dependencies = [
+ "kervex-core-spec",
+]
+
+[[package]]
+name = "kervex-native"
+version = "0.1.0"
+dependencies = [
+ "kervex-core-spec",
+ "kervex-evolve-spec",
+ "kervex-native-spec",
+]
+
+[[package]]
+name = "kervex-native-spec"
+version = "0.1.0"
+dependencies = [
+ "kervex-core-spec",
+ "kervex-evolve-spec",
+]

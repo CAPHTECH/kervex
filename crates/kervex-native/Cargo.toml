@@ -1,0 +1,18 @@
+[package]
+name = "kervex-native"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+description = "Volatile implementation crate for kervex-native (Phase A stub; zero external dependencies)"
+
+[features]
+default = ["rewrite"]
+# Disable with `--no-default-features` to keep kervex-native zero-LLM (drops kervex-evolve-spec).
+rewrite = ["kervex-native-spec/rewrite", "dep:kervex-evolve-spec"]
+
+[dependencies]
+# Strictly zero external crates.io dependencies (std + workspace *-spec crates only).
+kervex-core-spec = { path = "../kervex-core-spec" }
+kervex-native-spec = { path = "../kervex-native-spec", default-features = false }
+kervex-evolve-spec = { path = "../kervex-evolve-spec", optional = true }

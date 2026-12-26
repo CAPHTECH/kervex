@@ -1,0 +1,12 @@
+[package]
+name = "kervex-evolve"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+description = "Disposable Phase-B implementation crate for kervex-evolve-spec (AgentBackend, BoundaryGuard, Evolution Ledger, Core Self-Evolution, Intent-Based Upgrader)"
+
+[dependencies]
+# Strictly zero external dependencies (workspace *-spec crates + std only).
+kervex-evolve-spec = { path = "../kervex-evolve-spec" }
+kervex-core-spec = { path = "../kervex-core-spec" }

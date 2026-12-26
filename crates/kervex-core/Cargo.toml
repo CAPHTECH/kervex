@@ -1,0 +1,10 @@
+[package]
+name = "kervex-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+description = "Zero-dependency, zero-LLM, portable-POSIX Twin Core A/B, Supervisor, SafeFS/Proc/Crypto library"
+
+[dependencies]
+kervex-core-spec = { path = "../kervex-core-spec" }

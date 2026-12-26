@@ -1,0 +1,17 @@
+[package]
+name = "kervex-native-spec"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+description = "Persistent boundary spec, Ports, and conformance tests for kervex-native (PAL, SlotRegistry, Hostcall, LinkedAssembly, mukoz Gate, AuditJournal, Regression, Overlay, optional SelfRewritingLoop)"
+
+[features]
+default = ["rewrite"]
+# Optional autonomous self-rewriting loop boundary; disabling keeps kervex-native-spec zero-LLM.
+rewrite = ["dep:kervex-evolve-spec"]
+
+[dependencies]
+# Strictly zero external crates.io dependencies (std + workspace *-spec crates only).
+kervex-core-spec = { path = "../kervex-core-spec" }
+kervex-evolve-spec = { path = "../kervex-evolve-spec", optional = true }

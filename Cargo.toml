@@ -18,7 +18,15 @@ name = "kervex-supervisor"
 path = "src/bin/kervex-supervisor.rs"
 
 [workspace]
-members = ["."]
+members = [
+    ".",
+    "crates/kervex-core-spec",
+    "crates/kervex-core",
+    "crates/kervex-evolve-spec",
+    "crates/kervex-evolve",
+    "crates/kervex-native-spec",
+    "crates/kervex-native",
+]
 exclude = ["crates/kervex-mukoz-api"]
 
 [features]
