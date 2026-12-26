@@ -25,6 +25,7 @@ flowchart TD
     Core --> CoreSpec
     EvolveSpec --> CoreSpec
     Evolve --> EvolveSpec
+    Evolve --> Core
     Evolve --> CoreSpec
     NativeSpec --> CoreSpec
     NativeSpec -. "feature: rewrite" .-> EvolveSpec

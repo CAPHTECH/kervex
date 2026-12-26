@@ -6,7 +6,7 @@ use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use kervex_core_spec::{
@@ -234,8 +234,14 @@ impl ProcessRunner for PosixProcessRunner {
         cmd.stderr(Stdio::piped());
 
         let _term_guard = sys::enter_termination_wait();
-        let mut group =
-            ProcessGroup::spawn(&mut cmd).map_err(|e| sys::io_error_to_core_os("spawn", e))?;
+        let mut group = match ProcessGroup::spawn(&mut cmd) {
+            Ok(group) => group,
+            Err(e) => {
+                drop(_term_guard);
+                sys::reraise_if_terminating();
+                return Err(sys::io_error_to_core_os("spawn", e));
+            }
+        };
         let (mut stdin_handle, mut stdout_handle, mut stderr_handle) = group.take_pipes();
 
         if let Some(ref f) = stdin_handle {
@@ -474,5 +480,62 @@ impl ProcessRunner for PosixProcessRunner {
         } else {
             Self::lookup_on_path(binary.as_os_str(), path_env, child_dir)
         }
+    }
+}
+
+/// Bidirectional piped subprocess running in its own detached process group so
+/// shutdown/timeout terminates the entire process tree (never stranding grandchildren).
+pub struct PosixPipedProcess {
+    group: ProcessGroup,
+    stdin: Option<ChildStdin>,
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
+}
+
+impl PosixPipedProcess {
+    pub fn spawn(
+        program: &Path,
+        args: &[String],
+        working_dir: Option<&Path>,
+        env_extra: &[(String, String)],
+    ) -> std::io::Result<Self> {
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(dir) = working_dir {
+            cmd.current_dir(dir);
+        }
+        for (k, v) in env_extra {
+            cmd.env(k, v);
+        }
+        let mut group = ProcessGroup::spawn_with_mode(&mut cmd, true)?;
+        let (stdin, stdout, stderr) = group.take_pipes();
+        Ok(Self {
+            group,
+            stdin,
+            stdout,
+            stderr,
+        })
+    }
+
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.stdin.take()
+    }
+
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.stdout.take()
+    }
+
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.stderr.take()
+    }
+
+    pub fn stop_and_reap(&mut self) {
+        self.stdin.take();
+        self.stdout.take();
+        self.stderr.take();
+        self.group.stop();
     }
 }

@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::str::FromStr;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -160,20 +159,18 @@ impl CodexTransportFactory for StdioProcessTransportFactory {
         working_dir: Option<&Path>,
         _timeout_ms: u64,
     ) -> Result<Box<dyn CodexTransport>, AgentError> {
-        let mut cmd = Command::new(self.binary.path(CODEX_BACKEND_ID)?);
-        cmd.args(&config.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        if let Some(dir) = working_dir {
-            cmd.current_dir(dir);
-        }
-        for (k, v) in &config.env {
-            cmd.env(k, v);
-        }
-
-        let mut child = cmd.spawn().map_err(|err| {
+        let env_extra: Vec<(String, String)> = config
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut child = kervex_core::PosixPipedProcess::spawn(
+            self.binary.path(CODEX_BACKEND_ID)?,
+            &config.args,
+            working_dir,
+            &env_extra,
+        )
+        .map_err(|err| {
             if err.kind() == io::ErrorKind::NotFound {
                 AgentError::BinaryNotFound {
                     backend: CODEX_BACKEND_ID.to_string(),
@@ -187,15 +184,15 @@ impl CodexTransportFactory for StdioProcessTransportFactory {
             }
         })?;
 
-        let stdin = child.stdin.take().ok_or_else(|| AgentError::Io {
+        let stdin = child.take_stdin().ok_or_else(|| AgentError::Io {
             backend: CODEX_BACKEND_ID.to_string(),
             detail: "missing piped stdin".to_string(),
         })?;
-        let stdout = child.stdout.take().ok_or_else(|| AgentError::Io {
+        let stdout = child.take_stdout().ok_or_else(|| AgentError::Io {
             backend: CODEX_BACKEND_ID.to_string(),
             detail: "missing piped stdout".to_string(),
         })?;
-        let stderr = child.stderr.take().ok_or_else(|| AgentError::Io {
+        let stderr = child.take_stderr().ok_or_else(|| AgentError::Io {
             backend: CODEX_BACKEND_ID.to_string(),
             detail: "missing piped stderr".to_string(),
         })?;
@@ -253,7 +250,7 @@ impl CodexTransportFactory for StdioProcessTransportFactory {
 }
 
 struct StdioProcessTransport {
-    child: Child,
+    child: kervex_core::PosixPipedProcess,
     writer: DeadlineWriter,
     rx: Option<Receiver<Result<Option<String>, String>>>,
     stdout_thread: Option<JoinHandle<()>>,
@@ -296,7 +293,7 @@ impl CodexTransport for StdioProcessTransport {
         self.closed = true;
         self.writer.close();
         self.rx.take();
-        proc::stop_child(&mut self.child);
+        self.child.stop_and_reap();
         self.writer.join();
         if let Some(handle) = self.stdout_thread.take() {
             let _ = handle.join();

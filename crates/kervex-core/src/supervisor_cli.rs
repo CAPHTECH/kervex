@@ -362,7 +362,11 @@ fn cmd_start(args: &[String], cfg: &SupervisorCliConfig, usage: &str) -> Result<
                     let sync_hint = if cfg.profile.app_name == "kervex" {
                         format!("{} --sync-core", cfg.default_core_bin)
                     } else {
-                        format!("{} start --sync-core", cfg.supervisor_name)
+                        format!(
+                            "{} start --state-dir {} --sync-core",
+                            cfg.supervisor_name,
+                            state_dir.display()
+                        )
                     };
                     eprintln!(
                         "[{}] WARNING: {} (sha {current_short}) differs from active Twin slot {} (gen {}, sha {active_short}). Running OLD active slot; pass `{sync_hint}` or run `{} stage --state-dir {} --candidate {}` to upgrade.",

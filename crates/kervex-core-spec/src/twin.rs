@@ -86,6 +86,10 @@ pub struct TwinProfile {
     pub default_max_restarts: usize,
     pub max_capture_bytes: usize,
     pub max_ready_token_bytes: usize,
+    /// Optional exit code treated as a CLI usage/environment error rather than a
+    /// candidate failure during a pending boot (keeps `pending_slot` intact without
+    /// promoting or rolling back).
+    pub usage_exit_code: Option<i32>,
     /// Extra ambient environment variable names permitted during preflight/attestation.
     pub preflight_env_allowlist: Vec<String>,
 }
@@ -120,6 +124,7 @@ impl TwinProfile {
             default_max_restarts: DEFAULT_MAX_RESTARTS,
             max_capture_bytes: DEFAULT_MAX_CAPTURE_BYTES,
             max_ready_token_bytes: DEFAULT_MAX_READY_TOKEN_BYTES,
+            usage_exit_code: None,
             preflight_env_allowlist: vec!["PATH".to_string(), "MUKOZ_EMU".to_string()],
         }
     }
@@ -153,6 +158,7 @@ impl TwinProfile {
             default_max_restarts: DEFAULT_MAX_RESTARTS,
             max_capture_bytes: DEFAULT_MAX_CAPTURE_BYTES,
             max_ready_token_bytes: DEFAULT_MAX_READY_TOKEN_BYTES,
+            usage_exit_code: Some(2),
             preflight_env_allowlist: vec!["PATH".to_string()],
         }
     }

@@ -87,9 +87,10 @@ pub(crate) const POLLNVAL: i16 = 0x0020;
 const X_OK: i32 = 1;
 
 const TERMINATION_SIGNALS: [i32; 3] = [2, 15, 1]; // SIGINT, SIGTERM, SIGHUP
+const SIGINT: i32 = 2;
 const SIGKILL: i32 = 9;
 const SIGTERM: i32 = 15;
-const TERM_GRACE_MS: u64 = 500;
+const TERM_GRACE_MS: u64 = 3_000;
 const TERM_POLL_MS: u64 = 10;
 
 #[cfg(target_os = "macos")]
@@ -486,7 +487,14 @@ extern "C" fn terminate_backend_groups(signum: i32) {
         Ok(_) => {
             TERMINATION_SIGNUM.store(signum, Ordering::SeqCst);
             REGISTRY.finish_if_ready(
-                |pgid, detached| signal_entry(pgid, detached, signum),
+                |pgid, detached| {
+                    // Terminal already delivers SIGINT to non-detached foreground children;
+                    // forwarding it again causes nested double-delivery.
+                    if !detached && signum == SIGINT {
+                        return;
+                    }
+                    signal_entry(pgid, detached, signum);
+                },
                 |sig| {
                     if ACTIVE_WAITERS.load(Ordering::SeqCst) == 0 {
                         reraise_host_signal(sig);
@@ -723,6 +731,10 @@ impl ProcessGroup {
             return self.reap();
         }
         loop {
+            if pending_termination_signal() != 0 {
+                self.stop();
+                return Err(io::Error::from_raw_os_error(EINTR));
+            }
             let mut info = WaitInfo {
                 signo: 0,
                 _rest: [0; 124],

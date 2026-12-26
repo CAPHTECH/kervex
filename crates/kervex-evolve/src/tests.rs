@@ -414,3 +414,28 @@ fn proc_run_timeout_kills_grandchild_holding_pipes_open() {
         "expected elapsed < 2.0s, got {elapsed:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn codex_timeout_kills_grandchild_holding_pipes_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("codex-pg-timeout");
+    let fake_codex = tmp.path().join("fake-codex");
+    std::fs::write(&fake_codex, "#!/bin/sh\nsleep 30 &\nwait\n").expect("write fake codex");
+    std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake codex");
+
+    let mut cfg = default_codex_config(&kervex_evolve_spec::AgentEnvProfile::kervex());
+    cfg.binary = fake_codex;
+    let backend = CodexAppServerBackend::with_config(cfg);
+    let mut req = SynthesisRequest::new("core.evolve", "t", "goal");
+    req.timeout_ms = 500;
+    let started = std::time::Instant::now();
+    let res = backend.synthesize(&req);
+    let elapsed = started.elapsed();
+    assert!(matches!(res, Err(AgentError::Timeout { .. })), "got {res:?}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "codex shutdown must kill grandchild process group promptly, took {elapsed:?}"
+    );
+}

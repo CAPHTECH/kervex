@@ -21,7 +21,7 @@ pub use fs::{
 };
 pub use json::StdJsonCodec;
 pub use paths::{DefaultPathGuard, StdExecutableResolver};
-pub use proc::{PosixChild, PosixProcessRunner};
+pub use proc::{PosixChild, PosixPipedProcess, PosixProcessRunner};
 pub use sha256::{hex_encode, sha256, sha256_hex, PureSha256Hasher};
 pub use toml::StdTomlScanner;
 pub use twin::{
@@ -342,5 +342,61 @@ mod tests {
         }
         assert!(gone, "grandchild sleep pid {gc_pid} must be gone after supervisor termination");
         cleanup.0 = None;
+    }
+
+    #[test]
+    fn pending_usage_exit_code_preserves_pending_slot_for_oritaku() {
+        let dir = PosixSafeFs
+            .create_private_dir(&std::env::temp_dir(), "core-usage-exit-test")
+            .expect("create private dir");
+        let bin_a = dir.as_ref().join("bin-a");
+        let bin_b = dir.as_ref().join("bin-b");
+        let state_dir = dir.as_ref().join("state");
+
+        write_exec(
+            &bin_a,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then echo v1; exit 0; fi\n\
+             printf '%s\\n' \"$ORITAKU_TWIN_TOKEN\" > \"$ORITAKU_TWIN_READY_FILE\"\n\
+             echo FROM_A\n",
+        );
+        write_exec(
+            &bin_b,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then echo v2; exit 0; fi\n\
+             if [ \"$1\" = \"--bogus\" ]; then echo bad >&2; exit 2; fi\n\
+             printf '%s\\n' \"$ORITAKU_TWIN_TOKEN\" > \"$ORITAKU_TWIN_READY_FILE\"\n\
+             echo FROM_B\n",
+        );
+
+        let mut sup = TwinSupervisor::init(TwinProfile::oritaku(), &state_dir, &bin_a, "v1")
+            .expect("init");
+        sup.stage_candidate(&bin_b, "v2", &PreflightPolicy::default())
+            .expect("stage");
+
+        let err_out = sup
+            .supervise_launch(&["--bogus".to_string()], 2_000, false)
+            .expect("usage exit returns outcome without rolling back");
+        match err_out {
+            SuperviseOutcome::ActiveRan { exit_code, .. } => assert_eq!(exit_code, 2),
+            other => panic!("expected ActiveRan(2), got {other:?}"),
+        }
+        assert_eq!(sup.status().active_slot, CoreSlot::A);
+        assert_eq!(sup.status().pending_slot, Some(CoreSlot::B));
+        assert_eq!(sup.status().total_promotions, 0);
+        assert_eq!(sup.status().total_rollbacks, 0);
+
+        // Next valid launch promotes the preserved pending Slot B.
+        let ok_out = sup
+            .supervise_launch(&[], 2_000, false)
+            .expect("valid launch promotes B");
+        assert!(matches!(
+            ok_out,
+            SuperviseOutcome::Promoted {
+                slot: CoreSlot::B,
+                exit_code: 0,
+                ..
+            }
+        ));
     }
 }

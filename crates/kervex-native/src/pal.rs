@@ -1488,7 +1488,9 @@ impl TrapDispatcherPort for DefaultTrapDispatcher {
         unsafe extern "C" fn invoke_trapped<F: FnOnce() -> T, T>(ptr: *mut c_void) {
             let inv = unsafe { &mut *(ptr as *mut Invocation<F, T>) };
             let frame_ptr = ptr::addr_of!(inv.frame);
-            let f = inv.func.take().expect("trapped closure present");
+            let Some(f) = inv.func.take() else {
+                return;
+            };
             unsafe {
                 (*frame_ptr).active.store(true, Ordering::SeqCst);
                 require_mask(sys::SIG_SETMASK, &(*frame_ptr).guest_mask);

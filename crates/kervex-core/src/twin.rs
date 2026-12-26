@@ -1726,6 +1726,20 @@ impl TwinSupervisor {
                     ))
                 }
                 Ok(child_out) => {
+                    if self.profile.usage_exit_code.is_some()
+                        && child_out.exit.exit_code == self.profile.usage_exit_code
+                    {
+                        return Ok((
+                            SuperviseOutcome::ActiveRan {
+                                slot: pending,
+                                generation: pending_rec.generation,
+                                exit_code: child_out.exit.supervisor_code,
+                                stdout: child_out.stdout,
+                                stderr: child_out.stderr,
+                            },
+                            child_out.exit,
+                        ));
+                    }
                     let reason = format!(
                         "pending Core Slot {pending} exited without boot readiness (status {}) ({})",
                         child_out.exit.supervisor_code,

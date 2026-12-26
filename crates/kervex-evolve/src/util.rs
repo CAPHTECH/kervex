@@ -1081,7 +1081,7 @@ pub mod proc {
     use std::ffi::OsString;
     use std::io::{self, Read, Write};
     use std::path::{Path, PathBuf};
-    use std::process::{Child, ChildStdin};
+    use std::process::ChildStdin;
     use std::sync::mpsc::{self, SyncSender};
     use std::thread;
     use std::time::Instant;
@@ -1360,11 +1360,6 @@ pub mod proc {
                 },
             }
         }
-    }
-
-    pub fn stop_child(child: &mut Child) {
-        let _ = child.kill();
-        let _ = child.wait();
     }
 
     pub fn run_command_with_timeout(
