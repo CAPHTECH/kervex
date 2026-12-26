@@ -98,14 +98,14 @@ mod tests {
         write_exec(
             &bin_a,
             "#!/bin/sh\n\
-             if [ \"$1\" = \"doctor\" ] && [ \"$2\" = \"--offline\" ]; then exit 0; fi\n\
+             if [ \"$1\" = \"--version\" ]; then exit 0; fi\n\
              printf '%s\\n' \"$ORITAKU_TWIN_TOKEN\" > \"$ORITAKU_TWIN_READY_FILE\"\n\
              echo FROM_A\n",
         );
         write_exec(
             &bin_b,
             "#!/bin/sh\n\
-             if [ \"$1\" = \"doctor\" ] && [ \"$2\" = \"--offline\" ]; then exit 0; fi\n\
+             if [ \"$1\" = \"--version\" ]; then exit 0; fi\n\
              printf '%s\\n' \"$ORITAKU_TWIN_TOKEN\" > \"$ORITAKU_TWIN_READY_FILE\"\n\
              echo FROM_B\n",
         );
@@ -206,5 +206,141 @@ mod tests {
         assert_eq!(objs, vec!["{\"ok\":true,\"n\":42}"]);
         let parsed = codec.parse(objs[0], 16).expect("parse json");
         assert_eq!(codec.to_json_string(&parsed), r#"{"n":42,"ok":true}"#);
+    }
+
+    #[test]
+    fn interactive_sigterm_supervisor_fixture() {
+        let Some(state_dir) = std::env::var_os("KERVEX_TEST_INTERACTIVE_TERM_STATE") else {
+            return;
+        };
+        let mut sup = TwinSupervisor::open(TwinProfile::kervex(), state_dir).expect("open state");
+        let opts = SuperviseLoopOptions::default()
+            .boot_timeout_ms(5_000)
+            .interactive(true);
+        let _ = sup.supervise_loop(&[], &opts);
+    }
+
+    #[test]
+    fn interactive_supervised_child_receives_sigterm_and_reaps_grandchild() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        struct PidCleanup(Option<i32>);
+        impl Drop for PidCleanup {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.take() {
+                    crate::sys::signal_pid(pid, 9);
+                }
+            }
+        }
+
+        let dir = PosixSafeFs
+            .create_private_dir(&std::env::temp_dir(), "core-interactive-term-test")
+            .expect("create private dir");
+        let state_dir = dir.as_ref().join("state");
+        let core_bin = dir.as_ref().join("core-interactive");
+        let marker_file = dir.as_ref().join("marker");
+        let grandchild_pid_file = dir.as_ref().join("grandchild.pid");
+        let ready_flag = dir.as_ref().join("ready.flag");
+
+        let script = format!(
+            "#!/bin/sh\n\
+             sleep 60 &\n\
+             gcpid=$!\n\
+             printf '%s\\n' \"$gcpid\" > '{gc}'\n\
+             trap 'kill -TERM \"$gcpid\" 2>/dev/null || true; wait \"$gcpid\" 2>/dev/null || true; printf \"trapped\\n\" > \"{marker}\"; exit 0' TERM\n\
+             printf '%s\\n' \"$KERVEX_TWIN_TOKEN\" > \"$KERVEX_TWIN_READY_FILE\"\n\
+             printf 'ready\\n' > '{ready}'\n\
+             while :; do\n\
+               sleep 1 &\n\
+               wait $! || true\n\
+             done\n",
+            gc = grandchild_pid_file.display(),
+            marker = marker_file.display(),
+            ready = ready_flag.display(),
+        );
+        write_exec(&core_bin, &script);
+
+        let _ = TwinSupervisor::init(TwinProfile::kervex(), &state_dir, &core_bin, "init")
+            .expect("init twin state");
+
+        let mut sup_child = Command::new(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "tests::interactive_sigterm_supervisor_fixture",
+                "--nocapture",
+            ])
+            .env("KERVEX_TEST_INTERACTIVE_TERM_STATE", &state_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn supervisor fixture");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !(ready_flag.exists() && grandchild_pid_file.exists()) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for interactive child readiness"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let gc_pid: i32 = fs::read_to_string(&grandchild_pid_file)
+            .expect("read grandchild pid")
+            .trim()
+            .parse()
+            .expect("parse grandchild pid");
+        let mut cleanup = PidCleanup(Some(gc_pid));
+        assert!(
+            Path::new(&format!("/proc/{gc_pid}")).exists()
+                || Command::new("kill")
+                    .args(["-0", &gc_pid.to_string()])
+                    .status()
+                    .is_ok_and(|s| s.success()),
+            "grandchild sleep should be running before SIGTERM"
+        );
+
+        crate::sys::signal_pid(sup_child.id() as i32, 15);
+
+        let exit_deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(st) = sup_child.try_wait().expect("try_wait supervisor") {
+                break st;
+            }
+            if Instant::now() >= exit_deadline {
+                let _ = sup_child.kill();
+                let _ = sup_child.wait();
+                panic!("supervisor fixture did not terminate after SIGTERM");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(status.signal(), Some(15), "supervisor should exit on SIGTERM");
+
+        assert!(
+            marker_file.exists(),
+            "interactive child SIGTERM trap must write marker file"
+        );
+        assert_eq!(
+            fs::read_to_string(&marker_file).expect("read marker"),
+            "trapped\n"
+        );
+
+        let gone_deadline = Instant::now() + Duration::from_millis(500);
+        let mut gone = false;
+        while Instant::now() < gone_deadline {
+            let alive = Command::new("kill")
+                .args(["-0", &gc_pid.to_string()])
+                .status()
+                .is_ok_and(|s| s.success());
+            if !alive {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(gone, "grandchild sleep pid {gc_pid} must be gone after supervisor termination");
+        cleanup.0 = None;
     }
 }

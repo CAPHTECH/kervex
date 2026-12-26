@@ -474,3 +474,54 @@ fn test_3_repl_evolve_core_bypasses_nl_router_and_blocks_immutable_files() {
         report.output
     );
 }
+
+#[test]
+fn snapshot_real_repo_includes_crates_and_cargo_metadata_succeeds() {
+    let tmp = TempDirGuard::new("c1-real-repo-snapshot");
+    let scratch = tmp.path().join("scratch");
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    kervex::evolve::snapshot_source_tree(repo_root, &scratch)
+        .expect("snapshot_source_tree on real repo root must succeed");
+    assert!(
+        scratch.join("crates/kervex-core/Cargo.toml").is_file(),
+        "snapshot must include crates/kervex-core/Cargo.toml"
+    );
+    assert!(
+        scratch.join("crates/kervex-core-spec/Cargo.toml").is_file(),
+        "snapshot must include crates/kervex-core-spec/Cargo.toml"
+    );
+
+    let output = std::process::Command::new("cargo")
+        .args([
+            "metadata",
+            "--offline",
+            "--frozen",
+            "--no-deps",
+            "--manifest-path",
+        ])
+        .arg(scratch.join("Cargo.toml"))
+        .output_guarded()
+        .expect("run cargo metadata on snapshot");
+    assert!(
+        output.status.success(),
+        "cargo metadata failed on snapshot: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn snapshot_source_tree_ignores_codegraphen() {
+    let tmp = TempDirGuard::new("c1-ignore-codegraphen");
+    let src = tmp.path().join("src_root");
+    let scratch = tmp.path().join("scratch");
+    std::fs::create_dir_all(src.join("crates/.codegraphen")).unwrap();
+    std::fs::create_dir_all(src.join("crates/demo")).unwrap();
+    std::fs::write(src.join("crates/.codegraphen/index.db"), "ignored").unwrap();
+    std::fs::write(src.join("crates/demo/Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+
+    kervex::evolve::snapshot_source_tree(&src, &scratch).expect("snapshot");
+    assert!(scratch.join("crates/demo/Cargo.toml").is_file());
+    assert!(!scratch.join("crates/.codegraphen").exists());
+}

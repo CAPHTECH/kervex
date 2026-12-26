@@ -58,7 +58,7 @@ pub fn contract_oritaku_profile_isolation() {
     assert_eq!(o.env_prefix, "ORITAKU_TWIN");
     assert_eq!(o.home_env_var, "ORITAKU_HOME");
     assert_eq!(o.attestation_namespace, "oritaku-core-attestation");
-    assert_eq!(o.self_test_args, vec!["doctor".to_string(), "--offline".to_string()]);
+    assert_eq!(o.self_test_args, vec!["--version".to_string()]);
     assert_eq!(o.handoff_exit_code, 75);
     assert_eq!(o.env_slot, "ORITAKU_TWIN_SLOT");
     assert_eq!(o.env_generation, "ORITAKU_TWIN_GENERATION");
@@ -421,14 +421,14 @@ pub fn contract_commit_parents_lineage_fail_closed<E: TwinCoreEngine>() {
     assert!(!clobbered.contains_key(&(2, sha2)));
 }
 
-/// Verify canonical lock ordering invariant (`state.lock -> supervisor.lock -> journal.lock`) (`[Q10]`).
+/// Verify canonical lock ordering invariant (`supervisor.lock -> state.lock -> journal.lock`) (`[Q10]`).
 pub fn contract_lock_ordering_and_pending_stage_exclusion() {
     let profile = TwinProfile::kervex();
-    assert_eq!(profile.lock_order(), ["state.lock", "supervisor.lock", "journal.lock"]);
+    assert_eq!(profile.lock_order(), ["supervisor.lock", "state.lock", "journal.lock"]);
     assert_ne!(profile.state_lock_filename, profile.supervisor_lock_filename);
     assert_ne!(profile.supervisor_lock_filename, profile.journal_lock_filename);
     assert_ne!(profile.state_lock_filename, profile.journal_lock_filename);
 
     let oritaku = TwinProfile::oritaku();
-    assert_eq!(oritaku.lock_order(), ["state.lock", "supervisor.lock", "journal.lock"]);
+    assert_eq!(oritaku.lock_order(), ["supervisor.lock", "state.lock", "journal.lock"]);
 }

@@ -12,16 +12,18 @@ use kervex_native_spec::{
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::ptr;
 use std::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::Once;
+use std::sync::{Arc, Condvar, Mutex, Once};
 use std::time::{Duration, Instant};
 
 #[allow(dead_code)]
 const REGION_FLAG_GUARDED: i32 = 1 << 0;
 #[allow(dead_code)]
 const REGION_FLAG_FIXED: i32 = 1 << 1;
+#[allow(dead_code)]
+const REGION_FLAG_MACH_VM: i32 = 1 << 2;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod sys {
@@ -40,6 +42,14 @@ mod sys {
         min_fixed_addr: MIN_FIXED_ADDR,
         default_code_base: DEFAULT_CODE_BASE,
     };
+
+    pub const EINTR: i32 = 4;
+    pub const EAGAIN: i32 = 11;
+    pub const ECHILD: i32 = 10;
+    pub const F_GETFL: i32 = 3;
+    pub const F_SETFL: i32 = 4;
+    pub const O_NONBLOCK: i32 = 0x800;
+    pub type NfdsT = u64;
 
     pub const PROT_NONE: i32 = 0x0;
     pub const PROT_READ: i32 = 0x1;
@@ -132,6 +142,13 @@ mod sys {
         pub c_ospeed: u32,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct TimeSpec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+
     extern "C" {
         fn __errno_location() -> *mut i32;
         pub fn mmap(
@@ -144,12 +161,7 @@ mod sys {
         ) -> *mut c_void;
         pub fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
         pub fn munmap(addr: *mut c_void, len: usize) -> i32;
-        pub fn fork() -> i32;
         pub fn pipe2(fds: *mut i32, flags: i32) -> i32;
-        pub fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
-        pub fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
-        pub fn kill(pid: i32, sig: i32) -> i32;
-        pub fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
         fn syscall(number: isize, ...) -> isize;
         fn setrlimit(resource: i32, rlp: *const RLimit) -> i32;
         fn clearenv() -> i32;
@@ -164,8 +176,9 @@ mod sys {
         pub fn pthread_sigmask(how: i32, set: *const SigSet, old: *mut SigSet) -> i32;
         pub fn sigemptyset(set: *mut SigSet) -> i32;
         pub fn sigaddset(set: *mut SigSet, sig: i32) -> i32;
+        pub fn sigdelset(set: *mut SigSet, sig: i32) -> i32;
         pub fn sigismember(set: *const SigSet, sig: i32) -> i32;
-        pub fn sigpending(set: *mut SigSet) -> i32;
+        fn sigtimedwait(set: *const SigSet, info: *mut c_void, timeout: *const TimeSpec) -> i32;
         pub fn kervex_native_trap_boundary(
             env: *mut SigJmpBuf,
             invoke: unsafe extern "C" fn(*mut c_void),
@@ -208,8 +221,53 @@ mod sys {
     );
 
     #[inline]
+    pub fn empty_sigset() -> SigSet {
+        [0u64; 16]
+    }
+
+    #[inline]
     pub fn last_errno() -> i32 {
         unsafe { *__errno_location() }
+    }
+
+    pub fn alloc_fixed_rw(hint_addr: usize, usable_size: usize) -> Result<(*mut u8, i32), PalError> {
+        let p = unsafe {
+            mmap(
+                hint_addr as *mut c_void,
+                usable_size,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+        };
+        if p == usize::MAX as *mut c_void {
+            return Err(PalError::FixedPlacementFailed {
+                addr: hint_addr,
+                code: last_errno(),
+            });
+        }
+        if p as usize != hint_addr {
+            unsafe {
+                let _ = munmap(p, usable_size);
+            }
+            return Err(PalError::FixedPlacementFailed {
+                addr: hint_addr,
+                code: 17,
+            });
+        }
+        Ok((p.cast(), REGION_FLAG_FIXED))
+    }
+
+    pub fn dealloc_region(base: *mut u8, size: usize, _flags: i32) -> Result<(), PalError> {
+        let rc = unsafe { munmap(base.cast(), size) };
+        if rc != 0 {
+            return Err(PalError::OsError {
+                op: "munmap",
+                errno: last_errno(),
+            });
+        }
+        Ok(())
     }
 
     #[inline]
@@ -217,6 +275,9 @@ mod sys {
 
     #[inline]
     pub fn leave_streaming_mode() {}
+
+    #[inline]
+    pub fn leave_alt_stack() {}
 
     #[inline]
     pub fn fp_control() -> u64 {
@@ -289,6 +350,29 @@ mod sys {
         unsafe { sigaltstack(&ss, ptr::null_mut()) == 0 }
     }
 
+    /// Consume any pending `SIGUSR2` while it is blocked on the calling thread.
+    pub fn drain_pending_sigusr2() {
+        let mut set = empty_sigset();
+        unsafe {
+            sigemptyset(&mut set);
+            sigaddset(&mut set, SIGUSR2);
+        }
+        let zero = TimeSpec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        loop {
+            let rc = unsafe { sigtimedwait(&set, ptr::null_mut(), &zero) };
+            if rc > 0 {
+                continue;
+            }
+            if rc < 0 && last_errno() == EINTR {
+                continue;
+            }
+            break;
+        }
+    }
+
     pub fn signal_to_trap_kind(sig: i32) -> TrapKind {
         match sig {
             SIGSEGV => TrapKind::Segv,
@@ -341,6 +425,17 @@ mod sys {
         }
     }
 
+    pub fn isolated_pipe() -> Result<(i32, i32), PalError> {
+        let mut fds = [-1i32; 2];
+        if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
+            return Err(PalError::OsError {
+                op: "pipe2(isolated_call)",
+                errno: last_errno(),
+            });
+        }
+        Ok((fds[0], fds[1]))
+    }
+
     pub unsafe fn child_close_fds_except(keep_fd: i32) -> bool {
         let ok_low = keep_fd == 0
             || unsafe { syscall(436, 0usize, (keep_fd - 1) as usize, 0usize) == 0 };
@@ -349,8 +444,9 @@ mod sys {
     }
 
     pub unsafe fn child_apply_rlimits(cpu_secs: u64) -> bool {
+        let cpu = cpu_secs.max(1);
         let limits = [
-            (RLIMIT_CPU, cpu_secs, cpu_secs.saturating_add(1)),
+            (RLIMIT_CPU, cpu, cpu.saturating_add(1)),
             (RLIMIT_FSIZE, 16 << 20, 16 << 20),
             (RLIMIT_NOFILE, 64, 64),
             (RLIMIT_CORE, 0, 0),
@@ -416,8 +512,41 @@ mod sys {
     }
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-compile_error!("crates/kervex-native currently implements linux-x86_64; add macos-aarch64 backend when building on macOS");
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "pal_macos.rs"]
+mod sys;
+
+#[cfg(not(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64"),
+)))]
+compile_error!("crates/kervex-native supports only linux-x86_64 and macos-aarch64");
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+const POLLIN: i16 = 0x0001;
+const POLLERR: i16 = 0x0008;
+const POLLHUP: i16 = 0x0010;
+const POLLNVAL: i16 = 0x0020;
+
+const SIGKILL_POSIX: i32 = 9;
+const WNOHANG_POSIX: i32 = 1;
+
+extern "C" {
+    fn fork() -> i32;
+    fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
+    fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn poll(fds: *mut PollFd, nfds: sys::NfdsT, timeout: i32) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+}
 
 fn round_up_page(size: usize) -> Result<usize, PalError> {
     if size == 0 {
@@ -545,6 +674,7 @@ impl CodeRegionPort for DefaultCodeRegion {
     fn free(&mut self) -> Result<(), PalError> {
         let alloc_base = self.alloc_base;
         let alloc_size = self.alloc_size;
+        let flags = self.platform_flags;
         self.base = ptr::null_mut();
         self.size = 0;
         self.alloc_base = ptr::null_mut();
@@ -555,14 +685,7 @@ impl CodeRegionPort for DefaultCodeRegion {
         if alloc_base.is_null() || alloc_size == 0 {
             return Ok(());
         }
-        let rc = unsafe { sys::munmap(alloc_base.cast(), alloc_size) };
-        if rc != 0 {
-            return Err(PalError::OsError {
-                op: "munmap",
-                errno: sys::last_errno(),
-            });
-        }
-        Ok(())
+        sys::dealloc_region(alloc_base, alloc_size, flags)
     }
 
     fn entry_fn_at(&self, offset: usize) -> Result<SlotEntryFn, PalError> {
@@ -677,6 +800,7 @@ impl DataRegionPort for DefaultDataRegion {
     fn free(&mut self) -> Result<(), PalError> {
         let base = self.base;
         let size = self.size;
+        let flags = self.platform_flags;
         self.base = ptr::null_mut();
         self.size = 0;
         self.writable = false;
@@ -684,14 +808,7 @@ impl DataRegionPort for DefaultDataRegion {
         if base.is_null() || size == 0 {
             return Ok(());
         }
-        let rc = unsafe { sys::munmap(base.cast(), size) };
-        if rc != 0 {
-            return Err(PalError::OsError {
-                op: "munmap",
-                errno: sys::last_errno(),
-            });
-        }
-        Ok(())
+        sys::dealloc_region(base, size, flags)
     }
 
     fn as_slice(&self) -> &[u8] {
@@ -737,37 +854,13 @@ impl ExecutableMemoryPort for DefaultExecutableMemory {
                     "hint_addr must be aligned to page size",
                 ));
             }
-            let p = unsafe {
-                sys::mmap(
-                    hint_addr as *mut c_void,
-                    usable_size,
-                    sys::PROT_READ | sys::PROT_WRITE,
-                    sys::MAP_PRIVATE | sys::MAP_ANONYMOUS | sys::MAP_FIXED_NOREPLACE,
-                    -1,
-                    0,
-                )
-            };
-            if p == usize::MAX as *mut c_void {
-                return Err(PalError::FixedPlacementFailed {
-                    addr: hint_addr,
-                    code: sys::last_errno(),
-                });
-            }
-            if p as usize != hint_addr {
-                unsafe {
-                    let _ = sys::munmap(p, usable_size);
-                }
-                return Err(PalError::FixedPlacementFailed {
-                    addr: hint_addr,
-                    code: 17,
-                });
-            }
+            let (base, flags) = sys::alloc_fixed_rw(hint_addr, usable_size)?;
             return Ok(DefaultCodeRegion::from_raw(
-                p.cast(),
+                base,
                 usable_size,
-                p.cast(),
+                base,
                 usable_size,
-                REGION_FLAG_FIXED,
+                flags,
             ));
         }
 
@@ -825,36 +918,12 @@ impl ExecutableMemoryPort for DefaultExecutableMemory {
                     "hint_addr must be aligned to page size",
                 ));
             }
-            let p = unsafe {
-                sys::mmap(
-                    hint_addr as *mut c_void,
-                    usable_size,
-                    sys::PROT_READ | sys::PROT_WRITE,
-                    sys::MAP_PRIVATE | sys::MAP_ANONYMOUS | sys::MAP_FIXED_NOREPLACE,
-                    -1,
-                    0,
-                )
-            };
-            if p == usize::MAX as *mut c_void {
-                return Err(PalError::FixedPlacementFailed {
-                    addr: hint_addr,
-                    code: sys::last_errno(),
-                });
-            }
-            if p as usize != hint_addr {
-                unsafe {
-                    let _ = sys::munmap(p, usable_size);
-                }
-                return Err(PalError::FixedPlacementFailed {
-                    addr: hint_addr,
-                    code: 17,
-                });
-            }
+            let (base, flags) = sys::alloc_fixed_rw(hint_addr, usable_size)?;
             return Ok(DefaultDataRegion {
-                base: p.cast(),
+                base,
                 size: usable_size,
                 writable: true,
-                platform_flags: REGION_FLAG_FIXED,
+                platform_flags: flags,
             });
         }
 
@@ -929,9 +998,20 @@ struct TrapFrame {
 }
 
 const ALT_STACK_SIZE: usize = 128 * 1024;
+const SIG_DFL: usize = 0;
+const SIG_IGN: usize = 1;
+
 static TRAP_INIT: Once = Once::new();
 static TRAP_TLS_KEY: AtomicUsize = AtomicUsize::new(0);
 static TRAP_INIT_OK: AtomicBool = AtomicBool::new(false);
+static PREVIOUS_HANDLER: [AtomicUsize; sys::FAULT_SIGNALS.len() + 1] =
+    [const { AtomicUsize::new(SIG_DFL) }; sys::FAULT_SIGNALS.len() + 1];
+static PREVIOUS_SIGINFO: [AtomicBool; sys::FAULT_SIGNALS.len() + 1] =
+    [const { AtomicBool::new(false) }; sys::FAULT_SIGNALS.len() + 1];
+
+fn trap_signals() -> impl Iterator<Item = i32> {
+    sys::FAULT_SIGNALS.into_iter().chain([sys::SIGUSR2])
+}
 
 fn current_trap_frame() -> *mut TrapFrame {
     if !TRAP_INIT_OK.load(Ordering::Acquire) {
@@ -987,14 +1067,45 @@ thread_local! {
     static HOSTCALL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+unsafe fn chain_previous_handler(sig: i32, sent: bool, info: *const c_void, ucontext: *const c_void) {
+    let Some(index) = trap_signals().position(|s| s == sig) else {
+        return;
+    };
+    let terminate = || unsafe {
+        let _ = sys::set_handler(sig, SIG_DFL);
+        let _ = sys::pthread_kill(sys::pthread_self(), sig);
+    };
+    match PREVIOUS_HANDLER[index].load(Ordering::Acquire) {
+        SIG_IGN if sent => {}
+        SIG_DFL | SIG_IGN => terminate(),
+        handler => {
+            if PREVIOUS_SIGINFO[index].load(Ordering::Acquire) {
+                let f = unsafe {
+                    std::mem::transmute::<usize, unsafe extern "C" fn(i32, *const c_void, *const c_void)>(
+                        handler,
+                    )
+                };
+                unsafe { f(sig, info, ucontext) };
+            } else {
+                let f = unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(i32)>(handler) };
+                unsafe { f(sig) };
+            }
+            let ours = trap_signal_handler as *const () as usize;
+            let kept = unsafe { sys::set_handler(sig, ours) }.map(|(left, _)| left);
+            if kept != Some(ours) && !sent {
+                terminate();
+            }
+        }
+    }
+}
+
 unsafe extern "C" fn trap_signal_handler(sig: i32, info: *const c_void, ucontext: *const c_void) {
     sys::leave_streaming_mode();
     let frame = current_trap_frame();
     let timeout = sig == sys::SIGUSR2;
     let sent = timeout || unsafe { sys::sent_by_process(sig, info) };
     let ours = if timeout {
-        !frame.is_null()
-            && unsafe { (*frame).deadline.is_some_and(|d| Instant::now() >= d) }
+        !frame.is_null() && unsafe { (*frame).deadline.is_some_and(|d| Instant::now() >= d) }
     } else {
         !sent
     };
@@ -1020,18 +1131,7 @@ unsafe extern "C" fn trap_signal_handler(sig: i32, info: *const c_void, ucontext
     if timeout && ours {
         return;
     }
-    // Re-raise fatal unhandled fault under default disposition.
-    let dfl = sys::SigAction {
-        sa_sigaction: 0,
-        sa_mask: [0u64; 16],
-        sa_flags: 0,
-        _pad: 0,
-        sa_restorer: 0,
-    };
-    unsafe {
-        let _ = sys::sigaction(sig, &dfl, ptr::null_mut());
-        let _ = sys::pthread_kill(sys::pthread_self(), sig);
-    }
+    unsafe { chain_previous_handler(sig, sent, info, ucontext) };
 }
 
 fn ensure_trap_runtime() -> Result<(), PalError> {
@@ -1041,11 +1141,14 @@ fn ensure_trap_runtime() -> Result<(), PalError> {
             return;
         }
         TRAP_TLS_KEY.store(key as usize, Ordering::Release);
-        for sig in sys::FAULT_SIGNALS.into_iter().chain([sys::SIGUSR2]) {
-            if unsafe { sys::set_handler(sig, trap_signal_handler as *const () as usize) }.is_none()
-            {
+        sys::leave_streaming_mode();
+        let handler = trap_signal_handler as *const () as usize;
+        for (index, sig) in trap_signals().enumerate() {
+            let Some((previous, siginfo)) = (unsafe { sys::set_handler(sig, handler) }) else {
                 return;
-            }
+            };
+            PREVIOUS_HANDLER[index].store(previous, Ordering::Release);
+            PREVIOUS_SIGINFO[index].store(siginfo, Ordering::Release);
         }
         TRAP_INIT_OK.store(true, Ordering::Release);
     });
@@ -1059,6 +1162,65 @@ fn ensure_trap_runtime() -> Result<(), PalError> {
         Ok(_) => Ok(()),
         Err(e) => Err(e.clone()),
     })
+}
+
+fn timeout_set() -> sys::SigSet {
+    let mut set = sys::empty_sigset();
+    unsafe {
+        sys::sigemptyset(&mut set);
+        sys::sigaddset(&mut set, sys::SIGUSR2);
+    }
+    set
+}
+
+fn require_mask(operation: i32, set: &sys::SigSet) {
+    if unsafe { sys::pthread_sigmask(operation, set, ptr::null_mut()) } != 0 {
+        std::process::abort();
+    }
+}
+
+struct TimeoutMask(sys::SigSet);
+
+fn block_timeout() -> Result<TimeoutMask, PalError> {
+    let mut old = sys::empty_sigset();
+    let set = timeout_set();
+    let rc = unsafe { sys::pthread_sigmask(sys::SIG_BLOCK, &set, &mut old) };
+    if rc != 0 {
+        return Err(PalError::OsError {
+            op: "pthread_sigmask",
+            errno: rc,
+        });
+    }
+    Ok(TimeoutMask(old))
+}
+
+impl Drop for TimeoutMask {
+    fn drop(&mut self) {
+        require_mask(sys::SIG_SETMASK, &self.0);
+    }
+}
+
+struct TrapGuard {
+    frame: *mut TrapFrame,
+    watchdog_state: Arc<(Mutex<bool>, Condvar)>,
+    watchdog: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for TrapGuard {
+    fn drop(&mut self) {
+        unsafe { (*self.frame).active.store(false, Ordering::SeqCst) };
+        let _drain_mask = block_timeout().unwrap_or_else(|_| std::process::abort());
+        let (lock, cvar) = &*self.watchdog_state;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+        if let Some(handle) = self.watchdog.take() {
+            let _ = handle.join();
+        }
+        // Watchdog is joined and SIGUSR2 is blocked; consume any pending SIGUSR2
+        // while the trap frame is still installed, then clear the frame.
+        sys::drain_pending_sigusr2();
+        let _ = unsafe { set_trap_frame(ptr::null_mut()) };
+    }
 }
 
 fn trap_kind_from_u32(v: u32) -> TrapKind {
@@ -1100,6 +1262,200 @@ pub(crate) fn run_in_hostcall<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+struct IsolatedChildGuard {
+    pid: i32,
+    pipe: Option<OwnedFd>,
+}
+
+impl IsolatedChildGuard {
+    fn reap(&mut self, options: i32) -> Result<Option<i32>, PalError> {
+        if self.pid <= 0 {
+            return Ok(None);
+        }
+        loop {
+            let mut status = 0;
+            let r = unsafe { waitpid(self.pid, &mut status, options) };
+            if r == self.pid {
+                self.pid = 0;
+                return Ok(Some(status));
+            }
+            if r == 0 {
+                return Ok(None);
+            }
+            let errno = sys::last_errno();
+            if errno == sys::EINTR {
+                continue;
+            }
+            if errno == sys::ECHILD {
+                self.pid = 0;
+            }
+            return Err(PalError::OsError {
+                op: "waitpid(isolated_call)",
+                errno,
+            });
+        }
+    }
+}
+
+impl Drop for IsolatedChildGuard {
+    fn drop(&mut self) {
+        drop(self.pipe.take());
+        if self.pid > 0 {
+            unsafe {
+                let _ = kill(self.pid, SIGKILL_POSIX);
+            }
+            let _ = self.reap(0);
+        }
+    }
+}
+
+unsafe fn raw_write_all(fd: i32, buf: &[u8]) {
+    let mut off = 0usize;
+    while off < buf.len() {
+        let n = unsafe { write(fd, buf.as_ptr().add(off).cast(), buf.len() - off) };
+        if n > 0 {
+            off += n as usize;
+        } else if n < 0 && sys::last_errno() == sys::EINTR {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+fn set_nonblocking(fd: i32) -> Result<(), PalError> {
+    let flags = unsafe { fcntl(fd, sys::F_GETFL) };
+    if flags < 0 {
+        return Err(PalError::OsError {
+            op: "fcntl(F_GETFL)",
+            errno: sys::last_errno(),
+        });
+    }
+    let rc = unsafe { fcntl(fd, sys::F_SETFL, flags | sys::O_NONBLOCK) };
+    if rc < 0 {
+        return Err(PalError::OsError {
+            op: "fcntl(F_SETFL, O_NONBLOCK)",
+            errno: sys::last_errno(),
+        });
+    }
+    Ok(())
+}
+
+fn drain_fd_bounded(
+    fd: i32,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+    truncated: &mut bool,
+) -> Result<bool, PalError> {
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = unsafe { read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if n > 0 {
+            let n = n as usize;
+            if out.len() < max_bytes {
+                let take = n.min(max_bytes - out.len());
+                out.extend_from_slice(&chunk[..take]);
+                if take < n {
+                    *truncated = true;
+                }
+            } else {
+                *truncated = true;
+            }
+        } else if n == 0 {
+            return Ok(true);
+        } else {
+            let err = sys::last_errno();
+            if err == sys::EINTR {
+                continue;
+            }
+            if err == sys::EAGAIN {
+                return Ok(false);
+            }
+            return Err(PalError::OsError {
+                op: "read(isolated_call)",
+                errno: err,
+            });
+        }
+    }
+}
+
+fn remaining_ms(deadline: Instant) -> Option<i32> {
+    let now = Instant::now();
+    if now >= deadline {
+        None
+    } else {
+        let rem = deadline.duration_since(now).as_millis();
+        Some(rem.min(i32::MAX as u128) as i32)
+    }
+}
+
+fn decode_isolated_result(
+    buf: &[u8],
+    status_code: i32,
+    timed_out: bool,
+    out_cap: usize,
+) -> Result<Result<IsolatedCallOutcome, TrapInfo>, PalError> {
+    if buf.first().copied() != Some(1) {
+        if timed_out {
+            return Err(PalError::Timeout);
+        }
+        let exit_code = if (status_code & 0x7f) == 0 {
+            (status_code >> 8) & 0xff
+        } else {
+            status_code
+        };
+        return Err(PalError::SpawnFailed {
+            op: "isolated_worker_setup",
+            errno: exit_code,
+        });
+    }
+    if timed_out {
+        return Ok(Err(TrapInfo {
+            kind: TrapKind::Timeout,
+            fault_addr: 0,
+            fault_pc: 0,
+        }));
+    }
+    if (status_code & 0x7f) != 0 {
+        let sig = status_code & 0x7f;
+        return Ok(Err(TrapInfo {
+            kind: sys::signal_to_trap_kind(sig),
+            fault_addr: 0,
+            fault_pc: 0,
+        }));
+    }
+    let exit_code = (status_code >> 8) & 0xff;
+    if exit_code != 0 || buf.len() < 18 {
+        return Ok(Err(TrapInfo {
+            kind: TrapKind::Ill,
+            fault_addr: 0,
+            fault_pc: 0,
+        }));
+    }
+    let sandbox_applied = buf[1] != 0;
+    let mut s_bytes = [0u8; 8];
+    s_bytes.copy_from_slice(&buf[2..10]);
+    let ret_status = i64::from_le_bytes(s_bytes);
+    let mut l_bytes = [0u8; 8];
+    l_bytes.copy_from_slice(&buf[10..18]);
+    let out_len = (u64::from_le_bytes(l_bytes) as usize)
+        .min(buf.len() - 18)
+        .min(out_cap);
+    let output = buf[18..18 + out_len].to_vec();
+
+    Ok(Ok(IsolatedCallOutcome {
+        status: ret_status,
+        output,
+        isolation: IsolationStatus {
+            worker_process: true,
+            sandbox_mechanism: sys::SANDBOX_MECHANISM,
+            sandbox_applied,
+            fds_closed: true,
+            rlimits_applied: true,
+        },
+    }))
+}
+
 pub struct DefaultTrapDispatcher;
 
 impl TrapDispatcherPort for DefaultTrapDispatcher {
@@ -1107,117 +1463,115 @@ impl TrapDispatcherPort for DefaultTrapDispatcher {
     where
         F: FnOnce() -> T,
     {
+        let mask = block_timeout()?;
         if !current_trap_frame().is_null() {
             return Err(PalError::InvalidArgument("nested trap_run is forbidden"));
         }
+        for sig in trap_signals() {
+            if unsafe { sys::sigismember(&mask.0, sig) } == 1 {
+                return Err(PalError::InvalidArgument(
+                    "synchronous fault signal or SIGUSR2 is blocked by caller",
+                ));
+            }
+        }
         ensure_trap_runtime()?;
+        sys::drain_pending_sigusr2();
 
-        let mut old_mask: sys::SigSet = [0u64; 16];
-        let mut guest_mask: sys::SigSet = [0u64; 16];
-        unsafe {
-            sys::sigemptyset(&mut guest_mask);
-            sys::pthread_sigmask(sys::SIG_BLOCK, ptr::null(), &mut old_mask);
-            for sig in sys::FAULT_SIGNALS.into_iter().chain([sys::SIGUSR2]) {
-                if sys::sigismember(&old_mask, sig) == 1 {
-                    return Err(PalError::InvalidArgument(
-                        "synchronous fault signal or SIGUSR2 is blocked by caller",
-                    ));
-                }
-            }
-        }
-        let deadline = (timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(timeout_ms));
-        let core_fp = sys::fp_control();
-        let mut frame = TrapFrame {
-            jmp_buf: UnsafeCell::new([0u64; 25]),
-            active: AtomicBool::new(true),
-            trap_kind: AtomicU32::new(TrapKind::None as u32),
-            fault_addr: AtomicUsize::new(0),
-            fault_pc: AtomicUsize::new(0),
-            deadline,
-            guest_mask,
-            core_fp,
-        };
-        unsafe { set_trap_frame(&mut frame)? };
+        let mut guest_mask = mask.0;
+        unsafe { sys::sigdelset(&mut guest_mask, sys::SIGUSR2) };
 
-        let done = std::sync::Arc::new(AtomicBool::new(false));
-        let watchdog = if let Some(dl) = deadline {
-            let thread = unsafe { sys::pthread_self() };
-            let done_ref = std::sync::Arc::clone(&done);
-            Some(std::thread::spawn(move || {
-                while !done_ref.load(Ordering::Acquire) {
-                    let now = Instant::now();
-                    if now >= dl {
-                        unsafe {
-                            let _ = sys::pthread_kill(thread, sys::SIGUSR2);
-                        }
-                        std::thread::sleep(Duration::from_millis(5));
-                    } else {
-                        std::thread::sleep((dl - now).min(Duration::from_millis(5)));
-                    }
-                }
-            }))
-        } else {
-            None
-        };
-
-        struct InvokeCtx<F, T> {
+        struct Invocation<F, T> {
+            frame: TrapFrame,
             func: Option<F>,
-            out: Option<T>,
+            out: MaybeUninit<T>,
         }
-        unsafe extern "C" fn trampoline<F, T>(ptr: *mut c_void)
-        where
-            F: FnOnce() -> T,
-        {
-            let ctx = unsafe { &mut *(ptr as *mut InvokeCtx<F, T>) };
-            if let Some(f) = ctx.func.take() {
-                ctx.out = Some(f());
+        unsafe extern "C" fn invoke_trapped<F: FnOnce() -> T, T>(ptr: *mut c_void) {
+            let inv = unsafe { &mut *(ptr as *mut Invocation<F, T>) };
+            let frame_ptr = ptr::addr_of!(inv.frame);
+            let f = inv.func.take().expect("trapped closure present");
+            unsafe {
+                (*frame_ptr).active.store(true, Ordering::SeqCst);
+                require_mask(sys::SIG_SETMASK, &(*frame_ptr).guest_mask);
             }
+            let val = f();
+            unsafe {
+                (*frame_ptr).active.store(false, Ordering::SeqCst);
+                require_mask(sys::SIG_BLOCK, &timeout_set());
+            }
+            inv.out.write(val);
         }
 
-        let mut invoke_ctx = InvokeCtx {
+        let deadline = (timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(timeout_ms));
+        let mut invocation = Box::new(Invocation {
+            frame: TrapFrame {
+                jmp_buf: UnsafeCell::new([0u64; 25]),
+                active: AtomicBool::new(false),
+                trap_kind: AtomicU32::new(TrapKind::None as u32),
+                fault_addr: AtomicUsize::new(0),
+                fault_pc: AtomicUsize::new(0),
+                deadline,
+                guest_mask,
+                core_fp: sys::fp_control(),
+            },
             func: Some(f),
-            out: None,
+            out: MaybeUninit::uninit(),
+        });
+        let inv_ptr = (&mut *invocation) as *mut Invocation<F, T>;
+        let frame_ptr = unsafe { ptr::addr_of_mut!((*inv_ptr).frame) };
+        let mut guard = TrapGuard {
+            frame: frame_ptr,
+            watchdog_state: Arc::new((Mutex::new(false), Condvar::new())),
+            watchdog: None,
         };
-        let jumped = unsafe {
-            sys::kervex_native_trap_boundary(
-                frame.jmp_buf.get(),
-                trampoline::<F, T>,
-                (&mut invoke_ctx as *mut InvokeCtx<F, T>).cast(),
-            )
-        };
-        frame.active.store(false, Ordering::SeqCst);
-        done.store(true, Ordering::Release);
-        if let Some(handle) = watchdog {
-            let _ = handle.join();
-        }
-        unsafe {
-            sys::set_fp_control(frame.core_fp);
-            let _ = set_trap_frame(ptr::null_mut());
-            // Drain any pending SIGUSR2 left by the watchdog before returning.
-            let mut pending: sys::SigSet = [0u64; 16];
-            sys::sigpending(&mut pending);
-            if sys::sigismember(&pending, sys::SIGUSR2) == 1 {
-                let mut block: sys::SigSet = [0u64; 16];
-                sys::sigemptyset(&mut block);
-                sys::sigaddset(&mut block, sys::SIGUSR2);
-                let _ = sys::pthread_sigmask(sys::SIG_BLOCK, &block, ptr::null_mut());
-            }
-            let _ = sys::pthread_sigmask(sys::SIG_SETMASK, &frame.guest_mask, ptr::null_mut());
-            let _ = sys::pthread_sigmask(sys::SIG_SETMASK, &old_mask, ptr::null_mut());
-        }
+        unsafe { set_trap_frame(frame_ptr)? };
 
-        if jumped != 0 {
-            return Err(PalError::Trap(TrapInfo {
-                kind: trap_kind_from_u32(frame.trap_kind.load(Ordering::SeqCst)),
-                fault_addr: frame.fault_addr.load(Ordering::SeqCst),
-                fault_pc: frame.fault_pc.load(Ordering::SeqCst),
+        if timeout_ms > 0 {
+            let thread = unsafe { sys::pthread_self() };
+            let state = Arc::clone(&guard.watchdog_state);
+            guard.watchdog = Some(std::thread::spawn(move || {
+                let (lock, cvar) = &*state;
+                let done = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (mut done, _) = cvar
+                    .wait_timeout_while(done, Duration::from_millis(timeout_ms), |d| !*d)
+                    .unwrap_or_else(|e| e.into_inner());
+                while !*done {
+                    drop(done);
+                    unsafe {
+                        let _ = sys::pthread_kill(thread, sys::SIGUSR2);
+                    }
+                    let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    (done, _) = cvar
+                        .wait_timeout_while(g, Duration::from_millis(5), |d| !*d)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
             }));
         }
-        invoke_ctx.out.ok_or(PalError::Trap(TrapInfo {
-            kind: TrapKind::Timeout,
-            fault_addr: 0,
-            fault_pc: 0,
-        }))
+
+        let jumped = unsafe {
+            sys::kervex_native_trap_boundary(
+                (*frame_ptr).jmp_buf.get(),
+                invoke_trapped::<F, T>,
+                inv_ptr.cast(),
+            )
+        };
+        let _recovered_mask = block_timeout().unwrap_or_else(|_| std::process::abort());
+        unsafe { sys::set_fp_control((*frame_ptr).core_fp) };
+        if jumped != 0 {
+            sys::leave_alt_stack();
+        }
+        let result = if jumped != 0 {
+            Err(PalError::Trap(TrapInfo {
+                kind: trap_kind_from_u32(unsafe { (*frame_ptr).trap_kind.load(Ordering::SeqCst) }),
+                fault_addr: unsafe { (*frame_ptr).fault_addr.load(Ordering::SeqCst) },
+                fault_pc: unsafe { (*frame_ptr).fault_pc.load(Ordering::SeqCst) },
+            }))
+        } else {
+            Ok(unsafe { (*inv_ptr).out.assume_init_read() })
+        };
+        // Join watchdog, consume pending SIGUSR2, and clear trap frame BEFORE
+        // `_recovered_mask` and `mask` restore the caller's signal mask.
+        drop(guard);
+        result
     }
 
     fn isolated_call(
@@ -1241,24 +1595,20 @@ impl TrapDispatcherPort for DefaultTrapDispatcher {
             ));
         }
 
-        // Pre-allocate RX region in parent so child avoids allocating after fork.
+        // Pre-allocate RX region and output buffer in parent so child does zero
+        // heap allocation after fork (and inside sandbox).
         let mem = DefaultExecutableMemory;
         let mut region = mem.alloc_code_rw(0, code_bytes.len())?;
         region.write(0, code_bytes)?;
         region.seal_rx()?;
         let entry = region.entry_fn()?;
+        let mut out = vec![0u8; out_cap];
 
-        let mut fds = [-1i32; 2];
-        if unsafe { sys::pipe2(fds.as_mut_ptr(), sys::O_CLOEXEC) } != 0 {
-            return Err(PalError::OsError {
-                op: "pipe2(isolated_call)",
-                errno: sys::last_errno(),
-            });
-        }
-        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let (r_raw, w_raw) = sys::isolated_pipe()?;
+        let read_fd = unsafe { OwnedFd::from_raw_fd(r_raw) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(w_raw) };
 
-        let pid = unsafe { sys::fork() };
+        let pid = unsafe { fork() };
         if pid < 0 {
             return Err(PalError::SpawnFailed {
                 op: "fork",
@@ -1266,8 +1616,8 @@ impl TrapDispatcherPort for DefaultTrapDispatcher {
             });
         }
         if pid == 0 {
-            // Child process: close read end, enforce FDs, rlimits, env scrub, sandbox.
-            use std::os::fd::IntoRawFd;
+            // Child process: zero heap allocation after fork. Close read end,
+            // enforce FDs, rlimits, env scrub, and sandbox unconditionally.
             drop(read_fd);
             let wfd = write_fd.into_raw_fd();
             if !unsafe { sys::child_close_fds_except(wfd) } {
@@ -1277,14 +1627,11 @@ impl TrapDispatcherPort for DefaultTrapDispatcher {
                 unsafe { sys::raw_sys_exit(102) };
             }
             unsafe { sys::child_scrub_env() };
-            let sandbox_ok = unsafe { sys::child_enter_sandbox().is_ok() };
-            if cfg.require_sandbox && !sandbox_ok {
+            if unsafe { sys::child_enter_sandbox().is_err() } {
                 unsafe { sys::raw_sys_exit(103) };
             }
             // Write guest-entry marker byte (0x01) before entering untrusted code.
-            let marker = [1u8];
-            let _ = unsafe { sys::write(wfd, marker.as_ptr().cast(), 1) };
-            let mut out = vec![0u8; out_cap];
+            unsafe { raw_write_all(wfd, &[1u8]) };
             let status = unsafe {
                 sys::abi_call_trampoline(
                     entry,
@@ -1296,109 +1643,109 @@ impl TrapDispatcherPort for DefaultTrapDispatcher {
                 )
             };
             let mut hdr = [0u8; 17];
-            hdr[0] = u8::from(sandbox_ok);
+            hdr[0] = 1u8;
             hdr[1..9].copy_from_slice(&status.to_le_bytes());
             hdr[9..17].copy_from_slice(&(out_cap as u64).to_le_bytes());
-            let _ = unsafe { sys::write(wfd, hdr.as_ptr().cast(), hdr.len()) };
+            unsafe { raw_write_all(wfd, &hdr) };
             if !out.is_empty() {
-                let _ = unsafe { sys::write(wfd, out.as_ptr().cast(), out.len()) };
+                unsafe { raw_write_all(wfd, &out) };
             }
             unsafe { sys::raw_sys_exit(0) };
         }
 
-        // Parent: drop write end, wait up to timeout_ms, collect result.
-        use std::os::fd::AsRawFd;
+        // Parent: drop write end and unused output buffer, then drain read_fd
+        // concurrently via poll() + non-blocking read() until EOF or deadline.
         drop(write_fd);
+        drop(out);
         let rfd = read_fd.as_raw_fd();
+        let mut child = IsolatedChildGuard {
+            pid,
+            pipe: Some(read_fd),
+        };
+        set_nonblocking(rfd)?;
+
         let deadline = Instant::now() + Duration::from_millis(cfg.timeout_ms);
+        let max_frame = 1usize.saturating_add(17).saturating_add(out_cap);
+        let mut buf = Vec::with_capacity(max_frame.min(4096));
         let mut status_code: i32 = 0;
+        let mut child_exited = false;
         let mut timed_out = false;
-        loop {
-            let w = unsafe { sys::waitpid(pid, &mut status_code, 1 /* WNOHANG */) };
-            if w == pid {
-                break;
-            }
-            if w < 0 {
-                break;
-            }
-            if Instant::now() >= deadline {
-                timed_out = true;
-                unsafe {
-                    let _ = sys::kill(pid, 9 /* SIGKILL */);
-                    let _ = sys::waitpid(pid, &mut status_code, 0);
+        let mut eof = false;
+        let mut truncated = false;
+
+        while !eof {
+            if !child_exited {
+                if let Some(st) = child.reap(WNOHANG_POSIX)? {
+                    status_code = st;
+                    child_exited = true;
                 }
-                break;
             }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            let n = unsafe { sys::read(rfd, chunk.as_mut_ptr().cast(), chunk.len()) };
-            if n <= 0 {
+            let Some(rem_ms) = remaining_ms(deadline) else {
+                timed_out = true;
                 break;
-            }
-            buf.extend_from_slice(&chunk[..n as usize]);
-            if buf.len() > cfg.max_output_bytes + 64 {
-                break;
-            }
-        }
-
-        if buf.first().copied() != Some(1) {
-            let exit_code = if (status_code & 0x7f) == 0 {
-                (status_code >> 8) & 0xff
-            } else {
-                status_code
             };
-            return Err(PalError::SpawnFailed {
-                op: "isolated_worker_setup",
-                errno: exit_code,
-            });
+            let mut pfd = PollFd {
+                fd: rfd,
+                events: POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { poll(&mut pfd, 1 as sys::NfdsT, rem_ms) };
+            if rc < 0 {
+                let err = sys::last_errno();
+                if err == sys::EINTR {
+                    continue;
+                }
+                return Err(PalError::OsError {
+                    op: "poll(isolated_call)",
+                    errno: err,
+                });
+            }
+            if rc == 0 {
+                timed_out = true;
+                break;
+            }
+            if (pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0
+                && drain_fd_bounded(rfd, &mut buf, max_frame, &mut truncated)?
+            {
+                eof = true;
+            }
         }
-        if timed_out {
-            return Ok(Err(TrapInfo {
-                kind: TrapKind::Timeout,
-                fault_addr: 0,
-                fault_pc: 0,
-            }));
-        }
-        if (status_code & 0x7f) != 0 {
-            let sig = status_code & 0x7f;
-            return Ok(Err(TrapInfo {
-                kind: sys::signal_to_trap_kind(sig),
-                fault_addr: 0,
-                fault_pc: 0,
-            }));
-        }
-        let exit_code = (status_code >> 8) & 0xff;
-        if exit_code != 0 || buf.len() < 18 {
-            return Ok(Err(TrapInfo {
-                kind: TrapKind::Ill,
-                fault_addr: 0,
-                fault_pc: 0,
-            }));
-        }
-        let sandbox_applied = buf[1] != 0;
-        let mut s_bytes = [0u8; 8];
-        s_bytes.copy_from_slice(&buf[2..10]);
-        let ret_status = i64::from_le_bytes(s_bytes);
-        let mut l_bytes = [0u8; 8];
-        l_bytes.copy_from_slice(&buf[10..18]);
-        let out_len = (u64::from_le_bytes(l_bytes) as usize).min(buf.len() - 18);
-        let output = buf[18..18 + out_len].to_vec();
 
-        Ok(Ok(IsolatedCallOutcome {
-            status: ret_status,
-            output,
-            isolation: IsolationStatus {
-                worker_process: true,
-                sandbox_mechanism: sys::SANDBOX_MECHANISM,
-                sandbox_applied,
-                fds_closed: true,
-                rlimits_applied: true,
-            },
-        }))
+        if timed_out {
+            let _ = drain_fd_bounded(rfd, &mut buf, max_frame, &mut truncated);
+            drop(child.pipe.take());
+            if !child_exited {
+                unsafe {
+                    let _ = kill(pid, SIGKILL_POSIX);
+                }
+                if let Some(st) = child.reap(0)? {
+                    status_code = st;
+                }
+            }
+        } else {
+            drop(child.pipe.take());
+            if !child_exited {
+                let reap_deadline = Instant::now() + Duration::from_millis(200);
+                loop {
+                    if let Some(st) = child.reap(WNOHANG_POSIX)? {
+                        status_code = st;
+                        break;
+                    }
+                    if Instant::now() >= reap_deadline {
+                        unsafe {
+                            let _ = kill(pid, SIGKILL_POSIX);
+                        }
+                        if let Some(st) = child.reap(0)? {
+                            status_code = st;
+                        }
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
+
+        decode_isolated_result(&buf, status_code, timed_out, out_cap)
     }
 }
 
@@ -1447,5 +1794,175 @@ impl TtyPort for DefaultTty {
         };
         let ok = unsafe { sys::ioctl(1, sys::TIOCGWINSZ, &mut ws as *mut Winsize) } == 0;
         (ok && ws.col > 0).then_some(usize::from(ws.col))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn code_return_zero() -> &'static [u8] {
+        // xor eax, eax; ret
+        &[0x31, 0xc0, 0xc3]
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn code_return_zero() -> &'static [u8] {
+        // mov x0, #0; ret
+        &[0x00, 0x00, 0x80, 0xd2, 0xc0, 0x03, 0x5f, 0xd6]
+    }
+
+    #[test]
+    fn isolated_call_drains_large_output_without_deadlock() {
+        let disp = DefaultTrapDispatcher;
+        let stub = code_return_zero();
+
+        // Default 64 KiB cap (fills Linux pipe buffer).
+        let cfg_64k = IsolatedCallConfig::default();
+        assert_eq!(cfg_64k.max_output_bytes, 65_536);
+        let res_64k = disp
+            .isolated_call(stub, b"", 65_536, &cfg_64k)
+            .expect("setup ok for 64 KiB")
+            .expect("no trap/timeout for 64 KiB");
+        assert_eq!(res_64k.status, 0);
+        assert_eq!(res_64k.output.len(), 65_536);
+        assert!(res_64k.isolation.sandbox_applied);
+
+        // 128 KiB cap (2x default Linux pipe buffer).
+        let cfg_128k = IsolatedCallConfig {
+            max_output_bytes: 131_072,
+            timeout_ms: 2_000,
+            ..IsolatedCallConfig::default()
+        };
+        let res_128k = disp
+            .isolated_call(stub, b"", 131_072, &cfg_128k)
+            .expect("setup ok for 128 KiB")
+            .expect("no trap/timeout for 128 KiB");
+        assert_eq!(res_128k.status, 0);
+        assert_eq!(res_128k.output.len(), 131_072);
+        assert!(res_128k.isolation.sandbox_applied);
+    }
+
+    #[test]
+    fn isolated_call_pre_marker_failures_are_setup_errors() {
+        for code in [101i32, 102, 103] {
+            let res = decode_isolated_result(&[], code << 8, false, 8);
+            assert_eq!(
+                res,
+                Err(PalError::SpawnFailed {
+                    op: "isolated_worker_setup",
+                    errno: code,
+                }),
+                "exit code {code} before marker must return setup error"
+            );
+        }
+        let timed_out = decode_isolated_result(&[], 0, true, 8);
+        assert_eq!(timed_out, Err(PalError::Timeout));
+
+        // Even with require_sandbox = false, the worker unconditionally enforces the sandbox.
+        let cfg = IsolatedCallConfig {
+            require_sandbox: false,
+            ..IsolatedCallConfig::default()
+        };
+        let outcome = DefaultTrapDispatcher
+            .isolated_call(code_return_zero(), b"", 8, &cfg)
+            .expect("setup ok")
+            .expect("guest ok");
+        assert!(outcome.isolation.sandbox_applied);
+    }
+
+    #[test]
+    fn trap_run_16_threads_short_timeout_stress() {
+        let handles: Vec<_> = (0..16)
+            .map(|tid| {
+                std::thread::spawn(move || {
+                    let disp = DefaultTrapDispatcher;
+                    for iter in 0..40 {
+                        if (tid + iter) % 2 == 0 {
+                            let res = unsafe { disp.trap_run(1, || iter) };
+                            match res {
+                                Ok(v) => assert_eq!(v, iter),
+                                Err(PalError::Trap(info)) => {
+                                    assert_eq!(info.kind, TrapKind::Timeout);
+                                }
+                                Err(e) => panic!("unexpected error: {e:?}"),
+                            }
+                        } else {
+                            let res = unsafe {
+                                disp.trap_run(2, || {
+                                    let deadline = Instant::now() + Duration::from_millis(20);
+                                    while Instant::now() < deadline {
+                                        core::hint::spin_loop();
+                                    }
+                                    42usize
+                                })
+                            };
+                            match res {
+                                Err(PalError::Trap(info)) => {
+                                    assert_eq!(info.kind, TrapKind::Timeout);
+                                }
+                                Ok(42) => {}
+                                other => panic!("unexpected timeout stress result: {other:?}"),
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("stress thread must join without SIGUSR2 kill");
+        }
+    }
+
+    #[test]
+    fn trap_run_chains_to_previous_handler() {
+        const PROBE_ENV: &str = "KERVEX_NATIVE_TRAP_CHAIN_PROBE";
+        if std::env::var(PROBE_ENV).as_deref() != Ok("1") {
+            let exe = std::env::current_exe().expect("current_exe");
+            let out = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "pal::tests::trap_run_chains_to_previous_handler",
+                    "--nocapture",
+                ])
+                .env(PROBE_ENV, "1")
+                .output()
+                .expect("spawn probe");
+            assert!(
+                out.status.success(),
+                "probe failed: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        static CHAINED: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn prev(_: i32) {
+            CHAINED.fetch_add(1, Ordering::SeqCst);
+        }
+        extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+            fn raise(sig: i32) -> i32;
+        }
+        unsafe { signal(sys::SIGTRAP, prev as *const () as usize) };
+        let disp = DefaultTrapDispatcher;
+        assert_eq!(unsafe { disp.trap_run(0, || 7) }, Ok(7));
+        assert_eq!(unsafe { raise(sys::SIGTRAP) }, 0);
+        assert_eq!(CHAINED.load(Ordering::SeqCst), 1);
+
+        let trap = unsafe {
+            disp.trap_run::<_, ()>(0, || {
+                #[cfg(target_arch = "x86_64")]
+                core::arch::asm!("int3", options(noreturn));
+                #[cfg(target_arch = "aarch64")]
+                core::arch::asm!("brk #0", options(noreturn));
+            })
+        };
+        assert!(
+            matches!(trap, Err(PalError::Trap(info)) if info.kind == TrapKind::Trap),
+            "expected TrapKind::Trap, got {trap:?}"
+        );
+        assert_eq!(CHAINED.load(Ordering::SeqCst), 1);
     }
 }

@@ -31,8 +31,8 @@ pub const DEFAULT_MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_READY_TOKEN_BYTES: usize = 128;
 
 /// Mandatory advisory lock acquisition order (`[Q10]`):
-/// `state.lock` -> `supervisor.lock` (non-blocking) -> `journal.lock` (innermost).
-pub const LOCK_ORDER: [&str; 3] = ["state.lock", "supervisor.lock", "journal.lock"];
+/// `supervisor.lock` (non-blocking) -> `state.lock` -> `journal.lock` (innermost).
+pub const LOCK_ORDER: [&str; 3] = ["supervisor.lock", "state.lock", "journal.lock"];
 
 // ---------------------------------------------------------------------------
 // TwinProfile — consumer parameterization (Kervex, Oritaku, etc.)
@@ -45,7 +45,7 @@ pub const LOCK_ORDER: [&str; 3] = ["state.lock", "supervisor.lock", "journal.loc
 /// Resolved rules (`[Q1]`, `[Q6]`):
 /// - `TwinProfile::oritaku()` uses `env_prefix: "ORITAKU_TWIN"`,
 ///   `attestation_namespace: "oritaku-core-attestation"`,
-///   `self_test_args: ["doctor", "--offline"]`, `handoff_exit_code: 75`,
+///   `self_test_args: ["--version"]`, `handoff_exit_code: 75`,
 ///   `home_env_var: "ORITAKU_HOME"`.
 /// - `TwinCoreEngine::validate_profile` rejects blank fields, duplicate slot
 ///   filenames, `handoff_exit_code` collisions with `0`/`1`/`2`/`101`, and
@@ -110,8 +110,8 @@ impl TwinProfile {
             slot_b_filename: "core-b".to_string(),
             state_filename: "twin_state.json".to_string(),
             journal_filename: "twin_journal.jsonl".to_string(),
-            state_lock_filename: LOCK_ORDER[0].to_string(),
-            supervisor_lock_filename: LOCK_ORDER[1].to_string(),
+            supervisor_lock_filename: LOCK_ORDER[0].to_string(),
+            state_lock_filename: LOCK_ORDER[1].to_string(),
             journal_lock_filename: LOCK_ORDER[2].to_string(),
             slots_dirname: "slots".to_string(),
             default_self_test_timeout_ms: DEFAULT_SELF_TEST_TIMEOUT_MS,
@@ -136,15 +136,15 @@ impl TwinProfile {
             env_token: "ORITAKU_TWIN_TOKEN".to_string(),
             env_state: "ORITAKU_TWIN_STATE".to_string(),
             env_install_dir: "ORITAKU_TWIN_INSTALL_DIR".to_string(),
-            self_test_args: vec!["doctor".to_string(), "--offline".to_string()],
+            self_test_args: vec!["--version".to_string()],
             attestation_namespace: "oritaku-core-attestation".to_string(),
             handoff_exit_code: DEFAULT_TWIN_HANDOFF_EXIT_CODE,
             slot_a_filename: "core-a".to_string(),
             slot_b_filename: "core-b".to_string(),
             state_filename: "twin_state.json".to_string(),
             journal_filename: "twin_journal.jsonl".to_string(),
-            state_lock_filename: LOCK_ORDER[0].to_string(),
-            supervisor_lock_filename: LOCK_ORDER[1].to_string(),
+            supervisor_lock_filename: LOCK_ORDER[0].to_string(),
+            state_lock_filename: LOCK_ORDER[1].to_string(),
             journal_lock_filename: LOCK_ORDER[2].to_string(),
             slots_dirname: "slots".to_string(),
             default_self_test_timeout_ms: DEFAULT_SELF_TEST_TIMEOUT_MS,
@@ -174,8 +174,8 @@ impl TwinProfile {
     /// Return the mandatory advisory lock acquisition order for this profile.
     pub fn lock_order(&self) -> [&str; 3] {
         [
-            &self.state_lock_filename,
             &self.supervisor_lock_filename,
+            &self.state_lock_filename,
             &self.journal_lock_filename,
         ]
     }
@@ -654,9 +654,9 @@ pub fn is_crash_outcome(exit_code: Option<i32>, signal: Option<SignalKind>) -> b
 /// Core Layer 0.5 state machine contract for symmetric A/B Core supervision.
 ///
 /// Lock-ordering invariant (`[Q10]`):
-/// - `state.lock` -> `supervisor.lock` (non-blocking) -> `journal.lock` (innermost).
-/// - `stage_candidate` runs preflight outside `state.lock` and takes `supervisor.lock`
-///   only when `pending_slot.is_some()`.
+/// - `supervisor.lock` (non-blocking) -> `state.lock` -> `journal.lock` (innermost).
+/// - `stage_candidate` runs preflight outside `state.lock` and takes non-blocking
+///   `supervisor.lock` only when `pending_slot.is_some()`.
 /// - A published record's binary path is never overwritten in place; staged bytes are
 ///   renamed to `<slot_filename>-<generation>` and directory-synced before manifest publish.
 /// - Launching executes a private `0o500` snapshot of the SHA-256-verified bytes.

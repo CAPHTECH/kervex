@@ -187,19 +187,13 @@ fn verify_core_attestation_with<F: SafeFs, P: ProcessRunner>(
             "attestation namespace must not be empty".to_string(),
         ));
     }
-    if !fs
-        .symlink_metadata(&spec.signature_path)
-        .is_ok_and(|m| m.is_file)
-    {
+    if !spec.signature_path.is_file() {
         return Err(TwinError::AttestationFailed(format!(
             "signature file not found: {}",
             spec.signature_path.display()
         )));
     }
-    if !fs
-        .symlink_metadata(&spec.allowed_signers_path)
-        .is_ok_and(|m| m.is_file)
-    {
+    if !spec.allowed_signers_path.is_file() {
         return Err(TwinError::AttestationFailed(format!(
             "allowed_signers file not found: {}",
             spec.allowed_signers_path.display()
@@ -1193,11 +1187,15 @@ impl TwinSupervisor {
             Ok(outcome) => outcome.checks_passed,
             Err(err) => {
                 let _ = fs.remove_file(&temp_staged);
+                let reason = match &err {
+                    TwinError::PreflightFailed(detail) => detail.clone(),
+                    other => other.to_string(),
+                };
                 let _ = self.append_journal_with(
                     &TwinJournalEvent::PreflightFailed {
                         slot: standby,
                         generation,
-                        reason: err.to_string(),
+                        reason,
                     },
                     fs,
                     clock,
@@ -1207,7 +1205,8 @@ impl TwinSupervisor {
             }
         };
 
-        // Lock ordering ([Q10]): state.lock -> supervisor.lock (only if pending) -> journal.lock.
+        // Blocking lock order ([Q10]): supervisor.lock (non-blocking) -> state.lock -> journal.lock.
+        // Staging takes state.lock first and acquires supervisor.lock non-blocking only when pending_slot is set.
         let _state_lock = fs.acquire_lock(
             &self.state_dir.join(&self.profile.state_lock_filename),
             true,
@@ -1394,16 +1393,20 @@ impl TwinSupervisor {
             StdioMode::PipedNonBlocking
         };
 
-        let mut child = proc_runner
-            .spawn_supervised(&executable, args, &env_extra, stdio)
-            .map_err(|err| {
+        let term_guard = crate::sys::enter_termination_wait();
+        let mut child = match proc_runner.spawn_supervised(&executable, args, &env_extra, stdio) {
+            Ok(child) => child,
+            Err(err) => {
+                drop(term_guard);
+                crate::sys::reraise_if_terminating();
                 let message = format!("failed to spawn {}: {err}", record.binary_path.display());
-                if rejected_executable_with(&err, &bytes, fs) {
+                return Err(if rejected_executable_with(&err, &bytes, fs) {
                     TwinError::FallbackFailed(message)
                 } else {
                     TwinError::Os(err)
-                }
-            })?;
+                });
+            }
+        };
 
         let mut stdout_buf = Vec::new();
         let mut stderr_buf = Vec::new();
@@ -1416,6 +1419,14 @@ impl TwinSupervisor {
 
         // Phase 1: Wait for readiness token within `boot_timeout_ms` or early exit.
         loop {
+            if crate::sys::pending_termination_signal() != 0 {
+                failure = Some(TwinError::Os(CoreOsError::new(
+                    "wait_ready",
+                    OsErrorKind::Interrupted,
+                    "supervisor terminating",
+                )));
+                break;
+            }
             if let Err(err) = child.drain_pipes(&mut stdout_buf, &mut stderr_buf, max_bytes) {
                 failure = Some(TwinError::Os(err));
                 break;
@@ -1466,6 +1477,8 @@ impl TwinSupervisor {
 
         if let Some(err) = failure {
             let _ = child.kill_and_wait();
+            drop(term_guard);
+            crate::sys::reraise_if_terminating();
             return Err(err);
         }
 
@@ -1475,6 +1488,8 @@ impl TwinSupervisor {
                 Ok(log_error) => committed_log_error = log_error,
                 Err(err) => {
                     let _ = child.kill_and_wait();
+                    drop(term_guard);
+                    crate::sys::reraise_if_terminating();
                     return Err(err);
                 }
             }
@@ -1487,12 +1502,26 @@ impl TwinSupervisor {
                 Ok(st) => st,
                 Err(err) => {
                     let _ = child.kill_and_wait();
+                    drop(term_guard);
+                    crate::sys::reraise_if_terminating();
                     return Err(TwinError::Os(err));
                 }
             },
             None => loop {
+                if crate::sys::pending_termination_signal() != 0 {
+                    let _ = child.kill_and_wait();
+                    drop(term_guard);
+                    crate::sys::reraise_if_terminating();
+                    return Err(TwinError::Os(CoreOsError::new(
+                        "wait",
+                        OsErrorKind::Interrupted,
+                        "supervisor terminating",
+                    )));
+                }
                 if let Err(err) = child.drain_pipes(&mut stdout_buf, &mut stderr_buf, max_bytes) {
                     let _ = child.kill_and_wait();
+                    drop(term_guard);
+                    crate::sys::reraise_if_terminating();
                     return Err(TwinError::Os(err));
                 }
                 match child.try_wait() {
@@ -1500,6 +1529,8 @@ impl TwinSupervisor {
                     Ok(None) => clock.sleep_ms(5),
                     Err(err) => {
                         let _ = child.kill_and_wait();
+                        drop(term_guard);
+                        crate::sys::reraise_if_terminating();
                         return Err(TwinError::Os(err));
                     }
                 }
@@ -1508,6 +1539,8 @@ impl TwinSupervisor {
 
         let _ = fs.remove_file(&ready_file);
         child.drain_pipes(&mut stdout_buf, &mut stderr_buf, max_bytes)?;
+        drop(term_guard);
+        crate::sys::reraise_if_terminating();
 
         if let Some(err) = committed_log_error {
             return Err(err);
@@ -1796,6 +1829,14 @@ impl TwinSupervisor {
         self.reload_state_with(fs, codec, hasher)?;
         let active = self.state.active_slot;
         crashed_slots[active.index()] = true;
+        let supervisor_label = if self.profile.app_name == "kervex" {
+            "kervex-supervisor".to_string()
+        } else {
+            format!("{}-supervisor", self.profile.app_name)
+        };
+        eprintln!(
+            "[{supervisor_label}] active core slot {active} exited unexpectedly (code={exit_code}); recovering..."
+        );
 
         let standby = active.other();
         let standby_candidate = if !crashed_slots[standby.index()] {

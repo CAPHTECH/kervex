@@ -398,3 +398,19 @@ fn codex_backend_in_memory_protocol_handshake_and_approval_decline() {
         .iter()
         .any(|f| f.contains("\"decision\":\"decline\"")));
 }
+
+#[cfg(unix)]
+#[test]
+fn proc_run_timeout_kills_grandchild_holding_pipes_open() {
+    let spec = crate::util::proc::ProcSpec::new("/bin/sh")
+        .args(["-c", "sleep 30 & wait"])
+        .timeout_ms(300);
+    let started = std::time::Instant::now();
+    let res = crate::util::proc::proc_run(&spec).expect("proc_run should return timeout result");
+    let elapsed = started.elapsed();
+    assert!(res.timed_out, "expected timed_out == true");
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "expected elapsed < 2.0s, got {elapsed:?}"
+    );
+}

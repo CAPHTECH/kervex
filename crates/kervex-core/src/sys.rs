@@ -11,9 +11,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus};
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use kervex_core_spec::{CoreOsError, OsErrorKind, SignalKind};
 
@@ -23,7 +24,9 @@ use kervex_core_spec::{CoreOsError, OsErrorKind, SignalKind};
 
 #[cfg(target_os = "macos")]
 pub(crate) const NOFOLLOW: i32 = 0x100;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) const NOFOLLOW: i32 = 0x8000;
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 pub(crate) const NOFOLLOW: i32 = 0x20000;
 
 #[cfg(target_os = "macos")]
@@ -49,7 +52,9 @@ const F_FULLFSYNC: i32 = 51;
 const O_RDONLY: i32 = 0;
 #[cfg(target_os = "macos")]
 const O_DIRECTORY: i32 = 0x10_0000;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const O_DIRECTORY: i32 = 0x4000;
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 const O_DIRECTORY: i32 = 0x1_0000;
 #[cfg(target_os = "macos")]
 const O_CLOEXEC: i32 = 0x100_0000;
@@ -83,6 +88,9 @@ const X_OK: i32 = 1;
 
 const TERMINATION_SIGNALS: [i32; 3] = [2, 15, 1]; // SIGINT, SIGTERM, SIGHUP
 const SIGKILL: i32 = 9;
+const SIGTERM: i32 = 15;
+const TERM_GRACE_MS: u64 = 500;
+const TERM_POLL_MS: u64 = 10;
 
 #[cfg(target_os = "macos")]
 const PAL_SIGNALS: [i32; 7] = [4, 5, 10, 8, 11, 14, 31];
@@ -353,13 +361,40 @@ pub(crate) fn write_fd(fd: i32, buf: &[u8]) -> Result<usize, i32> {
 
 static REGISTRY: GroupRegistry = GroupRegistry::new();
 static OWNER_PID: AtomicI32 = AtomicI32::new(0);
+static TERMINATION_SIGNUM: AtomicI32 = AtomicI32::new(0);
+static ACTIVE_WAITERS: AtomicUsize = AtomicUsize::new(0);
 static SIGNAL_HANDLERS: OnceLock<Result<SignalSet, String>> = OnceLock::new();
 
 #[cfg(target_os = "macos")]
 static PROCESS_CREATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+pub(crate) struct TerminationWaitGuard;
+
+impl Drop for TerminationWaitGuard {
+    fn drop(&mut self) {
+        ACTIVE_WAITERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn enter_termination_wait() -> TerminationWaitGuard {
+    ACTIVE_WAITERS.fetch_add(1, Ordering::SeqCst);
+    TerminationWaitGuard
+}
+
+pub(crate) fn pending_termination_signal() -> i32 {
+    TERMINATION_SIGNUM.load(Ordering::SeqCst)
+}
+
+pub(crate) fn reraise_if_terminating() {
+    let signum = TERMINATION_SIGNUM.load(Ordering::SeqCst);
+    if signum > 0 {
+        reraise_host_signal(signum);
+    }
+}
+
 struct GroupRegistry {
     groups: [AtomicI32; 64],
+    detached: [AtomicBool; 64],
     publishers: AtomicUsize,
     termination: AtomicI32,
 }
@@ -370,12 +405,13 @@ impl GroupRegistry {
     const fn new() -> Self {
         Self {
             groups: [const { AtomicI32::new(0) }; 64],
+            detached: [const { AtomicBool::new(false) }; 64],
             publishers: AtomicUsize::new(0),
             termination: AtomicI32::new(0),
         }
     }
 
-    fn finish_if_ready(&self, mut signal_group: impl FnMut(i32), reraise: impl FnOnce(i32)) {
+    fn finish_if_ready(&self, mut signal_entry: impl FnMut(i32, bool), reraise: impl FnOnce(i32)) {
         let signum = self.termination.load(Ordering::SeqCst);
         if signum <= 0
             || self.publishers.load(Ordering::SeqCst) != 0
@@ -386,10 +422,11 @@ impl GroupRegistry {
         {
             return;
         }
-        for group in &self.groups {
+        for (slot, group) in self.groups.iter().enumerate() {
             let pgid = group.load(Ordering::SeqCst);
             if pgid > 0 {
-                signal_group(pgid);
+                let detached = self.detached[slot].load(Ordering::SeqCst);
+                signal_entry(pgid, detached);
             }
         }
         self.termination.store(Self::SCANNED, Ordering::SeqCst);
@@ -408,11 +445,24 @@ impl GroupRegistry {
     }
 }
 
-fn kill_group(pgid: i32) {
-    // SAFETY: signals process group `-pgid` only while leader is unreaped.
-    unsafe {
-        kill(-pgid, SIGKILL);
+fn signal_entry(pid: i32, detached: bool, signum: i32) {
+    if pid <= 0 {
+        return;
     }
+    // SAFETY: signals process group `-pid` (when detached leader) or `pid`
+    // only while the leader is unreaped and pinned by the registry.
+    unsafe {
+        if detached {
+            kill(-pid, signum);
+        } else {
+            kill(pid, signum);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn signal_pid(pid: i32, signum: i32) {
+    signal_entry(pid, false, signum);
 }
 
 fn reraise_host_signal(signum: i32) {
@@ -429,12 +479,47 @@ extern "C" fn terminate_backend_groups(signum: i32) {
         reraise_host_signal(signum);
         return;
     }
-    if REGISTRY
+    match REGISTRY
         .termination
         .compare_exchange(0, signum, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
     {
-        REGISTRY.finish_if_ready(kill_group, reraise_host_signal);
+        Ok(_) => {
+            TERMINATION_SIGNUM.store(signum, Ordering::SeqCst);
+            REGISTRY.finish_if_ready(
+                |pgid, detached| signal_entry(pgid, detached, signum),
+                |sig| {
+                    if ACTIVE_WAITERS.load(Ordering::SeqCst) == 0 {
+                        reraise_host_signal(sig);
+                    }
+                },
+            );
+        }
+        Err(GroupRegistry::SCANNED) => {
+            // Second termination signal: escalate immediately to SIGKILL and exit.
+            if REGISTRY
+                .termination
+                .compare_exchange(
+                    GroupRegistry::SCANNED,
+                    -signum,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
+            {
+                for (slot, group) in REGISTRY.groups.iter().enumerate() {
+                    let pgid = group.load(Ordering::SeqCst);
+                    if pgid > 0 {
+                        let detached = REGISTRY.detached[slot].load(Ordering::SeqCst);
+                        signal_entry(pgid, detached, SIGKILL);
+                    }
+                }
+                REGISTRY
+                    .termination
+                    .store(GroupRegistry::SCANNED, Ordering::SeqCst);
+                reraise_host_signal(signum);
+            }
+        }
+        Err(_) => {}
     }
 }
 
@@ -486,7 +571,17 @@ impl Drop for SpawnSignals {
         #[cfg(target_os = "macos")]
         drop(self.creation.take());
         if REGISTRY.publishers.fetch_sub(1, Ordering::SeqCst) == 1 {
-            REGISTRY.finish_if_ready(kill_group, reraise_host_signal);
+            let signum = TERMINATION_SIGNUM.load(Ordering::SeqCst);
+            if signum > 0 {
+                REGISTRY.finish_if_ready(
+                    |pgid, detached| signal_entry(pgid, detached, signum),
+                    |sig| {
+                        if ACTIVE_WAITERS.load(Ordering::SeqCst) == 0 {
+                            reraise_host_signal(sig);
+                        }
+                    },
+                );
+            }
         }
         // SAFETY: restores the original thread signal mask saved in `enter`.
         unsafe {
@@ -532,6 +627,10 @@ pub(crate) struct ProcessGroup {
 
 impl ProcessGroup {
     pub(crate) fn spawn(cmd: &mut Command) -> io::Result<Self> {
+        Self::spawn_with_mode(cmd, true)
+    }
+
+    pub(crate) fn spawn_with_mode(cmd: &mut Command, detached: bool) -> io::Result<Self> {
         let signals = SpawnSignals::enter()?;
         let slot = REGISTRY
             .groups
@@ -542,15 +641,19 @@ impl ProcessGroup {
                     .is_ok()
             })
             .ok_or_else(|| io::Error::other("live child process group registry is full"))?;
-        // SAFETY: pre_exec closure invokes only async-signal-safe `setsid` and `sigprocmask`.
+        REGISTRY.detached[slot].store(detached, Ordering::SeqCst);
+        // SAFETY: pre_exec closure invokes only async-signal-safe `setsid` (for
+        // non-interactive detached groups) and `sigprocmask`.
         unsafe {
-            cmd.pre_exec(|| {
-                if setsid() < 0
-                    || sigprocmask(
-                        SIG_SETMASK,
-                        &SignalAction::DEFAULT.mask,
-                        std::ptr::null_mut(),
-                    ) != 0
+            cmd.pre_exec(move || {
+                if detached && setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if sigprocmask(
+                    SIG_SETMASK,
+                    &SignalAction::DEFAULT.mask,
+                    std::ptr::null_mut(),
+                ) != 0
                 {
                     return Err(io::Error::last_os_error());
                 }
@@ -630,6 +733,10 @@ impl ProcessGroup {
             if rc != 0 {
                 let error = io::Error::last_os_error();
                 if error.raw_os_error() == Some(EINTR) {
+                    if pending_termination_signal() != 0 {
+                        self.stop();
+                        return Err(error);
+                    }
                     continue;
                 }
                 if error.raw_os_error() == Some(ECHILD) {
@@ -643,9 +750,33 @@ impl ProcessGroup {
         }
     }
 
+    fn poll_exited_no_reap(&self) -> Result<bool, i32> {
+        let mut info = WaitInfo {
+            signo: 0,
+            _rest: [0; 124],
+        };
+        // SAFETY: waitid writes into the properly aligned `WaitInfo` struct without reaping.
+        let rc = unsafe {
+            waitid(
+                P_PID,
+                self.child.id(),
+                &mut info,
+                WEXITED | WNOHANG | WNOWAIT,
+            )
+        };
+        if rc != 0 {
+            Err(last_errno())
+        } else {
+            Ok(info.signo != 0)
+        }
+    }
+
     pub(crate) fn reap(&mut self) -> io::Result<ExitStatus> {
         if let Some(slot) = self.registry_slot.take() {
-            kill_group(self.child.id() as i32);
+            let detached = REGISTRY.detached[slot].load(Ordering::SeqCst);
+            if detached {
+                signal_entry(self.child.id() as i32, true, SIGKILL);
+            }
             REGISTRY.retire(slot, thread::yield_now);
             self.status = Some(self.child.wait()?);
         }
@@ -653,9 +784,56 @@ impl ProcessGroup {
             .ok_or_else(|| io::Error::from_raw_os_error(ECHILD))
     }
 
+    pub(crate) fn terminate_and_reap(&mut self) -> io::Result<ExitStatus> {
+        if let Some(slot) = self.registry_slot.take() {
+            let pid = self.child.id() as i32;
+            let detached = REGISTRY.detached[slot].load(Ordering::SeqCst);
+            let mut exited = false;
+            let mut unpinned = false;
+            match self.poll_exited_no_reap() {
+                Ok(true) => exited = true,
+                Err(ECHILD) => unpinned = true,
+                _ => {}
+            }
+            if !exited && !unpinned {
+                // Only send SIGTERM if the signal handler hasn't already forwarded one.
+                if REGISTRY.termination.load(Ordering::SeqCst) == 0 {
+                    signal_entry(pid, detached, SIGTERM);
+                }
+                let deadline = Instant::now() + Duration::from_millis(TERM_GRACE_MS);
+                while Instant::now() < deadline {
+                    match self.poll_exited_no_reap() {
+                        Ok(true) => {
+                            exited = true;
+                            break;
+                        }
+                        Err(ECHILD) => {
+                            unpinned = true;
+                            break;
+                        }
+                        _ => thread::sleep(Duration::from_millis(TERM_POLL_MS)),
+                    }
+                }
+            }
+            if !unpinned {
+                if detached {
+                    signal_entry(pid, true, SIGKILL);
+                } else if !exited {
+                    signal_entry(pid, false, SIGKILL);
+                }
+            }
+            REGISTRY.retire(slot, thread::yield_now);
+            if !unpinned {
+                self.status = Some(self.child.wait()?);
+            }
+        }
+        self.status
+            .ok_or_else(|| io::Error::from_raw_os_error(ECHILD))
+    }
+
     pub(crate) fn stop(&mut self) {
         if self.registry_slot.is_some() {
-            let _ = self.reap();
+            let _ = self.terminate_and_reap();
         }
     }
 }

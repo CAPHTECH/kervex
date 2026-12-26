@@ -1075,14 +1075,16 @@ pub mod fs {
 
 pub mod proc {
     use super::json::JsonValue;
+    use kervex_core::PosixProcessRunner;
+    use kervex_core_spec::{CoreOsError, OsErrorKind, ProcessRunner};
     use kervex_evolve_spec::{AgentError, BackendHealth};
     use std::ffi::OsString;
     use std::io::{self, Read, Write};
     use std::path::{Path, PathBuf};
-    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::process::{Child, ChildStdin};
     use std::sync::mpsc::{self, SyncSender};
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     pub const MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -1163,35 +1165,6 @@ pub mod proc {
         pub stdout_truncated: bool,
     }
 
-    pub fn read_capped_flag<R: Read>(mut reader: R, limit: usize) -> io::Result<(Vec<u8>, bool)> {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        let mut truncated = false;
-        loop {
-            match reader.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let rem = limit.saturating_sub(buf.len());
-                    if n > rem {
-                        buf.extend_from_slice(&chunk[..rem]);
-                        truncated = true;
-                        // Drain remaining output to avoid broken pipe backpressure.
-                        while let Ok(m) = reader.read(&mut chunk) {
-                            if m == 0 {
-                                break;
-                            }
-                        }
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Ok((buf, truncated))
-    }
-
     pub fn read_capped<R: Read>(mut reader: R, limit: usize) -> io::Result<Vec<u8>> {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -1211,70 +1184,43 @@ pub mod proc {
         Ok(buf)
     }
 
-    pub fn proc_run(spec: &ProcSpec) -> io::Result<ProcResult> {
-        let mut cmd = Command::new(&spec.program);
-        cmd.args(&spec.args)
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+    fn core_os_to_io_error(err: CoreOsError) -> io::Error {
+        let kind = match err.kind {
+            OsErrorKind::NotFound => io::ErrorKind::NotFound,
+            OsErrorKind::AlreadyExists => io::ErrorKind::AlreadyExists,
+            OsErrorKind::PermissionDenied => io::ErrorKind::PermissionDenied,
+            OsErrorKind::WouldBlock => io::ErrorKind::WouldBlock,
+            OsErrorKind::InvalidData => io::ErrorKind::InvalidData,
+            OsErrorKind::InvalidInput => io::ErrorKind::InvalidInput,
+            OsErrorKind::TimedOut => io::ErrorKind::TimedOut,
+            OsErrorKind::Interrupted => io::ErrorKind::Interrupted,
+            _ => io::ErrorKind::Other,
+        };
+        io::Error::new(kind, err)
+    }
 
+    pub fn proc_run(spec: &ProcSpec) -> io::Result<ProcResult> {
+        let mut core_spec = kervex_core_spec::ProcSpec::new(spec.program.clone())
+            .args(spec.args.iter().cloned())
+            .env_allowlist(spec.env_allowlist.iter().cloned())
+            .timeout_ms(spec.timeout_ms)
+            .max_stdout_bytes(spec.max_stdout_bytes)
+            .max_stderr_bytes(spec.max_stderr_bytes);
         if let Some(ref dir) = spec.working_dir {
-            cmd.current_dir(dir);
-        }
-        for key in &spec.env_allowlist {
-            if let Some(val) = std::env::var_os(key) {
-                cmd.env(key, val);
-            }
+            core_spec = core_spec.working_dir(dir.clone());
         }
         for (k, v) in &spec.env_extra {
-            cmd.env(k, v);
+            core_spec = core_spec.env(k.clone(), v.clone());
         }
-
-        let mut child = cmd.spawn()?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| io::Error::other("missing piped stdout"))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| io::Error::other("missing piped stderr"))?;
-
-        let max_out = spec.max_stdout_bytes;
-        let max_err = spec.max_stderr_bytes;
-        let stdout_handle = thread::spawn(move || read_capped_flag(stdout, max_out));
-        let stderr_handle = thread::spawn(move || read_capped_flag(stderr, max_err));
-
-        let deadline = Instant::now() + Duration::from_millis(spec.timeout_ms);
-        let mut timed_out = false;
-        let status = loop {
-            match child.try_wait()? {
-                Some(status) => break status,
-                None => {
-                    if Instant::now() >= deadline {
-                        timed_out = true;
-                        let _ = child.kill();
-                        break child.wait()?;
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-            }
-        };
-
-        let (stdout_bytes, stdout_truncated) = stdout_handle
-            .join()
-            .map_err(|_| io::Error::other("stdout worker panicked"))??;
-        let (stderr_bytes, _) = stderr_handle
-            .join()
-            .map_err(|_| io::Error::other("stderr worker panicked"))??;
-
+        let res = PosixProcessRunner
+            .proc_run(&core_spec)
+            .map_err(core_os_to_io_error)?;
         Ok(ProcResult {
-            exit_code: status.code(),
-            timed_out,
-            stdout: stdout_bytes,
-            stderr: stderr_bytes,
-            stdout_truncated,
+            exit_code: res.exit_code,
+            timed_out: res.timed_out,
+            stdout: res.stdout,
+            stderr: res.stderr,
+            stdout_truncated: res.stdout_truncated,
         })
     }
 
@@ -1430,109 +1376,57 @@ pub mod proc {
         timeout_ms: u64,
         input: Option<Vec<u8>>,
     ) -> Result<CommandOutput, AgentError> {
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        let mut cmd = Command::new(binary);
-        cmd.args(args)
-            .stdin(if input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
+        let mut core_spec = kervex_core_spec::ProcSpec::new(binary)
+            .args(args.iter().cloned())
+            .env_allowlist(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()))
+            .timeout_ms(timeout_ms)
+            .max_stdout_bytes(MAX_CAPTURE_BYTES)
+            .max_stderr_bytes(MAX_CAPTURE_BYTES);
         if let Some(dir) = cwd {
-            cmd.current_dir(dir);
+            core_spec = core_spec.working_dir(dir);
         }
         for (k, v) in env_overrides {
-            cmd.env(k, v);
+            core_spec = core_spec.env(k.clone(), v.clone());
+        }
+        if let Some(bytes) = input {
+            core_spec = core_spec.stdin_data(bytes);
         }
 
-        let mut child = cmd.spawn().map_err(|err| {
-            if err.kind() == io::ErrorKind::NotFound {
+        let result = PosixProcessRunner.proc_run(&core_spec).map_err(|err| {
+            if err.kind == OsErrorKind::NotFound {
                 AgentError::BinaryNotFound {
                     backend: backend.to_string(),
                     binary: binary.display().to_string(),
                 }
-            } else {
+            } else if err.op == "spawn" {
                 AgentError::SpawnFailed {
+                    backend: backend.to_string(),
+                    detail: err.to_string(),
+                }
+            } else {
+                AgentError::Io {
                     backend: backend.to_string(),
                     detail: err.to_string(),
                 }
             }
         })?;
-
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take().ok_or_else(|| AgentError::Io {
-            backend: backend.to_string(),
-            detail: "missing piped stdout".to_string(),
-        })?;
-        let stderr = child.stderr.take().ok_or_else(|| AgentError::Io {
-            backend: backend.to_string(),
-            detail: "missing piped stderr".to_string(),
-        })?;
-
-        let stdout_handle = thread::spawn(move || read_capped(stdout, MAX_CAPTURE_BYTES));
-        let stderr_handle = thread::spawn(move || read_capped(stderr, MAX_CAPTURE_BYTES));
-        let mut writer = stdin.map(DeadlineWriter::new);
-        let write_result = match (&writer, input) {
-            (Some(w), Some(bytes)) => w.write_until(bytes, backend, deadline, timeout_ms),
-            _ => Ok(()),
-        };
-        if let Some(w) = &mut writer {
-            w.close();
+        if result.timed_out {
+            return Err(AgentError::Timeout {
+                backend: backend.to_string(),
+                timeout_ms,
+            });
         }
-
-        let status = match &write_result {
-            Err(err @ AgentError::Timeout { .. }) => Err(err.clone()),
-            _ => loop {
-                match child.try_wait() {
-                    Ok(Some(st)) => break Ok(st),
-                    Ok(None) => {
-                        if Instant::now() >= deadline {
-                            break Err(AgentError::Timeout {
-                                backend: backend.to_string(),
-                                timeout_ms,
-                            });
-                        }
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(err) => {
-                        break Err(AgentError::Io {
-                            backend: backend.to_string(),
-                            detail: err.to_string(),
-                        });
-                    }
-                }
-            },
-        };
-
-        stop_child(&mut child);
-        if let Some(w) = &mut writer {
-            w.join();
-        }
-
-        let io_err = |err: io::Error| AgentError::Io {
-            backend: backend.to_string(),
-            detail: err.to_string(),
-        };
-        let stdout_bytes = stdout_handle
-            .join()
-            .map_err(|_| io_err(io::Error::other("stdout worker panicked")))?;
-        let stderr_bytes = stderr_handle
-            .join()
-            .map_err(|_| io_err(io::Error::other("stderr worker panicked")))?;
-        let status = status?;
-        let stdout_bytes = stdout_bytes.map_err(io_err)?;
-        let stderr_bytes = stderr_bytes.map_err(io_err)?;
-        if status.success() {
-            write_result?;
+        if result.stdout_truncated || result.stderr_truncated {
+            return Err(AgentError::Io {
+                backend: backend.to_string(),
+                detail: "capture size limit exceeded".to_string(),
+            });
         }
 
         Ok(CommandOutput {
-            exit_code: status.code(),
-            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+            exit_code: result.exit_code,
+            stdout: String::from_utf8_lossy(&result.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&result.stderr).into_owned(),
         })
     }
 

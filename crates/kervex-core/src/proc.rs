@@ -233,6 +233,7 @@ impl ProcessRunner for PosixProcessRunner {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
+        let _term_guard = sys::enter_termination_wait();
         let mut group =
             ProcessGroup::spawn(&mut cmd).map_err(|e| sys::io_error_to_core_os("spawn", e))?;
         let (mut stdin_handle, mut stdout_handle, mut stderr_handle) = group.take_pipes();
@@ -266,6 +267,12 @@ impl ProcessRunner for PosixProcessRunner {
         let mut timed_out = false;
 
         let status = loop {
+            if sys::pending_termination_signal() != 0 {
+                let _ = group.terminate_and_reap();
+                drop(_term_guard);
+                sys::reraise_if_terminating();
+                return Err(sys::errno_to_core_os("proc_run", sys::EINTR));
+            }
             if let Some(st) = group
                 .try_finish()
                 .map_err(|e| sys::io_error_to_core_os("try_finish", e))?
@@ -275,8 +282,8 @@ impl ProcessRunner for PosixProcessRunner {
             let Some(remaining) = remaining_ms(deadline) else {
                 timed_out = true;
                 break group
-                    .reap()
-                    .map_err(|e| sys::io_error_to_core_os("reap", e))?;
+                    .terminate_and_reap()
+                    .map_err(|e| sys::io_error_to_core_os("terminate_and_reap", e))?;
             };
             let timeout = if remaining < 0 {
                 EXIT_POLL_MS
@@ -399,6 +406,9 @@ impl ProcessRunner for PosixProcessRunner {
             )?;
         }
 
+        drop(_term_guard);
+        sys::reraise_if_terminating();
+
         Ok(ProcResult {
             exit_code: status.code(),
             signal: status.signal().map(sys::signal_from_raw),
@@ -422,20 +432,22 @@ impl ProcessRunner for PosixProcessRunner {
         for (key, value) in env_extra {
             cmd.env(key, value);
         }
-        match stdio {
+        let detached = match stdio {
             StdioMode::Inherit => {
                 cmd.stdin(Stdio::inherit())
                     .stdout(Stdio::inherit())
                     .stderr(Stdio::inherit());
+                false
             }
             StdioMode::PipedNonBlocking => {
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
+                true
             }
-        }
-        let mut group =
-            ProcessGroup::spawn(&mut cmd).map_err(|e| sys::io_error_to_core_os("spawn", e))?;
+        };
+        let mut group = ProcessGroup::spawn_with_mode(&mut cmd, detached)
+            .map_err(|e| sys::io_error_to_core_os("spawn", e))?;
         let (_, stdout, stderr) = group.take_pipes();
         if let Some(ref f) = stdout {
             sys::set_nonblocking(f.as_raw_fd())?;

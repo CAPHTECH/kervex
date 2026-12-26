@@ -1082,7 +1082,7 @@ pub(crate) fn require_package_version_declaration(raw: &str) -> Result<(), &'sta
     has_version.then_some(()).ok_or("an explicit [package] version is required")
 }
 
-pub(crate) fn snapshot_source_tree(source_dir: &Path, scratch_dir: &Path) -> Result<(), EvolveError> {
+pub fn snapshot_source_tree(source_dir: &Path, scratch_dir: &Path) -> Result<(), EvolveError> {
     std::fs::create_dir_all(scratch_dir)?;
 
     for file_name in ["Cargo.toml", "Cargo.lock", "LICENSE", "README.md"] {
@@ -1091,7 +1091,7 @@ pub(crate) fn snapshot_source_tree(source_dir: &Path, scratch_dir: &Path) -> Res
             crate::gate::copy_regular_file(&src, &scratch_dir.join(file_name))?;
         }
     }
-    for dir_name in ["src", "tests", "slots"] {
+    for dir_name in ["src", "tests", "slots", "crates"] {
         let src = source_dir.join(dir_name);
         if src.is_dir() {
             copy_dir_recursive(&src, &scratch_dir.join(dir_name))?;
@@ -1120,7 +1120,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), EvolveError> {
 }
 
 fn ignored_snapshot_entry(name: &std::ffi::OsStr) -> bool {
-    name == ".mukoz" || name == "target" || name == ".git"
+    name == ".mukoz" || name == "target" || name == ".git" || name == ".codegraphen"
 }
 
 pub(crate) fn restore_backups(

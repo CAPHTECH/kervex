@@ -40,7 +40,7 @@ flowchart TD
 - **Zero-LLM native split**: `kervex-native` enables `default = ["rewrite"]`, which pulls in `kervex-evolve-spec` optionally. Building with `--no-default-features` completely removes `kervex-evolve-spec` from the dependency graph (`cargo tree --offline -p kervex-native --no-default-features`).
 - **Strict panic hygiene**: No `unwrap()`, `expect()`, `panic!()`, `todo!()`, or `unimplemented!()` in non-test code inside `crates/kervex-{core,evolve,native}/src/**`.
 - **Single-direction `unsafe` containment**: `kervex-evolve` is 100% safe Rust (`#![forbid(unsafe_code)]`); `kervex-core` isolates all POSIX libc FFI in `crates/kervex-core/src/sys.rs`; `kervex-native` restricts `unsafe` to low-level W^X, ABI, and signal-recovery seams.
-- **Lock-ordering contract**: Twin Core supervision enforces `state.lock` -> `supervisor.lock` (non-blocking) -> `journal.lock` (`kervex_core_spec::LOCK_ORDER`).
+- **Lock-ordering contract**: Twin Core supervision enforces `supervisor.lock` (non-blocking) -> `state.lock` -> `journal.lock` (`kervex_core_spec::LOCK_ORDER`).
 
 ## 2. Boundary-Driven Development (Phase A / Phase B)
 
@@ -53,7 +53,7 @@ Each library crate follows the BoDD **Persistent Boundaries, Disposable Implemen
   - `crates/kervex-{core,evolve,native}/src/**` — pure implementations wired against the frozen specs. Any contradiction or missing fixture triggers an immediate `SPEC_GAP` escalation back to Phase A rather than editing specs or hardcoding outputs.
 - **Verification Gates**:
   - **Read-Only Spec Gate**: `git diff --name-only <baseline>` verifies zero edits to `crates/*-spec/**`, `crates/*/tests/conformance.rs`, or protected root files.
-  - **Boundary / Graph Gate**: `scripts/verify_boundary.sh` and `codegraphen` (`sync`, `cycles`, `audit`) verify zero cross-crate cycles and `layer_order_violations == 0`.
+  - **Boundary / Graph Gate**: the `boundary-driven-dev` skill's `scripts/verify_boundary.sh` and `codegraphen` (`sync`, `cycles`, `audit`) verify zero cross-crate cycles and `layer_order_violations == 0`.
   - **Conformance & Lint Gate**:
     ```bash
     cargo clippy --offline --workspace --all-targets -- -D warnings
@@ -84,7 +84,7 @@ pub fn notify_supervisor_ready() -> Result<ReadySignalOutcome, kervex_core_spec:
 }
 ```
 
-`TwinProfile::oritaku()` configures `ORITAKU_TWIN_*` env vars, `ORITAKU_HOME`, `attestation_namespace = "oritaku-core-attestation"`, `self_test_args = ["doctor", "--offline"]`, and `handoff_exit_code = 75`.
+`TwinProfile::oritaku()` configures `ORITAKU_TWIN_*` env vars, `ORITAKU_HOME`, `attestation_namespace = "oritaku-core-attestation"`, `self_test_args = ["--version"]`, and `handoff_exit_code = 75`.
 
 ### 3.2 Embedded Supervisor CLI Entrypoint
 

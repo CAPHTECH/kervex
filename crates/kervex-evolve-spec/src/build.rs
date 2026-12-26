@@ -61,11 +61,13 @@ impl BuildTarget {
                 "src".to_string(),
                 "tests".to_string(),
                 "slots".to_string(),
+                "crates".to_string(),
             ],
             ignored_snapshot_entries: vec![
                 ".mukoz".to_string(),
                 "target".to_string(),
                 ".git".to_string(),
+                ".codegraphen".to_string(),
             ],
             require_direct_package_version: true,
         }

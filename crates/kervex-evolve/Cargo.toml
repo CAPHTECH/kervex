@@ -7,6 +7,7 @@ license = "Apache-2.0"
 description = "Disposable Phase-B implementation crate for kervex-evolve-spec (AgentBackend, BoundaryGuard, Evolution Ledger, Core Self-Evolution, Intent-Based Upgrader)"
 
 [dependencies]
-# Strictly zero external dependencies (workspace *-spec crates + std only).
+# Strictly zero external dependencies (workspace crates + std only).
 kervex-evolve-spec = { path = "../kervex-evolve-spec" }
 kervex-core-spec = { path = "../kervex-core-spec" }
+kervex-core = { path = "../kervex-core" }

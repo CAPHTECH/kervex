@@ -70,10 +70,12 @@ fn resolve_app_home(explicit: Option<&Path>, app_name: &str, home_env_var: &str)
         }
     }
     let dot_dir_name = format!(".{app_name}");
-    if let Ok(cwd) = env::current_dir() {
-        let local_app = cwd.join(&dot_dir_name);
-        if local_app.exists() || (app_name == "kervex" && cwd.join("slots").is_dir()) {
-            return local_app;
+    if app_name == "kervex" {
+        if let Ok(cwd) = env::current_dir() {
+            let local_app = cwd.join(&dot_dir_name);
+            if local_app.exists() || cwd.join("slots").is_dir() {
+                return local_app;
+            }
         }
     }
     if let Ok(xdg) = env::var("XDG_DATA_HOME") {
@@ -310,7 +312,8 @@ fn cmd_start(args: &[String], cfg: &SupervisorCliConfig, usage: &str) -> Result<
         core_args.insert(0, "run".to_string());
     }
     if let Some(ref home) = home_opt {
-        if core_args.first().map(String::as_str) == Some("run")
+        if cfg.profile.app_name == "kervex"
+            && core_args.first().map(String::as_str) == Some("run")
             && !core_args.iter().any(|a| a == "--home")
         {
             core_args.insert(1, "--home".to_string());
@@ -356,13 +359,17 @@ fn cmd_start(args: &[String], cfg: &SupervisorCliConfig, usage: &str) -> Result<
                         rec.generation,
                     );
                 } else {
+                    let sync_hint = if cfg.profile.app_name == "kervex" {
+                        format!("{} --sync-core", cfg.default_core_bin)
+                    } else {
+                        format!("{} start --sync-core", cfg.supervisor_name)
+                    };
                     eprintln!(
-                        "[{}] WARNING: {} (sha {current_short}) differs from active Twin slot {} (gen {}, sha {active_short}). Running OLD active slot; pass `{} --sync-core` or run `{} stage --state-dir {} --candidate {}` to upgrade.",
+                        "[{}] WARNING: {} (sha {current_short}) differs from active Twin slot {} (gen {}, sha {active_short}). Running OLD active slot; pass `{sync_hint}` or run `{} stage --state-dir {} --candidate {}` to upgrade.",
                         cfg.supervisor_name,
                         core_bin.display(),
                         active_rec.slot,
                         active_rec.generation,
-                        cfg.default_core_bin,
                         cfg.supervisor_name,
                         state_dir.display(),
                         core_bin.display(),
