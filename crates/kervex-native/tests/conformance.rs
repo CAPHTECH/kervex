@@ -325,7 +325,7 @@ fn overlay_rejects_overlapping_layers() {
 #[test]
 fn overlay_refuses_symlinks_in_cow() {
     let tmp = TestTempDir::new("overlay_symlink");
-    let seed_slot = tmp.path().join("seed_slot");
+    let seed_slot = tmp.path().join("seed").join("seed_slot");
     let user_slots = tmp.path().join("user_slots");
     let target = tmp.path().join("target_suite.toml");
     std::fs::create_dir_all(&seed_slot).expect("create seed_slot dir");
