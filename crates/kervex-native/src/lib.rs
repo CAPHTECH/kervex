@@ -169,6 +169,18 @@ impl HostcallPort for DefaultHostcall {
 
 pub struct DefaultAuditJournal;
 
+impl DefaultAuditJournal {
+    pub fn new() -> Self {
+        todo!("ASSUMPTION_NEEDED: Phase B implementation")
+    }
+}
+
+impl Default for DefaultAuditJournal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AuditJournalPort for DefaultAuditJournal {
     fn validate_inspection_path(&self, _state_dir: &Path) -> Result<(), JournalError> {
         todo!("ASSUMPTION_NEEDED: [QN8] Implement read-only inspection path validation")
@@ -200,6 +212,18 @@ impl AuditJournalPort for DefaultAuditJournal {
 }
 
 pub struct DefaultSlotRegistry;
+
+impl DefaultSlotRegistry {
+    pub fn new() -> Self {
+        todo!("ASSUMPTION_NEEDED: Phase B implementation")
+    }
+}
+
+impl Default for DefaultSlotRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl SlotRegistryPort for DefaultSlotRegistry {
     fn register_slot(&self, _slot_id: &str) -> Result<SlotStatus, SlotError> {
@@ -265,6 +289,22 @@ impl SlotRegistryPort for DefaultSlotRegistry {
 }
 
 pub struct DefaultVerificationGate;
+
+impl DefaultVerificationGate {
+    pub fn new() -> Self {
+        todo!("ASSUMPTION_NEEDED: Phase B implementation")
+    }
+
+    pub fn with_driver(_driver: Box<dyn kervex_native_spec::MukozDriver>) -> Self {
+        todo!("ASSUMPTION_NEEDED: Phase B implementation")
+    }
+}
+
+impl Default for DefaultVerificationGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl VerificationGatePort for DefaultVerificationGate {
     fn driver_name(&self) -> &str {
