@@ -1373,7 +1373,11 @@ pub mod proc {
     ) -> Result<CommandOutput, AgentError> {
         let mut core_spec = kervex_core_spec::ProcSpec::new(binary)
             .args(args.iter().cloned())
-            .env_allowlist(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()))
+            .env_allowlist(
+                std::env::vars_os()
+                    .filter_map(|(k, _)| k.into_string().ok())
+                    .filter(|k| !k.contains("_TWIN_")),
+            )
             .timeout_ms(timeout_ms)
             .max_stdout_bytes(MAX_CAPTURE_BYTES)
             .max_stderr_bytes(MAX_CAPTURE_BYTES);

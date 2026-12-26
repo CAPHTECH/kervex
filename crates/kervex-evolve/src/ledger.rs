@@ -355,9 +355,13 @@ impl EvolutionLedgerPort for DefaultLedgerStore {
             );
             let unused = committed == ("", "") && snapshot.entries.is_empty();
             if !unused && (version, fingerprint) != committed {
+                let upgrade_cmd = if self.profile.app_name == "kervex" {
+                    "kervex upgrade".to_string()
+                } else {
+                    format!("{} evolve upgrade", self.profile.app_name)
+                };
                 return Err(LedgerError::Parse(format!(
-                    "evolve package version or source fingerprint differs from the committed ledger baseline; use `{} upgrade` to change baselines",
-                    self.profile.app_name
+                    "evolve package version or source fingerprint differs from the committed ledger baseline; use `{upgrade_cmd}` to change baselines"
                 )));
             }
         }

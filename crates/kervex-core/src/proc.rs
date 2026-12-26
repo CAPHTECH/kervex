@@ -507,6 +507,11 @@ impl PosixPipedProcess {
         if let Some(dir) = working_dir {
             cmd.current_dir(dir);
         }
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().contains("_TWIN_") {
+                cmd.env_remove(&k);
+            }
+        }
         for (k, v) in env_extra {
             cmd.env(k, v);
         }

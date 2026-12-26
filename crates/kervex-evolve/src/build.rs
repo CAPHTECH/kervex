@@ -24,6 +24,8 @@ pub struct WorkspaceBuilderConfig {
     pub twin_state_env: String,
     pub fingerprint_dirs: Vec<String>,
     pub entry_files: Vec<String>,
+    pub create_empty_dirs: Vec<String>,
+    pub fingerprint_manifests: bool,
     pub test_args: Option<Vec<String>>,
     pub clippy_args: Option<Vec<String>>,
 }
@@ -36,6 +38,8 @@ impl WorkspaceBuilderConfig {
             twin_state_env: "KERVEX_TWIN_STATE".to_string(),
             fingerprint_dirs: vec!["src".to_string(), "tests".to_string()],
             entry_files: vec!["src/main.rs".to_string(), "src/lib.rs".to_string()],
+            create_empty_dirs: Vec::new(),
+            fingerprint_manifests: false,
             test_args: None,
             clippy_args: None,
         }
@@ -48,6 +52,8 @@ impl WorkspaceBuilderConfig {
             twin_state_env: "ORITAKU_TWIN_STATE".to_string(),
             fingerprint_dirs: vec!["crates".to_string()],
             entry_files: vec!["crates/oritaku-cli/src/main.rs".to_string()],
+            create_empty_dirs: vec!["target".to_string()],
+            fingerprint_manifests: true,
             test_args: Some(
                 ["test", "--offline", "--all-targets", "--", "--test-threads=1"]
                     .into_iter()
@@ -264,6 +270,10 @@ impl WorkspaceBuilder for ConfiguredWorkspaceBuilder {
                 copy_dir_recursive(&src, &scratch_dir.join(dir_name), &target.ignored_snapshot_entries)?;
             }
         }
+        for rel in &self.config.create_empty_dirs {
+            std::fs::create_dir_all(scratch_dir.join(rel))
+                .map_err(|e| EvolveError::Io(e.to_string()))?;
+        }
         Ok(())
     }
 
@@ -464,10 +474,32 @@ impl WorkspaceBuilder for ConfiguredWorkspaceBuilder {
 
     fn compute_source_fingerprint(&self, source_dir: &Path) -> Result<String, EvolveError> {
         let mut files = Vec::new();
+        if self.config.fingerprint_manifests {
+            for rel in ["Cargo.toml", "Cargo.lock"] {
+                let path = source_dir.join(rel);
+                if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                    if meta.file_type().is_symlink() {
+                        return Err(EvolveError::ForbiddenPath {
+                            path: path.display().to_string(),
+                            reason: "symlink forbidden while fingerprinting source tree"
+                                .to_string(),
+                        });
+                    }
+                    if meta.is_file() {
+                        files.push((rel.to_string(), path));
+                    }
+                }
+            }
+        }
         for top in &self.config.fingerprint_dirs {
             let root = source_dir.join(top);
             if root.is_dir() {
-                collect_rs_files(source_dir, &root, &mut files)?;
+                collect_fingerprint_files(
+                    source_dir,
+                    &root,
+                    self.config.fingerprint_manifests,
+                    &mut files,
+                )?;
             }
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -574,9 +606,10 @@ fn collect_editable_recursive(
     }
 }
 
-fn collect_rs_files(
+fn collect_fingerprint_files(
     source_root: &Path,
     dir: &Path,
+    include_manifests: bool,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), EvolveError> {
     let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
@@ -599,16 +632,21 @@ fn collect_rs_files(
             });
         }
         if meta.is_dir() {
-            collect_rs_files(source_root, &path, out)?;
-        } else if meta.is_file() && path.extension().and_then(|s| s.to_str()) == Some("rs") {
-            let rel = path
-                .strip_prefix(source_root)
-                .map_err(|e| EvolveError::Io(e.to_string()))?;
-            let rel_posix: Vec<String> = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect();
-            out.push((rel_posix.join("/"), path));
+            collect_fingerprint_files(source_root, &path, include_manifests, out)?;
+        } else if meta.is_file() {
+            let ext = path.extension().and_then(|s| s.to_str());
+            let include = ext == Some("rs")
+                || (include_manifests && (name == "Cargo.toml" || ext == Some("json")));
+            if include {
+                let rel = path
+                    .strip_prefix(source_root)
+                    .map_err(|e| EvolveError::Io(e.to_string()))?;
+                let rel_posix: Vec<String> = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect();
+                out.push((rel_posix.join("/"), path));
+            }
         }
     }
     Ok(())

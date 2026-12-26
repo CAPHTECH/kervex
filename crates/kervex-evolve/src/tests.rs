@@ -553,3 +553,91 @@ fn ledger_with_oritaku_profile_checks_oritaku_twin_env() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn oritaku_builder_creates_empty_target_and_fingerprints_manifests() {
+    let tmp = TempDir::new("oritaku-builder-cfg");
+    let src = tmp.path().join("src");
+    let scratch = tmp.path().join("scratch");
+    let demo_src = src.join("crates/demo-cli/src");
+    std::fs::create_dir_all(&demo_src).expect("mkdir");
+    std::fs::write(
+        src.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/demo-cli\"]\nresolver = \"2\"\n",
+    )
+    .expect("root Cargo.toml");
+    std::fs::write(src.join("Cargo.lock"), "version = 3\n").expect("Cargo.lock");
+    std::fs::write(
+        src.join("crates/demo-cli/Cargo.toml"),
+        "[package]\nname = \"demo-cli\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("member Cargo.toml");
+    std::fs::write(demo_src.join("main.rs"), "fn main() {}\n").expect("main.rs");
+
+    let builder = ConfiguredWorkspaceBuilder::new(WorkspaceBuilderConfig::oritaku());
+    let target = kervex_evolve_spec::BuildTarget {
+        package_name: "demo-cli".to_string(),
+        binary_name: "demo-cli".to_string(),
+        patch_marker: "DEMO_PATCH:".to_string(),
+        target_tuple: "test".to_string(),
+        scratch_runtime_dir: ".demo".to_string(),
+        snapshot_files: vec!["Cargo.toml".to_string(), "Cargo.lock".to_string()],
+        snapshot_dirs: vec!["crates".to_string()],
+        ignored_snapshot_entries: vec!["target".to_string(), ".git".to_string()],
+        require_direct_package_version: false,
+    };
+    builder
+        .snapshot_source_tree(&target, &src, &scratch)
+        .expect("snapshot");
+    assert!(
+        scratch.join("target").is_dir(),
+        "oritaku snapshot must create empty target/ directory"
+    );
+
+    let fp1 = builder
+        .compute_source_fingerprint(&src)
+        .expect("fingerprint 1");
+    std::fs::write(
+        src.join("crates/demo-cli/Cargo.toml"),
+        "[package]\nname = \"demo-cli\"\nversion = \"0.1.1\"\nedition = \"2021\"\n",
+    )
+    .expect("update member Cargo.toml");
+    let fp2 = builder
+        .compute_source_fingerprint(&src)
+        .expect("fingerprint 2");
+    assert_ne!(fp1, fp2, "changing Cargo.toml must change fingerprint");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_command_with_timeout_scrubs_twin_env_vars() {
+    struct EnvGuard;
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var("ORITAKU_TWIN_SCRUB_TEST_TOKEN");
+            std::env::remove_var("ORITAKU_TWIN_SCRUB_TEST_READY_FILE");
+            std::env::remove_var("KERVEX_TWIN_SCRUB_TEST_TOKEN");
+        }
+    }
+    let _g = EnvGuard;
+    std::env::set_var("ORITAKU_TWIN_SCRUB_TEST_TOKEN", "secret-tok");
+    std::env::set_var("ORITAKU_TWIN_SCRUB_TEST_READY_FILE", "/tmp/secret-ready");
+    std::env::set_var("KERVEX_TWIN_SCRUB_TEST_TOKEN", "secret-kervex");
+
+    let out = crate::util::proc::run_command_with_timeout(
+        "test",
+        Path::new("/usr/bin/env"),
+        &[],
+        None,
+        &[],
+        5_000,
+        None,
+    )
+    .expect("run env");
+    assert_eq!(out.exit_code, Some(0));
+    assert!(
+        !out.stdout.contains("SCRUB_TEST"),
+        "twin env vars leaked into agent subprocess:\n{}",
+        out.stdout
+    );
+}
