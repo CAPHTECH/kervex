@@ -131,7 +131,7 @@ impl ChildProcess for PosixChild {
 
     fn wait(&mut self) -> Result<ChildExit, CoreOsError> {
         self.group
-            .reap()
+            .wait_and_reap()
             .map(exit_status_to_child_exit)
             .map_err(|e| sys::io_error_to_core_os("wait", e))
     }

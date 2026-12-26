@@ -5,6 +5,10 @@ version = 4
 [[package]]
 name = "kervex"
 version = "0.1.0"
+dependencies = [
+ "kervex-core",
+ "kervex-core-spec",
+]
 
 [[package]]
 name = "kervex-core"

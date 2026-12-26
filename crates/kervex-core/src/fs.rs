@@ -164,6 +164,34 @@ fn open_regular_options(
     Ok(file)
 }
 
+/// Read an external source binary (matching `src/gate/mod.rs::read_regular_file`).
+///
+/// Opens with `O_NONBLOCK` and verifies `is_file()` without requiring `nlink == 1`,
+/// so Cargo-hardlinked executables (`target/debug/kervex`) and symlinked binaries
+/// can be installed into Twin slots. Internal Twin state/slot/journal reads always
+/// go through `PosixSafeFs::read_regular_file` (`O_NOFOLLOW | O_NONBLOCK | nlink == 1`).
+pub fn read_source_binary(path: &Path) -> Result<Vec<u8>, CoreOsError> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(sys::NONBLOCK)
+        .open(path)
+        .map_err(|e| sys::io_error_to_core_os("open_source_binary", e))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| sys::io_error_to_core_os("fstat", e))?;
+    if !meta.is_file() {
+        return Err(CoreOsError::new(
+            "open_source_binary",
+            OsErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| sys::io_error_to_core_os("read_source_binary", e))?;
+    Ok(bytes)
+}
+
 /// Length of the prefix made of complete (newline-terminated) lines.
 pub fn complete_lines_end(bytes: &[u8]) -> usize {
     bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)

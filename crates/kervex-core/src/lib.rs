@@ -10,6 +10,7 @@ mod json;
 mod paths;
 mod proc;
 mod sha256;
+pub mod supervisor_cli;
 mod sys;
 mod toml;
 mod twin;

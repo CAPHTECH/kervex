@@ -615,6 +615,34 @@ impl ProcessGroup {
         self.reap().map(Some)
     }
 
+    pub(crate) fn wait_and_reap(&mut self) -> io::Result<ExitStatus> {
+        if self.registry_slot.is_none() {
+            return self.reap();
+        }
+        loop {
+            let mut info = WaitInfo {
+                signo: 0,
+                _rest: [0; 124],
+            };
+            // Block until the leader exits without reaping, keeping its PGID pinned.
+            // SAFETY: waitid writes into the properly aligned `WaitInfo` struct.
+            let rc = unsafe { waitid(P_PID, self.child.id(), &mut info, WEXITED | WNOWAIT) };
+            if rc != 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(EINTR) {
+                    continue;
+                }
+                if error.raw_os_error() == Some(ECHILD) {
+                    if let Some(slot) = self.registry_slot.take() {
+                        REGISTRY.retire(slot, thread::yield_now);
+                    }
+                }
+                return Err(error);
+            }
+            return self.reap();
+        }
+    }
+
     pub(crate) fn reap(&mut self) -> io::Result<ExitStatus> {
         if let Some(slot) = self.registry_slot.take() {
             kill_group(self.child.id() as i32);

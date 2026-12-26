@@ -41,3 +41,5 @@ macos-hardened-jit = []
 # fully auditable, 100% standalone, and buildable offline using only std + minimal OS FFI.
 # For the optional in-process `mukoz::api` fast path (ADR-29), use the excluded companion
 # crate at `crates/kervex-mukoz-api/`.
+kervex-core-spec = { path = "crates/kervex-core-spec" }
+kervex-core = { path = "crates/kervex-core" }

@@ -17,7 +17,9 @@ use kervex_core_spec::{
     TwinJournalEvent, TwinProfile,
 };
 
-use crate::fs::{complete_lines_end, OsRandomSource, PosixClock, PosixSafeFs, StdEnvSource};
+use crate::fs::{
+    complete_lines_end, read_source_binary, OsRandomSource, PosixClock, PosixSafeFs, StdEnvSource,
+};
 use crate::json::{require_unsigned_integer, StdJsonCodec};
 use crate::proc::PosixProcessRunner;
 use crate::sha256::PureSha256Hasher;
@@ -800,7 +802,7 @@ fn install_executable_binary_with<F: SafeFs, H: Sha256Hasher>(
     fs: &F,
     hasher: &H,
 ) -> Result<String, TwinError> {
-    let bytes = fs.read_regular_file(src)?;
+    let bytes = read_source_binary(src)?;
     if bytes.is_empty() {
         return Err(TwinError::Io(format!(
             "refusing to install empty binary: {}",
