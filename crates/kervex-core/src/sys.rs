@@ -94,6 +94,22 @@ const TERM_GRACE_MS: u64 = 3_000;
 const TERM_POLL_MS: u64 = 10;
 
 #[cfg(target_os = "macos")]
+const SA_SIGINFO: i32 = 0x0040;
+#[cfg(target_os = "linux")]
+const SA_SIGINFO: i32 = 0x0000_0004;
+#[cfg(target_os = "linux")]
+const SI_KERNEL: i32 = 0x80;
+
+#[repr(C)]
+struct SigInfoHeader {
+    si_signo: i32,
+    si_errno: i32,
+    si_code: i32,
+    #[cfg(target_os = "macos")]
+    si_pid: i32,
+}
+
+#[cfg(target_os = "macos")]
 const PAL_SIGNALS: [i32; 7] = [4, 5, 10, 8, 11, 14, 31];
 #[cfg(target_os = "linux")]
 const PAL_SIGNALS: [i32; 7] = [4, 5, 7, 8, 11, 14, 12];
@@ -363,6 +379,7 @@ pub(crate) fn write_fd(fd: i32, buf: &[u8]) -> Result<usize, i32> {
 static REGISTRY: GroupRegistry = GroupRegistry::new();
 static OWNER_PID: AtomicI32 = AtomicI32::new(0);
 static TERMINATION_SIGNUM: AtomicI32 = AtomicI32::new(0);
+static TERMINATION_FROM_TTY: AtomicBool = AtomicBool::new(false);
 static ACTIVE_WAITERS: AtomicUsize = AtomicUsize::new(0);
 static SIGNAL_HANDLERS: OnceLock<Result<SignalSet, String>> = OnceLock::new();
 
@@ -474,7 +491,36 @@ fn reraise_host_signal(signum: i32) {
     }
 }
 
-extern "C" fn terminate_backend_groups(signum: i32) {
+fn is_kernel_tty_sigint(signum: i32, info: *const SigInfoHeader) -> bool {
+    if signum != SIGINT || info.is_null() {
+        return false;
+    }
+    // SAFETY: kernel supplies a valid `siginfo_t` pointer when `SA_SIGINFO` is set.
+    let hdr = unsafe { &*info };
+    #[cfg(target_os = "linux")]
+    {
+        hdr.si_code == SI_KERNEL
+    }
+    #[cfg(target_os = "macos")]
+    {
+        hdr.si_code == 0 && hdr.si_pid == 0
+    }
+}
+
+fn forward_termination_signal(pgid: i32, detached: bool, signum: i32) {
+    // Terminal Ctrl-C already delivers SIGINT to non-detached foreground children;
+    // only skip forwarding when SIGINT came from the kernel TTY driver (not kill -INT).
+    if !detached && signum == SIGINT && TERMINATION_FROM_TTY.load(Ordering::SeqCst) {
+        return;
+    }
+    signal_entry(pgid, detached, signum);
+}
+
+extern "C" fn terminate_backend_groups(
+    signum: i32,
+    info: *const SigInfoHeader,
+    _ucontext: *mut c_void,
+) {
     // SAFETY: async-signal-safe calls only (getpid, atomics, kill, sigaction).
     if unsafe { getpid() } != OWNER_PID.load(Ordering::SeqCst) {
         reraise_host_signal(signum);
@@ -485,16 +531,11 @@ extern "C" fn terminate_backend_groups(signum: i32) {
         .compare_exchange(0, signum, Ordering::SeqCst, Ordering::SeqCst)
     {
         Ok(_) => {
+            let from_tty = is_kernel_tty_sigint(signum, info);
+            TERMINATION_FROM_TTY.store(from_tty, Ordering::SeqCst);
             TERMINATION_SIGNUM.store(signum, Ordering::SeqCst);
             REGISTRY.finish_if_ready(
-                |pgid, detached| {
-                    // Terminal already delivers SIGINT to non-detached foreground children;
-                    // forwarding it again causes nested double-delivery.
-                    if !detached && signum == SIGINT {
-                        return;
-                    }
-                    signal_entry(pgid, detached, signum);
-                },
+                |pgid, detached| forward_termination_signal(pgid, detached, signum),
                 |sig| {
                     if ACTIVE_WAITERS.load(Ordering::SeqCst) == 0 {
                         reraise_host_signal(sig);
@@ -582,7 +623,7 @@ impl Drop for SpawnSignals {
             let signum = TERMINATION_SIGNUM.load(Ordering::SeqCst);
             if signum > 0 {
                 REGISTRY.finish_if_ready(
-                    |pgid, detached| signal_entry(pgid, detached, signum),
+                    |pgid, detached| forward_termination_signal(pgid, detached, signum),
                     |sig| {
                         if ACTIVE_WAITERS.load(Ordering::SeqCst) == 0 {
                             reraise_host_signal(sig);
@@ -601,6 +642,7 @@ impl Drop for SpawnSignals {
 fn install_handlers() -> io::Result<SignalSet> {
     let mut action = SignalAction {
         handler: terminate_backend_groups as *const () as usize,
+        flags: SA_SIGINFO,
         ..SignalAction::DEFAULT
     };
     // SAFETY: `action.mask` is initialized by `sigemptyset` and populated with valid signals.

@@ -393,7 +393,12 @@ fn cmd_start(args: &[String], cfg: &SupervisorCliConfig, usage: &str) -> Result<
     let outcome = sup
         .supervise_loop(&core_args, &opts)
         .map_err(|e| e.to_string())?;
-    Ok(handle_supervise_outcome(outcome, &cfg.supervisor_name))
+    Ok(handle_supervise_outcome(
+        outcome,
+        &cfg.supervisor_name,
+        &state_dir,
+        sup.status().pending_slot,
+    ))
 }
 
 fn cmd_init(args: &[String], cfg: &SupervisorCliConfig, usage: &str) -> Result<u8, String> {
@@ -674,18 +679,35 @@ fn cmd_launch(args: &[String], cfg: &SupervisorCliConfig, usage: &str) -> Result
         .supervise_loop(&core_args, &opts)
         .map_err(|e| e.to_string())?;
 
-    Ok(handle_supervise_outcome(outcome, &cfg.supervisor_name))
+    Ok(handle_supervise_outcome(
+        outcome,
+        &cfg.supervisor_name,
+        &state_dir,
+        sup.status().pending_slot,
+    ))
 }
 
-fn handle_supervise_outcome(outcome: SuperviseOutcome, supervisor_name: &str) -> u8 {
+fn handle_supervise_outcome(
+    outcome: SuperviseOutcome,
+    supervisor_name: &str,
+    state_dir: &Path,
+    pending_slot: Option<kervex_core_spec::CoreSlot>,
+) -> u8 {
     match outcome {
         SuperviseOutcome::ActiveRan {
+            slot,
+            generation,
             exit_code,
             stdout,
             stderr,
-            ..
         } => {
             forward_streams(&stdout, &stderr);
+            if pending_slot == Some(slot) {
+                eprintln!(
+                    "[{supervisor_name}] pending slot {slot} (gen {generation}) exited with usage/argument error (code {exit_code}) before readiness; keeping slot {slot} pending. Run `{supervisor_name} rollback --state-dir {}` if this candidate is broken.",
+                    state_dir.display()
+                );
+            }
             to_exit_u8(exit_code)
         }
         SuperviseOutcome::Promoted {
